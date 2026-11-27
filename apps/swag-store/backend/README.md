@@ -1,0 +1,178 @@
+# Swag Store backend
+
+Go service for the WSO2 Swag Store: catalog, cart, coin checkout, office pickup, stock alerts and
+admin. One WSO2 is its only client. It runs on Choreo, owns the MySQL database `hris_swag_store`
+and runs its background jobs in-process.
+
+Spec: `wso2-coin/apps/swag-store/docs/backend-spec.md`. Conventions: [CLAUDE.md](CLAUDE.md).
+Pre-PR checklist: [review.md](review.md).
+
+## Architecture
+
+```
+One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
+                                                   │  SecurityHeaders → CORS → CorrelationID → Auth → Logger → Recovery
+                                                   │  route(method, path, Perm*, [rate limit], handler)
+                                                   ▼
+                       handler ──► checkout ──► coins (transaction-service: wallets, payments, ledger)
+                          │           │
+                          │           └──► repository ──► MySQL (sqlc in internal/store)
+                          └──► hr (HR Entity GraphQL, 1 h cache)
+jobs (GET_LOCK per job): outbox → notifications (email-service), payment reconciler, treasury check
+and reconcile, pickup reminders, uncollected flag, stats, low-stock digest, photo cleanup
+```
+
+| Package | Role |
+|---|---|
+| `cmd/server` | Composition root: config, DB, clients, handlers, route table, jobs, shutdown |
+| `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them |
+| `cmd/seed` | The 7 launch rewards and the pickup offices (idempotent) |
+| `cmd/fakes` | Local fakes of transaction-service, HR entity, email-service and a token endpoint |
+| `internal/middleware` | Gin middleware chain and per-user rate limits |
+| `internal/handler` | One file per resource, the access guard, request/response helpers |
+| `internal/checkout` | Quote, place order, retry, payment reconciliation, treasury guard |
+| `internal/repository` | Transactions over sqlc; stock via conditional UPDATEs; admin audit rows |
+| `internal/catalog`, `internal/orders` | Pure rules: availability, line checks, state machine |
+| `internal/coins`, `internal/hr`, `internal/notifications` | Upstream clients |
+| `internal/jobs` | Runner and jobs |
+
+### Payments and the treasury
+
+transaction-service accepts any payee, so the store guarantees it (spec §8.7):
+
+- `checkout.payRequest` is the only code that builds a payment; `toAddress` is always
+  `STORE_TREASURY_WALLET_ADDRESS`. No request type has a payee field and the decoder refuses unknown fields.
+- The pin is checked against `GET /wallets/master/balance` before the first payment and every 10 minutes.
+  A mismatch or a failed check pauses payments (`503 payments_paused`, `canPlace: false`,
+  `/health/dependencies` → `treasury`).
+- An order confirms only when the reply's `toAddress`, `amount` and `reference` match. Otherwise it fails
+  with `attention_reason = payment_mismatch`.
+
+## Developer guide
+
+Requires Go 1.27.4 (the toolchain downloads it) and MySQL 8.4.
+
+```bash
+cp .env.example .env
+docker run -d --name swag-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_swag_store \
+  -e MYSQL_USER=swag -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_swag_store' make migrate
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_swag_store' make seed
+make fakes            # in another terminal: fakes on 127.0.0.1:8081
+go run ./cmd/server   # or: make build && ./server
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/users/me
+```
+
+The token needs `email`, `userid` (or, without it, `sub`) and (for admin) `groups` claims. With
+`AUTH_TOKEN_VALIDATOR_ENABLED=false` any JWT shape is decoded without a signature check; startup refuses
+that unless every upstream is loopback.
+
+### Product photos
+
+Photos go to a private Blob container; the API returns each one with a signed, read-only URL for that blob
+that lasts at least 24 hours. To try uploads locally, run Azurite, Microsoft's Blob emulator, and point the
+store at it with its published development key (the commented block in `.env.example`):
+
+```bash
+docker run -d --name swag-azurite -p 127.0.0.1:10000:10000 \
+  mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+export ASSETS_ACCOUNT_URL=http://127.0.0.1:10000/devstoreaccount1 ASSETS_ACCOUNT_KEY=<Azurite's key>
+make seed             # also creates the photo container
+curl -H "x-jwt-assertion: $JWT" -F view=front -F file=@photo.jpg \
+  http://localhost:8080/admin/products/$PRODUCT_ID/images
+```
+
+In Azure, ops create the container and give the backend identity **Storage Blob Data Contributor** on the
+container and **Storage Blob Delegator** on the account; no key or SAS is configured.
+
+Every upload is a new blob, so a photo that a save replaces or removes, or that is never saved, stays in the
+container. The nightly `photo-cleanup` job (04:00 UTC, only when photos are set up) deletes photos under
+`products/` that no product uses and that are more than 7 days old. The 7 days cover an editor left open
+without saving. Contributor already allows the deletes.
+
+### Postman
+
+`postman/collections/Swag Store API` is a Postman v3 collection that covers every route (53 requests).
+Use it with the `Swag Store local` environment in `postman/environments`. With `mintLocalToken=true` and
+an empty `jwtAssertion`, the collection builds an unsigned token from `userEmail`, `userId` and
+`userGroups`, so it works only against a store started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`.
+The folders are in end-to-end order: the Catalog Manager creates, publishes and stocks a product, the
+shopper buys it, and Fulfilment Ops hands it over. Responses fill the ids the next requests need, so a
+full run passes on a freshly seeded database (with the fakes) and can be repeated.
+
+```bash
+postman collection run "postman/collections/Swag Store API" -e "postman/environments/Swag Store local.environment.yaml"
+postman collection lint "postman/collections/Swag Store API"
+```
+
+When a route changes, update `openapi.yaml` and the matching request file.
+`.postman/` is git-ignored: linking the folder to a Postman workspace writes your own workspace id there.
+
+| Command | What it does |
+|---|---|
+| `make test` | `go vet` + unit tests with `-race`. No services needed |
+| `make test-integration` | Integration tests on real MySQL (`SWAG_TEST_DATABASE_URL`, a user that may create databases) |
+| `make generate` | `sqlc generate` (output in `internal/store` is committed) |
+| `make lint` | `go vet`, `gosec`, `govulncheck` |
+
+## Configuration reference
+
+| Var | Required | Default | Description |
+|---|---|---|---|
+| `PORT` | No | `8080` | Listen port |
+| `REST_READ_TIMEOUT` · `REST_WRITE_TIMEOUT` | No | `60s` | Server timeouts |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit |
+| `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
+| `JOBS_ENABLED` | No | `true` | `false` turns the jobs off on this replica |
+| `AUTH_JWKS_ENDPOINT` · `AUTH_ISSUER` · `AUTH_AUDIENCE` | Yes | — | Token checks. Audience is a comma list |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only; loopback upstreams only |
+| `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Other domains get 403 `not_wso2` |
+| `AUTH_CATALOG_MANAGER_GROUPS` · `AUTH_FULFILMENT_OPS_GROUPS` | No (warns) | none | Token `groups` that grant each role |
+| `DATABASE_URL` or `DB_HOST` · `DB_PORT` · `DB_USER` · `DB_PASSWORD` · `DB_NAME` | Yes | port `3306` | MySQL. **(confirm)** the names Choreo injects for a database connection |
+| `DB_TLS` · `DB_CA_CERT` | No | `true` · none | TLS to MySQL; PEM for a private CA (`\n` allowed) |
+| `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle = half. Job locks use a second pool of one connection per job (8) |
+| `OAUTH2_CLIENT_ID` · `OAUTH2_CLIENT_SECRET` · `OAUTH2_TOKEN_URL` | Yes | — | Shared client-credentials app (secret in a Choreo secret) |
+| `TRANSACTION_SERVICE_BASE_URL` · `_SCOPES` | URL yes | — | wso2-coin transaction-service |
+| `HR_ENTITY_BASE_URL` · `_SCOPES` | URL yes | — | HR Entity GraphQL endpoint |
+| `HR_ENTITY_TOKEN_URL` · `_CLIENT_ID` · `_CLIENT_SECRET` | No | shared app | HR's own app, if it needs one |
+| `EMAIL_BASE_URL` · `EMAIL_SCOPES` | No | none | email-service; unset = emails wait in the outbox |
+| `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | — | Fixed From address |
+| `EMAIL_DEBUG_RECIPIENTS` | No | none | Every email goes only here as "[Test copy]". Set in every non-production environment |
+| `STORE_TREASURY_WALLET_ADDRESS` | Yes | — | The only payee a payment can name |
+| `STORE_CONTACT_EMAIL` · `STORE_WEB_URL` | Yes | — | Reply-To and "Something wrong?" · base URL for email links |
+| `HR_CACHE_TTL` | No | `1h` | HR answer cache |
+| `LOW_STOCK_THRESHOLD` · `PICKUP_REMINDER_DAYS` · `UNCOLLECTED_FLAG_DAYS` | No | `5` · `7` · `30` | Store rules |
+| `STORE_TIMEZONE` | No | `Asia/Colombo` | Digest schedule and dates in emails |
+| `ASSETS_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`. Unset = photos off: uploads 503, photo URLs null. No path or query (a path only for the loopback emulator) |
+| `ASSETS_CONTAINER` | No | `swag-store-assets` | The private photo container. The backend identity's role is scoped to it |
+| `ASSETS_MAX_UPLOAD_BYTES` | No | `5242880` | The largest photo accepted |
+| `AZURE_TENANT_ID` · `AZURE_CLIENT_ID` · `AZURE_CLIENT_SECRET` | No | managed identity | An app registration (secret in a Choreo secret). Without a secret the managed identity is used; `AZURE_CLIENT_ID` alone picks a user-assigned one |
+| `ASSETS_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL |
+
+Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
+
+## API surface
+
+`openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
+`TestRoutePermissionMatrix` checks every route against every role.
+
+- **Shopper** (`PermAuthenticated`): `/users/me`, `/wallets`, `/categories`, `/products`, `/products/{slug}`,
+  `/cart`, `/cart/summary`, `/cart/lines`, `/pickup-offices`, `/quotes`, `/orders`, `/orders/{orderNo}`,
+  `/orders/{orderNo}/payments`, `/stock-alerts`.
+- **Admin, either role**: `/admin/dashboard`, `/admin/audit-events`.
+- **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
+  `/admin/demand`.
+- **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
+  `/admin/pickup-offices…`.
+- `GET /health` and `GET /health/dependencies` skip auth.
+
+## Open items (confirm with the platform teams)
+
+- The Choreo assertion for One WSO2 carries `email`, `userid` and `groups`. Without `userid`, the store uses `sub`; confirm it is the Asgardeo user id there too.
+- The transaction-service gateway passes `X-User-Assertion`, and its `USER_JWT_*` config accepts the store's assertion.
+- The shared app's client id is mapped to the treasury wallet in `client_master_wallet`.
+- Choreo builds the backend with the Go buildpack and the build variable `GOOGLE_BUILDABLE=./cmd/server` (without it the buildpack builds `.`, which has no Go files).
+- email-service answers `GET /health` (used by `/health/dependencies`).
+- Launch catalog sizes, restock policies and the office list in `cmd/seed` (design Q11).
+- Choreo components can use a managed identity for Blob (else an app registration), and can reach
+  `login.microsoftonline.com` and `*.blob.core.windows.net`.
