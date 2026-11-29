@@ -38,7 +38,7 @@ go run ./cmd/server
 | `DB_NAME` | yes | — | Database name |
 | `ENCRYPTION_KEY` | yes | — | AES-256 key, 32 bytes base64 (`openssl rand -base64 32`) |
 | `INITIAL_COINS_ENABLED` | no | `true` | Grant coins on a user's first wallet |
-| `INITIAL_COINS_AMOUNT` | no | `10` | Amount to grant |
+| `INITIAL_COINS_AMOUNT` | no | `10` | Amount to grant; positive and below 10^10 |
 | `INITIAL_COINS_FUNDING_WALLET` | yes (if enabled) | — | Wallet the grant is debited from |
 | `COMPANY_EMAIL_DOMAIN` | no | `wso2.com` | The organization's email domain. Only its members get the initial coin grant, and wallet sharing requires both the owner and the other person to belong to it. Replaces `INITIAL_COINS_EMAIL_DOMAIN`, which is no longer read |
 | `PEOPLE_API_URL` | no | — | HR entity GraphQL endpoint for the employee search. Empty turns the search off |
@@ -98,6 +98,14 @@ inserted or edited without the key fails the check and is ignored. The seal does
 cover `granted_by` or `created_on`, and it cannot detect replay: someone who can write
 to the database could restore a previously valid grant after it was revoked. The
 wallet owner (`user_wallet.user_email`) is not protected this way.
+
+`user_wallet.initial_coins_allocated` is stored in plain text and is not sealed. It
+records the grant a wallet received when it was created: `INITIAL_COINS_AMOUNT` for
+a company user's first wallet and `0` for every other wallet. Someone who can read
+the database therefore learns the balance of a company wallet that has not
+transacted yet, which is the same configured amount for every such wallet. This is
+an accepted risk. The column is a record for reporting only: the service never reads
+it, so editing it does not change a balance.
 
 `COMPANY_EMAIL_DOMAIN` is checked when a grant is created or changed. Changing it
 later does not remove existing grants; the owner has to revoke them.

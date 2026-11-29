@@ -346,6 +346,9 @@ func TestCreateWalletSecondHasNoAllocation(t *testing.T) {
 	if got := balanceOf(t, enc, repo, second.Address); got != "0.000000000" {
 		t.Errorf("second wallet balance = %q, want 0.000000000", got)
 	}
+	if got := repo.initialCoins[second.Address]; got != "0.000000000" {
+		t.Errorf("second wallet initial_coins_allocated = %q, want 0.000000000", got)
+	}
 	if len(repo.txns) != 1 {
 		t.Errorf("allocation transactions = %d, want 1", len(repo.txns))
 	}

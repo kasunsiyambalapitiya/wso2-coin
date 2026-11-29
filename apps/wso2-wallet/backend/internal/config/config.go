@@ -22,12 +22,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
+
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/money"
 )
 
 const encryptionKeySize = 32
@@ -205,12 +208,37 @@ func loadInitialCoins(companyDomain string) (InitialCoinsConfig, error) {
 	if !enabled {
 		return cfg, nil
 	}
+	if err := validateInitialCoinsAmount(cfg.Amount); err != nil {
+		return InitialCoinsConfig{}, err
+	}
 	funding, err := mustEnv("INITIAL_COINS_FUNDING_WALLET")
 	if err != nil {
 		return InitialCoinsConfig{}, err
 	}
 	cfg.FundingWallet = funding
 	return cfg, nil
+}
+
+// initialCoinsIntegerDigits is how many digits before the decimal point the
+// user_wallet.initial_coins_allocated column, a DECIMAL(20, 10), can hold.
+const initialCoinsIntegerDigits = 10
+
+// validateInitialCoinsAmount rejects a grant the initial_coins_allocated column
+// cannot store, so a bad setting stops the service at startup instead of failing
+// every first wallet.
+func validateInitialCoinsAmount(amount string) error {
+	units, err := money.ParseUnits(amount)
+	if err != nil {
+		return fmt.Errorf("INITIAL_COINS_AMOUNT: %w", err)
+	}
+	if units.Sign() <= 0 {
+		return fmt.Errorf("INITIAL_COINS_AMOUNT must be positive, got %q", amount)
+	}
+	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(initialCoinsIntegerDigits+money.Decimals), nil)
+	if units.Cmp(limit) >= 0 {
+		return fmt.Errorf("INITIAL_COINS_AMOUNT must be below 10^%d, got %q", initialCoinsIntegerDigits, amount)
+	}
+	return nil
 }
 
 // loadPeople reads the HR entity connection. It is optional as a whole: with no
