@@ -28,21 +28,21 @@
 }
 
 .wallet-access-block + .wallet-access-block {
-  margin-top: 20px;
-  padding-top: 18px;
+  margin-top: 14px;
+  padding-top: 14px;
   border-top: 1px solid #E6E9F0;
 }
 
 .wallet-access-heading {
   display: block;
-  margin: 0 0 10px;
+  margin: 0 0 8px;
   font-size: 14px;
   font-weight: 700;
   color: #0B1633;
 }
 
 .wallet-access-sublabel {
-  margin: 14px 0 8px;
+  margin: 10px 0 6px;
   font-size: 12px;
   font-weight: 600;
   color: #5A6072;
@@ -113,7 +113,7 @@
 .wallet-access-btn.is-block {
   width: 100%;
   height: 44px;
-  margin-top: 14px;
+  margin-top: 10px;
   border-radius: 14px;
 }
 
@@ -142,9 +142,9 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 8px;
+  margin-top: 6px;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.4;
   color: #5A6072;
 }
 
@@ -163,18 +163,17 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 0;
+  padding: 8px 0;
 }
 
 .wallet-access-person.is-member {
-  align-items: flex-start;
   border-top: 1px solid #E6E9F0;
 }
 
 .wallet-access-avatar {
   flex-shrink: 0;
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   background: #F4F6FA;
   color: #5A6072;
@@ -195,7 +194,7 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .wallet-access-email {
@@ -220,9 +219,15 @@
   flex-shrink: 0;
   width: 36px;
   height: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: #ffffff;
   border: 1.5px solid #D9DEE8;
   border-radius: 10px;
+  font-size: 15px;
+  line-height: 1;
   color: #DC2626;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
@@ -289,7 +294,7 @@ img.wallet-access-avatar {
 }
 
 .wallet-access-toggle-option {
-  height: 30px;
+  height: 28px;
   padding: 0 12px;
   background: transparent;
   border: none;
@@ -313,22 +318,23 @@ img.wallet-access-avatar {
   opacity: 0.6;
 }
 
-/* Access level cards in the add form */
+/* Access level cards in the add form, side by side */
 .wallet-access-cards {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
 
 .wallet-access-card {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  width: 100%;
-  padding: 12px 14px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
   background: #ffffff;
   border: 1.5px solid #D9DEE8;
-  border-radius: 14px;
+  border-radius: 12px;
   font-family: inherit;
   text-align: left;
   cursor: pointer;
@@ -347,46 +353,32 @@ img.wallet-access-avatar {
 
 .wallet-access-card-icon {
   flex-shrink: 0;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  background: #F4F6FA;
-  color: #5A6072;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   font-size: 15px;
+  color: #5A6072;
 }
 
 .wallet-access-card.is-selected .wallet-access-card-icon {
-  background: #ffffff;
   color: #C43300;
 }
 
-.wallet-access-card-text {
+.wallet-access-card-title {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.wallet-access-card-title {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   color: #0B1633;
 }
 
 .wallet-access-card-info {
+  margin-top: 6px;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.4;
   color: #5A6072;
 }
 
 .wallet-access-card-check {
   flex-shrink: 0;
-  margin-top: 2px;
-  font-size: 18px;
+  font-size: 16px;
   color: #C43300;
 }
 
