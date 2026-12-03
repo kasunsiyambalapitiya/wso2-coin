@@ -1,0 +1,44 @@
+# Rewards backend — conventions
+
+Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infrastructure packages
+(`middleware`, `reqctx`, `apierror`, `httpsec`, `migrate`, `testdb`, `dbconn`) are copies of the Swag Store
+backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
+not imported. Fix a bug in both places.
+
+## Layout and layering
+
+`cmd/server` → `handler` → domain packages and `repository` → `apierror`. Handlers depend on small
+interfaces declared next to them, never on concrete clients. `reqctx` holds the user, correlation id and
+user assertion in the request context so slog and the clients never import Gin.
+
+## Rules that are easy to break
+
+- **One permission.** `handler.PermAuthenticated` (any valid token from an allowed email domain) is the only
+  permission in milestone 1. Every route names one; an unknown permission is refused.
+- **Another user's row** answers 404, never 403.
+- **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
+  logged, never returned (`mapUpstreamErrorGeneric`).
+- **Logs.** Never log emails, names, notes, links, file names, tokens or balances. `userID` and
+  `correlationID` are added by the slog handler.
+- **No approver email** in any response.
+- **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
+- **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
+  `uuidParam`.
+- **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every
+  bad variable at once. Nothing at startup calls an upstream.
+
+## How to add an endpoint
+
+1. Add the handler method (and its interface methods) in `internal/handler/<resource>.go`.
+2. Add a row to `routeTable` in `cmd/server/routes.go` with its `Perm*` and a rate limit if the spec gives one.
+   Use the same Gin param name as neighbouring paths (Gin panics on `:id` vs `:slug` in one segment).
+3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`.
+4. Document the operation in `openapi.yaml` with a `403` response.
+
+## Gotchas
+
+- Integration tests skip unless `REWARDS_TEST_DATABASE_URL` is set. Run them before every PR that touches
+  `migrations` or `repository`.
+- A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
+  halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
+- After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.

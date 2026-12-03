@@ -1,0 +1,12 @@
+version: "2"
+sql:
+  - engine: mysql
+    schema: migrations
+    queries: queries
+    gen:
+      go:
+        package: store
+        out: internal/store
+        emit_interface: false
+        emit_result_struct_pointers: false
+        # Every table is rw_*; the Go names drop the prefix (renames are listed here as tables arrive).
