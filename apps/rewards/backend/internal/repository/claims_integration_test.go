@@ -277,50 +277,143 @@ func TestSubmitIdempotent(t *testing.T) {
 		t.Fatalf("another user's request: %v, want ErrNotFound", err)
 	}
 
-	// Through the service: a limited activity with an upload, so the losing copies meet the taken slot and the
-	// taken upload as well as the request key.
-	svc := submit.New(submit.Deps{
-		Activities: s, Employees: activeEmployees{}, Directory: noDirectory{}, Claims: s, OrphanTTL: orphanTTL,
-		Wallets: ownWallets{{Address: "0xAbC1", Default: true}},
-	}, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), 0, func() time.Time { return time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC) })
-	if err := s.CreateUpload(context.Background(), upload(1, "you@wso2.com")); err != nil {
-		t.Fatal(err)
-	}
-	req := submit.Request{
-		ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal", DateCompleted: "2027-03-02", Note: "Marshal.",
-		WalletAddress: "0xAbC1", EvidenceIDs: []string{upload(1, "").ID},
-	}
-	user := &reqctx.User{Email: "you@wso2.com", UserID: "u-1"}
-	var replays sync.Map
-	claimsOut, errs := parallel(8, func(i int) (*repository.Claim, error) {
-		c, replayed, err := svc.Submit(context.Background(), user, req)
-		replays.Store(i, replayed)
-		return c, err
-	})
-	fresh := 0
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("parallel send %d: %v", i, err)
+	// Parallel copies of one request at the store, with no upload: they race on uq_claims_request itself. One
+	// stores the claim; every other one is ErrDuplicateRequest, and a loser that took a slot first gives it back.
+	for _, activityID := range []string{"external-certification", "onboarding-buddy"} {
+		n := newClaim(t, s, "store-"+activityID+"@wso2.com", activityID, "2027-03-02")
+		_, errs := parallel(8, func(int) (*repository.Claim, error) { return send(s, n) })
+		if ok, dup := countErrs(errs, nil), countErrs(errs, repository.ErrDuplicateRequest); ok != 1 || dup != 7 {
+			t.Fatalf("%s: %d stored, %d ErrDuplicateRequest, want 1 and 7: %v", activityID, ok, dup, errs)
 		}
-		if claimsOut[i].ClaimNo != claimsOut[0].ClaimNo {
-			t.Fatalf("send %d got %s, send 0 got %s", i, claimsOut[i].ClaimNo, claimsOut[0].ClaimNo)
-		}
-		if r, _ := replays.Load(i); r == false {
-			fresh++
+		if c := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claims WHERE client_request_id = ?`, n.ClientRequestID); c != 1 {
+			t.Fatalf("%s: %d claims for one request", activityID, c)
 		}
 	}
-	if fresh != 1 {
-		t.Fatalf("%d sends made a claim, want 1", fresh)
+	if used := scalar[int](t, db, `SELECT used FROM rw_claim_quota WHERE user_email = 'store-onboarding-buddy@wso2.com'`); used != 1 {
+		t.Fatalf("onboarding buddy used = %d after one claim, want 1", used)
 	}
-	if c, replayed, err := svc.Submit(context.Background(), user, req); err != nil || !replayed || c.ClaimNo != claimsOut[0].ClaimNo {
-		t.Fatalf("sequential replay = %+v, %v, %v", c, replayed, err)
+
+	// Through the service. The gate holds every copy at InsertClaim until all eight are there, so none of them is
+	// answered by the replay check before the transaction: each loser is answered by the refusal it meets in the
+	// transaction, which the service turns into a replay of the winner's claim. Without an upload that refusal is
+	// the request key (§8.1 step 8.5); with one, the upload lock comes first, so it is the taken upload.
+	for _, tc := range []struct {
+		activity string
+		upload   bool
+		loserErr error
+	}{
+		{"external-certification", false, repository.ErrDuplicateRequest},
+		{"onboarding-buddy", false, repository.ErrDuplicateRequest},
+		{"fire-marshal", true, repository.ErrEvidenceNotUsable},
+	} {
+		const copies = 8
+		email := "svc-" + tc.activity + "@wso2.com"
+		gate := newGate(s, copies)
+		svc := submit.New(submit.Deps{
+			Activities: s, Employees: activeEmployees{}, Directory: noDirectory{}, Claims: gate, OrphanTTL: orphanTTL,
+			Wallets: ownWallets{{Address: "0xAbC1", Default: true}},
+		}, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), 0, func() time.Time { return time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC) })
+		req := submit.Request{
+			ClientRequestID: uuid.NewString(), ActivityID: tc.activity, DateCompleted: "2027-03-02", Note: "Did it.",
+			WalletAddress: "0xAbC1", Links: links,
+		}
+		if tc.upload {
+			u := upload(1, email)
+			if err := s.CreateUpload(context.Background(), u); err != nil {
+				t.Fatal(err)
+			}
+			req.Links, req.EvidenceIDs = nil, []string{u.ID}
+		}
+		user := &reqctx.User{Email: email, UserID: "u-1"}
+		var replays sync.Map
+		claimsOut, errs := parallel(copies, func(i int) (*repository.Claim, error) {
+			c, replayed, err := svc.Submit(context.Background(), user, req)
+			replays.Store(i, replayed)
+			return c, err
+		})
+		fresh := 0
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("%s: parallel send %d: %v", tc.activity, i, err)
+			}
+			if claimsOut[i].ClaimNo != claimsOut[0].ClaimNo {
+				t.Fatalf("%s: send %d got %s, send 0 got %s", tc.activity, i, claimsOut[i].ClaimNo, claimsOut[0].ClaimNo)
+			}
+			if r, _ := replays.Load(i); r == false {
+				fresh++
+			}
+		}
+		if fresh != 1 {
+			t.Fatalf("%s: %d sends made a claim, want 1 (and %d replays)", tc.activity, fresh, copies-1)
+		}
+		// Every copy reached the transaction, and every loser was refused there for the expected reason.
+		outcomes := gate.outcomes()
+		if ok, lost := countErrs(outcomes, nil), countErrs(outcomes, tc.loserErr); ok != 1 || lost != copies-1 {
+			t.Fatalf("%s: in the transaction %d stored and %d refused with %v, want 1 and %d: %v",
+				tc.activity, ok, lost, tc.loserErr, copies-1, outcomes)
+		}
+		if c, replayed, err := svc.Submit(context.Background(), user, req); err != nil || !replayed || c.ClaimNo != claimsOut[0].ClaimNo {
+			t.Fatalf("%s: sequential replay = %+v, %v, %v", tc.activity, c, replayed, err)
+		}
+		if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claims WHERE client_request_id = ?`, req.ClientRequestID); n != 1 {
+			t.Fatalf("%s: %d claims for one request", tc.activity, n)
+		}
+		if tc.activity != "external-certification" {
+			if used := scalar[int](t, db, `SELECT used FROM rw_claim_quota WHERE user_email = ?`, email); used != 1 {
+				t.Fatalf("%s: used = %d after one claim, want 1", tc.activity, used)
+			}
+		}
 	}
-	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claims WHERE client_request_id = ?`, req.ClientRequestID); n != 1 {
-		t.Fatalf("%d claims for one request", n)
+}
+
+// countErrs counts the errors that are target (nil counts successes).
+func countErrs(errs []error, target error) int {
+	n := 0
+	for _, err := range errs {
+		if (target == nil && err == nil) || (target != nil && errors.Is(err, target)) {
+			n++
+		}
 	}
-	if used := scalar[int](t, db, `SELECT used FROM rw_claim_quota WHERE activity_id = 'fire-marshal'`); used != 1 {
-		t.Fatalf("used = %d after one claim", used)
+	return n
+}
+
+// gate is the store with a barrier in front of InsertClaim: no call goes on until n have arrived (or ten
+// seconds pass, so a copy that never arrives fails the test instead of hanging it). It records how each ended.
+type gate struct {
+	*repository.Store
+	n       int
+	mu      sync.Mutex
+	arrived int
+	open    chan struct{}
+	ended   []error
+}
+
+func newGate(s *repository.Store, n int) *gate {
+	return &gate{Store: s, n: n, open: make(chan struct{})}
+}
+
+func (g *gate) InsertClaim(ctx context.Context, c repository.NewClaim, evidenceIDs, links []string, ttl time.Duration) (*repository.Claim, error) {
+	g.mu.Lock()
+	if g.arrived++; g.arrived == g.n {
+		close(g.open)
 	}
+	g.mu.Unlock()
+	select {
+	case <-g.open:
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("gate: not every copy reached InsertClaim")
+	}
+	out, err := g.Store.InsertClaim(ctx, c, evidenceIDs, links, ttl)
+	g.mu.Lock()
+	g.ended = append(g.ended, err)
+	g.mu.Unlock()
+	return out, err
+}
+
+func (g *gate) outcomes() []error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]error(nil), g.ended...)
 }
 
 type activeEmployees struct{}
