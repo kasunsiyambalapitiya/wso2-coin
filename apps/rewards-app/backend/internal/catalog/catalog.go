@@ -14,8 +14,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package catalog holds the rules of the activity catalog that need no database. This file has only the
-// types; the approver resolution and limit wording arrive with the features that use them.
+// Package catalog holds the rules of the activity catalog that need no database: the approver kinds and how
+// a claim's approver is resolved from them. The limit wording arrives with the feature that uses it.
 package catalog
 
 // Approver says who reviews a claim for an activity (design §5.5). The activity carries one of these six
@@ -31,3 +31,63 @@ const (
 	ApproverOrganizerOrPeopleOps Approver = "ORGANIZER_OR_PEOPLE_OPS"
 	ApproverAutomatic            Approver = "AUTOMATIC"
 )
+
+// Valid reports whether a is one of the six kinds the catalog may carry.
+func (a Approver) Valid() bool {
+	switch a {
+	case ApproverLead, ApproverPeopleOps, ApproverHouseOrPeopleOps,
+		ApproverOrganizer, ApproverOrganizerOrPeopleOps, ApproverAutomatic:
+		return true
+	}
+	return false
+}
+
+// TakesOrganizer is true for the two approver kinds that let the employee name an organizer.
+func TakesOrganizer(a Approver) bool {
+	return a == ApproverOrganizer || a == ApproverOrganizerOrPeopleOps
+}
+
+// Person is an employee who may approve a claim: the employee's lead from HR or a named organizer.
+type Person struct{ Email, Name string }
+
+// House is the employee's House from the HR record. The name is display-only (HR can return a houseId
+// without a house name), so the ID alone makes a House.
+type House struct {
+	ID   int
+	Name string
+}
+
+// Resolved is the approver a sent claim records. Kind is one of the four kinds the claims table accepts:
+// LEAD, ORGANIZER, PEOPLE_OPS or HOUSE_OR_PEOPLE_OPS. Email and Name are set for LEAD and ORGANIZER; House
+// is set exactly for HOUSE_OR_PEOPLE_OPS (the claims table checks this).
+type Resolved struct {
+	Kind        Approver
+	Email, Name string
+	House       *House
+}
+
+// ResolveApprover turns the activity's approver kind and what HR and the directory returned into the approver
+// the claim records (backend-spec §8.1 step 7). lead, house and organizer are nil when absent; only the one
+// the kind needs is read. A missing lead, House or organizer falls back to People Operations. A person
+// without an email cannot be routed to, so counts as absent.
+func ResolveApprover(a Approver, lead *Person, house *House, organizer *Person) Resolved {
+	switch a {
+	case ApproverLead:
+		if routable(lead) {
+			return Resolved{Kind: ApproverLead, Email: lead.Email, Name: lead.Name}
+		}
+	case ApproverOrganizer, ApproverOrganizerOrPeopleOps:
+		if routable(organizer) {
+			return Resolved{Kind: ApproverOrganizer, Email: organizer.Email, Name: organizer.Name}
+		}
+	case ApproverHouseOrPeopleOps:
+		if house != nil {
+			return Resolved{Kind: ApproverHouseOrPeopleOps, House: house}
+		}
+	}
+	// PEOPLE_OPS, and the kinds that never reach here: AUTOMATIC is refused before approver resolution
+	// (backend-spec §8.1 step 3) and an unknown kind is not in the catalog.
+	return Resolved{Kind: ApproverPeopleOps}
+}
+
+func routable(p *Person) bool { return p != nil && p.Email != "" }
