@@ -1,0 +1,40 @@
+$kind: http-request
+description: 'A hackathon claim with its name: 201, approver People Operations. The pre-request script makes a name that is new on every run, so a repeat run is not refused. Saves hackathonName and hackathonClaimNo.'
+method: POST
+url: '{{baseUrl}}/claims'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "clientRequestId": "{{$guid}}",
+      "activityId": "hackathon-take-part",
+      "dateCompleted": "{{dateCompleted}}",
+      "eventName": "{{hackathonName}}",
+      "note": "Took part in the hackathon (Postman run).",
+      "walletAddress": "{{walletAddress}}",
+      "links": ["https://example.com/hackathon/postman-run"]
+    }
+scripts:
+- type: beforeRequest
+  code: |-
+    pm.environment.set('hackathonName', 'Postman Hackathon ' + pm.variables.replaceIn('{{$guid}}').slice(0, 8));
+    pm.environment.set('dateCompleted', new Date().toISOString().slice(0, 10));
+  language: text/javascript
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    if (pm.response.code === 201) {
+      const claim = pm.response.json();
+      pm.environment.set('hackathonClaimNo', claim.claimNo);
+      pm.test('Claim is WAITING for the hackathon, named as typed', () => {
+        pm.expect(claim.status).to.equal('WAITING');
+        pm.expect(claim.activity.id).to.equal('hackathon-take-part');
+        pm.expect(claim.eventName).to.equal(pm.environment.get('hackathonName'));
+      });
+      pm.test('Approver is People Operations', () => pm.expect(claim.approver.kind).to.equal('PEOPLE_OPS'));
+    }
+  language: text/javascript
+order: 12000

@@ -1,0 +1,14 @@
+$kind: http-request
+description: 'Removes one of the caller''s own uploads that no claim has taken: 204 with no body.'
+method: DELETE
+url: '{{baseUrl}}/evidence/:id'
+pathVariables:
+- key: id
+  value: '{{throwawayEvidenceId}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 204', () => pm.response.to.have.status(204));
+    pm.test('Body is empty', () => pm.expect(pm.response.text()).to.equal(''));
+  language: text/javascript
+order: 3000

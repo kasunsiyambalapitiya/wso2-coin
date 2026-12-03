@@ -1,0 +1,66 @@
+$kind: collection
+description: 'WSO2 Rewards backend: the activity catalog, coin claims with evidence, and claim tracking.
+
+
+  The contract is openapi.yaml next to this folder. Errors are {message, errorCode}: message is always there, errorCode only on errors a client can act on (snake_case). Branch on errorCode only.
+
+
+  Auth: every request except Health sends x-jwt-assertion. Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName and userLastName. Through the Choreo gateway, the client sends its access token and the gateway adds x-jwt-assertion.
+
+
+  The folders are in end-to-end order, so a full run works on a freshly seeded database: read the catalog and wallets, upload a file, send a claim (and replay it), list, read and withdraw it, then the rule refusals and the yearly limits. Responses fill the environment variables the next requests use (see the Rewards local environment). Evidence uploads need Azurite (see the README).
+
+
+  Rate limits: sending and withdrawing a claim share 10 a minute per user and one full run uses 9, so wait about a minute before running it again.'
+scripts:
+- type: http:beforeRequest
+  code: |-
+    // Local runs only: with AUTH_TOKEN_VALIDATOR_ENABLED=false the service decodes the
+    // token without checking its signature. When jwtAssertion is empty and
+    // mintLocalToken is "true", build an unsigned token from userEmail, userId,
+    // userFirstName and userLastName. Against Choreo, leave mintLocalToken "false"
+    // and set jwtAssertion.
+    const CryptoJS = require('crypto-js');
+    const b64url = (obj) => CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(obj)))
+      .replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+    const given = pm.variables.get('jwtAssertion');
+    if (!given && pm.variables.get('mintLocalToken') === 'true') {
+      const now = Math.floor(Date.now() / 1000);
+      const claims = {
+        sub: pm.variables.get('userId'),
+        email: pm.variables.get('userEmail'),
+        userid: pm.variables.get('userId'),
+        given_name: pm.variables.get('userFirstName'),
+        family_name: pm.variables.get('userLastName'),
+        iat: now,
+        exp: now + 3600,
+      };
+      // Set the variable, not the header: the collection's API-key auth fills x-jwt-assertion
+      // from {{jwtAssertion}} after this script runs. A local variable lasts for the run.
+      pm.variables.set('jwtAssertion', b64url({ alg: 'none', typ: 'JWT' }) + '.' + b64url(claims) + '.');
+    }
+  language: text/javascript
+- type: http:afterResponse
+  code: |-
+    pm.test('No 500', () => pm.expect(pm.response.code).to.not.equal(500));
+    const type = pm.response.headers.get('Content-Type') || '';
+    // A 503 from /health/dependencies is the dependency map, not an error body.
+    const isHealth = pm.request.url.getPath().endsWith('/health/dependencies');
+    if (pm.response.code >= 400 && type.includes('application/json') && !isHealth) {
+      const error = pm.response.json();
+      pm.test('Error body has a message', () => pm.expect(error.message).to.be.a('string'));
+      if (error.errorCode !== undefined) {
+        pm.test('Error code is snake_case', () => pm.expect(error.errorCode).to.match(/^[a-z][a-z0-9]*(_[a-z0-9]+)*$/));
+      }
+    }
+  language: text/javascript
+auth:
+  type: apikey
+  credentials:
+  - key: key
+    value: x-jwt-assertion
+  - key: value
+    value: '{{jwtAssertion}}'
+  - key: in
+    value: header
+name: Rewards API

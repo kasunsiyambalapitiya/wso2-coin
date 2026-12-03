@@ -1,0 +1,25 @@
+$kind: http-request
+description: 'The caller''s own wallets, default first. Never cached. 503 coins_unavailable when transaction-service fails. Saves the default wallet address for the claims.'
+method: GET
+url: '{{baseUrl}}/wallets'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const wallets = pm.response.json();
+    pm.test('Has a wallet, the default one first', () => {
+      pm.expect(wallets).to.be.an('array').that.is.not.empty;
+      pm.expect(wallets[0].defaultWallet).to.equal(true);
+    });
+    pm.test('Every wallet has an address, a decimal balance and a default flag', () => {
+      wallets.forEach((w) => {
+        pm.expect(w.walletAddress).to.be.a('string').and.not.be.empty;
+        pm.expect(w.balance).to.be.a('string').and.match(/^-?\d+(\.\d+)?$/);
+        pm.expect(w.defaultWallet).to.be.a('boolean');
+      });
+    });
+    const value = ((wallets.find((w) => w.defaultWallet) || wallets[0]) || {}).walletAddress;
+    if (value) { pm.environment.set('walletAddress', value); }
+  language: text/javascript
+order: 1000

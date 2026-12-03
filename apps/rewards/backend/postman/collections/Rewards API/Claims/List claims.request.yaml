@@ -1,0 +1,35 @@
+$kind: http-request
+description: 'The caller''s claims, newest first, a page at a time, as {items, total, counts}. An item has no note, evidence, links or history. total counts the claims in the status asked for; counts always has all four states.'
+method: GET
+url: '{{baseUrl}}/claims?status=WAITING&limit=50&offset=0'
+queryParams:
+- key: status
+  value: 'WAITING'
+- key: limit
+  value: '50'
+- key: offset
+  value: '0'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const list = pm.response.json();
+    pm.test('Has items, total and all four counts', () => {
+      pm.expect(list.items).to.be.an('array');
+      pm.expect(list.total).to.be.a('number');
+      pm.expect(list.counts).to.have.all.keys('WAITING', 'APPROVED', 'REJECTED', 'WITHDRAWN');
+      pm.expect(list.total).to.equal(list.counts.WAITING);
+    });
+    pm.test('The claim just sent is listed, as WAITING', () => {
+      const item = list.items.find((c) => c.claimNo === pm.environment.get('claimNo'));
+      pm.expect(item, 'claim in list').to.be.an('object');
+      pm.expect(item.status).to.equal('WAITING');
+      pm.expect(item).to.not.have.any.keys('note', 'evidence', 'links', 'history');
+    });
+    pm.test('Newest first', () => {
+      const times = list.items.map((c) => c.createdAt);
+      pm.expect(times).to.eql(times.slice().sort().reverse());
+    });
+  language: text/javascript
+order: 3000

@@ -1,0 +1,36 @@
+$kind: http-request
+description: 'The launch date, the claim window and every active category with its sub-categories and activities, in shelf order. Cached by the browser for five minutes. Needs no HR check. Saves launchDate for the date-before-launch request.'
+method: GET
+url: '{{baseUrl}}/catalog'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is private, max-age=300', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('private, max-age=300'));
+    const catalog = pm.response.json();
+    pm.test('Has launchDate, claimWindowDays and categories', () => {
+      pm.expect(catalog.launchDate).to.match(/^\d{4}-\d{2}-\d{2}$/);
+      pm.expect(catalog.claimWindowDays).to.be.a('number');
+      pm.expect(catalog.categories).to.be.an('array').that.is.not.empty;
+    });
+    const activities = catalog.categories.flatMap((category) => category.subcategories.flatMap((sub) => sub.activities));
+    pm.test('Every activity has its fields', () => {
+      activities.forEach((a) => {
+        ['id', 'name', 'coins', 'maxPerYear', 'approver', 'takesOrganizer', 'eventGroup', 'automatic', 'limitText', 'hint']
+          .forEach((key) => pm.expect(a, a.id + ' ' + key).to.have.property(key));
+        pm.expect(a.coins).to.be.a('number').above(0);
+      });
+    });
+    pm.test('external-certification is claimable and its approver is the lead', () => {
+      const a = activities.find((x) => x.id === 'external-certification');
+      pm.expect(a, 'external-certification').to.be.an('object');
+      pm.expect(a.approver).to.equal('LEAD');
+      pm.expect(a.automatic).to.equal(false);
+    });
+    pm.test('Both hackathon activities share the hackathon event group', () => {
+      const groups = ['hackathon-take-part', 'hackathon-win'].map((id) => (activities.find((x) => x.id === id) || {}).eventGroup);
+      pm.expect(groups).to.eql(['hackathon', 'hackathon']);
+    });
+    pm.environment.set('launchDate', catalog.launchDate);
+  language: text/javascript
+order: 1000

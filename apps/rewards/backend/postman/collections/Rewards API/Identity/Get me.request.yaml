@@ -1,0 +1,27 @@
+$kind: http-request
+description: 'The caller and what HR says about them. Never fails because of HR: hrAvailable false and four nulls when the caller''s own lookup fails. The lead''s email is never returned, only the display name.'
+method: GET
+url: '{{baseUrl}}/users/me'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    const me = pm.response.json();
+    pm.test('Has the caller fields', () => {
+      ['email', 'firstName', 'lastName', 'hrAvailable', 'employeeStatus', 'canClaim', 'leadName', 'house']
+        .forEach((key) => pm.expect(me, key).to.have.property(key));
+      pm.expect(me.hrAvailable).to.be.a('boolean');
+    });
+    if (pm.variables.get('mintLocalToken') === 'true') {
+      pm.test('Email and names come from the token', () => {
+        pm.expect(me.email).to.equal(pm.variables.get('userEmail').toLowerCase());
+        pm.expect(me.firstName).to.equal(pm.variables.get('userFirstName'));
+        pm.expect(me.lastName).to.equal(pm.variables.get('userLastName'));
+      });
+    }
+    pm.test('The lead email is never returned', () => {
+      pm.expect(me).to.not.have.any.keys('leadEmail', 'managerEmail');
+      if (typeof me.leadName === 'string') { pm.expect(me.leadName).to.not.include('@'); }
+    });
+  language: text/javascript
+order: 1000

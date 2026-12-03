@@ -1,0 +1,28 @@
+$kind: http-request
+description: 'A second claim for the same hackathon name, even for the other hackathon activity: 409 event_already_claimed, and the message names the first claim. A new clientRequestId, so it is not a replay.'
+method: POST
+url: '{{baseUrl}}/claims'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "clientRequestId": "{{$guid}}",
+      "activityId": "hackathon-win",
+      "dateCompleted": "{{dateCompleted}}",
+      "eventName": "{{hackathonName}}",
+      "note": "We won it, so claim the win as well.",
+      "walletAddress": "{{walletAddress}}",
+      "links": ["https://example.com/hackathon/postman-run"]
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 409', () => pm.response.to.have.status(409));
+    pm.test('errorCode is event_already_claimed', () => pm.expect(pm.response.json().errorCode).to.equal('event_already_claimed'));
+
+    pm.test('Message names the first claim', () => pm.expect(pm.response.json().message).to.include(pm.environment.get('hackathonClaimNo')));
+  language: text/javascript
+order: 13000

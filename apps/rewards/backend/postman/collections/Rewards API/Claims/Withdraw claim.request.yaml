@@ -1,0 +1,27 @@
+$kind: http-request
+description: 'Withdraws the claim while it is WAITING: WITHDRAWN, its yearly slot given back, a WITHDRAWN event added. No body. Answers the whole claim, read URLs included.'
+method: POST
+url: '{{baseUrl}}/claims/:claimNo/withdrawal'
+pathVariables:
+- key: claimNo
+  value: '{{claimNo}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const claim = pm.response.json();
+    pm.test('Claim is WITHDRAWN', () => {
+      pm.expect(claim.claimNo).to.equal(pm.environment.get('claimNo'));
+      pm.expect(claim.status).to.equal('WITHDRAWN');
+    });
+    pm.test('History ends with a WITHDRAWN event by you', () => {
+      pm.expect(claim.history.map((e) => e.type)).to.eql(['SUBMITTED', 'WITHDRAWN']);
+      pm.expect(claim.history[1].by).to.equal('you');
+    });
+    pm.test('Files and links stay', () => {
+      pm.expect(claim.evidence).to.have.lengthOf(1);
+      pm.expect(claim.links).to.have.lengthOf(1);
+    });
+  language: text/javascript
+order: 5000

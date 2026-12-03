@@ -1,0 +1,31 @@
+$kind: http-request
+description: 'The same request again, with the same clientRequestId: 200 and the first claim, nothing else stored. This is how a retry after a lost answer is safe.'
+method: POST
+url: '{{baseUrl}}/claims'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "clientRequestId": "{{clientRequestId}}",
+      "activityId": "external-certification",
+      "dateCompleted": "{{dateCompleted}}",
+      "note": "Passed the vendor certification exam (Postman run).",
+      "walletAddress": "{{walletAddress}}",
+      "evidenceIds": ["{{evidenceId}}"],
+      "links": ["https://example.com/certificates/postman-run"]
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('It is the first claim', () => {
+      const claim = pm.response.json();
+      pm.expect(claim.claimNo).to.equal(pm.environment.get('claimNo'));
+      pm.expect(claim.status).to.equal('WAITING');
+      pm.expect(claim.history).to.have.lengthOf(1);
+    });
+  language: text/javascript
+order: 2000

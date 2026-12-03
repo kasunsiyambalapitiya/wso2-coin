@@ -1,0 +1,62 @@
+$kind: http-request
+description: 'Sends a claim for external-certification with the uploaded file, a link and a note: 201, WAITING, approver the lead. The pre-request script makes a fresh clientRequestId and today''s date (UTC); a retry must send the same id (see Replay claim). Saves claimNo.'
+method: POST
+url: '{{baseUrl}}/claims'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "clientRequestId": "{{clientRequestId}}",
+      "activityId": "external-certification",
+      "dateCompleted": "{{dateCompleted}}",
+      "note": "Passed the vendor certification exam (Postman run).",
+      "walletAddress": "{{walletAddress}}",
+      "evidenceIds": ["{{evidenceId}}"],
+      "links": ["https://example.com/certificates/postman-run"]
+    }
+scripts:
+- type: beforeRequest
+  code: |-
+    pm.environment.set('clientRequestId', pm.variables.replaceIn('{{$guid}}'));
+    pm.environment.set('dateCompleted', new Date().toISOString().slice(0, 10));
+  language: text/javascript
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    if (pm.response.code === 201) {
+      const claim = pm.response.json();
+      pm.environment.set('claimNo', claim.claimNo);
+      pm.test('Claim number is RW- and four digits or more', () => pm.expect(claim.claimNo).to.match(/^RW-[0-9]{4,}$/));
+      pm.test('Claim is WAITING for external-certification', () => {
+        pm.expect(claim.status).to.equal('WAITING');
+        pm.expect(claim.activity.id).to.equal('external-certification');
+        pm.expect(claim.coins).to.be.a('number').above(0);
+        pm.expect(claim.decision).to.equal(null);
+      });
+      pm.test('Claim keeps the date, wallet, note and link sent', () => {
+        pm.expect(claim.dateCompleted).to.equal(pm.environment.get('dateCompleted'));
+        pm.expect(claim.walletAddress).to.equal(pm.environment.get('walletAddress'));
+        pm.expect(claim.note).to.equal('Passed the vendor certification exam (Postman run).');
+        pm.expect(claim.links).to.eql(['https://example.com/certificates/postman-run']);
+        pm.expect(claim.eventName).to.equal(null);
+      });
+      pm.test('Approver is the lead, with no email', () => {
+        pm.expect(claim.approver).to.have.all.keys('kind', 'name', 'house');
+        pm.expect(claim.approver.kind).to.equal('LEAD');
+      });
+      pm.test('Evidence is the upload, with no read URL yet', () => {
+        pm.expect(claim.evidence).to.have.lengthOf(1);
+        pm.expect(claim.evidence[0].id).to.equal(pm.environment.get('evidenceId'));
+        pm.expect(claim.evidence[0].url).to.equal(null);
+      });
+      pm.test('History is one SUBMITTED event by you', () => {
+        pm.expect(claim.history).to.have.lengthOf(1);
+        pm.expect(claim.history[0].type).to.equal('SUBMITTED');
+        pm.expect(claim.history[0].by).to.equal('you');
+      });
+    }
+  language: text/javascript
+order: 1000

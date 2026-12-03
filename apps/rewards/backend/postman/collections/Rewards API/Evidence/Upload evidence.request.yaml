@@ -1,0 +1,26 @@
+$kind: http-request
+description: 'multipart/form-data with exactly one part named file. The type is judged from the bytes (PDF, JPEG or PNG), at most 5 MiB and 10 uploads no claim has taken. The file is postman/fixtures/evidence-sample.pdf. The upload belongs to no claim until Send claim names its id in evidenceIds. Saves evidenceId.'
+method: POST
+url: '{{baseUrl}}/evidence'
+body:
+  type: formdata
+  content:
+  - key: file
+    type: file
+    src: 'postman/fixtures/evidence-sample.pdf'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    if (pm.response.code === 201) {
+      const upload = pm.response.json();
+      pm.test('Has id, fileName, sizeBytes and contentType', () => {
+        pm.expect(upload.id).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+        pm.expect(upload.fileName).to.equal('evidence-sample.pdf');
+        pm.expect(upload.sizeBytes).to.be.a('number').above(0);
+        pm.expect(upload.contentType).to.equal('application/pdf');
+      });
+      pm.environment.set('evidenceId', upload.id);
+    }
+  language: text/javascript
+order: 1000

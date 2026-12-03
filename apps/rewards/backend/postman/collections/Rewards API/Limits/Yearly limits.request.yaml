@@ -1,0 +1,22 @@
+$kind: http-request
+description: 'Every active activity with a yearly limit, in shelf order, with how many of its slots the caller''s waiting and approved claims hold in the year (the current UTC year without ?year=). Rejected and withdrawn claims do not count, so the claims of this run hold nothing.'
+method: GET
+url: '{{baseUrl}}/users/me/limits'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    const limits = pm.response.json();
+    pm.test('Every entry has activityId, maxPerYear and used', () => {
+      pm.expect(limits).to.be.an('array');
+      limits.forEach((l) => {
+        pm.expect(l).to.have.all.keys('activityId', 'maxPerYear', 'used');
+        pm.expect(l.maxPerYear).to.be.a('number').above(0);
+        pm.expect(l.used).to.be.a('number').within(0, l.maxPerYear);
+      });
+    });
+    pm.test('Activities without a yearly limit are not listed', () => {
+      pm.expect(limits.map((l) => l.activityId)).to.not.include.members(['external-certification', 'hackathon-take-part']);
+    });
+  language: text/javascript
+order: 1000

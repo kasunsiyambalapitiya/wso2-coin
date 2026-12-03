@@ -1,0 +1,33 @@
+$kind: http-request
+description: 'A date before the launch date from Get catalog: 400 date_before_launch. The pre-request script takes one day off launchDate.'
+method: POST
+url: '{{baseUrl}}/claims'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "clientRequestId": "{{$guid}}",
+      "activityId": "external-certification",
+      "dateCompleted": "{{dateBeforeLaunch}}",
+      "note": "Done before Rewards launched.",
+      "walletAddress": "{{walletAddress}}",
+      "links": ["https://example.com/certificates/postman-run"]
+    }
+scripts:
+- type: beforeRequest
+  code: |-
+    const launch = new Date(pm.environment.get('launchDate') + 'T00:00:00Z');
+    launch.setUTCDate(launch.getUTCDate() - 1);
+    pm.environment.set('dateBeforeLaunch', launch.toISOString().slice(0, 10));
+  language: text/javascript
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('errorCode is date_before_launch', () => pm.expect(pm.response.json().errorCode).to.equal('date_before_launch'));
+
+    pm.test('Message names the launch date', () => pm.expect(pm.response.json().message).to.include(pm.environment.get('launchDate')));
+  language: text/javascript
+order: 10000

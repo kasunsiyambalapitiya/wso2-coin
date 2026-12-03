@@ -1,0 +1,21 @@
+$kind: http-request
+description: 'A second upload, only to delete it in the next request. Saves throwawayEvidenceId.'
+method: POST
+url: '{{baseUrl}}/evidence'
+body:
+  type: formdata
+  content:
+  - key: file
+    type: file
+    src: 'postman/fixtures/evidence-sample.pdf'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    if (pm.response.code === 201) {
+      const upload = pm.response.json();
+      pm.test('Is a new upload', () => pm.expect(upload.id).to.not.equal(pm.environment.get('evidenceId')));
+      pm.environment.set('throwawayEvidenceId', upload.id);
+    }
+  language: text/javascript
+order: 2000

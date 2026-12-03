@@ -1,0 +1,34 @@
+$kind: http-request
+description: 'One of the caller''s claims with its note, links, history and every file with a 15-minute read URL. The URL is null when evidence storage holds no signing key. Someone else''s claim and an unknown number are the same 404.'
+method: GET
+url: '{{baseUrl}}/claims/:claimNo'
+pathVariables:
+- key: claimNo
+  value: '{{claimNo}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const claim = pm.response.json();
+    pm.test('It is the claim sent, still WAITING', () => {
+      pm.expect(claim.claimNo).to.equal(pm.environment.get('claimNo'));
+      pm.expect(claim.status).to.equal('WAITING');
+      pm.expect(claim.note).to.be.a('string').and.not.be.empty;
+      pm.expect(claim.links).to.have.lengthOf(1);
+    });
+    pm.test('The file is listed with a read URL or null', () => {
+      pm.expect(claim.evidence).to.have.lengthOf(1);
+      const file = claim.evidence[0];
+      pm.expect(file.id).to.equal(pm.environment.get('evidenceId'));
+      pm.expect(file.fileName).to.equal('evidence-sample.pdf');
+      pm.expect(file.contentType).to.equal('application/pdf');
+      pm.expect(file.sizeBytes).to.be.a('number').above(0);
+      pm.expect(file.url === null || typeof file.url === 'string', 'url').to.equal(true);
+    });
+    pm.test('History is SUBMITTED by you', () => {
+      pm.expect(claim.history.map((e) => e.type)).to.eql(['SUBMITTED']);
+      pm.expect(claim.history[0].by).to.equal('you');
+    });
+  language: text/javascript
+order: 4000
