@@ -74,6 +74,13 @@ LIMIT ? OFFSET ?;
 -- How many claims the caller has in each state that has any.
 SELECT status, COUNT(*) AS n FROM rw_claims WHERE user_email = ? GROUP BY status;
 
+-- name: WithdrawClaim :execrows
+-- The state change of a withdrawal: one row when the claim was still WAITING at the version the caller read,
+-- none when a parallel withdrawal (or, later, a decision) got there first. Naming updated_at keeps it on the
+-- store's clock, as the WITHDRAWN event's time is.
+UPDATE rw_claims SET status = 'WITHDRAWN', version = version + 1, updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id) AND status = 'WAITING' AND version = sqlc.arg(version);
+
 -- name: InsertClaimLink :exec
 INSERT INTO rw_claim_links (claim_id, url, sort_order) VALUES (?, ?, ?);
 
@@ -96,3 +103,7 @@ SELECT c.claim_no
 FROM rw_claim_event_keys k
 JOIN rw_claims c ON c.id = k.claim_id
 WHERE k.user_email = ? AND k.event_group = ? AND k.event_key = ? AND k.year = ?;
+
+-- name: DeleteEventKeyByClaim :exec
+-- Frees the hackathon name a withdrawn claim held, so it can be claimed again (design §5.9).
+DELETE FROM rw_claim_event_keys WHERE claim_id = ?;

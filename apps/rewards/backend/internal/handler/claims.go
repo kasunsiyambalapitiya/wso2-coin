@@ -49,6 +49,7 @@ const (
 	errMsgBadYear           = "year must be a year from 2000 to 2100."
 	errMsgBadStatus         = "status must be WAITING, APPROVED, REJECTED or WITHDRAWN."
 	errMsgBadClaimNo        = "Invalid claim number."
+	ErrMsgStateConflict     = "This claim is no longer waiting, so it can't be withdrawn."
 
 	CodeEvidenceNotUsable   = "evidence_not_usable"
 	CodeNotActiveEmployee   = "not_active_employee"
@@ -57,6 +58,7 @@ const (
 	CodeLimitReached        = "limit_reached"
 	CodeEventAlreadyClaimed = "event_already_claimed"
 	CodeActivityInactive    = "activity_inactive"
+	CodeStateConflict       = "state_conflict"
 )
 
 // The years GET /users/me/limits answers for.
@@ -73,10 +75,13 @@ type ClaimSubmitter interface {
 // ClaimStore reads a user's claims and yearly limits (repository.Store). ListClaims answers one page of the
 // claims in one state ("" for every state), the number in that list and the number in each state (the four
 // states, whatever the filter). ClaimDetail returns repository.ErrNotFound for someone else's claim.
+// WithdrawClaim moves a waiting claim to WITHDRAWN and returns it; it returns repository.ErrNotFound for
+// someone else's claim and repository.ErrStateConflict for one that is no longer waiting.
 type ClaimStore interface {
 	Limits(ctx context.Context, email string, year int) ([]repository.Limit, error)
 	ListClaims(ctx context.Context, email, status string, limit, offset int) ([]repository.Claim, int, map[string]int, error)
 	ClaimDetail(ctx context.Context, email, claimNo string) (*repository.Claim, error)
+	WithdrawClaim(ctx context.Context, email, claimNo, actorName string) (*repository.Claim, error)
 }
 
 // ReadSigner signs the read URL of an evidence file (evidence.Client). It answers nil when evidence storage is
@@ -88,7 +93,8 @@ type ReadSigner interface {
 // evidenceReadTTL is how long a read URL on GET /claims/{claimNo} works (backend-spec §8.4).
 const evidenceReadTTL = 15 * time.Minute
 
-// ClaimsHandler serves POST /claims, GET /claims, GET /claims/{claimNo} and GET /users/me/limits.
+// ClaimsHandler serves POST /claims, GET /claims, GET /claims/{claimNo}, POST /claims/{claimNo}/withdrawal and
+// GET /users/me/limits.
 type ClaimsHandler struct {
 	submit ClaimSubmitter
 	store  ClaimStore
@@ -411,7 +417,45 @@ func (h *ClaimsHandler) Get(c *gin.Context) {
 		writeInternal(c, "claims: read failed", err)
 		return
 	}
-	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, func(path, fileName string) *string {
-		return h.urls.ReadURL(path, fileName, evidenceReadTTL)
-	}))
+	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, h.readURL))
+}
+
+// readURL is the 15-minute read URL of an evidence file (nil when evidence storage is off).
+func (h *ClaimsHandler) readURL(path, fileName string) *string {
+	return h.urls.ReadURL(path, fileName, evidenceReadTTL)
+}
+
+// Withdraw answers POST /claims/{claimNo}/withdrawal (backend-spec §8.2): it withdraws the caller's waiting
+// claim and returns the whole claim as GET does, read URLs included, so the page can replace what it holds. A
+// malformed number is 400 before the store is asked; someone else's claim and an unknown number are the same
+// 404; a claim that is no longer waiting, or was decided or withdrawn by a parallel request, is 409
+// state_conflict. The event is by the caller, named as the token names them. Not cached.
+func (h *ClaimsHandler) Withdraw(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	claimNo := c.Param("claimNo")
+	if !claims.ParseClaimNo(claimNo) {
+		writeError(c, http.StatusBadRequest, errMsgBadClaimNo)
+		return
+	}
+	ctx := c.Request.Context()
+	u := reqctx.UserFrom(ctx)
+	claim, err := h.store.WithdrawClaim(ctx, u.Email, claimNo, displayName(u))
+	switch {
+	case errors.Is(err, repository.ErrNotFound):
+		writeError(c, http.StatusNotFound, ErrMsgNotFound)
+		return
+	case errors.Is(err, repository.ErrStateConflict):
+		writeErrorCode(c, http.StatusConflict, ErrMsgStateConflict, CodeStateConflict)
+		return
+	case err != nil:
+		writeInternal(c, "claims: withdraw failed", err)
+		return
+	}
+	slog.InfoContext(ctx, "claim_withdrawn", "claimNo", claim.ClaimNo, "activityId", claim.ActivityID)
+	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, h.readURL))
+}
+
+// displayName is the caller's "first last" as the token names them, trimmed; "" when it names neither.
+func displayName(u *reqctx.User) string {
+	return strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
 }

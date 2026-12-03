@@ -92,6 +92,28 @@ func (q *Queries) ListLimits(ctx context.Context, arg ListLimitsParams) ([]ListL
 	return items, nil
 }
 
+const releaseQuotaSlot = `-- name: ReleaseQuotaSlot :execrows
+UPDATE rw_claim_quota SET used = used - 1
+WHERE user_email = ? AND activity_id = ? AND year = ?
+  AND used > 0
+`
+
+type ReleaseQuotaSlotParams struct {
+	UserEmail  string
+	ActivityID string
+	Year       int16
+}
+
+// Gives a slot back. One row when there was one to give back; none when the count is already 0, which the
+// guard keeps from going below it (ck_claim_quota_used).
+func (q *Queries) ReleaseQuotaSlot(ctx context.Context, arg ReleaseQuotaSlotParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, releaseQuotaSlot, arg.UserEmail, arg.ActivityID, arg.Year)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const takeQuotaSlot = `-- name: TakeQuotaSlot :execrows
 UPDATE rw_claim_quota SET used = used + 1
 WHERE user_email = ? AND activity_id = ? AND year = ?

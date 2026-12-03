@@ -44,6 +44,16 @@ func (q *Queries) CountClaimsByStatus(ctx context.Context, userEmail string) ([]
 	return items, nil
 }
 
+const deleteEventKeyByClaim = `-- name: DeleteEventKeyByClaim :exec
+DELETE FROM rw_claim_event_keys WHERE claim_id = ?
+`
+
+// Frees the hackathon name a withdrawn claim held, so it can be claimed again (design §5.9).
+func (q *Queries) DeleteEventKeyByClaim(ctx context.Context, claimID string) error {
+	_, err := q.db.ExecContext(ctx, deleteEventKeyByClaim, claimID)
+	return err
+}
+
 const getClaim = `-- name: GetClaim :one
 SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
        subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
@@ -537,4 +547,26 @@ type SetClaimNoParams struct {
 func (q *Queries) SetClaimNo(ctx context.Context, arg SetClaimNoParams) error {
 	_, err := q.db.ExecContext(ctx, setClaimNo, arg.ClaimNo, arg.ID)
 	return err
+}
+
+const withdrawClaim = `-- name: WithdrawClaim :execrows
+UPDATE rw_claims SET status = 'WITHDRAWN', version = version + 1, updated_at = ?
+WHERE id = ? AND status = 'WAITING' AND version = ?
+`
+
+type WithdrawClaimParams struct {
+	UpdatedAt time.Time
+	ID        string
+	Version   int32
+}
+
+// The state change of a withdrawal: one row when the claim was still WAITING at the version the caller read,
+// none when a parallel withdrawal (or, later, a decision) got there first. Naming updated_at keeps it on the
+// store's clock, as the WITHDRAWN event's time is.
+func (q *Queries) WithdrawClaim(ctx context.Context, arg WithdrawClaimParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, withdrawClaim, arg.UpdatedAt, arg.ID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

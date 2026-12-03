@@ -30,6 +30,13 @@ UPDATE rw_claim_quota SET used = used + 1
 WHERE user_email = sqlc.arg(user_email) AND activity_id = sqlc.arg(activity_id) AND year = sqlc.arg(year)
   AND used < sqlc.arg(max_per_year);
 
+-- name: ReleaseQuotaSlot :execrows
+-- Gives a slot back. One row when there was one to give back; none when the count is already 0, which the
+-- guard keeps from going below it (ck_claim_quota_used).
+UPDATE rw_claim_quota SET used = used - 1
+WHERE user_email = sqlc.arg(user_email) AND activity_id = sqlc.arg(activity_id) AND year = sqlc.arg(year)
+  AND used > 0;
+
 -- name: ListLimits :many
 -- Every active limited activity, in shelf order, with what the user has used in the year (NULL: nothing sent).
 SELECT a.id AS activity_id, a.max_per_year, q.used

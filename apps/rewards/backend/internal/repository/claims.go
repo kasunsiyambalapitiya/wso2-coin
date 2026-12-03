@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
@@ -42,6 +43,10 @@ var (
 	// same request committed first. The caller reads that claim (ClaimByRequest) and replays it.
 	ErrDuplicateRequest = errors.New("a claim with this request id exists")
 )
+
+// ErrStateConflict refuses a withdrawal of a claim that is not WAITING: decided or withdrawn already, or changed
+// by someone else between the read and the update (409 state_conflict).
+var ErrStateConflict = errors.New("claim is not waiting")
 
 // ErrEventClaimed refuses a second waiting or approved claim for one hackathon name in a year (design §5.9; 409
 // event_already_claimed). ClaimNo is the claim that holds the name. The message is shown to the employee.
@@ -208,6 +213,66 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 			}
 		}
 		out, err = readClaim(ctx, q, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// WithdrawClaim withdraws email's claim claimNo (backend-spec §8.2) in one transaction, in this order:
+//
+//  1. read the claim; someone else's and an unknown number are ErrNotFound, one that is not WAITING is
+//     ErrStateConflict;
+//  2. move it to WITHDRAWN, bumping its version, only while it is still WAITING at the version read: a parallel
+//     withdrawal or decision that got there first leaves no row and is ErrStateConflict too;
+//  3. when the claim took a yearly slot (counts_toward_limit, not what the catalog says now), give it back to
+//     the year of its date completed;
+//  4. when it holds a hackathon name, free the name;
+//  5. write the WITHDRAWN event by email, named actorName ("" for none).
+//
+// Evidence and links stay with the claim. The claim is read back in the same transaction.
+func (s *Store) WithdrawClaim(ctx context.Context, email, claimNo, actorName string) (*Claim, error) {
+	var out *Claim
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		row, err := q.GetClaimByNo(ctx, store.GetClaimByNoParams{UserEmail: email, ClaimNo: nullStr(claimNo)})
+		if err != nil {
+			return notFound(err)
+		}
+		if string(row.Status) != claims.StatusWaiting {
+			return ErrStateConflict
+		}
+		now := s.now().UTC()
+		changed, err := q.WithdrawClaim(ctx, store.WithdrawClaimParams{ID: row.ID, Version: row.Version, UpdatedAt: now})
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return ErrStateConflict
+		}
+		if row.CountsTowardLimit {
+			released, err := q.ReleaseQuotaSlot(ctx, store.ReleaseQuotaSlotParams{
+				UserEmail: row.UserEmail, ActivityID: row.ActivityID, Year: int16(row.DateCompleted.Year()), // #nosec G115 -- the year the send stored it under
+			})
+			if err != nil {
+				return err
+			}
+			if released == 0 { // the count was already 0: withdraw anyway, and leave a trace of the drift
+				slog.WarnContext(ctx, "quota_release_skipped", "claimNo", row.ClaimNo.String, "activityId", row.ActivityID)
+			}
+		}
+		if row.EventKey.Valid {
+			if err := q.DeleteEventKeyByClaim(ctx, row.ID); err != nil {
+				return err
+			}
+		}
+		if err := q.InsertClaimEvent(ctx, store.InsertClaimEventParams{
+			ClaimID: row.ID, Type: store.ClaimEventType(EventWithdrawn), ActorEmail: email, ActorName: nullStr(actorName), At: now,
+		}); err != nil {
+			return err
+		}
+		out, err = readClaim(ctx, q, row.ID)
 		return err
 	})
 	if err != nil {

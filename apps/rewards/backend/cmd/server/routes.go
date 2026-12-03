@@ -82,6 +82,7 @@ func routeTable(a *app) []routeDef {
 		{post, "/claims", permAuthn, limitClaims, a.claims.Create},
 		{get, "/claims", permAuthn, nil, a.claims.List},
 		{get, "/claims/:claimNo", permAuthn, nil, a.claims.Get},
+		{post, "/claims/:claimNo/withdrawal", permAuthn, limitClaims, a.claims.Withdraw},
 	}
 }
 

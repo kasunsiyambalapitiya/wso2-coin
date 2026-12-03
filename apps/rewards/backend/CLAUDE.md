@@ -33,8 +33,10 @@ user assertion in the request context so slog and the clients never import Gin.
 - **No approver email** in any response.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec
-  §8.1 step 8. A yearly limit changes only through the conditional `UPDATE … used < max` (never a count), and
-  `counts_toward_limit` records whether the claim took a slot. Duplicate keys are told apart by index name
+  §8.1 step 8, and leaves WAITING only through the transactions of its state changes (`WithdrawClaim`, §8.2: a
+  conditional `UPDATE … status = 'WAITING' AND version = ?`). A yearly limit changes only through the conditional
+  `UPDATE … used < max` (never a count) and the guarded `used > 0` release, and `counts_toward_limit` records
+  whether the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are told apart by index name
   (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased: the columns are `utf8mb4_bin`.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.

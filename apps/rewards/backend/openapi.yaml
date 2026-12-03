@@ -431,6 +431,53 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /claims/{claimNo}/withdrawal:
+    post:
+      summary: "Withdraw a waiting claim"
+      description: "Withdraws the caller's claim while it is WAITING, in one transaction: the claim becomes WITHDRAWN (its version goes up by one), the yearly-limit slot it took is given back to the year of its dateCompleted (only if it took one, whatever the catalog says now), the hackathon name it held is freed so it can be claimed again, and a WITHDRAWN event by the caller is added to its history. Its files and links stay. No body. The answer is the whole Claim, as GET /claims/{claimNo} returns it (read URLs included), so a page can replace what it holds. Two withdrawals of one claim at once: one is 200, the other 409. Someone else's claim and an unknown number are the same 404. Not cached (Cache-Control no-store). Rate limited to 10 requests a minute per user, together with POST /claims."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits, as POST /claims returned it"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "Withdrawn; status is WITHDRAWN and the history ends with a WITHDRAWN event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Claim"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "state_conflict: the claim is no longer WAITING (approved, rejected or withdrawn already, or changed by a parallel request)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
 components:
   securitySchemes:
     jwtAssertion:

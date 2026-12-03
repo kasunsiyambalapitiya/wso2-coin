@@ -45,26 +45,28 @@ func init() { gin.SetMode(gin.TestMode) }
 // without a row here, or with another permission, fails the test. Each
 // feature adds its rows.
 var expectedPerms = map[string]handler.Permission{
-	"GET /catalog":         handler.PermAuthenticated,
-	"GET /users/me":        handler.PermAuthenticated,
-	"GET /wallets":         handler.PermAuthenticated,
-	"GET /employees":       handler.PermAuthenticated,
-	"POST /evidence":       handler.PermAuthenticated,
-	"DELETE /evidence/:id": handler.PermAuthenticated,
-	"POST /claims":         handler.PermAuthenticated,
-	"GET /claims":          handler.PermAuthenticated,
-	"GET /claims/:claimNo": handler.PermAuthenticated,
-	"GET /users/me/limits": handler.PermAuthenticated,
+	"GET /catalog":                     handler.PermAuthenticated,
+	"GET /users/me":                    handler.PermAuthenticated,
+	"GET /wallets":                     handler.PermAuthenticated,
+	"GET /employees":                   handler.PermAuthenticated,
+	"POST /evidence":                   handler.PermAuthenticated,
+	"DELETE /evidence/:id":             handler.PermAuthenticated,
+	"POST /claims":                     handler.PermAuthenticated,
+	"GET /claims":                      handler.PermAuthenticated,
+	"GET /claims/:claimNo":             handler.PermAuthenticated,
+	"POST /claims/:claimNo/withdrawal": handler.PermAuthenticated,
+	"GET /users/me/limits":             handler.PermAuthenticated,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
 // per minute one user gets. A route absent from the map has no limit. A route added to the table with a limit
 // (or a limit changed) without a row here fails the test, so each feature adds its rows.
 var expectedLimits = map[string]rateLimit{
-	"GET /employees":       {"search", 60},
-	"POST /evidence":       {"evidence", 20},
-	"DELETE /evidence/:id": {"evidence", 20},
-	"POST /claims":         {"claims", 10},
+	"GET /employees":                   {"search", 60},
+	"POST /evidence":                   {"evidence", 20},
+	"DELETE /evidence/:id":             {"evidence", 20},
+	"POST /claims":                     {"claims", 10},
+	"POST /claims/:claimNo/withdrawal": {"claims", 10},
 }
 
 func gin2openapi(path string) string {

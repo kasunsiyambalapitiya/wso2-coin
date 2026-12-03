@@ -64,6 +64,9 @@ type fakeStore struct {
 	detail *repository.Claim
 	lists  []listCall
 	reads  []string // "email claimNo"
+
+	withdrawn *repository.Claim
+	withdraws []string // "email|claimNo|actorName"
 }
 
 type listCall struct {
@@ -84,6 +87,14 @@ func (f *fakeStore) ListClaims(_ context.Context, email, status string, limit, o
 func (f *fakeStore) ClaimDetail(_ context.Context, email, claimNo string) (*repository.Claim, error) {
 	f.reads = append(f.reads, email+" "+claimNo)
 	return f.detail, f.err
+}
+
+func (f *fakeStore) WithdrawClaim(_ context.Context, email, claimNo, actorName string) (*repository.Claim, error) {
+	f.withdraws = append(f.withdraws, email+"|"+claimNo+"|"+actorName)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.withdrawn, nil
 }
 
 // fakeSigner is the evidence storage's read URLs: it answers with a URL that shows what it was asked to sign,
@@ -692,5 +703,141 @@ func TestCreateClaimSignsNothing(t *testing.T) {
 	status, raw := send(h, sendBody)
 	if status != http.StatusCreated || !strings.Contains(raw, `"url":null`) || strings.Contains(raw, "https://blob") || len(signer.calls) != 0 {
 		t.Fatalf("send = %d %s, signed %v", status, raw, signer.calls)
+	}
+}
+
+func postWithdrawal(h *ClaimsHandler, user *reqctx.User, claimNo string) *httptest.ResponseRecorder {
+	return do(testRouter(user, http.MethodPost, "/claims/:claimNo/withdrawal", h.Withdraw), http.MethodPost, "/claims/"+claimNo+"/withdrawal", "")
+}
+
+// withdrawnClaim is leadClaim after its claimant withdrew it an hour later.
+func withdrawnClaim() *repository.Claim {
+	c := leadClaim()
+	c.Status, c.Version = claims.StatusWithdrawn, 2
+	at := sentAt.Add(time.Hour)
+	c.UpdatedAt = at
+	c.History = append(c.History, repository.Event{Type: repository.EventWithdrawn, ActorEmail: "you@wso2.com", ActorName: "Your Name", At: at})
+	return c
+}
+
+// A withdrawal answers 200 with the whole claim, as GET /claims/{claimNo} does (read URLs included), so the UI
+// can replace what it holds. The store is asked for the caller's email, the number and the caller's name; the
+// answer is not cached and the log names the claim and activity, no person.
+func TestWithdrawShape(t *testing.T) {
+	logs := captureLogs(t)
+	store, signer := &fakeStore{withdrawn: withdrawnClaim()}, &fakeSigner{}
+	rec := postWithdrawal(NewClaimsHandler(&fakeSubmitter{}, store, signer), employee, "RW-0012")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("withdraw = %d %s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if !reflect.DeepEqual(store.withdraws, []string{"you@wso2.com|RW-0012|Your Name"}) || len(store.reads) != 0 {
+		t.Errorf("store asked %v, read %v", store.withdraws, store.reads)
+	}
+	raw := rec.Body.String()
+	for _, leak := range []string{"lead@wso2.com", "you@wso2.com", "approverEmail", "blobPath", "BlobPath", "0192f3c4-0000"} {
+		if strings.Contains(raw, leak) {
+			t.Errorf("the body holds %q: %s", leak, raw)
+		}
+	}
+	got := decodeString[claimBody](t, raw)
+	if got.ClaimNo != "RW-0012" || got.Status != "WITHDRAWN" || got.Note != "Passed." || got.Decision != nil || !got.UpdatedAt.Equal(sentAt.Add(time.Hour)) {
+		t.Fatalf("claim = %+v", got)
+	}
+	if len(got.History) != 2 || got.History[1].Type != "WITHDRAWN" || got.History[1].By != "you" {
+		t.Errorf("history = %+v", got.History)
+	}
+	if len(got.Evidence) != 1 || got.Evidence[0].URL == nil || *got.Evidence[0].URL != "https://blob.example/claims/2027/03/0d5c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11.pdf?sig=abc" ||
+		!reflect.DeepEqual(signer.calls, []string{"claims/2027/03/0d5c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11.pdf|aws-certificate.pdf|15m0s"}) {
+		t.Errorf("evidence = %+v, signed %v", got.Evidence, signer.calls)
+	}
+	line := logs.String()
+	if !strings.Contains(line, "claim_withdrawn") || !strings.Contains(line, "claimNo=RW-0012") || !strings.Contains(line, "activityId=external-certification") {
+		t.Errorf("log lacks the event: %s", line)
+	}
+	for _, leak := range []string{"wso2.com", "Your", "Name", "Passed", "aws-certificate", "sig="} {
+		if strings.Contains(line, leak) {
+			t.Errorf("log holds %q: %s", leak, line)
+		}
+	}
+}
+
+// What the caller's display name is on the event: first and last joined and trimmed, empty when the token has
+// neither (the claimant is shown as "you" anyway).
+func TestWithdrawActorName(t *testing.T) {
+	for name, tc := range map[string]struct{ first, last, want string }{
+		"both":       {"Sam", "Fernando", "Sam Fernando"},
+		"padded":     {" Sam ", " Fernando\t", "Sam Fernando"},
+		"first only": {"Sam", "", "Sam"},
+		"last only":  {"", "Fernando", "Fernando"},
+		"neither":    {"", "", ""},
+		"blank":      {"  ", " ", ""},
+	} {
+		store := &fakeStore{withdrawn: withdrawnClaim()}
+		u := &reqctx.User{Email: "you@wso2.com", UserID: "u-1", FirstName: tc.first, LastName: tc.last}
+		if rec := postWithdrawal(NewClaimsHandler(&fakeSubmitter{}, store, noURLs()), u, "RW-0012"); rec.Code != http.StatusOK ||
+			!reflect.DeepEqual(store.withdraws, []string{"you@wso2.com|RW-0012|" + tc.want}) {
+			t.Errorf("%s: %d, store asked %q, want name %q", name, rec.Code, store.withdraws, tc.want)
+		}
+	}
+}
+
+// 404 for someone else's claim and an unknown number alike, 409 state_conflict for a claim that is no longer
+// waiting or was changed under the request, a fixed 500 for anything else. Only a withdrawal that happened is
+// logged as one.
+func TestWithdrawMapping(t *testing.T) {
+	logs := captureLogs(t)
+	boom := fmt.Errorf("withdraw: %w", &mysql.MySQLError{Number: 1146, Message: "Table 'you@wso2.com.rw_claims' doesn't exist"})
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+		code   string
+		msg    string
+	}{
+		"not found":         {repository.ErrNotFound, http.StatusNotFound, "", ErrMsgNotFound},
+		"wrapped not found": {fmt.Errorf("claim: %w", repository.ErrNotFound), http.StatusNotFound, "", ErrMsgNotFound},
+		"state conflict":    {repository.ErrStateConflict, http.StatusConflict, "state_conflict", ErrMsgStateConflict},
+		"wrapped conflict":  {fmt.Errorf("claim: %w", repository.ErrStateConflict), http.StatusConflict, CodeStateConflict, ErrMsgStateConflict},
+		"database":          {boom, http.StatusInternalServerError, "", ErrMsgInternal},
+	} {
+		store, signer := &fakeStore{err: tc.err}, &fakeSigner{}
+		rec := postWithdrawal(NewClaimsHandler(&fakeSubmitter{}, store, signer), employee, "RW-0012")
+		body := decodeString[errorBody](t, rec.Body.String())
+		if rec.Code != tc.status || body.ErrorCode != tc.code || body.Message != tc.msg || len(signer.calls) != 0 {
+			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", name, got)
+		}
+		if strings.Contains(rec.Body.String(), "wso2.com") {
+			t.Errorf("%s: the body names an email: %s", name, rec.Body)
+		}
+	}
+	if strings.Contains(logs.String(), "claim_withdrawn") || strings.Contains(logs.String(), "wso2.com") || !strings.Contains(logs.String(), "1146") {
+		t.Errorf("log = %s", logs)
+	}
+}
+
+// {claimNo} is checked before the store is asked, as for GET (review focus 5).
+func TestWithdrawClaimNoParam(t *testing.T) {
+	for _, claimNo := range []string{
+		"rw-0012", "RW-12x", "RW-123", "RW-", "0012", "RW0012", "RW-0012-1", "RW--0012", "XX-0012",
+		"RW-0012%0A", "RW-%EF%BC%90%EF%BC%90%EF%BC%91%EF%BC%92", "0192f3a4-5b6c-7d8e-9f01-23456789abcd",
+	} {
+		store, signer := &fakeStore{withdrawn: withdrawnClaim()}, &fakeSigner{}
+		rec := postWithdrawal(NewClaimsHandler(&fakeSubmitter{}, store, signer), employee, claimNo)
+		body := decodeString[errorBody](t, rec.Body.String())
+		if rec.Code != http.StatusBadRequest || body.Message == "" || body.ErrorCode != "" || len(store.withdraws) != 0 || len(signer.calls) != 0 {
+			t.Errorf("%q: %d %s, store asked %v", claimNo, rec.Code, rec.Body, store.withdraws)
+		}
+	}
+	for _, claimNo := range []string{"RW-0012", "RW-10000", "RW-000012"} {
+		store := &fakeStore{withdrawn: withdrawnClaim()}
+		if rec := postWithdrawal(NewClaimsHandler(&fakeSubmitter{}, store, noURLs()), employee, claimNo); rec.Code != http.StatusOK ||
+			!reflect.DeepEqual(store.withdraws, []string{"you@wso2.com|" + claimNo + "|Your Name"}) {
+			t.Errorf("%q: %d %s, store asked %v", claimNo, rec.Code, rec.Body, store.withdraws)
+		}
 	}
 }
