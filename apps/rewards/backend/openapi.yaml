@@ -277,6 +277,63 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
   /claims:
+    get:
+      summary: "List the caller's claims"
+      description: "The caller's claims, newest first, a page at a time. An item is the Claim without note, evidence, links and history (GET /claims/{claimNo} has those). total is the number of claims in the list before paging (with status, the claims in that state); counts is how many claims the caller has in each of the four states, always all four, whatever status says. Not cached (Cache-Control no-store)."
+      parameters:
+        - name: "status"
+          in: "query"
+          required: false
+          description: "Only the claims in this state; upper or lower case. Absent or empty lists every state"
+          schema:
+            type: "string"
+            enum:
+              - "WAITING"
+              - "APPROVED"
+              - "REJECTED"
+              - "WITHDRAWN"
+        - name: "limit"
+          in: "query"
+          required: false
+          description: "Page size, 1 to 100. Defaults to 50"
+          schema:
+            type: "integer"
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: "offset"
+          in: "query"
+          required: false
+          description: "Claims to skip, 0 or more. Defaults to 0"
+          schema:
+            type: "integer"
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: "OK; items is an empty array when there is nothing to list"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ClaimList"
+        "400":
+          description: "status is not one of the four states, or limit or offset is out of range (no errorCode, the message names the field)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
     post:
       summary: "Send a claim"
       description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
@@ -335,6 +392,45 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
+  /claims/{claimNo}:
+    get:
+      summary: "One of the caller's claims, with its evidence and history"
+      description: "The whole Claim: note, links, history, and every uploaded file with a read URL that works for 15 minutes and downloads the file under its own name. A file's url is null when evidence storage is off or holds no signing key. Someone else's claim and an unknown number are the same 404. Not cached (Cache-Control no-store): the URLs are signed and the status changes."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits, as POST /claims returned it"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Claim"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
 components:
   securitySchemes:
     jwtAssertion:
@@ -680,7 +776,7 @@ components:
         url:
           type: "string"
           nullable: true
-          description: "A 15-minute read URL on GET /claims/{claimNo} only; null elsewhere"
+          description: "A 15-minute read URL on GET /claims/{claimNo} only; null in a send or a list, and null there too when evidence storage is off or holds no signing key"
       required:
         - "id"
         - "fileName"
@@ -707,8 +803,9 @@ components:
         - "type"
         - "at"
         - "by"
-    Claim:
+    ClaimSummary:
       type: "object"
+      description: "A claim as a list shows it: the Claim without note, evidence, links and history"
       properties:
         claimNo:
           type: "string"
@@ -728,8 +825,6 @@ components:
         dateCompleted:
           type: "string"
           format: "date"
-        note:
-          type: "string"
         walletAddress:
           type: "string"
         approver:
@@ -742,18 +837,6 @@ components:
           nullable: true
           allOf:
             - "$ref": "#/components/schemas/ClaimDecision"
-        evidence:
-          type: "array"
-          items:
-            "$ref": "#/components/schemas/ClaimEvidence"
-        links:
-          type: "array"
-          items:
-            type: "string"
-        history:
-          type: "array"
-          items:
-            "$ref": "#/components/schemas/ClaimEvent"
         createdAt:
           type: "string"
           format: "date-time"
@@ -766,16 +849,70 @@ components:
         - "activity"
         - "coins"
         - "dateCompleted"
-        - "note"
         - "walletAddress"
         - "approver"
         - "eventName"
         - "decision"
-        - "evidence"
-        - "links"
-        - "history"
         - "createdAt"
         - "updatedAt"
+    Claim:
+      description: "A claim with its note, evidence, links and history"
+      allOf:
+        - "$ref": "#/components/schemas/ClaimSummary"
+        - type: "object"
+          properties:
+            note:
+              type: "string"
+            evidence:
+              type: "array"
+              items:
+                "$ref": "#/components/schemas/ClaimEvidence"
+            links:
+              type: "array"
+              items:
+                type: "string"
+            history:
+              type: "array"
+              items:
+                "$ref": "#/components/schemas/ClaimEvent"
+          required:
+            - "note"
+            - "evidence"
+            - "links"
+            - "history"
+    ClaimCounts:
+      type: "object"
+      description: "How many claims the caller has in each state, all four always present"
+      properties:
+        WAITING:
+          type: "integer"
+        APPROVED:
+          type: "integer"
+        REJECTED:
+          type: "integer"
+        WITHDRAWN:
+          type: "integer"
+      required:
+        - "WAITING"
+        - "APPROVED"
+        - "REJECTED"
+        - "WITHDRAWN"
+    ClaimList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/ClaimSummary"
+        total:
+          type: "integer"
+          description: "Claims in the list before paging: with a status filter, the claims in that state"
+        counts:
+          "$ref": "#/components/schemas/ClaimCounts"
+      required:
+        - "items"
+        - "total"
+        - "counts"
     DependencyHealth:
       type: "object"
       description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"

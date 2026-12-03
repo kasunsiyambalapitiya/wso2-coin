@@ -127,7 +127,7 @@ func run() error {
 		wallets:   handler.NewWalletsHandler(coinsClient),
 		evidence:  handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes),
 		employees: handler.NewEmployeesHandler(directory),
-		claims:    handler.NewClaimsHandler(sender, repo),
+		claims:    handler.NewClaimsHandler(sender, repo, blobs),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))

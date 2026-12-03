@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -50,16 +51,59 @@ func (f *fakeSubmitter) Submit(_ context.Context, u *reqctx.User, r submit.Reque
 	return f.claim, f.replayed, f.err
 }
 
-type fakeLimits struct {
+// fakeStore is the claim store of the handler: the limits, the list and the one claim. err is what every method
+// answers with.
+type fakeStore struct {
 	rows  []repository.Limit
 	err   error
 	asked []string
+
+	items  []repository.Claim
+	total  int
+	counts map[string]int
+	detail *repository.Claim
+	lists  []listCall
+	reads  []string // "email claimNo"
 }
 
-func (f *fakeLimits) Limits(_ context.Context, email string, year int) ([]repository.Limit, error) {
+type listCall struct {
+	email, status string
+	limit, offset int
+}
+
+func (f *fakeStore) Limits(_ context.Context, email string, year int) ([]repository.Limit, error) {
 	f.asked = append(f.asked, fmt.Sprintf("%s %d", email, year))
 	return f.rows, f.err
 }
+
+func (f *fakeStore) ListClaims(_ context.Context, email, status string, limit, offset int) ([]repository.Claim, int, map[string]int, error) {
+	f.lists = append(f.lists, listCall{email, status, limit, offset})
+	return f.items, f.total, f.counts, f.err
+}
+
+func (f *fakeStore) ClaimDetail(_ context.Context, email, claimNo string) (*repository.Claim, error) {
+	f.reads = append(f.reads, email+" "+claimNo)
+	return f.detail, f.err
+}
+
+// fakeSigner is the evidence storage's read URLs: it answers with a URL that shows what it was asked to sign,
+// or nil like storage that is off.
+type fakeSigner struct {
+	off   bool
+	calls []string
+}
+
+func (f *fakeSigner) ReadURL(path, fileName string, ttl time.Duration) *string {
+	f.calls = append(f.calls, fmt.Sprintf("%s|%s|%s", path, fileName, ttl))
+	if f.off {
+		return nil
+	}
+	u := "https://blob.example/" + path + "?sig=abc"
+	return &u
+}
+
+// noURLs is storage that is off: every read URL is nil.
+func noURLs() *fakeSigner { return &fakeSigner{off: true} }
 
 const sendBody = `{"clientRequestId":"6f1c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11","activityId":"external-certification",
 	"dateCompleted":"2027-03-02","note":"Passed.","walletAddress":"0xAbC1","evidenceIds":["0d5c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11"],
@@ -126,7 +170,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		"coins down":       {fmt.Errorf("%w: %w", submit.ErrCoinsUnavailable, errors.New("timeout")), 503, "coins_unavailable"},
 		"database":         {fmt.Errorf("insert: %w", dup), 500, ""},
 	} {
-		h := NewClaimsHandler(&fakeSubmitter{err: tc.err}, &fakeLimits{})
+		h := NewClaimsHandler(&fakeSubmitter{err: tc.err}, &fakeStore{}, noURLs())
 		status, body := send(h, sendBody)
 		got := decodeString[errorBody](t, body)
 		if status != tc.status || got.ErrorCode != tc.code || got.Message == "" {
@@ -137,7 +181,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		}
 	}
 	// The hackathon refusal names the earlier claim, as the form shows the server's message.
-	h := NewClaimsHandler(&fakeSubmitter{err: repository.ErrEventClaimed{ClaimNo: "RW-0009"}}, &fakeLimits{})
+	h := NewClaimsHandler(&fakeSubmitter{err: repository.ErrEventClaimed{ClaimNo: "RW-0009"}}, &fakeStore{}, noURLs())
 	if _, body := send(h, sendBody); !strings.Contains(body, `"message":"You already claimed this hackathon in RW-0009."`) {
 		t.Errorf("event_already_claimed body = %s", body)
 	}
@@ -150,7 +194,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		status   int
 	}{"new": {false, http.StatusCreated}, "replay": {true, http.StatusOK}} {
 		sub := &fakeSubmitter{claim: leadClaim(), replayed: tc.replayed}
-		status, body := send(NewClaimsHandler(sub, &fakeLimits{}), sendBody)
+		status, body := send(NewClaimsHandler(sub, &fakeStore{}, noURLs()), sendBody)
 		if status != tc.status || !strings.Contains(body, `"claimNo":"RW-0012"`) {
 			t.Errorf("%s: %d %s", name, status, body)
 		}
@@ -160,7 +204,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 // The body is decoded strictly and handed over as sent; the caller comes from the token.
 func TestCreateClaimRequest(t *testing.T) {
 	sub := &fakeSubmitter{claim: leadClaim()}
-	h := NewClaimsHandler(sub, &fakeLimits{})
+	h := NewClaimsHandler(sub, &fakeStore{}, noURLs())
 	if status, body := send(h, sendBody); status != http.StatusCreated {
 		t.Fatalf("send = %d %s", status, body)
 	}
@@ -179,7 +223,7 @@ func TestCreateClaimRequest(t *testing.T) {
 		"two values":    `{} {}`,
 	} {
 		sub := &fakeSubmitter{claim: leadClaim()}
-		if status, resp := send(NewClaimsHandler(sub, &fakeLimits{}), body); status != http.StatusBadRequest || len(sub.got) != 0 {
+		if status, resp := send(NewClaimsHandler(sub, &fakeStore{}, noURLs()), body); status != http.StatusBadRequest || len(sub.got) != 0 {
 			t.Errorf("%s: %d %s, %d submits", name, status, resp, len(sub.got))
 		}
 	}
@@ -227,7 +271,7 @@ type claimBody struct {
 // The 201 body is the Claim of backend-spec §6.3. It never carries the approver's email, a blob path or a
 // read URL (URLs come only with GET /claims/{claimNo}).
 func TestCreateClaimShape(t *testing.T) {
-	status, raw := send(NewClaimsHandler(&fakeSubmitter{claim: leadClaim()}, &fakeLimits{}), sendBody)
+	status, raw := send(NewClaimsHandler(&fakeSubmitter{claim: leadClaim()}, &fakeStore{}, noURLs()), sendBody)
 	if status != http.StatusCreated {
 		t.Fatalf("send = %d %s", status, raw)
 	}
@@ -279,7 +323,7 @@ func TestCreateClaimShape(t *testing.T) {
 		c.ApproverKind = kind
 		c.Links, c.Evidence = nil, nil
 		tc.c(c)
-		_, raw := send(NewClaimsHandler(&fakeSubmitter{claim: c}, &fakeLimits{}), sendBody)
+		_, raw := send(NewClaimsHandler(&fakeSubmitter{claim: c}, &fakeStore{}, noURLs()), sendBody)
 		got := decodeString[claimBody](t, raw)
 		if got.Approver.Kind != string(kind) || !reflect.DeepEqual(got.Approver.Name, tc.name) || !reflect.DeepEqual(got.Approver.House, tc.house) {
 			t.Errorf("%s: approver = %+v", kind, got.Approver)
@@ -296,7 +340,7 @@ func TestCreateClaimShape(t *testing.T) {
 	decided := sentAt.Add(time.Hour)
 	c.DecidedAt = &decided
 	c.History = append(c.History, repository.Event{Type: repository.EventRejected, ActorEmail: "po@wso2.com", ActorName: "Kamal Dias", At: decided})
-	_, raw = send(NewClaimsHandler(&fakeSubmitter{claim: c}, &fakeLimits{}), sendBody)
+	_, raw = send(NewClaimsHandler(&fakeSubmitter{claim: c}, &fakeStore{}, noURLs()), sendBody)
 	got = decodeString[claimBody](t, raw)
 	if got.EventName == nil || *got.EventName != "WSO2 Hackathon, 2027" || got.Decision == nil || got.Decision.Outcome != "REJECTED" ||
 		got.Decision.Reason == nil || *got.Decision.Reason != "Not job-related." || got.Decision.ByName == nil ||
@@ -312,8 +356,8 @@ func TestCreateClaimShape(t *testing.T) {
 // default. A year that is not a number from 2000 to 2100 is 400 and never reaches the database.
 func TestLimits(t *testing.T) {
 	rows := []repository.Limit{{ActivityID: "house-role", MaxPerYear: 1, Used: 1}, {ActivityID: "onboarding-buddy", MaxPerYear: 2, Used: 0}}
-	store := &fakeLimits{rows: rows}
-	h := NewClaimsHandler(&fakeSubmitter{}, store)
+	store := &fakeStore{rows: rows}
+	h := NewClaimsHandler(&fakeSubmitter{}, store, noURLs())
 	h.now = func() time.Time { return time.Date(2027, 12, 31, 23, 30, 0, 0, time.FixedZone("UTC-5", -5*60*60)) } // 2028 in UTC
 	r := testRouter(employee, http.MethodGet, "/users/me/limits", h.Limits)
 
@@ -333,12 +377,320 @@ func TestLimits(t *testing.T) {
 			t.Errorf("%s: %d %s, store asked %v", q, rec.Code, rec.Body, store.asked)
 		}
 	}
-	empty := NewClaimsHandler(&fakeSubmitter{}, &fakeLimits{})
+	empty := NewClaimsHandler(&fakeSubmitter{}, &fakeStore{}, noURLs())
 	if rec := do(testRouter(employee, http.MethodGet, "/users/me/limits", empty.Limits), http.MethodGet, "/users/me/limits", ""); rec.Body.String() != "[]" {
 		t.Fatalf("no limits = %s, want []", rec.Body)
 	}
-	failing := NewClaimsHandler(&fakeSubmitter{}, &fakeLimits{err: errors.New("db down")})
+	failing := NewClaimsHandler(&fakeSubmitter{}, &fakeStore{err: errors.New("db down")}, noURLs())
 	if rec := do(testRouter(employee, http.MethodGet, "/users/me/limits", failing.Limits), http.MethodGet, "/users/me/limits", ""); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("db down = %d", rec.Code)
+	}
+}
+
+// --- reading claims: GET /claims and GET /claims/{claimNo} ---
+
+func getClaims(h *ClaimsHandler, query string) *httptest.ResponseRecorder {
+	return do(testRouter(employee, http.MethodGet, "/claims", h.List), http.MethodGet, "/claims"+query, "")
+}
+
+func getClaim(h *ClaimsHandler, claimNo string) *httptest.ResponseRecorder {
+	return do(testRouter(employee, http.MethodGet, "/claims/:claimNo", h.Get), http.MethodGet, "/claims/"+claimNo, "")
+}
+
+// rejectedClaim is a decided claim of someone else's lead: a rejection with its reason, the decider's name and
+// the two events of its history.
+func rejectedClaim() *repository.Claim {
+	c := leadClaim()
+	c.ClaimNo, c.Status = "RW-0013", claims.StatusRejected
+	c.DecisionReason, c.DecidedByName = "Not job-related.", "Kamal Dias"
+	decided := sentAt.Add(time.Hour)
+	c.DecidedAt = &decided
+	c.UpdatedAt = decided
+	c.History = append(c.History, repository.Event{Type: repository.EventRejected, ActorEmail: "po@wso2.com", ActorName: "Kamal Dias", At: decided})
+	return c
+}
+
+type listBody struct {
+	Items  []map[string]json.RawMessage `json:"items"`
+	Total  int                          `json:"total"`
+	Counts map[string]int               `json:"counts"`
+}
+
+// The list is {items, total, counts}. An item is the Claim without note, evidence, links and history: the
+// keys are absent, not empty, whatever the store read. No read URL, no email, no blob path and no internal id
+// is in it. counts always names all four states.
+func TestListShape(t *testing.T) {
+	logs := captureLogs(t)
+	waiting, rejected := leadClaim(), rejectedClaim()
+	store := &fakeStore{items: []repository.Claim{*rejected, *waiting}, total: 2,
+		counts: map[string]int{claims.StatusWaiting: 1, claims.StatusRejected: 1}} // the store leaves two states out
+	signer := &fakeSigner{}
+	rec := getClaims(NewClaimsHandler(&fakeSubmitter{}, store, signer), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list = %d %s", rec.Code, rec.Body)
+	}
+	raw := rec.Body.String()
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	for _, leak := range []string{"lead@wso2.com", "you@wso2.com", "po@wso2.com", "claims/2027", "blob", "approverEmail", "0192f3c4-0000", "sig=", `"url"`, "Passed.", "aws-certificate", "credly"} {
+		if strings.Contains(raw, leak) {
+			t.Errorf("the list holds %q: %s", leak, raw)
+		}
+	}
+	if len(signer.calls) != 0 {
+		t.Errorf("the list signed %v", signer.calls)
+	}
+	body := decodeString[listBody](t, raw)
+	if body.Total != 2 || len(body.Items) != 2 {
+		t.Fatalf("list = %s", raw)
+	}
+	wantCounts := map[string]int{"WAITING": 1, "APPROVED": 0, "REJECTED": 1, "WITHDRAWN": 0}
+	if !reflect.DeepEqual(body.Counts, wantCounts) {
+		t.Errorf("counts = %v, want %v", body.Counts, wantCounts)
+	}
+	for i, item := range body.Items {
+		for _, absent := range []string{"note", "evidence", "links", "history"} {
+			if _, ok := item[absent]; ok {
+				t.Errorf("item %d has %q: %s", i, absent, raw)
+			}
+		}
+		for _, present := range []string{"claimNo", "status", "activity", "coins", "dateCompleted", "walletAddress", "approver", "eventName", "decision", "createdAt", "updatedAt"} {
+			if _, ok := item[present]; !ok {
+				t.Errorf("item %d lacks %q: %s", i, present, raw)
+			}
+		}
+	}
+	// The items keep the store's order (newest first) and render as the Claim does.
+	first := decodeString[claimBody](t, string(mustMarshal(t, body.Items[0])))
+	if first.ClaimNo != "RW-0013" || first.Status != "REJECTED" || first.Decision == nil || first.Decision.Outcome != "REJECTED" ||
+		first.Decision.Reason == nil || *first.Decision.Reason != "Not job-related." || *first.Decision.ByName != "Kamal Dias" ||
+		first.Coins != 10 || first.DateCompleted != "2027-03-02" || first.WalletAddress != "0xAbC1" || *first.Approver.Name != "Nimal Perera" ||
+		first.Activity.Name != "External certification passed (job-related)" || !first.UpdatedAt.Equal(sentAt.Add(time.Hour)) {
+		t.Errorf("first item = %+v", first)
+	}
+	if second := decodeString[claimBody](t, string(mustMarshal(t, body.Items[1]))); second.ClaimNo != "RW-0012" || second.Decision != nil {
+		t.Errorf("second item = %+v", second)
+	}
+	// A House claim shows its House, a hackathon its name.
+	house := leadClaim()
+	id := 3
+	house.ApproverKind, house.ApproverEmail, house.ApproverName, house.HouseID, house.HouseName = catalog.ApproverHouseOrPeopleOps, "", "", &id, "Phoenix"
+	house.EventName = "WSO2 Hackathon, 2027"
+	rec = getClaims(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{items: []repository.Claim{*house}, total: 1}, noURLs()), "")
+	got := decodeString[listBody](t, rec.Body.String())
+	one := decodeString[claimBody](t, string(mustMarshal(t, got.Items[0])))
+	if one.Approver.House == nil || *one.Approver.House != "Phoenix" || one.EventName == nil || *one.EventName != "WSO2 Hackathon, 2027" {
+		t.Errorf("House claim = %+v", one)
+	}
+	if strings.Contains(logs.String(), "wso2.com") {
+		t.Errorf("log holds an email:\n%s", logs)
+	}
+}
+
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// With nothing sent the list is an empty array, not null, and counts are all zero.
+func TestListEmpty(t *testing.T) {
+	rec := getClaims(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{}, noURLs()), "")
+	if want := `{"items":[],"total":0,"counts":{"WAITING":0,"APPROVED":0,"REJECTED":0,"WITHDRAWN":0}}`; rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("empty list = %d %s, want %s", rec.Code, rec.Body, want)
+	}
+}
+
+// status takes the four states in either case; limit and offset are the shared paging. Anything else is 400
+// and never reaches the store.
+func TestListQuery(t *testing.T) {
+	for query, want := range map[string]listCall{
+		"":                                     {"you@wso2.com", "", 50, 0},
+		"?status=WAITING":                      {"you@wso2.com", "WAITING", 50, 0},
+		"?status=waiting":                      {"you@wso2.com", "WAITING", 50, 0},
+		"?status=Approved&limit=10":            {"you@wso2.com", "APPROVED", 10, 0},
+		"?status=REJECTED&limit=100&offset=20": {"you@wso2.com", "REJECTED", 100, 20},
+		"?status=withdrawn&offset=3":           {"you@wso2.com", "WITHDRAWN", 50, 3},
+		"?status=":                             {"you@wso2.com", "", 50, 0},
+		"?limit=1&offset=0":                    {"you@wso2.com", "", 1, 0},
+	} {
+		store := &fakeStore{}
+		if rec := getClaims(NewClaimsHandler(&fakeSubmitter{}, store, noURLs()), query); rec.Code != http.StatusOK {
+			t.Errorf("%q: %d %s", query, rec.Code, rec.Body)
+			continue
+		}
+		if !reflect.DeepEqual(store.lists, []listCall{want}) {
+			t.Errorf("%q: store asked %+v, want %+v", query, store.lists, want)
+		}
+	}
+	for _, query := range []string{
+		"?status=DONE", "?status=PAID", "?status=WAITING,APPROVED", "?status=%20WAITING", "?status=0", "?status=null",
+		"?limit=0", "?limit=101", "?limit=x", "?limit=-1", "?offset=-1", "?offset=x", "?status=WAITING&limit=0",
+	} {
+		store := &fakeStore{}
+		rec := getClaims(NewClaimsHandler(&fakeSubmitter{}, store, noURLs()), query)
+		body := decodeString[errorBody](t, rec.Body.String())
+		if rec.Code != http.StatusBadRequest || body.Message == "" || body.ErrorCode != "" || len(store.lists) != 0 {
+			t.Errorf("%q: %d %s, store asked %+v", query, rec.Code, rec.Body, store.lists)
+		}
+	}
+}
+
+// A store failure is the fixed 500; the error text (which can quote an email) goes nowhere.
+func TestListAndGetStoreFailure(t *testing.T) {
+	logs := captureLogs(t)
+	boom := fmt.Errorf("read: %w", &mysql.MySQLError{Number: 1146, Message: "Table 'you@wso2.com.rw_claims' doesn't exist"})
+	h := NewClaimsHandler(&fakeSubmitter{}, &fakeStore{err: boom}, noURLs())
+	for name, rec := range map[string]*httptest.ResponseRecorder{"list": getClaims(h, ""), "get": getClaim(h, "RW-0012")} {
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), ErrMsgInternal) || strings.Contains(rec.Body.String(), "wso2.com") {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	if strings.Contains(logs.String(), "wso2.com") || !strings.Contains(logs.String(), "1146") {
+		t.Errorf("log = %s", logs)
+	}
+}
+
+// {claimNo} is checked before any store call: RW- and at least four ASCII digits, nothing else (review
+// focus 5).
+func TestClaimNoParam(t *testing.T) {
+	for _, claimNo := range []string{
+		"rw-0012", "RW-12x", "RW-123", "RW-", "0012", "RW0012", "RW-0012-1", "RW-00%2012", "RW--0012", "XX-0012",
+		"RW-0012%0A", // a trailing newline
+		"RW-%EF%BC%90%EF%BC%90%EF%BC%91%EF%BC%92", // full-width digits
+		"0192f3a4-5b6c-7d8e-9f01-23456789abcd",
+	} {
+		store, signer := &fakeStore{detail: leadClaim()}, &fakeSigner{}
+		rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, store, signer), claimNo)
+		body := decodeString[errorBody](t, rec.Body.String())
+		if rec.Code != http.StatusBadRequest || body.Message == "" || body.ErrorCode != "" || len(store.reads) != 0 || len(signer.calls) != 0 {
+			t.Errorf("%q: %d %s, store asked %v", claimNo, rec.Code, rec.Body, store.reads)
+		}
+	}
+	for _, claimNo := range []string{"RW-0012", "RW-10000", "RW-000012"} {
+		store := &fakeStore{detail: leadClaim()}
+		if rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, store, noURLs()), claimNo); rec.Code != http.StatusOK || !reflect.DeepEqual(store.reads, []string{"you@wso2.com " + claimNo}) {
+			t.Errorf("%q: %d %s, store asked %v", claimNo, rec.Code, rec.Body, store.reads)
+		}
+	}
+}
+
+// The detail is the full Claim: the note, links, history and every file with a 15-minute read URL. The
+// approver has a kind, a name and a House, never an email. The caller's own events read "you".
+func TestGetShape(t *testing.T) {
+	logs := captureLogs(t)
+	c := rejectedClaim()
+	c.Evidence = append(c.Evidence, repository.Upload{ID: "7e1a0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b22", OwnerEmail: "you@wso2.com",
+		BlobPath: "claims/2027/03/7e1a0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b22.png", FileName: "badge.png", ContentType: "image/png", SizeBytes: 2048})
+	c.EventName = "WSO2 Hackathon, 2027"
+	store, signer := &fakeStore{detail: c}, &fakeSigner{}
+	rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, store, signer), "RW-0013")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get = %d %s", rec.Code, rec.Body)
+	}
+	raw := rec.Body.String()
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if !reflect.DeepEqual(store.reads, []string{"you@wso2.com RW-0013"}) {
+		t.Errorf("store asked %v", store.reads)
+	}
+	for _, leak := range []string{"lead@wso2.com", "you@wso2.com", "po@wso2.com", "approverEmail", "blobPath", "BlobPath", "0192f3c4-0000"} {
+		if strings.Contains(raw, leak) {
+			t.Errorf("the body holds %q: %s", leak, raw)
+		}
+	}
+	// Each file is signed on its own for 15 minutes, in stored order, with its own name.
+	wantCalls := []string{
+		"claims/2027/03/0d5c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11.pdf|aws-certificate.pdf|15m0s",
+		"claims/2027/03/7e1a0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b22.png|badge.png|15m0s",
+	}
+	if !reflect.DeepEqual(signer.calls, wantCalls) {
+		t.Errorf("signed %v, want %v", signer.calls, wantCalls)
+	}
+	got := decodeString[claimBody](t, raw)
+	if got.ClaimNo != "RW-0013" || got.Status != "REJECTED" || got.Note != "Passed." || got.EventName == nil || *got.EventName != "WSO2 Hackathon, 2027" ||
+		got.Decision == nil || got.Decision.Outcome != "REJECTED" || *got.Decision.ByName != "Kamal Dias" || *got.Decision.Reason != "Not job-related." {
+		t.Fatalf("claim = %+v", got)
+	}
+	if len(got.Evidence) != 2 || got.Evidence[0].URL == nil || *got.Evidence[0].URL != "https://blob.example/claims/2027/03/0d5c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11.pdf?sig=abc" ||
+		got.Evidence[1].URL == nil || *got.Evidence[1].URL != "https://blob.example/claims/2027/03/7e1a0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b22.png?sig=abc" ||
+		got.Evidence[0].FileName != "aws-certificate.pdf" || got.Evidence[1].ContentType != "image/png" || got.Evidence[1].SizeBytes != 2048 {
+		t.Fatalf("evidence = %+v", got.Evidence)
+	}
+	if !reflect.DeepEqual(got.Links, []string{"https://www.credly.com/badges/3f2a"}) {
+		t.Errorf("links = %v", got.Links)
+	}
+	if len(got.History) != 2 || got.History[0].By != "you" || got.History[1].By != "Kamal Dias" || got.History[1].Type != "REJECTED" {
+		t.Errorf("history = %+v", got.History)
+	}
+	top := decodeString[map[string]json.RawMessage](t, raw)
+	approver := decodeString[map[string]json.RawMessage](t, string(top["approver"]))
+	if len(approver) != 3 {
+		t.Errorf("approver keys = %v, want kind, name, house", approver)
+	}
+
+	// A House claim names the House and no person.
+	house := leadClaim()
+	id := 3
+	house.ApproverKind, house.ApproverEmail, house.ApproverName, house.HouseID, house.HouseName = catalog.ApproverHouseOrPeopleOps, "", "", &id, "Phoenix"
+	rec = getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: house}, &fakeSigner{}), "RW-0012")
+	if one := decodeString[claimBody](t, rec.Body.String()); one.Approver.Kind != "HOUSE_OR_PEOPLE_OPS" || one.Approver.House == nil || *one.Approver.House != "Phoenix" || one.Approver.Name != nil {
+		t.Errorf("House claim approver = %+v", one.Approver)
+	}
+	if strings.Contains(logs.String(), "wso2.com") || strings.Contains(logs.String(), "sig=") {
+		t.Errorf("log holds an email or a URL:\n%s", logs)
+	}
+}
+
+// With storage off (or no signing key) a file is listed with url null, and the claim is still served.
+func TestGetStorageOff(t *testing.T) {
+	signer := noURLs()
+	rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: leadClaim()}, signer), "RW-0012")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"url":null`) || strings.Contains(rec.Body.String(), "https://blob") {
+		t.Fatalf("storage off: %d %s", rec.Code, rec.Body)
+	}
+	if got := decodeString[claimBody](t, rec.Body.String()); len(got.Evidence) != 1 || got.Evidence[0].URL != nil || got.Evidence[0].FileName != "aws-certificate.pdf" {
+		t.Fatalf("evidence = %+v", got.Evidence)
+	}
+	if len(signer.calls) != 1 {
+		t.Errorf("signed %v, want one try", signer.calls)
+	}
+	// A claim of links only has no files to sign.
+	c := leadClaim()
+	c.Evidence = nil
+	signer = &fakeSigner{}
+	rec = getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: c}, signer), "RW-0012")
+	if !strings.Contains(rec.Body.String(), `"evidence":[]`) || len(signer.calls) != 0 {
+		t.Errorf("links only: %s, signed %v", rec.Body, signer.calls)
+	}
+}
+
+// Someone else's claim and an unknown number are the same 404; the message tells nothing about which.
+func TestGetNotFound(t *testing.T) {
+	for name, err := range map[string]error{
+		"not found": repository.ErrNotFound, "wrapped": fmt.Errorf("claim: %w", repository.ErrNotFound),
+	} {
+		store, signer := &fakeStore{err: err}, &fakeSigner{}
+		rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, store, signer), "RW-0099")
+		body := decodeString[errorBody](t, rec.Body.String())
+		if rec.Code != http.StatusNotFound || body.Message != ErrMsgNotFound || body.ErrorCode != "" || len(signer.calls) != 0 {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+}
+
+// URLs come only with GET /claims/{claimNo} (backend-spec §6.3): a send answers with url null even when
+// storage could sign it, and signs nothing.
+func TestCreateClaimSignsNothing(t *testing.T) {
+	signer := &fakeSigner{}
+	h := NewClaimsHandler(&fakeSubmitter{claim: leadClaim()}, &fakeStore{}, signer)
+	status, raw := send(h, sendBody)
+	if status != http.StatusCreated || !strings.Contains(raw, `"url":null`) || strings.Contains(raw, "https://blob") || len(signer.calls) != 0 {
+		t.Fatalf("send = %d %s, signed %v", status, raw, signer.calls)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
@@ -294,6 +295,55 @@ func insertParams(id string, n NewClaim, now time.Time) store.InsertClaimParams 
 // ClaimByRequest returns email's claim sent with requestID, with its links, files and history, or ErrNotFound.
 func (s *Store) ClaimByRequest(ctx context.Context, email, requestID string) (*Claim, error) {
 	row, err := s.q.GetClaimByRequest(ctx, store.GetClaimByRequestParams{UserEmail: email, ClientRequestID: requestID})
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return withParts(ctx, s.q, row)
+}
+
+// ListClaims returns email's claims, newest first (highest seq), limit of them from offset, with the number of
+// claims email has in each state. status is "" for every state or one of claims.Status*; it narrows items and
+// total, not counts. counts always has all four states; total is the size of the list before paging, so it is
+// counts[status] (or the sum of all four) as read here. An item has no links, files or history: they are
+// ClaimDetail's.
+func (s *Store) ListClaims(ctx context.Context, email, status string, limit, offset int) (items []Claim, total int, counts map[string]int, err error) {
+	rows, err := s.q.CountClaimsByStatus(ctx, email)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	counts = map[string]int{claims.StatusWaiting: 0, claims.StatusApproved: 0, claims.StatusRejected: 0, claims.StatusWithdrawn: 0}
+	for _, r := range rows {
+		counts[string(r.Status)] = int(r.N)
+	}
+	if status == "" {
+		for _, n := range counts {
+			total += n
+		}
+	} else {
+		total = counts[status]
+	}
+	list, err := s.q.ListClaims(ctx, store.ListClaimsParams{
+		UserEmail: email, Status: store.NullClaimStatus{ClaimStatus: store.ClaimStatus(status), Valid: status != ""},
+		Limit: capInt32(limit), Offset: capInt32(offset),
+	})
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	items = make([]Claim, 0, len(list))
+	for _, r := range list {
+		items = append(items, *claimFromRow(r))
+	}
+	return items, total, counts, nil
+}
+
+// capInt32 is n for the LIMIT and OFFSET of a query, held to what an INT holds: an offset past it is past the
+// last row anyway, and it must not wrap to a small one.
+func capInt32(n int) int32 { return int32(min(n, math.MaxInt32)) } // #nosec G115 -- held to MaxInt32 here
+
+// ClaimDetail returns email's claim claimNo with its links, files and history, or ErrNotFound. Someone else's
+// claim and an unknown number are the same ErrNotFound.
+func (s *Store) ClaimDetail(ctx context.Context, email, claimNo string) (*Claim, error) {
+	row, err := s.q.GetClaimByNo(ctx, store.GetClaimByNoParams{UserEmail: email, ClaimNo: nullStr(claimNo)})
 	if err != nil {
 		return nil, notFound(err)
 	}

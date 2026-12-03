@@ -658,3 +658,178 @@ func TestLimitsEndpointCounts(t *testing.T) {
 		t.Fatalf("after retiring fire-marshal = %+v", got)
 	}
 }
+
+// sendAs sends a claim of activityID for email with a fresh request id and returns it.
+func sendAs(t *testing.T, s *repository.Store, email, activityID, date string) *repository.Claim {
+	t.Helper()
+	c, err := send(s, newClaim(t, s, email, activityID, date))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func claimNos(items []repository.Claim) []string {
+	out := make([]string, 0, len(items))
+	for _, c := range items {
+		out = append(out, c.ClaimNo)
+	}
+	return out
+}
+
+// GET /claims reads the caller's claims, newest first (by seq), a page at a time. counts has all four states
+// and ignores the status filter; total is the size of the filtered list. Nobody else's claim is in any of it.
+func TestListClaims(t *testing.T) {
+	db, s := openClaims(t)
+	ctx := context.Background()
+	var mine []*repository.Claim
+	for _, date := range []string{"2027-03-01", "2027-03-02", "2027-03-03", "2027-03-04", "2027-03-05"} {
+		mine = append(mine, sendAs(t, s, "you@wso2.com", "external-certification", date))
+		sendAs(t, s, "other@wso2.com", "external-certification", date) // interleaved: seq alone does not make a page
+	}
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_at = NOW(6) WHERE id IN (?, ?)`, mine[0].ID, mine[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'REJECTED', decision_reason = 'Not job-related.' WHERE id = ?`, mine[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'WITHDRAWN' WHERE id = ?`, mine[3].ID); err != nil {
+		t.Fatal(err)
+	}
+	// The mid-test update of an "other" claim must not leak into the caller's counts.
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED' WHERE user_email = 'other@wso2.com'`); err != nil {
+		t.Fatal(err)
+	}
+	allNos := []string{mine[4].ClaimNo, mine[3].ClaimNo, mine[2].ClaimNo, mine[1].ClaimNo, mine[0].ClaimNo}
+	allCounts := map[string]int{"WAITING": 1, "APPROVED": 2, "REJECTED": 1, "WITHDRAWN": 1}
+
+	items, total, counts, err := s.ListClaims(ctx, "you@wso2.com", "", 50, 0)
+	if err != nil || total != 5 || !reflect.DeepEqual(claimNos(items), allNos) || !reflect.DeepEqual(counts, allCounts) {
+		t.Fatalf("all = %v total %d counts %v, %v; want %v 5 %v", claimNos(items), total, counts, err, allNos, allCounts)
+	}
+	// An item carries the claim's own fields, not its links, files or history.
+	top := items[0]
+	if top.ID != mine[4].ID || top.UserEmail != "you@wso2.com" || top.Status != "WAITING" || top.Coins != 10 || top.ActivityID != "external-certification" ||
+		top.ActivityName != "External certification passed (job-related)" || top.CategoryName != "Learning" || top.SubcategoryName != "Certifications" ||
+		top.ApproverKind != catalog.ApproverLead || top.ApproverName != "Nimal Perera" || top.WalletAddress != "0xAbC1" || top.Note != "Did it. 🎉" ||
+		!top.DateCompleted.Equal(mine[4].DateCompleted) || top.CreatedAt.IsZero() || top.DecidedAt != nil {
+		t.Fatalf("top item = %+v", top)
+	}
+	if top.Links != nil || top.Evidence != nil || top.History != nil {
+		t.Fatalf("a list item read its parts: %+v", top)
+	}
+	if decided := items[3]; decided.Status != "APPROVED" || decided.DecidedByName != "Kamal Dias" || decided.DecidedAt == nil {
+		t.Fatalf("decided item = %+v", decided)
+	}
+	if rejected := items[2]; rejected.Status != "REJECTED" || rejected.DecisionReason != "Not job-related." {
+		t.Fatalf("rejected item = %+v", rejected)
+	}
+
+	// Paging: a page of two, the next, and past the end. Total and counts do not move.
+	for _, tc := range []struct {
+		limit, offset int
+		want          []string
+	}{
+		{2, 0, allNos[:2]}, {2, 2, allNos[2:4]}, {2, 4, allNos[4:]}, {2, 5, []string{}}, {1, 4, allNos[4:]}, {50, 3, allNos[3:]},
+		{2, 1<<32 + 1, []string{}}, // an offset past an INT must not wrap back onto a real page
+	} {
+		items, total, counts, err := s.ListClaims(ctx, "you@wso2.com", "", tc.limit, tc.offset)
+		if err != nil || total != 5 || !reflect.DeepEqual(claimNos(items), tc.want) || !reflect.DeepEqual(counts, allCounts) {
+			t.Errorf("limit %d offset %d: %v total %d counts %v, %v; want %v", tc.limit, tc.offset, claimNos(items), total, counts, err, tc.want)
+		}
+	}
+
+	// A status filter narrows the items and the total, not the counts.
+	for status, want := range map[string][]string{
+		"WAITING":   {mine[4].ClaimNo},
+		"APPROVED":  {mine[1].ClaimNo, mine[0].ClaimNo},
+		"REJECTED":  {mine[2].ClaimNo},
+		"WITHDRAWN": {mine[3].ClaimNo},
+	} {
+		items, total, counts, err := s.ListClaims(ctx, "you@wso2.com", status, 50, 0)
+		if err != nil || total != len(want) || !reflect.DeepEqual(claimNos(items), want) || !reflect.DeepEqual(counts, allCounts) {
+			t.Errorf("%s: %v total %d counts %v, %v; want %v", status, claimNos(items), total, counts, err, want)
+		}
+	}
+	items, total, _, err = s.ListClaims(ctx, "you@wso2.com", "APPROVED", 1, 1)
+	if err != nil || total != 2 || !reflect.DeepEqual(claimNos(items), []string{mine[0].ClaimNo}) {
+		t.Errorf("APPROVED page 2 = %v total %d, %v", claimNos(items), total, err)
+	}
+
+	// Nobody with no claims gets an empty list (not nil) and zero counts for all four states.
+	items, total, counts, err = s.ListClaims(ctx, "nobody@wso2.com", "", 50, 0)
+	zero := map[string]int{"WAITING": 0, "APPROVED": 0, "REJECTED": 0, "WITHDRAWN": 0}
+	if err != nil || total != 0 || len(items) != 0 || !reflect.DeepEqual(counts, zero) {
+		t.Errorf("nobody = %v total %d counts %v, %v", claimNos(items), total, counts, err)
+	}
+	// Another user sees only their own five.
+	if _, total, counts, _ := s.ListClaims(ctx, "other@wso2.com", "", 50, 0); total != 5 || counts["APPROVED"] != 5 || counts["WAITING"] != 0 {
+		t.Errorf("other: total %d counts %v", total, counts)
+	}
+}
+
+// The newest claim is the highest claim number, past RW-9999 too: seq is what orders the list, not the text of
+// the number.
+func TestListClaimsOrderPastFourDigits(t *testing.T) {
+	db, s := openClaims(t)
+	first := sendAs(t, s, "you@wso2.com", "external-certification", "2027-03-02")
+	if _, err := db.Exec(`ALTER TABLE rw_claims AUTO_INCREMENT = 9999`); err != nil {
+		t.Fatal(err)
+	}
+	nine := sendAs(t, s, "you@wso2.com", "external-certification", "2027-03-03")
+	ten := sendAs(t, s, "you@wso2.com", "external-certification", "2027-03-04")
+	if nine.ClaimNo != "RW-9999" || ten.ClaimNo != "RW-10000" {
+		t.Fatalf("numbers %s %s", nine.ClaimNo, ten.ClaimNo)
+	}
+	items, _, _, err := s.ListClaims(context.Background(), "you@wso2.com", "", 50, 0)
+	if want := []string{"RW-10000", "RW-9999", first.ClaimNo}; err != nil || !reflect.DeepEqual(claimNos(items), want) {
+		t.Fatalf("order = %v, %v; want %v", claimNos(items), err, want)
+	}
+}
+
+// GET /claims/{claimNo} reads one of the caller's claims with its links, files (with the blob path the read
+// URL is signed from) and history. Someone else's claim and an unknown number are the same ErrNotFound.
+func TestOtherUsersClaim404(t *testing.T) {
+	_, s := openClaims(t)
+	ctx := context.Background()
+	f1, f2 := upload(1, "you@wso2.com"), upload(2, "you@wso2.com")
+	for _, u := range []repository.Upload{f1, f2} {
+		if err := s.CreateUpload(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := newClaim(t, s, "you@wso2.com", "external-certification", "2027-03-02")
+	sent, err := send(s, n, f1.ID, f2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs := sendAs(t, s, "other@wso2.com", "external-certification", "2027-03-02")
+
+	got, err := s.ClaimDetail(ctx, "you@wso2.com", sent.ClaimNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, sent) {
+		t.Fatalf("detail\n%+v\nwant what the send returned\n%+v", got, sent)
+	}
+	if !reflect.DeepEqual(got.Links, links) || len(got.Evidence) != 2 || got.Evidence[0].BlobPath != f1.BlobPath || got.Evidence[1].BlobPath != f2.BlobPath ||
+		got.Evidence[0].FileName != f1.FileName || len(got.History) != 1 || got.History[0].Type != repository.EventSubmitted || got.History[0].ActorName != "Sam Fernando" {
+		t.Fatalf("parts = links %v, evidence %+v, history %+v", got.Links, got.Evidence, got.History)
+	}
+
+	for name, tc := range map[string]struct{ email, claimNo string }{
+		"another user's":   {"you@wso2.com", theirs.ClaimNo},
+		"the other's own":  {"other@wso2.com", sent.ClaimNo},
+		"unknown":          {"you@wso2.com", "RW-0999"},
+		"unknown, 5 digit": {"you@wso2.com", "RW-12345"},
+		"nobody":           {"nobody@wso2.com", sent.ClaimNo},
+		"no number":        {"you@wso2.com", ""},
+	} {
+		if c, err := s.ClaimDetail(ctx, tc.email, tc.claimNo); !errors.Is(err, repository.ErrNotFound) || c != nil {
+			t.Errorf("%s: %+v, %v; want ErrNotFound", name, c, err)
+		}
+	}
+	if c, err := s.ClaimDetail(ctx, "other@wso2.com", theirs.ClaimNo); err != nil || c.ID != theirs.ID {
+		t.Errorf("the other user's own claim: %+v, %v", c, err)
+	}
+}

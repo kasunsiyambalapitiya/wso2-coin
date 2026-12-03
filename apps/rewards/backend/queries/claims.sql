@@ -49,6 +49,31 @@ SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, a
 FROM rw_claims
 WHERE user_email = ? AND client_request_id = ?;
 
+-- name: GetClaimByNo :one
+-- The caller's claim with this number. Someone else's claim and an unknown number are the same no row.
+SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
+       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
+       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
+       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
+FROM rw_claims
+WHERE user_email = ? AND claim_no = ?;
+
+-- name: ListClaims :many
+-- The caller's claims, newest first. seq grows with every insert, so it orders the list; it is not in the
+-- (user_email, ...) indexes, but one user's rows are few. A NULL status lists every state.
+SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
+       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
+       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
+       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
+FROM rw_claims
+WHERE user_email = sqlc.arg(user_email) AND (sqlc.narg(status) IS NULL OR status = sqlc.narg(status))
+ORDER BY seq DESC
+LIMIT ? OFFSET ?;
+
+-- name: CountClaimsByStatus :many
+-- How many claims the caller has in each state that has any.
+SELECT status, COUNT(*) AS n FROM rw_claims WHERE user_email = ? GROUP BY status;
+
 -- name: InsertClaimLink :exec
 INSERT INTO rw_claim_links (claim_id, url, sort_order) VALUES (?, ?, ?);
 

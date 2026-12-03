@@ -22,10 +22,10 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims` |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`) and the yearly limits (`Limits`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the reads (`ListClaims`, `ClaimDetail`) and the yearly limits (`Limits`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
@@ -135,6 +135,12 @@ activity, the House for a House activity; HR down is 503 `hr_unavailable`), the 
 own wallets, and stores the claim in one transaction with its yearly-limit slot, links, uploads, `SUBMITTED` event
 and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
 year (the current UTC year by default).
+`GET /claims?status=&limit=&offset=` lists the caller's claims, newest first, as `{items, total, counts}`: an item is
+the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says
+(`status` takes `WAITING`, `APPROVED`, `REJECTED` or `WITHDRAWN`, in either case; anything else is 400).
+`GET /claims/{claimNo}` is the whole `Claim`, each file with a 15-minute read URL (`null` when evidence storage is off
+or has no signing key); read URLs come from this route only, and a send or a list answers `url: null`. A claim number
+that is not `RW-` and four or more digits is 400; someone else's claim is 404. Both answer `Cache-Control: no-store`.
 
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)

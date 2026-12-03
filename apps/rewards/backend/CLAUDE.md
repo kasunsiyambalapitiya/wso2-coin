@@ -28,7 +28,8 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
   browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or
   name. A file name is text only: never in a blob path, a log line or a URL. Read URLs are signed per request,
-  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`.
+  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`, and only on `GET /claims/{claimNo}`: a send and a list answer
+  `url: null`.
 - **No approver email** in any response.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec

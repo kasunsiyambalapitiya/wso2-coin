@@ -11,6 +11,39 @@ import (
 	"time"
 )
 
+const countClaimsByStatus = `-- name: CountClaimsByStatus :many
+SELECT status, COUNT(*) AS n FROM rw_claims WHERE user_email = ? GROUP BY status
+`
+
+type CountClaimsByStatusRow struct {
+	Status ClaimStatus
+	N      int64
+}
+
+// How many claims the caller has in each state that has any.
+func (q *Queries) CountClaimsByStatus(ctx context.Context, userEmail string) ([]CountClaimsByStatusRow, error) {
+	rows, err := q.db.QueryContext(ctx, countClaimsByStatus, userEmail)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountClaimsByStatusRow
+	for rows.Next() {
+		var i CountClaimsByStatusRow
+		if err := rows.Scan(&i.Status, &i.N); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getClaim = `-- name: GetClaim :one
 SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
        subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
@@ -22,6 +55,60 @@ WHERE id = ?
 
 func (q *Queries) GetClaim(ctx context.Context, id string) (Claim, error) {
 	row := q.db.QueryRowContext(ctx, getClaim, id)
+	var i Claim
+	err := row.Scan(
+		&i.ID,
+		&i.Seq,
+		&i.ClaimNo,
+		&i.UserEmail,
+		&i.UserID,
+		&i.ClientRequestID,
+		&i.ActivityID,
+		&i.ActivityName,
+		&i.CategoryName,
+		&i.SubcategoryName,
+		&i.Coins,
+		&i.ApproverKind,
+		&i.ApproverEmail,
+		&i.ApproverName,
+		&i.HouseID,
+		&i.HouseName,
+		&i.EventName,
+		&i.EventKey,
+		&i.DateCompleted,
+		&i.Note,
+		&i.WalletAddress,
+		&i.CountsTowardLimit,
+		&i.OrganizerEmail,
+		&i.Status,
+		&i.DecisionReason,
+		&i.DecidedByEmail,
+		&i.DecidedByName,
+		&i.DecidedAt,
+		&i.Version,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getClaimByNo = `-- name: GetClaimByNo :one
+SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
+       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
+       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
+       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
+FROM rw_claims
+WHERE user_email = ? AND claim_no = ?
+`
+
+type GetClaimByNoParams struct {
+	UserEmail string
+	ClaimNo   sql.NullString
+}
+
+// The caller's claim with this number. Someone else's claim and an unknown number are the same no row.
+func (q *Queries) GetClaimByNo(ctx context.Context, arg GetClaimByNoParams) (Claim, error) {
+	row := q.db.QueryRowContext(ctx, getClaimByNo, arg.UserEmail, arg.ClaimNo)
 	var i Claim
 	err := row.Scan(
 		&i.ID,
@@ -346,6 +433,87 @@ func (q *Queries) ListClaimLinks(ctx context.Context, claimID string) ([]string,
 			return nil, err
 		}
 		items = append(items, url)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listClaims = `-- name: ListClaims :many
+SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
+       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
+       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
+       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
+FROM rw_claims
+WHERE user_email = ? AND (? IS NULL OR status = ?)
+ORDER BY seq DESC
+LIMIT ? OFFSET ?
+`
+
+type ListClaimsParams struct {
+	UserEmail string
+	Status    NullClaimStatus
+	Limit     int32
+	Offset    int32
+}
+
+// The caller's claims, newest first. seq grows with every insert, so it orders the list; it is not in the
+// (user_email, ...) indexes, but one user's rows are few. A NULL status lists every state.
+func (q *Queries) ListClaims(ctx context.Context, arg ListClaimsParams) ([]Claim, error) {
+	rows, err := q.db.QueryContext(ctx, listClaims,
+		arg.UserEmail,
+		arg.Status,
+		arg.Status,
+		arg.Limit,
+		arg.Offset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Claim
+	for rows.Next() {
+		var i Claim
+		if err := rows.Scan(
+			&i.ID,
+			&i.Seq,
+			&i.ClaimNo,
+			&i.UserEmail,
+			&i.UserID,
+			&i.ClientRequestID,
+			&i.ActivityID,
+			&i.ActivityName,
+			&i.CategoryName,
+			&i.SubcategoryName,
+			&i.Coins,
+			&i.ApproverKind,
+			&i.ApproverEmail,
+			&i.ApproverName,
+			&i.HouseID,
+			&i.HouseName,
+			&i.EventName,
+			&i.EventKey,
+			&i.DateCompleted,
+			&i.Note,
+			&i.WalletAddress,
+			&i.CountsTowardLimit,
+			&i.OrganizerEmail,
+			&i.Status,
+			&i.DecisionReason,
+			&i.DecidedByEmail,
+			&i.DecidedByName,
+			&i.DecidedAt,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

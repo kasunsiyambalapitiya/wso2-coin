@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -46,6 +47,8 @@ const (
 	ErrMsgActivityInactive  = "This activity can no longer be claimed."
 	ErrMsgHRUnavailable     = "Your HR record can't be read right now, so the claim can't be sent. Please try again later."
 	errMsgBadYear           = "year must be a year from 2000 to 2100."
+	errMsgBadStatus         = "status must be WAITING, APPROVED, REJECTED or WITHDRAWN."
+	errMsgBadClaimNo        = "Invalid claim number."
 
 	CodeEvidenceNotUsable   = "evidence_not_usable"
 	CodeNotActiveEmployee   = "not_active_employee"
@@ -67,21 +70,35 @@ type ClaimSubmitter interface {
 	Submit(ctx context.Context, user *reqctx.User, req submit.Request) (*repository.Claim, bool, error)
 }
 
-// LimitReader reads a user's yearly limits (repository.Store).
-type LimitReader interface {
+// ClaimStore reads a user's claims and yearly limits (repository.Store). ListClaims answers one page of the
+// claims in one state ("" for every state), the number in that list and the number in each state (the four
+// states, whatever the filter). ClaimDetail returns repository.ErrNotFound for someone else's claim.
+type ClaimStore interface {
 	Limits(ctx context.Context, email string, year int) ([]repository.Limit, error)
+	ListClaims(ctx context.Context, email, status string, limit, offset int) ([]repository.Claim, int, map[string]int, error)
+	ClaimDetail(ctx context.Context, email, claimNo string) (*repository.Claim, error)
 }
 
-// ClaimsHandler serves POST /claims and GET /users/me/limits.
+// ReadSigner signs the read URL of an evidence file (evidence.Client). It answers nil when evidence storage is
+// off or holds no signing key.
+type ReadSigner interface {
+	ReadURL(path, fileName string, ttl time.Duration) *string
+}
+
+// evidenceReadTTL is how long a read URL on GET /claims/{claimNo} works (backend-spec §8.4).
+const evidenceReadTTL = 15 * time.Minute
+
+// ClaimsHandler serves POST /claims, GET /claims, GET /claims/{claimNo} and GET /users/me/limits.
 type ClaimsHandler struct {
 	submit ClaimSubmitter
-	limits LimitReader
+	store  ClaimStore
+	urls   ReadSigner
 	now    func() time.Time
 }
 
 // NewClaimsHandler builds the handler.
-func NewClaimsHandler(s ClaimSubmitter, l LimitReader) *ClaimsHandler {
-	return &ClaimsHandler{submit: s, limits: l, now: time.Now}
+func NewClaimsHandler(s ClaimSubmitter, store ClaimStore, urls ReadSigner) *ClaimsHandler {
+	return &ClaimsHandler{submit: s, store: store, urls: urls, now: time.Now}
 }
 
 // createClaimJSON is the POST /claims body (backend-spec §6.3). Unknown fields are refused.
@@ -119,7 +136,7 @@ func (h *ClaimsHandler) Create(c *gin.Context) {
 	if replayed {
 		status = http.StatusOK
 	}
-	writeJSON(c, status, claimToJSON(claim, u.Email))
+	writeJSON(c, status, claimToJSON(claim, u.Email, nil))
 }
 
 // writeSubmitError answers a refused send with the status and errorCode of backend-spec §6.1. An upstream
@@ -182,7 +199,7 @@ func (h *ClaimsHandler) Limits(c *gin.Context) {
 		year = n
 	}
 	ctx := c.Request.Context()
-	rows, err := h.limits.Limits(ctx, reqctx.UserFrom(ctx).Email, year)
+	rows, err := h.store.Limits(ctx, reqctx.UserFrom(ctx).Email, year)
 	if err != nil {
 		writeInternal(c, "claims: read limits failed", err)
 		return
@@ -194,24 +211,29 @@ func (h *ClaimsHandler) Limits(c *gin.Context) {
 	writeJSON(c, http.StatusOK, out)
 }
 
-// claimJSON is the Claim of backend-spec §6.3. It never carries an email: not the approver's, the decider's
-// or the claimant's.
+// claimSummaryJSON is a claim as a list shows it: the Claim of backend-spec §6.3 without note, evidence, links
+// and history. It never carries an email: not the approver's, the decider's or the claimant's.
+type claimSummaryJSON struct {
+	ClaimNo       string             `json:"claimNo"`
+	Status        string             `json:"status"`
+	Activity      claimActivityJSON  `json:"activity"`
+	Coins         int                `json:"coins"`
+	DateCompleted string             `json:"dateCompleted"`
+	WalletAddress string             `json:"walletAddress"`
+	Approver      claimApproverJSON  `json:"approver"`
+	EventName     *string            `json:"eventName"`
+	Decision      *claimDecisionJSON `json:"decision"`
+	CreatedAt     time.Time          `json:"createdAt"`
+	UpdatedAt     time.Time          `json:"updatedAt"`
+}
+
+// claimJSON is the whole Claim: the summary and what a list leaves out.
 type claimJSON struct {
-	ClaimNo       string              `json:"claimNo"`
-	Status        string              `json:"status"`
-	Activity      claimActivityJSON   `json:"activity"`
-	Coins         int                 `json:"coins"`
-	DateCompleted string              `json:"dateCompleted"`
-	Note          string              `json:"note"`
-	WalletAddress string              `json:"walletAddress"`
-	Approver      claimApproverJSON   `json:"approver"`
-	EventName     *string             `json:"eventName"`
-	Decision      *claimDecisionJSON  `json:"decision"`
-	Evidence      []claimEvidenceJSON `json:"evidence"`
-	Links         []string            `json:"links"`
-	History       []claimEventJSON    `json:"history"`
-	CreatedAt     time.Time           `json:"createdAt"`
-	UpdatedAt     time.Time           `json:"updatedAt"`
+	claimSummaryJSON
+	Note     string              `json:"note"`
+	Evidence []claimEvidenceJSON `json:"evidence"`
+	Links    []string            `json:"links"`
+	History  []claimEventJSON    `json:"history"`
 }
 
 type claimActivityJSON struct {
@@ -251,20 +273,17 @@ type claimEventJSON struct {
 	By   string    `json:"by"`
 }
 
-// claimToJSON renders c for callerEmail, the claimant. Evidence carries no read URL.
-func claimToJSON(c *repository.Claim, callerEmail string) claimJSON {
-	out := claimJSON{
+// claimSummary renders c as a list shows it.
+func claimSummary(c *repository.Claim) claimSummaryJSON {
+	out := claimSummaryJSON{
 		ClaimNo: c.ClaimNo, Status: c.Status,
 		Activity:      claimActivityJSON{ID: c.ActivityID, Name: c.ActivityName, Category: c.CategoryName, Subcategory: c.SubcategoryName},
 		Coins:         c.Coins,
 		DateCompleted: c.DateCompleted.Format(time.DateOnly),
-		Note:          c.Note, WalletAddress: c.WalletAddress,
-		Approver:  claimApproverJSON{Kind: string(c.ApproverKind)},
-		EventName: nullable(c.EventName),
-		Evidence:  make([]claimEvidenceJSON, 0, len(c.Evidence)),
-		Links:     make([]string, 0, len(c.Links)),
-		History:   make([]claimEventJSON, 0, len(c.History)),
-		CreatedAt: c.CreatedAt.UTC(), UpdatedAt: c.UpdatedAt.UTC(),
+		WalletAddress: c.WalletAddress,
+		Approver:      claimApproverJSON{Kind: string(c.ApproverKind)},
+		EventName:     nullable(c.EventName),
+		CreatedAt:     c.CreatedAt.UTC(), UpdatedAt: c.UpdatedAt.UTC(),
 	}
 	switch c.ApproverKind {
 	case catalog.ApproverLead, catalog.ApproverOrganizer:
@@ -279,8 +298,25 @@ func claimToJSON(c *repository.Claim, callerEmail string) claimJSON {
 		}
 		out.Decision = d
 	}
+	return out
+}
+
+// claimToJSON renders c for callerEmail, the claimant. Each file's url is what sign answers for its blob path
+// and name; a nil sign leaves every url null, as a send and a list do (backend-spec §6.3).
+func claimToJSON(c *repository.Claim, callerEmail string, sign func(path, fileName string) *string) claimJSON {
+	out := claimJSON{
+		claimSummaryJSON: claimSummary(c),
+		Note:             c.Note,
+		Evidence:         make([]claimEvidenceJSON, 0, len(c.Evidence)),
+		Links:            make([]string, 0, len(c.Links)),
+		History:          make([]claimEventJSON, 0, len(c.History)),
+	}
 	for _, f := range c.Evidence {
-		out.Evidence = append(out.Evidence, claimEvidenceJSON{ID: f.ID, FileName: f.FileName, SizeBytes: f.SizeBytes, ContentType: f.ContentType})
+		e := claimEvidenceJSON{ID: f.ID, FileName: f.FileName, SizeBytes: f.SizeBytes, ContentType: f.ContentType}
+		if sign != nil {
+			e.URL = sign(f.BlobPath, f.FileName)
+		}
+		out.Evidence = append(out.Evidence, e)
 	}
 	out.Links = append(out.Links, c.Links...)
 	for _, e := range c.History {
@@ -291,4 +327,91 @@ func claimToJSON(c *repository.Claim, callerEmail string) claimJSON {
 		out.History = append(out.History, claimEventJSON{Type: e.Type, At: e.At.UTC(), By: by})
 	}
 	return out
+}
+
+// claimCountsJSON is how many claims the caller has in each state. The four keys are always there.
+type claimCountsJSON struct {
+	Waiting   int `json:"WAITING"`
+	Approved  int `json:"APPROVED"`
+	Rejected  int `json:"REJECTED"`
+	Withdrawn int `json:"WITHDRAWN"`
+}
+
+// claimListJSON is the GET /claims body.
+type claimListJSON struct {
+	Items  []claimSummaryJSON `json:"items"`
+	Total  int                `json:"total"`
+	Counts claimCountsJSON    `json:"counts"`
+}
+
+// statusFilter reads ?status=: "" for none, else one of the four claim states, whatever its case.
+func statusFilter(c *gin.Context) (string, bool) {
+	raw := c.Query("status")
+	if raw == "" {
+		return "", true
+	}
+	switch status := strings.ToUpper(raw); status {
+	case claims.StatusWaiting, claims.StatusApproved, claims.StatusRejected, claims.StatusWithdrawn:
+		return status, true
+	}
+	writeError(c, http.StatusBadRequest, errMsgBadStatus)
+	return "", false
+}
+
+// List answers GET /claims?status=&limit=&offset=: one page of the caller's claims, newest first, without
+// their note, files, links or history (GET /claims/{claimNo} has those), the number of claims in the list
+// and the number in each state. The answer is personal and changes as claims are decided, so it is not cached.
+func (h *ClaimsHandler) List(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	status, ok := statusFilter(c)
+	if !ok {
+		return
+	}
+	limit, offset, ok := paging(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	rows, total, counts, err := h.store.ListClaims(ctx, reqctx.UserFrom(ctx).Email, status, limit, offset)
+	if err != nil {
+		writeInternal(c, "claims: list failed", err)
+		return
+	}
+	out := claimListJSON{
+		Items: make([]claimSummaryJSON, 0, len(rows)), Total: total,
+		Counts: claimCountsJSON{
+			Waiting: counts[claims.StatusWaiting], Approved: counts[claims.StatusApproved],
+			Rejected: counts[claims.StatusRejected], Withdrawn: counts[claims.StatusWithdrawn],
+		},
+	}
+	for i := range rows {
+		out.Items = append(out.Items, claimSummary(&rows[i]))
+	}
+	writeJSON(c, http.StatusOK, out)
+}
+
+// Get answers GET /claims/{claimNo}: the caller's claim with its note, links, history and every file with a
+// 15-minute read URL (null when evidence storage is off). A malformed number is 400 before the store is
+// asked; someone else's claim and an unknown one are the same 404. Not cached: it carries signed URLs.
+func (h *ClaimsHandler) Get(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	claimNo := c.Param("claimNo")
+	if !claims.ParseClaimNo(claimNo) {
+		writeError(c, http.StatusBadRequest, errMsgBadClaimNo)
+		return
+	}
+	ctx := c.Request.Context()
+	u := reqctx.UserFrom(ctx)
+	claim, err := h.store.ClaimDetail(ctx, u.Email, claimNo)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, ErrMsgNotFound)
+		return
+	}
+	if err != nil {
+		writeInternal(c, "claims: read failed", err)
+		return
+	}
+	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, func(path, fileName string) *string {
+		return h.urls.ReadURL(path, fileName, evidenceReadTTL)
+	}))
 }

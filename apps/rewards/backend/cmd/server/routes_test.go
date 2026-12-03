@@ -52,6 +52,8 @@ var expectedPerms = map[string]handler.Permission{
 	"POST /evidence":       handler.PermAuthenticated,
 	"DELETE /evidence/:id": handler.PermAuthenticated,
 	"POST /claims":         handler.PermAuthenticated,
+	"GET /claims":          handler.PermAuthenticated,
+	"GET /claims/:claimNo": handler.PermAuthenticated,
 	"GET /users/me/limits": handler.PermAuthenticated,
 }
 

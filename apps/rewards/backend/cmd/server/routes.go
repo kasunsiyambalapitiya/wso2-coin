@@ -80,6 +80,8 @@ func routeTable(a *app) []routeDef {
 		{post, "/evidence", permAuthn, limitEvidence, a.evidence.Upload},
 		{del, "/evidence/:id", permAuthn, limitEvidence, a.evidence.Delete},
 		{post, "/claims", permAuthn, limitClaims, a.claims.Create},
+		{get, "/claims", permAuthn, nil, a.claims.List},
+		{get, "/claims/:claimNo", permAuthn, nil, a.claims.Get},
 	}
 }
 
