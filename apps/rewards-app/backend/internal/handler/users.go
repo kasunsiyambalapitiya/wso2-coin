@@ -24,6 +24,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
 )
@@ -71,7 +72,7 @@ func (h *UsersHandler) Me(c *gin.Context) {
 	resp := meResponse{Email: u.Email, FirstName: u.FirstName, LastName: u.LastName}
 	emp, err := h.hr.Lookup(ctx, u.Email)
 	if err != nil {
-		slog.WarnContext(ctx, "users/me: HR lookup failed", "err", err)
+		slog.WarnContext(ctx, "users/me: HR lookup failed", "err", apierror.LogSafe(err))
 		writeJSON(c, http.StatusOK, resp)
 		return
 	}
@@ -101,7 +102,7 @@ func (h *UsersHandler) leadName(ctx context.Context, managerEmail string) *strin
 	}
 	lead, err := h.hr.Lookup(ctx, managerEmail)
 	if err != nil {
-		slog.WarnContext(ctx, "users/me: lead lookup failed", "err", err)
+		slog.WarnContext(ctx, "users/me: lead lookup failed", "err", apierror.LogSafe(err))
 		return nil
 	}
 	if lead == nil {

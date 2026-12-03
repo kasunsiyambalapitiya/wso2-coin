@@ -19,10 +19,12 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
 )
@@ -179,5 +181,38 @@ func TestMeNames(t *testing.T) {
 	_, body, _ = getMe(t, employee, dir)
 	if body["firstName"] != "Your" || body["lastName"] != "Name" {
 		t.Fatalf("named token: %v", body)
+	}
+}
+
+// HR answers with a body that echoes an address (a GraphQL message, an error page): the answer to the
+// caller is unchanged and the log keeps the status, not the body. This covers the caller's own lookup
+// (also through a wrapping error) and the lead's lookup, whose address is the approver's.
+func TestMeLogsNoUpstreamBody(t *testing.T) {
+	leak := func(email string) error {
+		return fmt.Errorf("hr: employee: %w", apierror.New(http.StatusBadGateway,
+			[]byte(`{"errors":[{"message":"employee not found: `+email+`"}]}`)))
+	}
+	you := &hr.Employee{EmployeeStatus: "Active", ManagerEmail: "lead@wso2.com"}
+	cases := map[string]*fakeDirectory{
+		"caller lookup": {errs: map[string]error{"you@wso2.com": leak("you@wso2.com")}},
+		"lead lookup": {people: map[string]*hr.Employee{"you@wso2.com": you},
+			errs: map[string]error{"lead@wso2.com": leak("lead@wso2.com")}},
+	}
+	for name, dir := range cases {
+		logs := captureLogs(t)
+		code, _, _ := getMe(t, employee, dir)
+		if code != 200 {
+			t.Fatalf("%s: status = %d", name, code)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "HR lookup failed") && !strings.Contains(out, "lead lookup failed") {
+			t.Fatalf("%s: nothing was logged: %q", name, out)
+		}
+		if strings.Contains(out, "wso2.com") || strings.Contains(out, "employee not found") {
+			t.Errorf("%s: the log carries the upstream body: %s", name, out)
+		}
+		if !strings.Contains(out, "502") {
+			t.Errorf("%s: the log lacks the upstream status: %s", name, out)
+		}
 	}
 }

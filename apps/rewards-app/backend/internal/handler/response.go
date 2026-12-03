@@ -74,11 +74,11 @@ func writeInternal(c *gin.Context, msg string, err error) {
 	writeError(c, http.StatusInternalServerError, ErrMsgInternal)
 }
 
-// mapUpstreamErrorGeneric logs an upstream error in full and maps it without
-// echoing the upstream body: 502/503/504 → 503 with fallback, 404 → 404,
+// mapUpstreamErrorGeneric logs an upstream error (its status, never its body)
+// and maps it without echoing the upstream body: 502/503/504 → 503 with fallback, 404 → 404,
 // anything else (including network errors) → 500 with fallback.
 func mapUpstreamErrorGeneric(c *gin.Context, err error, fallback string) {
-	slog.ErrorContext(c.Request.Context(), "upstream call failed", "err", err)
+	slog.ErrorContext(c.Request.Context(), "upstream call failed", "err", apierror.LogSafe(err))
 	var apiErr *apierror.Error
 	if errors.As(err, &apiErr) {
 		switch apiErr.StatusCode {

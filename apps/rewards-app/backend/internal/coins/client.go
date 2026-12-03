@@ -105,7 +105,7 @@ func (c *Client) Wallets(ctx context.Context) ([]Wallet, error) {
 	for _, w := range raw {
 		bal, ok := new(big.Rat).SetString(w.Balance)
 		if !ok {
-			return nil, fmt.Errorf("coins: wallet balance %q is not a decimal", w.Balance)
+			return nil, errors.New("coins: a wallet balance is not a decimal") // the value is a balance: kept out of the error
 		}
 		out = append(out, Wallet{Address: w.WalletAddress, Balance: bal, BalanceText: w.Balance, Default: w.DefaultWallet})
 	}

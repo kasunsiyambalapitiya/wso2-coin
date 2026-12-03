@@ -6,6 +6,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 
 - [ ] No secret, token, `.env` or real email/name in the diff, tests or docs. Use placeholders.
 - [ ] No PII (email, name, note, link, file name, balance) in a log line.
+- [ ] An upstream error is logged only through `apierror.LogSafe(err)`, never as the raw `err` (its body can echo an email).
 - [ ] No upstream or driver error body returned to a caller.
 - [ ] Every SQL value is a parameter.
 - [ ] A new route has a `Perm*`, a row in `expectedPerms`, an `openapi.yaml` operation with `403`, and no Gin

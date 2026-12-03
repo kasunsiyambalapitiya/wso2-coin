@@ -23,6 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/coins"
 )
 
@@ -49,7 +50,7 @@ func (h *WalletsHandler) List(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	ws, err := h.coins.Wallets(c.Request.Context())
 	if err != nil {
-		slog.ErrorContext(c.Request.Context(), "wallets: transaction-service failed", "err", err)
+		slog.ErrorContext(c.Request.Context(), "wallets: transaction-service failed", "err", apierror.LogSafe(err))
 		writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgCoinsUnavailable, CodeCoinsUnavailable)
 		return
 	}

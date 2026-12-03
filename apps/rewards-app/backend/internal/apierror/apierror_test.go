@@ -1,0 +1,66 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package apierror
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestLogSafeNeverShowsAnUpstreamBody(t *testing.T) {
+	body := `{"message":"no employee with email you@wso2.com","detail":"lead lead@wso2.com"}`
+	cases := map[string]error{
+		"direct":        New(http.StatusBadGateway, []byte(body)),
+		"wrapped":       fmt.Errorf("hr: employee: %w", New(http.StatusBadGateway, []byte(body))),
+		"wrapped twice": fmt.Errorf("users: %w", fmt.Errorf("hr: %w", &Error{StatusCode: http.StatusBadGateway, Body: body})),
+	}
+	for name, err := range cases {
+		got := LogSafe(err)
+		if strings.Contains(got, "wso2.com") || strings.Contains(got, "no employee") {
+			t.Errorf("%s: LogSafe leaked the body: %q", name, got)
+		}
+		if !strings.Contains(got, "502") {
+			t.Errorf("%s: LogSafe = %q, want the status 502", name, got)
+		}
+	}
+}
+
+// The body stays in the error value for code that branches on it; only logging drops it.
+func TestLogSafeLeavesTheErrorValueIntact(t *testing.T) {
+	err := New(http.StatusBadRequest, []byte(`{"message":"Insufficient funds."}`))
+	_ = LogSafe(err)
+	if err.Body != `{"message":"Insufficient funds."}` || !strings.Contains(err.Error(), "Insufficient funds.") {
+		t.Fatalf("error value changed: %+v", err)
+	}
+}
+
+// A transport error has no upstream body, so its text is what a reader needs.
+func TestLogSafeKeepsTransportErrorText(t *testing.T) {
+	err := fmt.Errorf("coins: GET /wallets/me: %w", errors.New("dial tcp 127.0.0.1:8081: connect: connection refused"))
+	if got := LogSafe(err); got != err.Error() {
+		t.Fatalf("LogSafe = %q, want %q", got, err.Error())
+	}
+}
+
+func TestLogSafeNil(t *testing.T) {
+	if got := LogSafe(nil); got != "" {
+		t.Fatalf("LogSafe(nil) = %q", got)
+	}
+}
