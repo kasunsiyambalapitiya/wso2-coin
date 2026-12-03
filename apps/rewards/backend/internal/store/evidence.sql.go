@@ -41,12 +41,19 @@ func (q *Queries) AttachEvidence(ctx context.Context, arg AttachEvidenceParams) 
 }
 
 const countUnattachedEvidence = `-- name: CountUnattachedEvidence :one
-SELECT COUNT(*) FROM rw_evidence_files WHERE owner_email = ? AND claim_id IS NULL
+SELECT COUNT(*) FROM rw_evidence_files WHERE owner_email = ? AND claim_id IS NULL AND created_at > ?
 `
 
-// How many uploads a user holds that no claim has taken. Behind the 10-upload limit.
-func (q *Queries) CountUnattachedEvidence(ctx context.Context, ownerEmail string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countUnattachedEvidence, ownerEmail)
+type CountUnattachedEvidenceParams struct {
+	OwnerEmail string
+	CreatedAt  time.Time
+}
+
+// How many uploads a user holds that a claim can still take: unattached and created after the cutoff (now minus
+// EVIDENCE_ORPHAN_TTL, the line a send draws: an upload on it is refused too). Behind the 10-upload limit. An
+// expired upload can never be sent and the form cannot list it, so it must not count until the cleanup job runs.
+func (q *Queries) CountUnattachedEvidence(ctx context.Context, arg CountUnattachedEvidenceParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countUnattachedEvidence, arg.OwnerEmail, arg.CreatedAt)
 	var count int64
 	err := row.Scan(&count)
 	return count, err

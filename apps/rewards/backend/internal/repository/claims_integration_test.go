@@ -483,7 +483,7 @@ func TestRefusedSendKeepsUploads(t *testing.T) {
 	if _, err := send(s, newClaim(t, s, "you@wso2.com", "fire-marshal", "2027-06-01"), a.ID, b.ID); !errors.Is(err, repository.ErrLimitReached) {
 		t.Fatalf("second Fire Marshal: %v, want ErrLimitReached", err)
 	}
-	if n, err := s.CountUnattached(ctx, "you@wso2.com"); err != nil || n != 2 {
+	if n, err := s.CountUnattached(ctx, "you@wso2.com", longAgo); err != nil || n != 2 {
 		t.Fatalf("unattached after a refusal = %d, %v; want 2", n, err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_evidence_files WHERE attached_at IS NOT NULL`); n != 0 {
@@ -493,7 +493,7 @@ func TestRefusedSendKeepsUploads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("corrected send: %v", err)
 	}
-	if n, _ := s.CountUnattached(ctx, "you@wso2.com"); n != 0 {
+	if n, _ := s.CountUnattached(ctx, "you@wso2.com", longAgo); n != 0 {
 		t.Fatalf("unattached after the corrected send = %d", n)
 	}
 	if len(fixed.Evidence) != 2 || fixed.Evidence[0].ID != a.ID || fixed.Evidence[1].ID != b.ID || fixed.Evidence[0].ClaimID == nil ||

@@ -30,6 +30,9 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
 
+// longAgo is a cutoff before every row a test writes.
+var longAgo = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func upload(n int, owner string) repository.Upload {
 	id := fmt.Sprintf("0192f3c4-7d1e-7a40-9b2c-%012d", n)
 	return repository.Upload{
@@ -114,7 +117,7 @@ func TestEvidenceUploads(t *testing.T) {
 	}
 	count := func(email string) int {
 		t.Helper()
-		n, err := s.CountUnattached(ctx, email)
+		n, err := s.CountUnattached(ctx, email, longAgo)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,6 +183,82 @@ func TestEvidenceUploads(t *testing.T) {
 	}
 	if n := count("other@wso2.com"); n != 2 {
 		t.Fatalf("other = %d after a put back, want 2", n)
+	}
+}
+
+// The upload limit counts what a send can still take: unattached uploads created after the cutoff (now minus
+// EVIDENCE_ORPHAN_TTL), the same line a send draws, so an expired upload that can never be sent does not hold a
+// user at the limit. Ten expired uploads count for nothing; ten fresh ones count in full.
+func TestCountUnattachedSkipsExpiredUploads(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	s := repository.New(db)
+	if err := s.SyncCatalog(ctx, schemaSeed); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC)
+	add := func(n int, owner string, created time.Time) repository.Upload {
+		t.Helper()
+		u := upload(n, owner)
+		u.CreatedAt = created
+		if err := s.CreateUpload(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	count := func(email string) int {
+		t.Helper()
+		n, err := s.CountUnattached(ctx, email, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	for n := range 10 {
+		add(n, "stale@wso2.com", cutoff.Add(-time.Duration(n+1)*time.Hour))
+	}
+	if n := count("stale@wso2.com"); n != 0 {
+		t.Fatalf("ten expired uploads count as %d, want 0", n)
+	}
+	for n := range 10 {
+		add(100+n, "fresh@wso2.com", cutoff.Add(time.Duration(n+1)*time.Hour))
+	}
+	if n := count("fresh@wso2.com"); n != 10 {
+		t.Fatalf("ten fresh uploads count as %d, want 10", n)
+	}
+
+	// Mixed: only the fresh ones count, and another user's rows never do.
+	for n := range 3 {
+		add(200+n, "mixed@wso2.com", cutoff.Add(-time.Hour))
+	}
+	for n := range 2 {
+		add(210+n, "mixed@wso2.com", cutoff.Add(time.Hour))
+	}
+	if n := count("mixed@wso2.com"); n != 2 {
+		t.Fatalf("3 expired and 2 fresh count as %d, want 2", n)
+	}
+
+	// The line is the send's: an upload created exactly at the cutoff is unusable, one microsecond later is usable.
+	add(300, "edge@wso2.com", cutoff)
+	if n := count("edge@wso2.com"); n != 0 {
+		t.Fatalf("an upload on the cutoff counts as %d, want 0", n)
+	}
+	add(301, "edge@wso2.com", cutoff.Add(time.Microsecond))
+	if n := count("edge@wso2.com"); n != 1 {
+		t.Fatalf("an upload a microsecond after the cutoff counts as %d, want 1", n)
+	}
+
+	// A fresh upload a claim has taken stops counting, as before.
+	if err := insertClaim(db, "claim-1", "taken@wso2.com", "req-1", "n"); err != nil {
+		t.Fatal(err)
+	}
+	taken := add(400, "taken@wso2.com", cutoff.Add(time.Hour))
+	if _, err := db.Exec(`UPDATE rw_evidence_files SET claim_id = 'claim-1', attached_at = UTC_TIMESTAMP(6) WHERE id = ?`, taken.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n := count("taken@wso2.com"); n != 0 {
+		t.Fatalf("an attached upload counts as %d, want 0", n)
 	}
 }
 

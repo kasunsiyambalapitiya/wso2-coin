@@ -49,9 +49,11 @@ func (s *Store) CreateUpload(ctx context.Context, u Upload) error {
 	})
 }
 
-// CountUnattached is how many uploads email holds that no claim has taken.
-func (s *Store) CountUnattached(ctx context.Context, email string) (int, error) {
-	n, err := s.q.CountUnattachedEvidence(ctx, email)
+// CountUnattached is how many uploads email holds that no claim has taken and that were created after the
+// cutoff, which is the orphan TTL back from now: a send refuses an older upload, so an older one does not count
+// toward the limit (it waits only for the cleanup job). An upload created exactly at the cutoff is refused too.
+func (s *Store) CountUnattached(ctx context.Context, email string, after time.Time) (int, error) {
+	n, err := s.q.CountUnattachedEvidence(ctx, store.CountUnattachedEvidenceParams{OwnerEmail: email, CreatedAt: after.UTC()})
 	return int(n), err
 }
 

@@ -40,6 +40,9 @@ import (
 
 const maxUpload = 5242880
 
+// orphanTTL is EVIDENCE_ORPHAN_TTL in the handler tests.
+const orphanTTL = 24 * time.Hour
+
 var (
 	pdfBytes  = append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte{0x11}, 64)...)
 	jpegBytes = append([]byte("\xff\xd8\xff\xe0\x00\x10JFIF\x00"), bytes.Repeat([]byte{0x11}, 64)...)
@@ -79,18 +82,30 @@ func file(b []byte) part {
 }
 
 type fakeEvidenceStore struct {
-	count     int
-	countErr  error
-	created   []repository.Upload
-	createErr []error // answers for CreateUpload, in order; nil entries and a short list mean success
-	rows      map[string]repository.Upload
-	deleted   []string
-	deleteErr error
-	asked     []string // "<op> <email>" for every call
+	count      int
+	countErr   error
+	held       []time.Time // when set, the held uploads' created times; the count is those after the cutoff
+	countAfter time.Time   // the cutoff of the last count
+	created    []repository.Upload
+	createErr  []error // answers for CreateUpload, in order; nil entries and a short list mean success
+	rows       map[string]repository.Upload
+	deleted    []string
+	deleteErr  error
+	asked      []string // "<op> <email>" for every call
 }
 
-func (f *fakeEvidenceStore) CountUnattached(_ context.Context, email string) (int, error) {
+func (f *fakeEvidenceStore) CountUnattached(_ context.Context, email string, after time.Time) (int, error) {
 	f.asked = append(f.asked, "count "+email)
+	f.countAfter = after
+	if f.held != nil {
+		n := 0
+		for _, created := range f.held {
+			if created.After(after) {
+				n++
+			}
+		}
+		return n, f.countErr
+	}
 	return f.count, f.countErr
 }
 
@@ -188,7 +203,7 @@ type uploadedJSON struct {
 }
 
 func newEvidenceHandler(store *fakeEvidenceStore, blobs *fakeBlobs) *EvidenceHandler {
-	return NewEvidenceHandler(store, blobs, maxUpload)
+	return NewEvidenceHandler(store, blobs, maxUpload, orphanTTL)
 }
 
 func TestEvidenceUploadStoresTheFile(t *testing.T) {
@@ -330,7 +345,7 @@ func TestEvidenceUploadMultipart(t *testing.T) {
 		t.Error("the upload was parsed into a MultipartForm")
 	}
 	// The limit follows the handler's setting.
-	small := uploadRouter(NewEvidenceHandler(store, blobs, 1024), nil)
+	small := uploadRouter(NewEvidenceHandler(store, blobs, 1024, orphanTTL), nil)
 	body, ct = formBody(t, file(big(1025)))
 	if rec := upload(small, body, ct); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("over a 1 KiB limit = %d", rec.Code)
@@ -369,6 +384,42 @@ func TestEvidenceUploadLimit(t *testing.T) {
 	rec = upload(r, body, ct)
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "db down") {
 		t.Fatalf("count failed = %d %s", rec.Code, rec.Body)
+	}
+}
+
+// The limit counts the uploads a claim can still take: an upload older than EVIDENCE_ORPHAN_TTL can never be
+// sent and the form cannot list it, so it must not hold the user at the limit. Ten expired uploads do not block
+// an 11th; ten fresh ones do. The cutoff is asked for as now minus the TTL, the same line a send draws.
+func TestEvidenceUploadLimitIgnoresExpiredUploads(t *testing.T) {
+	now := time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC)
+	body, ct := formBody(t, file(pdfBytes))
+	held := func(age time.Duration) []time.Time {
+		times := make([]time.Time, evidence.MaxUnattached)
+		for i := range times {
+			times[i] = now.Add(-age).Add(time.Duration(i) * time.Minute)
+		}
+		return times
+	}
+	for name, tc := range map[string]struct {
+		held   []time.Time
+		status int
+	}{
+		"ten expired":         {held(orphanTTL + time.Hour), http.StatusCreated},
+		"ten fresh":           {held(time.Hour), http.StatusConflict},
+		"nine fresh, one old": {append(held(time.Hour)[1:], now.Add(-orphanTTL-time.Second)), http.StatusCreated},
+		"ten, the oldest on the cutoff": {
+			append(held(time.Hour)[1:], now.Add(-orphanTTL)), http.StatusCreated, // a send refuses it too
+		},
+	} {
+		store := &fakeEvidenceStore{held: tc.held}
+		h := newEvidenceHandler(store, &fakeBlobs{})
+		h.now = func() time.Time { return now }
+		if rec := upload(uploadRouter(h, nil), body, ct); rec.Code != tc.status {
+			t.Errorf("%s = %d %s, want %d", name, rec.Code, rec.Body, tc.status)
+		}
+		if want := now.Add(-orphanTTL); !store.countAfter.Equal(want) {
+			t.Errorf("%s: counted uploads after %v, want %v", name, store.countAfter, want)
+		}
 	}
 }
 
@@ -632,7 +683,7 @@ func TestEvidenceUploadReadsBodyBeforeRefusing(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/evidence", src)
 		req.Header.Set("Content-Type", tc.contentType)
 		rec := httptest.NewRecorder()
-		uploadRouter(NewEvidenceHandler(tc.store, tc.blobs, limit), nil).ServeHTTP(rec, req)
+		uploadRouter(NewEvidenceHandler(tc.store, tc.blobs, limit, orphanTTL), nil).ServeHTTP(rec, req)
 		if rec.Code != tc.status || !src.done {
 			t.Errorf("%s = %d (want %d), upload read to the end: %v", tc.name, rec.Code, tc.status, src.done)
 		}

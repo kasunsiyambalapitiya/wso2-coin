@@ -126,7 +126,7 @@ func run() error {
 		catalog:   handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
 		users:     handler.NewUsersHandler(employees),
 		wallets:   handler.NewWalletsHandler(coinsClient),
-		evidence:  handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes),
+		evidence:  handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
 		employees: handler.NewEmployeesHandler(directory),
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
 	}

@@ -180,7 +180,7 @@ paths:
   /evidence:
     post:
       summary: "Upload one evidence file"
-      description: "multipart/form-data with exactly one part named file; any other part, a second file or an empty file is 400. The type is decided from the file's bytes (PDF, JPEG or PNG): the part's own Content-Type and file name are not trusted. The whole upload is read before any refusal. At most 5 MiB (EVIDENCE_MAX_UPLOAD_BYTES), and at most 10 uploads that no claim has taken yet. The file is private: it is read back only through a 15-minute signed URL on GET /claims/{claimNo}. The upload belongs to no claim until POST /claims names its id in evidenceIds; one that is never sent is deleted after 24 hours. Rate limited to 20 requests a minute together with DELETE /evidence/{id}."
+      description: "multipart/form-data with exactly one part named file; any other part, a second file or an empty file is 400. The type is decided from the file's bytes (PDF, JPEG or PNG): the part's own Content-Type and file name are not trusted. The whole upload is read before any refusal. At most 5 MiB (EVIDENCE_MAX_UPLOAD_BYTES), and at most 10 uploads that no claim has taken yet and that can still be sent (an upload older than EVIDENCE_ORPHAN_TTL, 24 hours by default, no longer counts). The file is private: it is read back only through a 15-minute signed URL on GET /claims/{claimNo} and in the withdrawal response. The upload belongs to no claim until POST /claims names its id in evidenceIds; one that is never sent is deleted once it is older than EVIDENCE_ORPHAN_TTL (24 hours by default) plus one hour. Rate limited to 20 requests a minute together with DELETE /evidence/{id}."
       requestBody:
         required: true
         content:
@@ -213,7 +213,7 @@ paths:
         "403":
           "$ref": "#/components/responses/Error"
         "409":
-          description: "The caller already holds 10 uploads not yet sent with a claim (errorCode upload_limit)"
+          description: "The caller already holds 10 uploads that no claim has taken and that are not older than EVIDENCE_ORPHAN_TTL (errorCode upload_limit)"
           content:
             application/json:
               schema:

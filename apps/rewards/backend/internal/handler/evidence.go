@@ -54,8 +54,9 @@ const (
 const multipartSlack = 64 << 10
 
 // EvidenceStore is the upload rows: a user's count, a new row, and the delete of an own, unattached one.
+// CountUnattached counts the uploads created after the cutoff only (see repository.Store.CountUnattached).
 type EvidenceStore interface {
-	CountUnattached(ctx context.Context, email string) (int, error)
+	CountUnattached(ctx context.Context, email string, after time.Time) (int, error)
 	CreateUpload(ctx context.Context, u repository.Upload) error
 	DeleteUnattached(ctx context.Context, id, email string) (*repository.Upload, error)
 }
@@ -74,12 +75,14 @@ type EvidenceHandler struct {
 	store     EvidenceStore
 	blobs     EvidenceBlobs
 	maxUpload int64
+	orphanTTL time.Duration
 	now       func() time.Time
 }
 
-// NewEvidenceHandler builds the handler. maxUpload is EVIDENCE_MAX_UPLOAD_BYTES.
-func NewEvidenceHandler(store EvidenceStore, blobs EvidenceBlobs, maxUpload int64) *EvidenceHandler {
-	return &EvidenceHandler{store: store, blobs: blobs, maxUpload: maxUpload, now: time.Now}
+// NewEvidenceHandler builds the handler. maxUpload is EVIDENCE_MAX_UPLOAD_BYTES and orphanTTL is
+// EVIDENCE_ORPHAN_TTL: the upload limit does not count an upload older than that, which no claim can take.
+func NewEvidenceHandler(store EvidenceStore, blobs EvidenceBlobs, maxUpload int64, orphanTTL time.Duration) *EvidenceHandler {
+	return &EvidenceHandler{store: store, blobs: blobs, maxUpload: maxUpload, orphanTTL: orphanTTL, now: time.Now}
 }
 
 // evidenceUploadJSON is the 201 body: what the form needs to show the file and to send its id with a claim.
@@ -105,7 +108,9 @@ func (h *EvidenceHandler) Upload(c *gin.Context) {
 		return
 	}
 	email := reqctx.UserFrom(ctx).Email
-	held, err := h.store.CountUnattached(ctx, email)
+	// Only uploads a claim can still take count: an expired one can never be sent and the form cannot list it, so
+	// it must not hold the user at the limit until the cleanup job deletes it.
+	held, err := h.store.CountUnattached(ctx, email, h.now().Add(-h.orphanTTL))
 	if err != nil {
 		writeInternal(c, "evidence: count uploads failed", err)
 		return

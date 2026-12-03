@@ -22,8 +22,10 @@ INSERT INTO rw_evidence_files (id, owner_email, blob_path, file_name, content_ty
 VALUES (?, ?, ?, ?, ?, ?, ?);
 
 -- name: CountUnattachedEvidence :one
--- How many uploads a user holds that no claim has taken. Behind the 10-upload limit.
-SELECT COUNT(*) FROM rw_evidence_files WHERE owner_email = ? AND claim_id IS NULL;
+-- How many uploads a user holds that a claim can still take: unattached and created after the cutoff (now minus
+-- EVIDENCE_ORPHAN_TTL, the line a send draws: an upload on it is refused too). Behind the 10-upload limit. An
+-- expired upload can never be sent and the form cannot list it, so it must not count until the cleanup job runs.
+SELECT COUNT(*) FROM rw_evidence_files WHERE owner_email = ? AND claim_id IS NULL AND created_at > ?;
 
 -- name: GetUnattachedEvidenceForUpdate :one
 -- The caller's own unattached upload, locked: a claim that wants to take it waits until the delete is done,
