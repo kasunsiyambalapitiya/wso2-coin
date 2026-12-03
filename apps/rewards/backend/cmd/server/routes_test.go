@@ -51,6 +51,8 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /employees":       handler.PermAuthenticated,
 	"POST /evidence":       handler.PermAuthenticated,
 	"DELETE /evidence/:id": handler.PermAuthenticated,
+	"POST /claims":         handler.PermAuthenticated,
+	"GET /users/me/limits": handler.PermAuthenticated,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
@@ -60,6 +62,7 @@ var expectedLimits = map[string]rateLimit{
 	"GET /employees":       {"search", 60},
 	"POST /evidence":       {"evidence", 20},
 	"DELETE /evidence/:id": {"evidence", 20},
+	"POST /claims":         {"claims", 10},
 }
 
 func gin2openapi(path string) string {

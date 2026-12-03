@@ -1,0 +1,655 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package submit
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/coins"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
+)
+
+// --- fakes for every dependency; each counts its calls so a test can say what was never reached ---
+
+type fakeActivities struct {
+	byID  map[string]*repository.Activity
+	calls int
+}
+
+func (f *fakeActivities) Activity(_ context.Context, id string) (*repository.Activity, error) {
+	f.calls++
+	a, ok := f.byID[id]
+	if !ok {
+		return nil, repository.ErrNotFound
+	}
+	cp := *a
+	return &cp, nil
+}
+
+type fakeEmployees struct {
+	byEmail map[string]*hr.Employee
+	errFor  map[string]error // per email
+	asked   []string
+}
+
+func (f *fakeEmployees) Lookup(_ context.Context, email string) (*hr.Employee, error) {
+	f.asked = append(f.asked, email)
+	if err := f.errFor[email]; err != nil {
+		return nil, err
+	}
+	return f.byEmail[email], nil
+}
+
+type fakeDirectory struct {
+	people map[string]*hr.Person
+	err    error
+	asked  []string
+}
+
+func (f *fakeDirectory) Find(_ context.Context, email string) (*hr.Person, error) {
+	f.asked = append(f.asked, email)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.people[email], nil
+}
+
+type fakeWallets struct {
+	wallets []coins.Wallet
+	err     error
+	calls   int
+}
+
+func (f *fakeWallets) Wallets(context.Context) ([]coins.Wallet, error) {
+	f.calls++
+	return f.wallets, f.err
+}
+
+type insertCall struct {
+	claim       repository.NewClaim
+	evidenceIDs []string
+	links       []string
+	orphanTTL   time.Duration
+}
+
+type fakeClaims struct {
+	byRequest   map[string]*repository.Claim // key: email + " " + request id
+	insertErr   error
+	afterInsert *repository.Claim // stored under the request when insertErr is set: a parallel send that won
+	inserted    []insertCall
+	lookups     int
+}
+
+func (f *fakeClaims) ClaimByRequest(_ context.Context, email, requestID string) (*repository.Claim, error) {
+	f.lookups++
+	if c, ok := f.byRequest[email+" "+requestID]; ok {
+		return c, nil
+	}
+	return nil, repository.ErrNotFound
+}
+
+func (f *fakeClaims) InsertClaim(_ context.Context, n repository.NewClaim, evidenceIDs, links []string, ttl time.Duration) (*repository.Claim, error) {
+	f.inserted = append(f.inserted, insertCall{n, evidenceIDs, links, ttl})
+	if f.insertErr != nil {
+		if f.afterInsert != nil {
+			if f.byRequest == nil {
+				f.byRequest = map[string]*repository.Claim{}
+			}
+			f.byRequest[n.UserEmail+" "+n.ClientRequestID] = f.afterInsert
+		}
+		return nil, f.insertErr
+	}
+	return &repository.Claim{
+		ID: "claim-1", ClaimNo: "RW-0012", UserEmail: n.UserEmail, ClientRequestID: n.ClientRequestID,
+		Status: claims.StatusWaiting, ActivityID: n.ActivityID, ActivityName: n.ActivityName, Coins: n.Coins,
+	}, nil
+}
+
+// --- the world the tests run in ---
+
+const (
+	reqID    = "6f1c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11"
+	uploadA  = "0192f3c4-7d1e-7a40-9b2c-000000000001"
+	uploadB  = "0192f3c4-7d1e-7a40-9b2c-000000000002"
+	myWallet = "0xAbC1"
+)
+
+var (
+	now    = time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC)
+	launch = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	you    = &reqctx.User{Email: "you@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+)
+
+func perYear(n int) *int { return &n }
+
+func activity(id string, approver catalog.Approver) *repository.Activity {
+	return &repository.Activity{
+		ID: id, SubcategoryID: "sub", CategoryID: "cat", CategoryName: "Learning", SubcategoryName: "Certifications",
+		Name: "Activity " + id, Coins: 10, Approver: approver, Automatic: approver == catalog.ApproverAutomatic, Active: true,
+	}
+}
+
+type world struct {
+	activities *fakeActivities
+	employees  *fakeEmployees
+	directory  *fakeDirectory
+	wallets    *fakeWallets
+	claims     *fakeClaims
+	svc        *Service
+}
+
+func newWorld() *world {
+	limited := activity("fire-marshal", catalog.ApproverPeopleOps)
+	limited.MaxPerYear = perYear(1)
+	hackathon := activity("hackathon-take-part", catalog.ApproverPeopleOps)
+	hackathon.EventGroup = "hackathon"
+	retired := activity("retired", catalog.ApproverPeopleOps)
+	retired.Active = false
+	retiredTenure := activity("old-tenure", catalog.ApproverAutomatic)
+	retiredTenure.Active = false
+	houseID := 3
+	w := &world{
+		activities: &fakeActivities{byID: map[string]*repository.Activity{
+			"external-certification": activity("external-certification", catalog.ApproverLead),
+			"green-office-lead":      activity("green-office-lead", catalog.ApproverPeopleOps),
+			"house-role":             activity("house-role", catalog.ApproverHouseOrPeopleOps),
+			"volunteer":              activity("volunteer", catalog.ApproverOrganizer),
+			"csr-lead":               activity("csr-lead", catalog.ApproverOrganizerOrPeopleOps),
+			"tenure-anniversary":     activity("tenure-anniversary", catalog.ApproverAutomatic),
+			"fire-marshal":           limited,
+			"hackathon-take-part":    hackathon,
+			"retired":                retired,
+			"old-tenure":             retiredTenure,
+		}},
+		employees: &fakeEmployees{byEmail: map[string]*hr.Employee{
+			"you@wso2.com": {WorkEmail: "you@wso2.com", FirstName: "Sam", LastName: "Fernando", EmployeeStatus: "Active",
+				ManagerEmail: " Lead@WSO2.com ", HouseID: &houseID, House: "Phoenix"},
+			"lead@wso2.com": {WorkEmail: "lead@wso2.com", FirstName: " Nimal", LastName: "Perera ", EmployeeStatus: "Active"},
+		}},
+		directory: &fakeDirectory{people: map[string]*hr.Person{
+			"amaya@wso2.com": {Email: "amaya@wso2.com", FirstName: "Amaya", LastName: "Silva"},
+		}},
+		wallets: &fakeWallets{wallets: []coins.Wallet{{Address: myWallet, BalanceText: "12.5", Default: true}, {Address: "0xdef2"}}},
+		claims:  &fakeClaims{},
+	}
+	w.svc = New(Deps{
+		Activities: w.activities, Employees: w.employees, Directory: w.directory, Wallets: w.wallets, Claims: w.claims,
+		OrphanTTL: 24 * time.Hour,
+	}, launch, 0, func() time.Time { return now })
+	return w
+}
+
+func request(activityID string) Request {
+	return Request{
+		ClientRequestID: reqID, ActivityID: activityID, DateCompleted: "2027-03-02",
+		Note: "  Passed the exam.  ", WalletAddress: myWallet, Links: []string{"https://www.credly.com/badges/3f2a"},
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+// upstream calls counts every call to HR, the directory and transaction-service.
+func (w *world) upstreamCalls() int {
+	return len(w.employees.asked) + len(w.directory.asked) + w.wallets.calls
+}
+
+func (w *world) onlyInsert(t *testing.T) insertCall {
+	t.Helper()
+	if len(w.claims.inserted) != 1 {
+		t.Fatalf("%d inserts, want 1", len(w.claims.inserted))
+	}
+	return w.claims.inserted[0]
+}
+
+func code(err error) string {
+	var ce *claims.Error
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	return ""
+}
+
+// --- tests ---
+
+// Cheap checks run first, upstream calls next, the transaction last (backend-spec §8.1). A refused date, note
+// or link never reaches HR, the directory or transaction-service, and nothing is stored.
+func TestSubmitOrder(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(*Request)
+		code   string // a *claims.Error code, or "" for an *InvalidError
+	}{
+		"date before launch":   {func(r *Request) { r.DateCompleted = "2026-12-31" }, claims.CodeDateBeforeLaunch},
+		"date in the future":   {func(r *Request) { r.DateCompleted = "2027-03-12" }, claims.CodeDateInFuture},
+		"malformed date":       {func(r *Request) { r.DateCompleted = "02/03/2027" }, ""},
+		"no date":              {func(r *Request) { r.DateCompleted = "" }, ""},
+		"blank note":           {func(r *Request) { r.Note = "   " }, claims.CodeNoteRequired},
+		"no evidence":          {func(r *Request) { r.Links = nil }, claims.CodeEvidenceRequired},
+		"http link":            {func(r *Request) { r.Links = []string{"http://example.com"} }, claims.CodeInvalidLink},
+		"four files":           {func(r *Request) { r.EvidenceIDs = []string{uploadA, uploadB, uploadA[:35] + "3", uploadA[:35] + "4"} }, claims.CodeTooManyFiles},
+		"organizer not taken":  {func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") }, claims.CodeOrganizerNotAllowed},
+		"event name not taken": {func(r *Request) { r.EventName = strPtr("WSO2 Hackathon") }, claims.CodeEventNameNotAllowed},
+		"malformed request id": {func(r *Request) { r.ClientRequestID = "not-a-uuid" }, ""},
+		"malformed upload id":  {func(r *Request) { r.EvidenceIDs = []string{"../etc"} }, ""},
+		"same upload twice":    {func(r *Request) { r.EvidenceIDs = []string{uploadA, strings.ToUpper(uploadA)} }, ""},
+		"no wallet named":      {func(r *Request) { r.WalletAddress = " " }, ""},
+	} {
+		w := newWorld()
+		req := request("external-certification")
+		tc.mutate(&req)
+		_, _, err := w.svc.Submit(context.Background(), you, req)
+		var inv *InvalidError
+		switch {
+		case tc.code == "" && !errors.As(err, &inv):
+			t.Errorf("%s: err = %v, want an InvalidError", name, err)
+		case tc.code != "" && code(err) != tc.code:
+			t.Errorf("%s: err = %v, want %s", name, err, tc.code)
+		}
+		if n := w.upstreamCalls(); n != 0 {
+			t.Errorf("%s: %d upstream calls before the refusal", name, n)
+		}
+		if len(w.claims.inserted) != 0 {
+			t.Errorf("%s: a refused claim was stored", name)
+		}
+	}
+
+	// HR is read before transaction-service: a claimant HR refuses never reaches the wallets.
+	w := newWorld()
+	w.employees.byEmail["you@wso2.com"].EmployeeStatus = "Resigned"
+	if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); !errors.Is(err, ErrNotActive) {
+		t.Fatalf("err = %v, want ErrNotActive", err)
+	}
+	if w.wallets.calls != 0 {
+		t.Fatal("the wallets were read for a claimant HR refused")
+	}
+}
+
+// HR down means the claim is not sent (fails closed): the employee lookup, the lead lookup and the organizer
+// directory all answer 503 hr_unavailable, and nothing is stored or asked of transaction-service.
+func TestSubmitHRDownFailsClosed(t *testing.T) {
+	down := fmt.Errorf("hr: employee: %w", apierror.New(http.StatusBadGateway, []byte(`{"error":"no you@wso2.com"}`)))
+	for name, tc := range map[string]struct {
+		activity string
+		breakIt  func(*world)
+		mutate   func(*Request)
+	}{
+		"employee lookup": {"green-office-lead", func(w *world) { w.employees.errFor = map[string]error{"you@wso2.com": down} }, nil},
+		"lead lookup":     {"external-certification", func(w *world) { w.employees.errFor = map[string]error{"lead@wso2.com": down} }, nil},
+		"directory": {"volunteer", func(w *world) { w.directory.err = fmt.Errorf("%w: %w", hr.ErrUnavailable, down) },
+			func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") }},
+	} {
+		w := newWorld()
+		tc.breakIt(w)
+		req := request(tc.activity)
+		if tc.mutate != nil {
+			tc.mutate(&req)
+		}
+		_, _, err := w.svc.Submit(context.Background(), you, req)
+		if !errors.Is(err, ErrHRUnavailable) {
+			t.Errorf("%s: err = %v, want ErrHRUnavailable", name, err)
+		}
+		if w.wallets.calls != 0 || len(w.claims.inserted) != 0 {
+			t.Errorf("%s: went on after HR failed (wallet calls %d, inserts %d)", name, w.wallets.calls, len(w.claims.inserted))
+		}
+	}
+}
+
+// A gap in the HR record falls back to People Operations; a status that does not allow claiming, or no record
+// at all, is not_active_employee. Never a 500.
+func TestSubmitHRGaps(t *testing.T) {
+	t.Run("no managerEmail on a LEAD activity", func(t *testing.T) {
+		w := newWorld()
+		w.employees.byEmail["you@wso2.com"].ManagerEmail = "  "
+		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.onlyInsert(t).claim.Approver; !reflect.DeepEqual(got, catalog.Resolved{Kind: catalog.ApproverPeopleOps}) {
+			t.Fatalf("approver = %+v, want PEOPLE_OPS", got)
+		}
+		if len(w.employees.asked) != 1 {
+			t.Fatalf("HR asked %v, want the claimant only", w.employees.asked)
+		}
+	})
+	t.Run("lead unknown to HR", func(t *testing.T) {
+		w := newWorld()
+		delete(w.employees.byEmail, "lead@wso2.com")
+		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.onlyInsert(t).claim.Approver; got.Kind != catalog.ApproverPeopleOps || got.Email != "" {
+			t.Fatalf("approver = %+v, want PEOPLE_OPS", got)
+		}
+	})
+	t.Run("houseId null on a HOUSE activity", func(t *testing.T) {
+		w := newWorld()
+		w.employees.byEmail["you@wso2.com"].HouseID = nil
+		if _, _, err := w.svc.Submit(context.Background(), you, request("house-role")); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.onlyInsert(t).claim.Approver; !reflect.DeepEqual(got, catalog.Resolved{Kind: catalog.ApproverPeopleOps}) {
+			t.Fatalf("approver = %+v, want PEOPLE_OPS", got)
+		}
+	})
+	t.Run("houseId without a house name", func(t *testing.T) {
+		w := newWorld()
+		w.employees.byEmail["you@wso2.com"].House = ""
+		if _, _, err := w.svc.Submit(context.Background(), you, request("house-role")); err != nil {
+			t.Fatal(err)
+		}
+		got := w.onlyInsert(t).claim.Approver
+		if got.Kind != catalog.ApproverHouseOrPeopleOps || got.House == nil || *got.House != (catalog.House{ID: 3}) {
+			t.Fatalf("approver = %+v, want the House with id 3 and no name", got)
+		}
+	})
+	for name, status := range map[string]string{"resigned": "Resigned", "unknown status": "Sabbatical", "no status": ""} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld()
+			w.employees.byEmail["you@wso2.com"].EmployeeStatus = status
+			if _, _, err := w.svc.Submit(context.Background(), you, request("green-office-lead")); !errors.Is(err, ErrNotActive) {
+				t.Fatalf("err = %v, want ErrNotActive", err)
+			}
+		})
+	}
+	t.Run("no HR record", func(t *testing.T) {
+		w := newWorld()
+		delete(w.employees.byEmail, "you@wso2.com")
+		if _, _, err := w.svc.Submit(context.Background(), you, request("green-office-lead")); !errors.Is(err, ErrNotActive) {
+			t.Fatalf("err = %v, want ErrNotActive", err)
+		}
+	})
+	t.Run("marked leaver may claim", func(t *testing.T) {
+		w := newWorld()
+		w.employees.byEmail["you@wso2.com"].EmployeeStatus = "Marked leaver"
+		if _, _, err := w.svc.Submit(context.Background(), you, request("green-office-lead")); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// The wallet must be one of the caller's own (design §5.6). It is checked after HR, against the list
+// transaction-service returns.
+func TestSubmitWalletChecks(t *testing.T) {
+	down := apierror.New(http.StatusServiceUnavailable, []byte("busy"))
+	for name, tc := range map[string]struct {
+		wallets []coins.Wallet
+		err     error
+		address string
+		want    error
+	}{
+		"no wallets":        {nil, nil, myWallet, ErrNoWallet},
+		"someone else's":    {[]coins.Wallet{{Address: myWallet}}, nil, "0xNotMine", ErrWalletNotOwned},
+		"other case":        {[]coins.Wallet{{Address: myWallet}}, nil, strings.ToLower(myWallet), ErrWalletNotOwned},
+		"coins down":        {nil, down, myWallet, ErrCoinsUnavailable},
+		"second own wallet": {[]coins.Wallet{{Address: myWallet, Default: true}, {Address: "0xdef2"}}, nil, "0xdef2", nil},
+		"own, with spaces":  {[]coins.Wallet{{Address: myWallet}}, nil, " " + myWallet + " ", nil},
+	} {
+		w := newWorld()
+		w.wallets.wallets, w.wallets.err = tc.wallets, tc.err
+		req := request("green-office-lead")
+		req.WalletAddress = tc.address
+		_, _, err := w.svc.Submit(context.Background(), you, req)
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
+			continue
+		}
+		if tc.want != nil && len(w.claims.inserted) != 0 {
+			t.Errorf("%s: a refused claim was stored", name)
+		}
+		if tc.want == nil {
+			if got := w.onlyInsert(t).claim.WalletAddress; got != strings.TrimSpace(tc.address) {
+				t.Errorf("%s: stored wallet %q", name, got)
+			}
+		}
+	}
+}
+
+// Tenure is added automatically and never claimed: refused before the date and evidence checks, HR, the
+// wallets and approver resolution.
+func TestSubmitAutomaticRefused(t *testing.T) {
+	for _, id := range []string{"tenure-anniversary", "old-tenure"} {
+		w := newWorld()
+		req := request(id)
+		req.DateCompleted = "1999-01-01" // would be date_before_launch if the date were checked first
+		_, _, err := w.svc.Submit(context.Background(), you, req)
+		if code(err) != CodeActivityNotClaimable {
+			t.Errorf("%s: err = %v, want %s", id, err, CodeActivityNotClaimable)
+		}
+		if w.upstreamCalls() != 0 || len(w.claims.inserted) != 0 {
+			t.Errorf("%s: went on after the refusal", id)
+		}
+	}
+}
+
+// A retired activity is 409 activity_inactive; an unknown one is a plain 400.
+func TestSubmitInactive(t *testing.T) {
+	w := newWorld()
+	if _, _, err := w.svc.Submit(context.Background(), you, request("retired")); !errors.Is(err, repository.ErrActivityInactive) {
+		t.Fatalf("retired: err = %v, want ErrActivityInactive", err)
+	}
+	if _, _, err := w.svc.Submit(context.Background(), you, request("no-such-activity")); !errors.Is(err, ErrUnknownActivity) {
+		t.Fatalf("unknown: err = %v, want ErrUnknownActivity", err)
+	}
+	if w.upstreamCalls() != 0 || len(w.claims.inserted) != 0 {
+		t.Fatal("went on after the refusal")
+	}
+}
+
+// The organizer is optional, looked up in the HR directory, and never the caller.
+func TestSubmitOrganizer(t *testing.T) {
+	t.Run("found", func(t *testing.T) {
+		w := newWorld()
+		req := request("volunteer")
+		req.OrganizerEmail = strPtr("  Amaya@WSO2.com ")
+		if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+			t.Fatal(err)
+		}
+		got := w.onlyInsert(t).claim
+		want := catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "amaya@wso2.com", Name: "Amaya Silva"}
+		if !reflect.DeepEqual(got.Approver, want) || got.OrganizerEmail != "amaya@wso2.com" {
+			t.Fatalf("approver = %+v, organizer %q", got.Approver, got.OrganizerEmail)
+		}
+		if !reflect.DeepEqual(w.directory.asked, []string{"amaya@wso2.com"}) {
+			t.Fatalf("directory asked %v", w.directory.asked)
+		}
+	})
+	t.Run("not found", func(t *testing.T) {
+		w := newWorld()
+		req := request("csr-lead")
+		req.OrganizerEmail = strPtr("gone@wso2.com")
+		if _, _, err := w.svc.Submit(context.Background(), you, req); code(err) != CodeOrganizerNotFound {
+			t.Fatalf("err = %v, want %s", err, CodeOrganizerNotFound)
+		}
+		if w.wallets.calls != 0 || len(w.claims.inserted) != 0 {
+			t.Fatal("went on after organizer_not_found")
+		}
+	})
+	t.Run("self", func(t *testing.T) {
+		w := newWorld()
+		req := request("volunteer")
+		req.OrganizerEmail = strPtr(" YOU@wso2.com")
+		if _, _, err := w.svc.Submit(context.Background(), you, req); code(err) != claims.CodeOrganizerIsSelf {
+			t.Fatalf("err = %v, want %s", err, claims.CodeOrganizerIsSelf)
+		}
+		if w.upstreamCalls() != 0 {
+			t.Fatal("HR or the directory was asked about a refused organizer")
+		}
+	})
+	t.Run("blank is none", func(t *testing.T) {
+		w := newWorld()
+		req := request("csr-lead")
+		req.OrganizerEmail = strPtr("   ")
+		if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+			t.Fatal(err)
+		}
+		got := w.onlyInsert(t).claim
+		if got.Approver.Kind != catalog.ApproverPeopleOps || got.OrganizerEmail != "" || len(w.directory.asked) != 0 {
+			t.Fatalf("approver = %+v, organizer %q, directory asked %v", got.Approver, got.OrganizerEmail, w.directory.asked)
+		}
+	})
+}
+
+// The House comes from the HR record and is stored on the claim (design §5.5).
+func TestSubmitHouseStored(t *testing.T) {
+	w := newWorld()
+	if _, _, err := w.svc.Submit(context.Background(), you, request("house-role")); err != nil {
+		t.Fatal(err)
+	}
+	got := w.onlyInsert(t).claim.Approver
+	if got.Kind != catalog.ApproverHouseOrPeopleOps || got.House == nil || *got.House != (catalog.House{ID: 3, Name: "Phoenix"}) || got.Email != "" {
+		t.Fatalf("approver = %+v, want House 3 Phoenix", got)
+	}
+}
+
+// What the service hands the repository: the activity's snapshot, the cleaned values and the resolved lead.
+func TestSubmitBuildsTheClaim(t *testing.T) {
+	w := newWorld()
+	req := request("external-certification")
+	req.EvidenceIDs = []string{strings.ToUpper(uploadA), uploadB}
+	req.ClientRequestID = strings.ToUpper(reqID)
+	claim, replayed, err := w.svc.Submit(context.Background(), you, req)
+	if err != nil || replayed || claim == nil || claim.ClaimNo != "RW-0012" {
+		t.Fatalf("Submit = %+v, %v, %v", claim, replayed, err)
+	}
+	call := w.onlyInsert(t)
+	want := repository.NewClaim{
+		UserEmail: "you@wso2.com", UserID: "u-1", UserName: "Sam Fernando", ClientRequestID: reqID,
+		ActivityID: "external-certification", ActivityName: "Activity external-certification", CategoryName: "Learning",
+		SubcategoryName: "Certifications", Coins: 10,
+		Approver:      catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com", Name: "Nimal Perera"},
+		DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Passed the exam.", WalletAddress: myWallet,
+	}
+	if !reflect.DeepEqual(call.claim, want) {
+		t.Fatalf("claim =\n%+v\nwant\n%+v", call.claim, want)
+	}
+	if !reflect.DeepEqual(call.evidenceIDs, []string{uploadA, uploadB}) || !reflect.DeepEqual(call.links, req.Links) || call.orphanTTL != 24*time.Hour {
+		t.Fatalf("evidence %v, links %v, ttl %v", call.evidenceIDs, call.links, call.orphanTTL)
+	}
+
+	// A hackathon carries its name, key and group; a limited activity its limit.
+	w = newWorld()
+	req = request("hackathon-take-part")
+	req.EventName = strPtr("  WSO2 Hackathon, 2027 ")
+	if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+		t.Fatal(err)
+	}
+	got := w.onlyInsert(t).claim
+	if got.EventGroup != "hackathon" || got.EventName != "WSO2 Hackathon, 2027" || got.EventKey != "wso2 hackathon 2027" || got.MaxPerYear != nil {
+		t.Fatalf("hackathon claim = %+v", got)
+	}
+	w = newWorld()
+	if _, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal")); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.onlyInsert(t).claim.MaxPerYear; got == nil || *got != 1 {
+		t.Fatalf("MaxPerYear = %v, want 1", got)
+	}
+}
+
+// A repeated clientRequestId returns the first claim (200) and runs nothing else. A parallel send of the same
+// request that loses in the transaction — on the request key, or on a slot, a hackathon name or an upload the
+// winner took — is also a replay, because the winner's claim exists by then.
+func TestSubmitReplay(t *testing.T) {
+	first := &repository.Claim{ID: "claim-0", ClaimNo: "RW-0009", ActivityID: "fire-marshal", Coins: 5}
+
+	w := newWorld()
+	w.claims.byRequest = map[string]*repository.Claim{"you@wso2.com " + reqID: first}
+	req := request("fire-marshal")
+	req.ClientRequestID = strings.ToUpper(reqID)
+	req.DateCompleted = "not even a date" // nothing past the replay check runs
+	got, replayed, err := w.svc.Submit(context.Background(), you, req)
+	if err != nil || !replayed || got != first {
+		t.Fatalf("sequential replay = %+v, %v, %v", got, replayed, err)
+	}
+	if w.activities.calls != 0 || w.upstreamCalls() != 0 || len(w.claims.inserted) != 0 {
+		t.Fatal("a replay ran more than the lookup")
+	}
+
+	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached,
+		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+		w := newWorld()
+		w.claims.insertErr, w.claims.afterInsert = lost, first
+		got, replayed, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
+		if err != nil || !replayed || got != first {
+			t.Errorf("lost with %v: %+v, %v, %v; want the winner's claim as a replay", lost, got, replayed, err)
+		}
+	}
+
+	// The same refusals for a request nobody else sent are the refusal itself.
+	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+		w := newWorld()
+		w.claims.insertErr = refusal
+		_, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
+		if !errors.Is(err, refusal) {
+			t.Errorf("err = %v, want %v", err, refusal)
+		}
+	}
+	// A request-key clash whose claim cannot then be found is an internal error, not a success.
+	w = newWorld()
+	w.claims.insertErr = repository.ErrDuplicateRequest
+	if _, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal")); err == nil {
+		t.Fatal("a vanished duplicate was reported as sent")
+	}
+}
+
+// The log keys of backend-spec §11, with the claim number, activity and coins only: never an email, a note,
+// a link, a name or a wallet.
+func TestSubmitLogs(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	w := newWorld()
+	req := request("external-certification")
+	if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+		t.Fatal(err)
+	}
+	w.claims.byRequest = map[string]*repository.Claim{"you@wso2.com " + reqID: {ClaimNo: "RW-0012", ActivityID: "external-certification", Coins: 10}}
+	if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+		t.Fatal(err)
+	}
+	w = newWorld()
+	w.claims.insertErr = repository.ErrLimitReached
+	_, _, _ = w.svc.Submit(context.Background(), you, request("fire-marshal"))
+
+	out := buf.String()
+	for _, want := range []string{"msg=claim_submitted claimNo=RW-0012 activityId=external-certification coins=10",
+		"msg=claim_replayed claimNo=RW-0012 activityId=external-certification coins=10",
+		"msg=limit_reached activityId=fire-marshal"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{"wso2.com", "Passed the exam", "credly", "Nimal", "Sam", myWallet} {
+		if strings.Contains(out, secret) {
+			t.Errorf("log holds %q:\n%s", secret, out)
+		}
+	}
+}

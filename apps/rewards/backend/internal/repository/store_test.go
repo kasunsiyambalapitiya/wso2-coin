@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -107,5 +108,30 @@ func TestRetryTxWaitEndsWithTheContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the backoff ignored the cancelled context")
+	}
+}
+
+// The claim flow tells its two duplicate keys apart by the index name at the end of the MySQL message (MySQL 8
+// writes "table.index"; older servers the index alone). The quoted entry comes first and is the user's data,
+// so a value that looks like a key name cannot fool it.
+func TestDuplicateKey(t *testing.T) {
+	dup := func(msg string) error { return &mysql.MySQLError{Number: errDuplicateEntry, Message: msg} }
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"request":          {dup("Duplicate entry 'you@wso2.com-6f1c0e5e' for key 'rw_claims.uq_claims_request'"), "uq_claims_request"},
+		"event key":        {dup("Duplicate entry 'you@wso2.com-hackathon-code fest-2027' for key 'rw_claim_event_keys.PRIMARY'"), "PRIMARY"},
+		"no table":         {dup("Duplicate entry 'x' for key 'uq_claims_request'"), "uq_claims_request"},
+		"wrapped":          {fmt.Errorf("insert: %w", dup("Duplicate entry 'x' for key 'rw_claims.uq_claims_request'")), "uq_claims_request"},
+		"look-alike value": {dup("Duplicate entry 'for key 'rw_claim_event_keys.PRIMARY'' for key 'rw_claims.uq_claims_request'"), "uq_claims_request"},
+		"no key named":     {dup("Duplicate entry 'x'"), ""},
+		"deadlock":         {deadlock, ""},
+		"other error":      {errors.New("for key 'PRIMARY'"), ""},
+		"nil":              {nil, ""},
+	} {
+		if got := duplicateKey(tc.err); got != tc.want {
+			t.Errorf("%s: duplicateKey = %q, want %q", name, got, tc.want)
+		}
 	}
 }

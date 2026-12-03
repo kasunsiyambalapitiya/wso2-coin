@@ -35,3 +35,23 @@ FOR UPDATE;
 
 -- name: DeleteEvidenceFile :exec
 DELETE FROM rw_evidence_files WHERE id = ?;
+
+-- name: LockEvidenceForClaim :many
+-- The caller's uploads among ids, locked for the send: a delete of one of them waits until the claim is stored,
+-- then finds it attached. Someone else's and unknown ids give no row; the caller checks the rest.
+SELECT id, claim_id, created_at
+FROM rw_evidence_files
+WHERE owner_email = sqlc.arg(owner_email) AND id IN (sqlc.slice('ids'))
+ORDER BY id
+FOR UPDATE;
+
+-- name: AttachEvidence :exec
+UPDATE rw_evidence_files SET claim_id = sqlc.arg(claim_id), attached_at = sqlc.arg(attached_at)
+WHERE id IN (sqlc.slice('ids'));
+
+-- name: ListClaimEvidence :many
+-- A claim's files, in upload order.
+SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
+FROM rw_evidence_files
+WHERE claim_id = ?
+ORDER BY created_at, id;

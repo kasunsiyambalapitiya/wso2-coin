@@ -42,6 +42,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/submit"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
@@ -110,6 +111,10 @@ func run() error {
 
 	guard := handler.NewAccessGuard(cfg.Access)
 	repo := repository.New(db)
+	sender := submit.New(submit.Deps{
+		Activities: repo, Employees: employees, Directory: directory, Wallets: coinsClient, Claims: repo,
+		OrphanTTL: cfg.Evidence.OrphanTTL,
+	}, cfg.LaunchDate, cfg.ClaimWindowDays, time.Now)
 	a := &app{
 		health: handler.NewHealthHandler([]handler.Probe{
 			handler.ErrProbe("database", db.PingContext),
@@ -122,6 +127,7 @@ func run() error {
 		wallets:   handler.NewWalletsHandler(coinsClient),
 		evidence:  handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes),
 		employees: handler.NewEmployeesHandler(directory),
+		claims:    handler.NewClaimsHandler(sender, repo),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))

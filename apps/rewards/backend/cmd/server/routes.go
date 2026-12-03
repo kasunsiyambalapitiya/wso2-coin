@@ -49,11 +49,14 @@ type app struct {
 	wallets   *handler.WalletsHandler
 	evidence  *handler.EvidenceHandler
 	employees *handler.EmployeesHandler
+	claims    *handler.ClaimsHandler
 }
 
-// Rate limits, one bucket per name and user. An upload costs storage and bandwidth, so uploads and their
-// deletes share a small bucket; the organizer search is called as the user types (backend-spec §6.2).
+// Rate limits, one bucket per name and user (backend-spec §3). An upload costs storage and bandwidth, so uploads
+// and their deletes share a small bucket; the organizer search is called as the user types; sending a claim
+// calls HR and transaction-service.
 var (
+	limitClaims   = &rateLimit{"claims", 10}
 	limitEvidence = &rateLimit{"evidence", 20}
 	limitSearch   = &rateLimit{"search", 60}
 )
@@ -70,11 +73,13 @@ func routeTable(a *app) []routeDef {
 	)
 	return []routeDef{
 		{get, "/users/me", permAuthn, nil, a.users.Me},
+		{get, "/users/me/limits", permAuthn, nil, a.claims.Limits},
 		{get, "/catalog", permAuthn, nil, a.catalog.Get},
 		{get, "/wallets", permAuthn, nil, a.wallets.List},
 		{get, "/employees", permAuthn, limitSearch, a.employees.Search},
 		{post, "/evidence", permAuthn, limitEvidence, a.evidence.Upload},
 		{del, "/evidence/:id", permAuthn, limitEvidence, a.evidence.Delete},
+		{post, "/claims", permAuthn, limitClaims, a.claims.Create},
 	}
 }
 

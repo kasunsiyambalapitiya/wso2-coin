@@ -22,15 +22,15 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}` |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, and the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`) |
-| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`) and the yearly limits (`Limits`) |
+| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`) |
+| `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
+| `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
-
-The package for claims arrives with its feature.
 
 ## Developer guide
 
@@ -129,6 +129,12 @@ caller left out, rate limited to 60 a minute. The list of active employees is re
 judged from the bytes, at most 10 not yet sent per user) and answers 201 `{id, fileName, sizeBytes, contentType}`;
 `DELETE /evidence/{id}` removes an own upload no claim has taken (204, otherwise 404). Both share the `evidence`
 rate limit of 20 a minute. Unset `EVIDENCE_ACCOUNT_URL` makes uploads answer 503 `evidence_not_configured`.
+`POST /claims` sends a claim (201 `Claim`; 200 with the first claim for a repeated `clientRequestId`), rate limited
+to 10 a minute. It runs the claim rules first, then HR (status `Active` or `Marked leaver`, the lead for a Lead
+activity, the House for a House activity; HR down is 503 `hr_unavailable`), the organizer directory and the caller's
+own wallets, and stores the claim in one transaction with its yearly-limit slot, links, uploads, `SUBMITTED` event
+and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
+year (the current UTC year by default).
 
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)

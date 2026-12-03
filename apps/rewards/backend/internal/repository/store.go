@@ -129,6 +129,23 @@ func isRetryable(err error) bool {
 
 func isDuplicate(err error) bool { return mysqlNumber(err) == errDuplicateEntry }
 
+// duplicateKey returns the index a duplicate-entry error is about, without its table: "uq_claims_request" for
+// "Duplicate entry '…' for key 'rw_claims.uq_claims_request'". It is "" for any other error, and for nil. The
+// name is read from the end of the message, after the quoted entry, which holds user data.
+func duplicateKey(err error) string {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) || me.Number != errDuplicateEntry {
+		return ""
+	}
+	const marker = "for key '"
+	i := strings.LastIndex(me.Message, marker)
+	if i < 0 {
+		return ""
+	}
+	key := strings.TrimSuffix(me.Message[i+len(marker):], "'")
+	return key[strings.LastIndexByte(key, '.')+1:]
+}
+
 // notFound turns sql.ErrNoRows into ErrNotFound.
 func notFound(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {

@@ -31,6 +31,10 @@ user assertion in the request context so slog and the clients never import Gin.
   15 minutes, `sp=r`, `sr=b`, `rscd=attachment`.
 - **No approver email** in any response.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
+- **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec
+  §8.1 step 8. A yearly limit changes only through the conditional `UPDATE … used < max` (never a count), and
+  `counts_toward_limit` records whether the claim took a slot. Duplicate keys are told apart by index name
+  (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased: the columns are `utf8mb4_bin`.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every

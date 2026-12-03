@@ -7,8 +7,38 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"time"
 )
+
+const attachEvidence = `-- name: AttachEvidence :exec
+UPDATE rw_evidence_files SET claim_id = ?, attached_at = ?
+WHERE id IN (/*SLICE:ids*/?)
+`
+
+type AttachEvidenceParams struct {
+	ClaimID    sql.NullString
+	AttachedAt sql.NullTime
+	Ids        []string
+}
+
+func (q *Queries) AttachEvidence(ctx context.Context, arg AttachEvidenceParams) error {
+	query := attachEvidence
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.ClaimID)
+	queryParams = append(queryParams, arg.AttachedAt)
+	if len(arg.Ids) > 0 {
+		for _, v := range arg.Ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(arg.Ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
+	return err
+}
 
 const countUnattachedEvidence = `-- name: CountUnattachedEvidence :one
 SELECT COUNT(*) FROM rw_evidence_files WHERE owner_email = ? AND claim_id IS NULL
@@ -107,4 +137,100 @@ func (q *Queries) GetUnattachedEvidenceForUpdate(ctx context.Context, arg GetUna
 		&i.AttachedAt,
 	)
 	return i, err
+}
+
+const listClaimEvidence = `-- name: ListClaimEvidence :many
+SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
+FROM rw_evidence_files
+WHERE claim_id = ?
+ORDER BY created_at, id
+`
+
+// A claim's files, in upload order.
+func (q *Queries) ListClaimEvidence(ctx context.Context, claimID sql.NullString) ([]EvidenceFile, error) {
+	rows, err := q.db.QueryContext(ctx, listClaimEvidence, claimID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EvidenceFile
+	for rows.Next() {
+		var i EvidenceFile
+		if err := rows.Scan(
+			&i.ID,
+			&i.OwnerEmail,
+			&i.ClaimID,
+			&i.BlobPath,
+			&i.FileName,
+			&i.ContentType,
+			&i.SizeBytes,
+			&i.CreatedAt,
+			&i.AttachedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockEvidenceForClaim = `-- name: LockEvidenceForClaim :many
+SELECT id, claim_id, created_at
+FROM rw_evidence_files
+WHERE owner_email = ? AND id IN (/*SLICE:ids*/?)
+ORDER BY id
+FOR UPDATE
+`
+
+type LockEvidenceForClaimParams struct {
+	OwnerEmail string
+	Ids        []string
+}
+
+type LockEvidenceForClaimRow struct {
+	ID        string
+	ClaimID   sql.NullString
+	CreatedAt time.Time
+}
+
+// The caller's uploads among ids, locked for the send: a delete of one of them waits until the claim is stored,
+// then finds it attached. Someone else's and unknown ids give no row; the caller checks the rest.
+func (q *Queries) LockEvidenceForClaim(ctx context.Context, arg LockEvidenceForClaimParams) ([]LockEvidenceForClaimRow, error) {
+	query := lockEvidenceForClaim
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.OwnerEmail)
+	if len(arg.Ids) > 0 {
+		for _, v := range arg.Ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(arg.Ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockEvidenceForClaimRow
+	for rows.Next() {
+		var i LockEvidenceForClaimRow
+		if err := rows.Scan(&i.ID, &i.ClaimID, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
