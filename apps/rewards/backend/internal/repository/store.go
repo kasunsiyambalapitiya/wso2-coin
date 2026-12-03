@@ -67,19 +67,31 @@ func (s *Store) UseLockPool(pool *sql.DB) { s.locks = pool }
 // DB exposes the pool (health probe, job locks).
 func (s *Store) DB() *sql.DB { return s.db }
 
-// inTx runs fn in a READ COMMITTED transaction and retries it up to three
-// times on a deadlock or lock-wait timeout.
+// inTx runs fn in a READ COMMITTED transaction and retries it up to txRetries times on a deadlock or
+// lock-wait timeout (retryTx).
 func (s *Store) inTx(ctx context.Context, fn func(q *store.Queries) error) error {
-	var err error
-	for attempt := 0; attempt <= txRetries; attempt++ {
-		err = s.tryTx(ctx, fn)
-		if !isRetryable(err) {
+	return retryTx(ctx, func() error { return s.tryTx(ctx, fn) })
+}
+
+// txBackoff is the first wait between two tries; the n-th retry waits n times as long.
+var txBackoff = 20 * time.Millisecond
+
+// retryTx calls try until it succeeds, fails with an error that is not a deadlock or lock-wait timeout, or
+// has been retried txRetries times, and returns try's last error. Only a try that is followed by another one
+// is logged as retried. The wait before a retry ends early when ctx does, and then ctx's error is returned.
+func retryTx(ctx context.Context, try func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := try()
+		if !isRetryable(err) || attempt > txRetries {
 			return err
 		}
-		slog.WarnContext(ctx, "transaction retried after deadlock", "attempt", attempt+1)
-		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+		slog.WarnContext(ctx, "transaction retried after deadlock", "attempt", attempt)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * txBackoff):
+		}
 	}
-	return err
 }
 
 func (s *Store) tryTx(ctx context.Context, fn func(q *store.Queries) error) (err error) {
