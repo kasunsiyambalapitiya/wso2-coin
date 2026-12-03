@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
@@ -387,6 +388,33 @@ func quotaDrift(t *testing.T, db *sql.DB) []string {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
+	// Independent of the claims' own flag: no user holds more waiting and approved claims of a limited activity
+	// in a year than its limit, and no quota row is over it.
+	over, err := db.Query(`
+		SELECT c.user_email, c.activity_id, YEAR(c.date_completed), COUNT(*), a.max_per_year
+		FROM rw_claims c JOIN rw_activities a ON a.id = c.activity_id
+		WHERE a.max_per_year IS NOT NULL AND c.status IN ('WAITING', 'APPROVED')
+		GROUP BY c.user_email, c.activity_id, YEAR(c.date_completed), a.max_per_year
+		HAVING COUNT(*) > a.max_per_year
+		UNION ALL
+		SELECT q.user_email, q.activity_id, q.year, q.used, a.max_per_year
+		FROM rw_claim_quota q JOIN rw_activities a ON a.id = q.activity_id
+		WHERE a.max_per_year IS NOT NULL AND q.used > a.max_per_year`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer over.Close()
+	for over.Next() {
+		var email, activity string
+		var year, n, limit int
+		if err := over.Scan(&email, &activity, &year, &n, &limit); err != nil {
+			t.Fatal(err)
+		}
+		drift = append(drift, fmt.Sprintf("%s %s %d: %d held, over the limit of %d", email, activity, year, n, limit))
+	}
+	if err := over.Err(); err != nil {
+		t.Fatal(err)
+	}
 	live := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claims WHERE event_key IS NOT NULL AND status IN ('WAITING', 'APPROVED')`)
 	keys := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claim_event_keys`)
 	matched := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claim_event_keys k JOIN rw_claims c ON c.id = k.claim_id
@@ -459,7 +487,10 @@ func TestQuotaMatchesClaims(t *testing.T) {
 		}
 	}
 
-	// Parallel bursts: eight withdrawals of each of several waiting claims, mixed with sends that want their slots.
+	// Parallel bursts: for each of several waiting claims, four withdrawals and four sends for the slot or the
+	// name it frees, all at once. A withdrawal is ok exactly once per claim and a state_conflict otherwise; a send
+	// is ok or refused for the limit or the name. Any other error (a deadlock that outlasted its retries, a
+	// lock-wait timeout) fails the test.
 	var targets []*repository.Claim
 	for i, user := range users {
 		targets = append(targets, sendAs(t, s, user, "fire-marshal", fmt.Sprintf("%d-03-02", 2030+i)))
@@ -471,9 +502,10 @@ func TestQuotaMatchesClaims(t *testing.T) {
 		}
 		targets = append(targets, c)
 	}
-	parallel(len(targets)*8, func(i int) (*repository.Claim, error) {
+	isWithdrawal := func(i int) bool { return i/len(targets)%2 == 0 }
+	_, errs := parallel(len(targets)*8, func(i int) (*repository.Claim, error) {
 		c := targets[i%len(targets)]
-		if i/len(targets)%2 == 0 {
+		if isWithdrawal(i) {
 			return withdraw(s, c.UserEmail, c.ClaimNo)
 		}
 		n := newClaim(t, s, c.UserEmail, c.ActivityID, c.DateCompleted.Format("2006-01-02"))
@@ -482,7 +514,71 @@ func TestQuotaMatchesClaims(t *testing.T) {
 		}
 		return send(s, n)
 	})
+	withdrawn := make([]int, len(targets))
+	for i, err := range errs {
+		var held repository.ErrEventClaimed
+		target := i % len(targets)
+		switch {
+		case isWithdrawal(i) && err == nil:
+			withdrawn[target]++
+		case isWithdrawal(i) && errors.Is(err, repository.ErrStateConflict):
+		case !isWithdrawal(i) && (err == nil || errors.Is(err, repository.ErrLimitReached) || errors.As(err, &held)):
+		default:
+			t.Errorf("burst call %d (%s of %s): %v", i, map[bool]string{true: "withdraw", false: "send"}[isWithdrawal(i)], targets[target].ClaimNo, err)
+		}
+	}
+	for i, n := range withdrawn {
+		if n != 1 {
+			t.Errorf("%s was withdrawn %d times, want once", targets[i].ClaimNo, n)
+		}
+	}
 	if d := quotaDrift(t, db); len(d) != 0 {
 		t.Fatalf("after the parallel bursts: %v", d)
 	}
+}
+
+// A withdrawal and sends for the slot it frees, at the same moment, round after round. The withdrawal always
+// succeeds. Either the sends ran first and all meet the full limit, or exactly one takes the freed slot; no
+// deadlock or lock-wait error reaches the caller. Afterwards the count is the number of waiting and approved
+// claims, one at most (the limit), whichever way the race went.
+func TestWithdrawRacesSlotTakers(t *testing.T) {
+	db, s := openClaims(t)
+	const rounds, takers = 12, 3
+	took := 0
+	for round := range rounds {
+		email := fmt.Sprintf("slot%d@wso2.com", round)
+		held := sendAs(t, s, email, "fire-marshal", "2027-03-02")
+		sends := make([]repository.NewClaim, takers)
+		for i := range sends {
+			sends[i] = newClaim(t, s, email, "fire-marshal", "2027-06-01")
+		}
+		out, errs := parallel(1+takers, func(i int) (*repository.Claim, error) {
+			if i == 0 {
+				return withdraw(s, email, held.ClaimNo)
+			}
+			// The later the round, the later the sends start, so both orders (sends first, withdrawal first) happen.
+			time.Sleep(time.Duration(round) * 60 * time.Microsecond)
+			return send(s, sends[i-1])
+		})
+		if errs[0] != nil || out[0].Status != claims.StatusWithdrawn {
+			t.Fatalf("round %d: the withdrawal = %+v, %v", round, out[0], errs[0])
+		}
+		won := 0
+		for i := 1; i <= takers; i++ {
+			switch {
+			case errs[i] == nil:
+				won++
+			case errors.Is(errs[i], repository.ErrLimitReached):
+			default:
+				t.Fatalf("round %d: send %d: %v", round, i, errs[i])
+			}
+		}
+		live := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claims WHERE user_email = ? AND activity_id = 'fire-marshal' AND status IN ('WAITING', 'APPROVED')`, email)
+		if won > 1 || live != won || used(t, db, email, "fire-marshal", 2027) != won {
+			t.Fatalf("round %d: %d sends took the slot, %d live claims, used %d; want one at most, and the same three numbers",
+				round, won, live, used(t, db, email, "fire-marshal", 2027))
+		}
+		took += won
+	}
+	t.Logf("the freed slot went to a parallel send in %d of %d rounds", took, rounds)
 }
