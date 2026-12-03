@@ -19,14 +19,17 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 |---|---|
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
+| `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog` |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets` |
+| `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
+| `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache |
 | `internal/repository` | MySQL access over the sqlc queries: the catalog read and the seed's `SyncCatalog` |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
-The packages for claims, evidence, wallets and HR arrive with their features.
+The packages for claims and evidence arrive with their features.
 
 ## Developer guide
 
@@ -52,6 +55,7 @@ any JWT shape is decoded without a signature check; startup refuses that unless 
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
 | `make migrate` | Applies new migrations. Needs schema-owner rights |
 | `make seed` | Loads or updates the activity catalog. Idempotent |
+| `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
 ## Configuration reference
@@ -90,5 +94,14 @@ Every base URL must be `https` (loopback `http` is allowed). Malformed values st
 
 `openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
 `TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user.
-`GET /health` and `GET /health/dependencies` skip auth. `GET /catalog` returns the launch date, the claim window and
-the active activity tree (`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.
+`GET /health` and `GET /health/dependencies` skip auth (dependencies: `database`, `transactionService`, `hrEntity`).
+`GET /catalog` returns the launch date, the claim window and the active activity tree
+(`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.
+`GET /users/me` returns `{email, firstName, lastName, hrAvailable, employeeStatus, canClaim, leadName, house}`; it
+never fails because of HR (`hrAvailable: false` and four nulls when the caller's own lookup fails) and never returns
+the lead's email. `GET /wallets` proxies the caller's own wallets, default first, `Cache-Control: no-store`; 503
+`coins_unavailable` when transaction-service fails.
+
+The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
+`left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
+and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none.

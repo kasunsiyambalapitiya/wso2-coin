@@ -38,11 +38,13 @@ const (
 	ErrMsgTooLarge         = "Request body too large."
 	ErrMsgInternal         = "An internal server error occurred. Please try again later."
 	ErrMsgInvalidUUID      = "Invalid UUID format."
+	ErrMsgCoinsUnavailable = "Your wallets can't be reached right now. Please try again later."
 )
 
 // Stable error codes (snake_case).
 const (
-	CodeNotWSO2 = "not_wso2"
+	CodeNotWSO2          = "not_wso2"
+	CodeCoinsUnavailable = "coins_unavailable"
 )
 
 type errorBody struct {

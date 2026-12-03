@@ -32,6 +32,23 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/DependencyHealth"
+  /users/me:
+    get:
+      summary: "The signed-in user and what HR says about them"
+      description: "Used for the claim form's approver line only. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null."
+      responses:
+        "200":
+          description: "OK"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Me"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
   /catalog:
     get:
       summary: "Claim rules and the activity catalog"
@@ -54,6 +71,36 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /wallets:
+    get:
+      summary: "The caller's own wallets, default first. Never cached"
+      description: "Proxy of transaction-service GET /wallets/me. Shared wallets are not listed. A caller with no wallet gets an empty array. Cache-Control: no-store."
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              description: "no-store"
+              schema:
+                type: "string"
+          content:
+            application/json:
+              schema:
+                type: "array"
+                items:
+                  "$ref": "#/components/schemas/Wallet"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "transaction-service failed (errorCode coins_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
 components:
   securitySchemes:
     jwtAssertion:
@@ -182,9 +229,75 @@ components:
         - "launchDate"
         - "claimWindowDays"
         - "categories"
+    House:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+        name:
+          type: "string"
+      required:
+        - "id"
+        - "name"
+    Me:
+      type: "object"
+      properties:
+        email:
+          type: "string"
+        firstName:
+          type: "string"
+        lastName:
+          type: "string"
+        hrAvailable:
+          type: "boolean"
+          description: "False only when the caller's own HR lookup failed; then the four HR fields below are null"
+        employeeStatus:
+          type: "string"
+          nullable: true
+          description: "HR status, for example Active or Marked leaver. Null when HR could not be read or has no record"
+        canClaim:
+          type: "boolean"
+          nullable: true
+          description: "True for Active and Marked leaver. False when HR has no record of the caller. Null when HR could not be read"
+        leadName:
+          type: "string"
+          nullable: true
+          description: "The lead's display name, from a second HR lookup. Null when there is no lead, HR has no record of them, or that lookup failed"
+        house:
+          nullable: true
+          allOf:
+            - "$ref": "#/components/schemas/House"
+          description: "Null when HR has no House for the caller"
+      required:
+        - "email"
+        - "firstName"
+        - "lastName"
+        - "hrAvailable"
+        - "employeeStatus"
+        - "canClaim"
+        - "leadName"
+        - "house"
+    Wallet:
+      type: "object"
+      properties:
+        walletAddress:
+          type: "string"
+        balance:
+          type: "string"
+          description: "Decimal as a string"
+        defaultWallet:
+          type: "boolean"
+      required:
+        - "walletAddress"
+        - "balance"
+        - "defaultWallet"
     DependencyHealth:
       type: "object"
       description: "One entry per dependency: ok, error or not_configured"
       properties:
         database:
+          type: "string"
+        transactionService:
+          type: "string"
+        hrEntity:
           type: "string"

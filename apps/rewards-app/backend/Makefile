@@ -1,6 +1,6 @@
 BINARY := server
 
-.PHONY: all vet test test-integration build generate migrate seed lint clean
+.PHONY: all vet test test-integration build generate migrate seed fakes lint clean
 
 all: build
 
@@ -32,6 +32,10 @@ migrate:
 # Loads the activity catalog (design §4) by slug. Idempotent; run it after migrate. Same database settings.
 seed:
 	go run ./cmd/seed
+
+# Local fakes of transaction-service, HR entity and a token endpoint on 127.0.0.1:8081.
+fakes:
+	go run ./cmd/fakes
 
 lint:
 	go vet ./...

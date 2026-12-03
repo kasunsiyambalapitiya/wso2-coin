@@ -35,7 +35,9 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/coins"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
@@ -86,13 +88,28 @@ func run() error {
 		}
 	}
 
+	coinsClient := coins.NewClient(coins.Config{
+		BaseURL: cfg.TransactionService.BaseURL, TokenURL: cfg.TransactionService.TokenURL,
+		ClientID: cfg.TransactionService.ClientID, ClientSecret: cfg.TransactionService.ClientSecret,
+		Scopes: cfg.TransactionService.Scopes, Timeout: cfg.UpstreamTimeout,
+	})
+	hrClient := hr.NewClient(hr.Config{
+		BaseURL: cfg.HR.BaseURL, TokenURL: cfg.HR.TokenURL, ClientID: cfg.HR.ClientID,
+		ClientSecret: cfg.HR.ClientSecret, Scopes: cfg.HR.Scopes, Timeout: cfg.UpstreamTimeout,
+	})
+	employees := hr.NewCache(hrClient, cfg.HRCacheTTL)
+
 	guard := handler.NewAccessGuard(cfg.Access)
 	repo := repository.New(db)
 	a := &app{
 		health: handler.NewHealthHandler([]handler.Probe{
 			handler.ErrProbe("database", db.PingContext),
+			handler.ErrProbe("transactionService", coinsClient.Health),
+			handler.ErrProbe("hrEntity", hrClient.Health),
 		}),
 		catalog: handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
+		users:   handler.NewUsersHandler(employees),
+		wallets: handler.NewWalletsHandler(coinsClient),
 	}
 
 	gin.SetMode(gin.ReleaseMode)

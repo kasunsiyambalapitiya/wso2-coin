@@ -45,7 +45,9 @@ func init() { gin.SetMode(gin.TestMode) }
 // without a row here, or with another permission, fails the test. Each
 // feature adds its rows.
 var expectedPerms = map[string]handler.Permission{
-	"GET /catalog": handler.PermAuthenticated,
+	"GET /catalog":  handler.PermAuthenticated,
+	"GET /users/me": handler.PermAuthenticated,
+	"GET /wallets":  handler.PermAuthenticated,
 }
 
 func gin2openapi(path string) string {

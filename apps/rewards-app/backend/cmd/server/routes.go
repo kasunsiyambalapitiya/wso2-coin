@@ -45,6 +45,8 @@ type routeDef struct {
 type app struct {
 	health  *handler.HealthHandler
 	catalog *handler.CatalogHandler
+	users   *handler.UsersHandler
+	wallets *handler.WalletsHandler
 }
 
 // routeTable is the whole API except /health and /health/dependencies, which
@@ -56,7 +58,9 @@ func routeTable(a *app) []routeDef {
 		permAuthn = handler.PermAuthenticated
 	)
 	return []routeDef{
+		{get, "/users/me", permAuthn, nil, a.users.Me},
 		{get, "/catalog", permAuthn, nil, a.catalog.Get},
+		{get, "/wallets", permAuthn, nil, a.wallets.List},
 	}
 }
 
