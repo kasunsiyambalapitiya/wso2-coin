@@ -18,7 +18,7 @@ user assertion in the request context so slog and the clients never import Gin.
   permission in milestone 1. Every route names one; an unknown permission is refused.
 - **Another user's row** answers 404, never 403.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
-  logged, never returned (`mapUpstreamErrorGeneric`).
+  never logged, never returned (`apierror.LogSafe`).
 - **Logs.** Never log emails, names, notes, links, file names, tokens or balances. `userID` and
   `correlationID` are added by the slog handler. An upstream failure is logged as `apierror.LogSafe(err)`
   (the status, never the body, which can echo an address), not as `err`: `Error()` includes the body.

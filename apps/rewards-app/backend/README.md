@@ -33,7 +33,7 @@ The packages for claims and evidence arrive with their features.
 
 ## Developer guide
 
-Requires Go 1.27.4 (the toolchain downloads it) and MySQL 8.4.
+Requires Go 1.27.4 (the toolchain downloads it), MySQL 8.4 and `openssl` (for the test token).
 
 ```bash
 cp .env.example .env
@@ -41,12 +41,30 @@ docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=h
   -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # the catalog; safe to run again
+make fakes            # in another terminal: fakes on 127.0.0.1:8081
 go run ./cmd/server   # or: make build && ./server
 curl http://localhost:8080/health/dependencies
 ```
 
-The token needs `email` and `userid` (or, without it, `sub`) claims. With `AUTH_TOKEN_VALIDATOR_ENABLED=false`
-any JWT shape is decoded without a signature check; startup refuses that unless every upstream is loopback.
+`.env.example` already points the server at the fakes, so no further setup is needed:
+`TRANSACTION_SERVICE_BASE_URL=http://127.0.0.1:8081`, `HR_ENTITY_BASE_URL=http://127.0.0.1:8081/graphql`,
+`OAUTH2_TOKEN_URL=http://127.0.0.1:8081/token` (any client id and secret are accepted),
+`AUTH_TOKEN_VALIDATOR_ENABLED=false` and `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass).
+Without the fakes running, `/users/me` reports `hrAvailable: false` and `/wallets` answers 503.
+
+To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
+without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
+
+```bash
+b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }   # base64url, no padding
+JWT="$(printf '{"alg":"none"}' | b64).$(printf '{"email":"you@wso2.com","userid":"u-1","given_name":"Ada","family_name":"Lovelace"}' | b64)."
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/users/me
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/wallets
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
+```
+
+Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream is loopback. To act as another
+employee, change `email`; the fakes' special names are listed under "API surface".
 
 | Command | What it does |
 |---|---|
@@ -105,3 +123,25 @@ the lead's email. `GET /wallets` proxies the caller's own wallets, default first
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
 and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none.
+
+## Deployment and open items
+
+Choreo Service `rewards-api`, Go buildpack, port 8080, `schemaFilePath: openapi.yaml`; see `.choreo/`. Before the
+first deploy, and again for each environment:
+
+- **Build variable `GOOGLE_BUILDABLE=./cmd/server`.** Without it the buildpack builds `.`, which has no Go files.
+- **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
+- **transaction-service audience.** It reads `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and
+  checks it only when set. Check both in each Choreo environment. Unset: nothing to do. Set to another app's
+  client id (the Swag Store's, say): Rewards' `GET /wallets/me` gets 401, which surfaces as 503
+  `coins_unavailable`, and nobody can claim. Then transaction-service must accept a list of audiences and
+  include Rewards' client id, a change to another service that needs its owners' agreement.
+- **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
+  assertion, as for the Swag Store.
+- **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
+  has DML only. The service refuses to start unless the newest migration is applied.
+- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence` (arrives with the evidence
+  endpoints); the Swag Store confirmed this for its own upload endpoint, so confirm it for this one.
+- **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
+- **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
+  Storage Blob Data Contributor on the container and Storage Blob Delegator on the account.
