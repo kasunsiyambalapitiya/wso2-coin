@@ -99,6 +99,7 @@ func run() error {
 		ClientSecret: cfg.HR.ClientSecret, Scopes: cfg.HR.Scopes, Timeout: cfg.UpstreamTimeout,
 	})
 	employees := hr.NewCache(hrClient, cfg.HRCacheTTL)
+	directory := hr.NewDirectory(hrClient, cfg.HRDirectoryTTL)
 
 	// Evidence files are optional: without EVIDENCE_ACCOUNT_URL, uploads answer 503 and claims can still be
 	// sent with links only.
@@ -116,10 +117,11 @@ func run() error {
 			handler.ErrProbe("hrEntity", hrClient.Health),
 			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
 		}),
-		catalog:  handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
-		users:    handler.NewUsersHandler(employees),
-		wallets:  handler.NewWalletsHandler(coinsClient),
-		evidence: handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes),
+		catalog:   handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
+		users:     handler.NewUsersHandler(employees),
+		wallets:   handler.NewWalletsHandler(coinsClient),
+		evidence:  handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes),
+		employees: handler.NewEmployeesHandler(directory),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))

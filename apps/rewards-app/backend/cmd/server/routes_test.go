@@ -48,6 +48,7 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /catalog":         handler.PermAuthenticated,
 	"GET /users/me":        handler.PermAuthenticated,
 	"GET /wallets":         handler.PermAuthenticated,
+	"GET /employees":       handler.PermAuthenticated,
 	"POST /evidence":       handler.PermAuthenticated,
 	"DELETE /evidence/:id": handler.PermAuthenticated,
 }
@@ -56,6 +57,7 @@ var expectedPerms = map[string]handler.Permission{
 // per minute one user gets. A route absent from the map has no limit. A route added to the table with a limit
 // (or a limit changed) without a row here fails the test, so each feature adds its rows.
 var expectedLimits = map[string]rateLimit{
+	"GET /employees":       {"search", 60},
 	"POST /evidence":       {"evidence", 20},
 	"DELETE /evidence/:id": {"evidence", 20},
 }

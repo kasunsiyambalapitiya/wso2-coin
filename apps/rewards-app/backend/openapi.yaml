@@ -101,6 +101,48 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
+  /employees:
+    get:
+      summary: "Organizer search over the active employees in HR"
+      description: "Finds the person to name as organizer on a claim. q is matched, in any case, against the start of a first name, a last name, a full name (first and last) or an email; q must be at least 3 characters after trimming, counted as characters. Returns at most 10 people sorted by name, never the caller, with lower-case emails. The directory is the list of active employees, loaded from HR once per HR_DIRECTORY_TTL (default 24 h) and shared by every request; an older copy is served while HR is down. Only when HR is down and no copy has been loaded yet is the answer 503. Rate limited to 60 requests a minute per user."
+      parameters:
+        - name: "q"
+          in: "query"
+          required: true
+          description: "At least 3 characters after trimming"
+          schema:
+            type: "string"
+            minLength: 3
+      responses:
+        "200":
+          description: "At most 10 matches; an empty array when nobody matches"
+          content:
+            application/json:
+              schema:
+                type: "array"
+                maxItems: 10
+                items:
+                  "$ref": "#/components/schemas/Employee"
+        "400":
+          description: "q is missing or shorter than 3 characters (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "HR failed and there is no copy of the directory to search (errorCode hr_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
   /evidence:
     post:
       summary: "Upload one evidence file"
@@ -390,6 +432,21 @@ components:
         - "walletAddress"
         - "balance"
         - "defaultWallet"
+    Employee:
+      type: "object"
+      description: "One active employee as the organizer search shows them. No other HR field is returned"
+      properties:
+        email:
+          type: "string"
+          description: "Work email, lower-case"
+        firstName:
+          type: "string"
+        lastName:
+          type: "string"
+      required:
+        - "email"
+        - "firstName"
+        - "lastName"
     DependencyHealth:
       type: "object"
       description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"

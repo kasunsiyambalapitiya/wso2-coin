@@ -22,9 +22,9 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets`, `POST /evidence`, `DELETE /evidence/{id}` |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
-| `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache |
+| `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
 | `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, and the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds) |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`) |
@@ -51,7 +51,7 @@ curl http://localhost:8080/health/dependencies
 `TRANSACTION_SERVICE_BASE_URL=http://127.0.0.1:8081`, `HR_ENTITY_BASE_URL=http://127.0.0.1:8081/graphql`,
 `OAUTH2_TOKEN_URL=http://127.0.0.1:8081/token` (any client id and secret are accepted),
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` and `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass).
-Without the fakes running, `/users/me` reports `hrAvailable: false` and `/wallets` answers 503.
+Without the fakes running, `/users/me` reports `hrAvailable: false`, `/wallets` answers 503 and `GET /employees` answers 503 `hr_unavailable`.
 
 To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
 without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
@@ -120,6 +120,11 @@ Every base URL must be `https` (loopback `http` is allowed). Malformed values st
 never fails because of HR (`hrAvailable: false` and four nulls when the caller's own lookup fails) and never returns
 the lead's email. `GET /wallets` proxies the caller's own wallets, default first, `Cache-Control: no-store`; 503
 `coins_unavailable` when transaction-service fails.
+`GET /employees?q=` is the organizer search: `q` of at least 3 characters (else 400), at most 10 active employees
+`[{email, firstName, lastName}]` whose first name, last name, full name or email starts with `q`, sorted by name, the
+caller left out, rate limited to 60 a minute. The list of active employees is read from HR once per
+`HR_DIRECTORY_TTL`, shared by every request, and an older copy is served while HR is down; with no copy yet it is
+503 `hr_unavailable`. `hr.Directory.Find` checks one email against the same list (used to validate an organizer).
 `POST /evidence` takes one `file` part of `multipart/form-data` (at most `EVIDENCE_MAX_UPLOAD_BYTES`, PDF, JPEG or PNG
 judged from the bytes, at most 10 not yet sent per user) and answers 201 `{id, fileName, sizeBytes, contentType}`;
 `DELETE /evidence/{id}` removes an own upload no claim has taken (204, otherwise 404). Both share the `evidence`
@@ -127,7 +132,9 @@ rate limit of 20 a minute. Unset `EVIDENCE_ACCOUNT_URL` makes uploads answer 503
 
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
-and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none.
+and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none. The directory query behind
+`GET /employees` lists ten people of every status (`jane.doe`, `john.smith`, `alex.kim`, `priya.shah`,
+`sam.taylor`, the lead, and others), and honours the `Active` filter, so `GET /employees?q=jane` finds someone.
 
 ## Deployment and open items
 
