@@ -1,0 +1,471 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package hr
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
+)
+
+// fakeHR serves the GraphQL endpoint; answer gets the query text and the email variable.
+func fakeHR(t *testing.T, answer func(query, email string) string) (*Client, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer hr-token" || r.Header.Get("X-Correlation-ID") != "cid" {
+			t.Errorf("headers = %v", r.Header)
+		}
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		email, _ := req.Variables["email"].(string)
+		_, _ = io.WriteString(w, answer(req.Query, email))
+	}))
+	t.Cleanup(srv.Close)
+	return NewClient(Config{BaseURL: srv.URL + "/graphql", TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s"}), &calls
+}
+
+func ctx() context.Context { return reqctx.WithCorrelationID(context.Background(), "cid") }
+
+// TestEmployeeQueryFields: the query asks for the lead and the House, and a null House or lead decodes to
+// the zero value, not an error (a gap in the HR record is not a failure).
+func TestEmployeeQueryFields(t *testing.T) {
+	var query string
+	c, _ := fakeHR(t, func(q, email string) string {
+		query = q
+		switch email {
+		case "full@wso2.com":
+			return `{"data":{"employee":{"workEmail":"full@wso2.com","firstName":"Fu","lastName":"Ll","employeeStatus":"Active","managerEmail":"lead@wso2.com","houseId":3,"house":"Phoenix"}}}`
+		default:
+			return `{"data":{"employee":{"workEmail":"bare@wso2.com","firstName":"Ba","lastName":"Re","employeeStatus":"Active","managerEmail":null,"houseId":null,"house":null}}}`
+		}
+	})
+	e, err := c.GetEmployee(ctx(), "full@wso2.com")
+	if err != nil || e == nil {
+		t.Fatalf("employee = %+v, %v", e, err)
+	}
+	for _, f := range []string{"workEmail", "firstName", "lastName", "employeeStatus", "managerEmail houseId house"} {
+		if !strings.Contains(query, f) {
+			t.Errorf("query lacks %q: %s", f, query)
+		}
+	}
+	if strings.Contains(query, "location") {
+		t.Errorf("query still asks for location: %s", query)
+	}
+	if e.ManagerEmail != "lead@wso2.com" || e.HouseID == nil || *e.HouseID != 3 || e.House != "Phoenix" {
+		t.Fatalf("full = %+v", e)
+	}
+
+	e, err = c.GetEmployee(ctx(), "bare@wso2.com")
+	if err != nil || e == nil {
+		t.Fatalf("bare = %+v, %v", e, err)
+	}
+	if e.HouseID != nil || e.ManagerEmail != "" || e.House != "" || e.EmployeeStatus != "Active" {
+		t.Fatalf("null fields = %+v", e)
+	}
+}
+
+func TestGetEmployee(t *testing.T) {
+	c, _ := fakeHR(t, func(_, email string) string {
+		switch email {
+		case "you@wso2.com":
+			return `{"data":{"employee":{"workEmail":"you@wso2.com","firstName":"Your","lastName":"Name","employeeStatus":"Active"}}}`
+		case "gone@wso2.com":
+			return `{"data":{"employee":null}}`
+		default:
+			return `{"data":null,"errors":[{"message":"internal detail"}]}`
+		}
+	})
+	e, err := c.GetEmployee(ctx(), "you@wso2.com")
+	if err != nil || e == nil || e.EmployeeStatus != "Active" || e.FirstName != "Your" || e.HouseID != nil {
+		t.Fatalf("employee = %+v, %v", e, err)
+	}
+	e, err = c.GetEmployee(ctx(), "gone@wso2.com")
+	if err != nil || e != nil {
+		t.Fatalf("no match = %+v, %v", e, err)
+	}
+	_, err = c.GetEmployee(ctx(), "boom@wso2.com")
+	if apierror.Status(err) != http.StatusBadGateway {
+		t.Fatalf("errors[] = %v, want a 502 apierror", err)
+	}
+}
+
+func TestHealthSendsATrivialQuery(t *testing.T) {
+	var query string
+	c, _ := fakeHR(t, func(q, _ string) string {
+		query = q
+		return `{"data":{"__typename":"Query"}}`
+	})
+	if err := c.Health(ctx()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(query, "__typename") {
+		t.Fatalf("query = %s", query)
+	}
+}
+
+func TestCanClaim(t *testing.T) {
+	cases := map[string]bool{
+		"Active": true, "Marked leaver": true, "active": true, " Marked Leaver ": true,
+		"Resigned": false, "": false, "Left": false, "Inactive": false,
+	}
+	for status, want := range cases {
+		if got := CanClaim(&Employee{EmployeeStatus: status}); got != want {
+			t.Errorf("CanClaim(%q) = %v, want %v", status, got, want)
+		}
+	}
+	if CanClaim(nil) {
+		t.Error("a missing employee may claim")
+	}
+}
+
+type countingFetcher struct {
+	mu    sync.Mutex
+	calls int
+	delay time.Duration
+	err   error
+	emp   *Employee
+}
+
+func (f *countingFetcher) GetEmployee(_ context.Context, email string) (*Employee, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	time.Sleep(f.delay)
+	return f.emp, f.err
+}
+
+func TestCacheTTLAndSingleflight(t *testing.T) {
+	f := &countingFetcher{delay: 20 * time.Millisecond, emp: &Employee{EmployeeStatus: "Active"}}
+	now := time.Unix(0, 0)
+	cache := NewCache(f, time.Hour)
+	cache.now = func() time.Time { return now }
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if e, err := cache.Lookup(context.Background(), "You@wso2.com"); err != nil || e.EmployeeStatus != "Active" {
+				t.Errorf("lookup = %+v, %v", e, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if f.calls != 1 {
+		t.Fatalf("concurrent lookups made %d calls", f.calls)
+	}
+	_, _ = cache.Lookup(context.Background(), "you@wso2.com")
+	if f.calls != 1 {
+		t.Fatal("cached value not used")
+	}
+	now = now.Add(time.Hour + time.Second)
+	_, _ = cache.Lookup(context.Background(), "you@wso2.com")
+	if f.calls != 2 {
+		t.Fatalf("expired value reused: %d calls", f.calls)
+	}
+}
+
+func TestCacheDoesNotKeepErrors(t *testing.T) {
+	f := &countingFetcher{err: errors.New("down")}
+	cache := NewCache(f, time.Hour)
+	for i := 0; i < 2; i++ {
+		if _, err := cache.Lookup(context.Background(), "you@wso2.com"); err == nil {
+			t.Fatal("error swallowed")
+		}
+	}
+	if f.calls != 2 {
+		t.Fatalf("error was cached: %d calls", f.calls)
+	}
+}
+
+// An employee HR does not know is a valid answer, so it is cached like any other.
+func TestCacheKeepsNoSuchEmployee(t *testing.T) {
+	f := &countingFetcher{}
+	cache := NewCache(f, time.Hour)
+	for i := 0; i < 2; i++ {
+		if e, err := cache.Lookup(context.Background(), "ghost@wso2.com"); e != nil || err != nil {
+			t.Fatalf("lookup = %+v, %v", e, err)
+		}
+	}
+	if f.calls != 1 {
+		t.Fatalf("an empty answer was fetched %d times", f.calls)
+	}
+}
+
+// ctxFetcher holds GetEmployee until release is closed and records the context it ran under.
+type ctxFetcher struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+
+	mu       sync.Mutex
+	ctx      context.Context
+	ctxErr   error
+	deadline bool
+}
+
+func (f *ctxFetcher) GetEmployee(ctx context.Context, _ string) (*Employee, error) {
+	f.calls.Add(1)
+	f.started <- struct{}{}
+	<-f.release
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ctx, f.ctxErr = ctx, ctx.Err()
+	_, f.deadline = ctx.Deadline()
+	return &Employee{EmployeeStatus: "Active"}, ctx.Err()
+}
+
+// One request that goes away mid-fetch must not fail the fetch for the others: the shared fetch runs under a
+// context no caller can cancel, with its own timeout, and each caller still leaves early when its own
+// context ends.
+func TestCacheFirstCallerCancelled(t *testing.T) {
+	f := &ctxFetcher{started: make(chan struct{}, 4), release: make(chan struct{})}
+	cache := NewCache(f, time.Hour)
+
+	first, cancel := context.WithCancel(reqctx.WithCorrelationID(context.Background(), "cid-1"))
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := cache.Lookup(first, "You@wso2.com")
+		firstDone <- err
+	}()
+	<-f.started
+
+	type result struct {
+		emp *Employee
+		err error
+	}
+	secondDone := make(chan result, 1)
+	go func() {
+		e, err := cache.Lookup(context.Background(), "you@wso2.com")
+		secondDone <- result{e, err}
+	}()
+	time.Sleep(30 * time.Millisecond) // the second caller joins the fetch that is running
+
+	cancel()
+	select {
+	case err := <-firstDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the caller that went away got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a caller whose context ended kept waiting for the fetch")
+	}
+
+	close(f.release)
+	select {
+	case r := <-secondDone:
+		if r.err != nil || r.emp == nil || r.emp.EmployeeStatus != "Active" {
+			t.Fatalf("the second caller got %+v, %v", r.emp, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second caller never got an answer")
+	}
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("the fetch ran %d times, want 1", n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ctxErr != nil {
+		t.Fatalf("the shared fetch saw its context end: %v", f.ctxErr)
+	}
+	if !f.deadline {
+		t.Error("the shared fetch has no timeout")
+	}
+	if reqctx.CorrelationID(f.ctx) != "cid-1" {
+		t.Error("the shared fetch lost the first caller's correlation id")
+	}
+	// The fetch finished, so the next lookup is served from the cache.
+	if e, err := cache.Lookup(context.Background(), "you@wso2.com"); err != nil || e == nil || f.calls.Load() != 1 {
+		t.Fatalf("the answer was not kept: %+v, %v, %d calls", e, err, f.calls.Load())
+	}
+}
+
+// The fetch timeout is the client's own, or 25 s for a fetcher that has none.
+func TestFetchTimeout(t *testing.T) {
+	if got := NewClient(Config{}).Timeout(); got != 25*time.Second {
+		t.Errorf("default client timeout = %v", got)
+	}
+	if got := NewClient(Config{Timeout: 7 * time.Second}).Timeout(); got != 7*time.Second {
+		t.Errorf("configured client timeout = %v", got)
+	}
+	if got := fetchTimeout(&countingFetcher{}); got != 25*time.Second {
+		t.Errorf("a fetcher without a timeout = %v", got)
+	}
+	if got := fetchTimeout(NewClient(Config{Timeout: 7 * time.Second})); got != 7*time.Second {
+		t.Errorf("the client's timeout = %v", got)
+	}
+}
+
+// fakeGraphQL serves the endpoint for the directory query: answer gets each request's variables.
+func fakeGraphQL(t *testing.T, answer func(query string, vars map[string]any) string) (*Client, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer hr-token" || r.Header.Get("X-Correlation-ID") != "cid" {
+			t.Errorf("headers = %v", r.Header)
+		}
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_, _ = io.WriteString(w, answer(req.Query, req.Variables))
+	}))
+	t.Cleanup(srv.Close)
+	return NewClient(Config{BaseURL: srv.URL + "/graphql", TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s"}), &calls
+}
+
+// The client lists active employees page by page and stops at an empty page: it sends the Active filter, the
+// page size and a growing offset, asks for names and the work email only, and skips a row with no email.
+func TestEmployeesPagesUntilAnEmptyPage(t *testing.T) {
+	var offsets []int
+	var query string
+	c, calls := fakeGraphQL(t, func(q string, vars map[string]any) string {
+		query = q
+		filter, _ := vars["filter"].(map[string]any)
+		if status, _ := filter["employeeStatus"].([]any); len(status) != 1 || status[0] != "Active" || len(filter) != 1 {
+			t.Errorf("filter = %v", vars["filter"])
+		}
+		if vars["limit"] != float64(500) {
+			t.Errorf("limit = %v", vars["limit"])
+		}
+		offset, _ := vars["offset"].(float64)
+		offsets = append(offsets, int(offset))
+		switch int(offset) {
+		case 0:
+			return `{"data":{"employees":[
+				{"workEmail":"a@wso2.com","firstName":"A","lastName":"One"},
+				{"workEmail":"  ","firstName":"No","lastName":"Email"},
+				{"workEmail":" B@wso2.com ","firstName":null,"lastName":"Two"}]}}`
+		case 500:
+			return `{"data":{"employees":[{"workEmail":"c@wso2.com","firstName":"C","lastName":null}]}}`
+		default:
+			return `{"data":{"employees":[]}}`
+		}
+	})
+	got, err := c.Employees(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Person{{Email: "a@wso2.com", FirstName: "A", LastName: "One"}, {Email: "B@wso2.com", LastName: "Two"}, {Email: "c@wso2.com", FirstName: "C"}}
+	if len(got) != len(want) {
+		t.Fatalf("employees = %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("employee %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if calls.Load() != 3 || len(offsets) != 3 || offsets[0] != 0 || offsets[1] != 500 || offsets[2] != 1000 {
+		t.Errorf("queries = %d, offsets = %v", calls.Load(), offsets)
+	}
+	for _, f := range []string{"employees(filter: $filter, limit: $limit, offset: $offset)", "workEmail", "firstName", "lastName"} {
+		if !strings.Contains(query, f) {
+			t.Errorf("query lacks %q: %s", f, query)
+		}
+	}
+	for _, f := range []string{"managerEmail", "employeeThumbnail", "houseId"} {
+		if strings.Contains(query, f) {
+			t.Errorf("the directory query asks for %s: %s", f, query)
+		}
+	}
+}
+
+// A full page of rows without an email is not the end: only an empty page from HR is.
+func TestEmployeesKeepsPagingPastAPageOfBlanks(t *testing.T) {
+	c, calls := fakeGraphQL(t, func(_ string, vars map[string]any) string {
+		switch vars["offset"] {
+		case float64(0):
+			return `{"data":{"employees":[{"workEmail":"","firstName":"X","lastName":"Y"}]}}`
+		case float64(500):
+			return `{"data":{"employees":[{"workEmail":"z@wso2.com","firstName":"Z","lastName":"Z"}]}}`
+		}
+		return `{"data":{"employees":[]}}`
+	})
+	got, err := c.Employees(ctx())
+	if err != nil || len(got) != 1 || got[0].Email != "z@wso2.com" || calls.Load() != 3 {
+		t.Fatalf("employees = %+v, %v, %d queries", got, err, calls.Load())
+	}
+}
+
+// Nobody active is a valid, empty list; a response without the field, or with errors[], is a failure.
+func TestEmployeesFailures(t *testing.T) {
+	c, _ := fakeGraphQL(t, func(string, map[string]any) string { return `{"data":{"employees":[]}}` })
+	if got, err := c.Employees(ctx()); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("an empty directory = %+v, %v", got, err)
+	}
+
+	c, _ = fakeGraphQL(t, func(string, map[string]any) string { return `{"data":{}}` })
+	if _, err := c.Employees(ctx()); err == nil {
+		t.Error("a response without data.employees was taken for the end of the list")
+	}
+	c, _ = fakeGraphQL(t, func(string, map[string]any) string { return `{"data":{"employees":null}}` })
+	if _, err := c.Employees(ctx()); err == nil {
+		t.Error("a null data.employees was taken for the end of the list")
+	}
+
+	c, _ = fakeGraphQL(t, func(string, map[string]any) string {
+		return `{"data":null,"errors":[{"message":"internal detail for bob@wso2.com"}]}`
+	})
+	_, err := c.Employees(ctx())
+	if apierror.Status(err) != http.StatusBadGateway {
+		t.Fatalf("errors[] = %v, want a 502 apierror", err)
+	}
+	if got := apierror.LogSafe(err); strings.Contains(got, "bob@wso2.com") {
+		t.Errorf("LogSafe leaks the body: %q", got)
+	}
+}
+
+// HR that keeps sending rows for every offset must not loop forever.
+func TestEmployeesStopsAtMaxPages(t *testing.T) {
+	c, calls := fakeGraphQL(t, func(string, map[string]any) string {
+		return `{"data":{"employees":[{"workEmail":"a@wso2.com","firstName":"A","lastName":"B"}]}}`
+	})
+	if _, err := c.Employees(ctx()); err == nil {
+		t.Fatal("paging that never ends succeeded")
+	}
+	if calls.Load() != maxPages {
+		t.Errorf("queries = %d, want %d", calls.Load(), maxPages)
+	}
+}

@@ -1,0 +1,286 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+	"gopkg.in/yaml.v3"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+)
+
+func init() { gin.SetMode(gin.TestMode) }
+
+// expectedPerms is backend-spec §6.2 and §5.2, written out by hand: every
+// route needs PermAuthenticated in milestone 1. A route added to the table
+// without a row here, or with another permission, fails the test. Each
+// feature adds its rows.
+var expectedPerms = map[string]handler.Permission{
+	"GET /catalog":         handler.PermAuthenticated,
+	"GET /users/me":        handler.PermAuthenticated,
+	"GET /wallets":         handler.PermAuthenticated,
+	"GET /employees":       handler.PermAuthenticated,
+	"POST /evidence":       handler.PermAuthenticated,
+	"DELETE /evidence/:id": handler.PermAuthenticated,
+}
+
+// expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
+// per minute one user gets. A route absent from the map has no limit. A route added to the table with a limit
+// (or a limit changed) without a row here fails the test, so each feature adds its rows.
+var expectedLimits = map[string]rateLimit{
+	"GET /employees":       {"search", 60},
+	"POST /evidence":       {"evidence", 20},
+	"DELETE /evidence/:id": {"evidence", 20},
+}
+
+func gin2openapi(path string) string {
+	return regexp.MustCompile(`:([A-Za-z]+)`).ReplaceAllString(path, `{$1}`)
+}
+
+func TestRoutePermissionsMatchSpec(t *testing.T) {
+	got := map[string]handler.Permission{}
+	for _, r := range routeTable(&app{}) {
+		key := r.Method + " " + r.Path
+		if _, dup := got[key]; dup {
+			t.Errorf("route %s registered twice", key)
+		}
+		got[key] = r.Perm
+		if want, ok := expectedPerms[key]; !ok {
+			t.Errorf("route %s has no row in expectedPerms (backend-spec §6.2)", key)
+		} else if want != r.Perm {
+			t.Errorf("route %s requires %v, spec says %v", key, r.Perm, want)
+		}
+	}
+	for key := range expectedPerms {
+		if _, ok := got[key]; !ok {
+			t.Errorf("spec route %s is not registered", key)
+		}
+	}
+}
+
+func TestRouteRateLimitsMatchSpec(t *testing.T) {
+	limited := map[string]bool{}
+	for _, r := range routeTable(&app{}) {
+		key := r.Method + " " + r.Path
+		want, ok := expectedLimits[key]
+		switch {
+		case r.Limit == nil && ok:
+			t.Errorf("route %s has no limit, the spec says %s %d/min", key, want.name, want.perMinute)
+		case r.Limit != nil && !ok:
+			t.Errorf("route %s is limited (%s %d/min) but has no row in expectedLimits", key, r.Limit.name, r.Limit.perMinute)
+		case r.Limit != nil && *r.Limit != want:
+			t.Errorf("route %s is limited to %s %d/min, the spec says %s %d/min", key, r.Limit.name, r.Limit.perMinute, want.name, want.perMinute)
+		}
+		if r.Limit != nil {
+			limited[key] = true
+		}
+	}
+	for key := range expectedLimits {
+		if !limited[key] {
+			t.Errorf("limited route %s is not registered with a limit", key)
+		}
+	}
+	// A bucket is one limit: two routes sharing a name must share its size too.
+	size := map[string]int{}
+	for _, r := range routeTable(&app{}) {
+		if r.Limit == nil {
+			continue
+		}
+		if n, ok := size[r.Limit.name]; ok && n != r.Limit.perMinute {
+			t.Errorf("bucket %q is %d/min on one route and %d/min on another", r.Limit.name, n, r.Limit.perMinute)
+		}
+		size[r.Limit.name] = r.Limit.perMinute
+	}
+}
+
+func TestRoutesBuild(t *testing.T) {
+	defer func() {
+		if v := recover(); v != nil {
+			t.Fatalf("route table panics in Gin: %v", v)
+		}
+	}()
+	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+		limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
+	for _, path := range []string{"/health", "/health/dependencies"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", path, rec.Code)
+		}
+	}
+}
+
+// Every request is logged, one auth refused included, and a panic in auth
+// answers the fixed 500 instead of dropping the connection.
+func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+	for name, tc := range map[string]struct {
+		auth   gin.HandlerFunc
+		status int
+	}{
+		"refused": {func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) }, http.StatusUnauthorized},
+		"panics":  {func(*gin.Context) { panic("auth broke") }, http.StatusInternalServerError},
+	} {
+		buf.Reset()
+		r := newRouter(routerDeps{auth: tc.auth, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
+		rec := httptest.NewRecorder()
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					t.Errorf("%s: panic escaped the router: %v", name, v)
+				}
+			}()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/users/me", nil))
+		}()
+		if rec.Code != tc.status {
+			t.Errorf("%s: status = %d, want %d", name, rec.Code, tc.status)
+		}
+		if out := buf.String(); !strings.Contains(out, "request completed") || !strings.Contains(out, "status="+strconv.Itoa(tc.status)) {
+			t.Errorf("%s: not logged: %s", name, out)
+		}
+	}
+}
+
+type openapiDoc struct {
+	Paths map[string]map[string]struct {
+		Responses map[string]any `yaml:"responses"`
+	} `yaml:"paths"`
+}
+
+func loadOpenAPI(t *testing.T) openapiDoc {
+	t.Helper()
+	raw, err := os.ReadFile("../../openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc openapiDoc
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func TestEveryRegisteredRouteIsInOpenAPI(t *testing.T) {
+	doc := loadOpenAPI(t)
+	registered := map[string]bool{"GET /health": true, "GET /health/dependencies": true}
+	for _, r := range routeTable(&app{}) {
+		registered[r.Method+" "+gin2openapi(r.Path)] = true
+	}
+	for key := range registered {
+		method, path, _ := strings.Cut(key, " ")
+		op, ok := doc.Paths[path][strings.ToLower(method)]
+		if !ok {
+			t.Errorf("%s has no openapi.yaml operation", key)
+			continue
+		}
+		if !strings.HasPrefix(path, "/health") {
+			if _, ok := op.Responses["403"]; !ok {
+				t.Errorf("%s does not declare 403", key)
+			}
+		}
+	}
+	for path, ops := range doc.Paths {
+		for method := range ops {
+			if method == "parameters" {
+				continue
+			}
+			if key := strings.ToUpper(method) + " " + path; !registered[key] {
+				t.Errorf("openapi.yaml documents %s, which is not registered", key)
+			}
+		}
+	}
+}
+
+// --- permission matrix through the real auth middleware and guard ---
+
+var matrixKey, _ = rsa.GenerateKey(rand.Reader, 2048)
+
+func matrixToken(t *testing.T, email string) string {
+	t.Helper()
+	s, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": "https://issuer.example", "aud": "rewards", "exp": time.Now().Add(time.Hour).Unix(),
+		"email": email, "userid": "u-" + email,
+	}).SignedString(matrixKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestRoutePermissionMatrix(t *testing.T) {
+	auth := middleware.Auth(middleware.AuthConfig{Issuer: "https://issuer.example", Audiences: []string{"rewards"},
+		ClockSkew: 30 * time.Second, ValidatorEnabled: true},
+		func(*jwt.Token) (any, error) { return &matrixKey.PublicKey, nil })
+	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"}})
+
+	// Every handler is replaced with a stub: this test is about the guard. The
+	// probe row keeps the matrix meaningful while the table is still empty.
+	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil})
+	for i := range table {
+		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusTeapot) }
+	}
+	r := gin.New()
+	r.Use(auth)
+	mount(r, guard, middleware.NewLimiter(), table)
+
+	tokens := map[string]string{
+		"none":     "",
+		"outsider": matrixToken(t, "x@partner.com"),
+		"employee": matrixToken(t, "you@wso2.com"),
+	}
+	want := map[string]int{
+		"none":     http.StatusUnauthorized,
+		"outsider": http.StatusForbidden,
+		"employee": http.StatusTeapot,
+	}
+	for _, rt := range table {
+		path := regexp.MustCompile(`:[A-Za-z]+`).ReplaceAllString(rt.Path, "0192f3a4-5b6c-7d8e-9f01-23456789abcd")
+		for who, tok := range tokens {
+			req := httptest.NewRequest(rt.Method, path, strings.NewReader("{}"))
+			if tok != "" {
+				req.Header.Set("x-jwt-assertion", tok)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != want[who] {
+				t.Errorf("%s %s as %s: %d, want %d", rt.Method, rt.Path, who, rec.Code, want[who])
+			}
+			if who == "outsider" && !strings.Contains(rec.Body.String(), `"errorCode":"not_wso2"`) {
+				t.Errorf("%s %s as outsider: body %s, want not_wso2", rt.Method, rt.Path, rec.Body)
+			}
+		}
+	}
+}
