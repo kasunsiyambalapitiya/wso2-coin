@@ -36,6 +36,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/coins"
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/evidence"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
@@ -99,6 +100,13 @@ func run() error {
 	})
 	employees := hr.NewCache(hrClient, cfg.HRCacheTTL)
 
+	// Evidence files are optional: without EVIDENCE_ACCOUNT_URL, uploads answer 503 and claims can still be
+	// sent with links only.
+	blobs, err := newEvidenceClient(cfg.Evidence, cfg.UpstreamTimeout)
+	if err != nil {
+		return err
+	}
+
 	guard := handler.NewAccessGuard(cfg.Access)
 	repo := repository.New(db)
 	a := &app{
@@ -106,11 +114,17 @@ func run() error {
 			handler.ErrProbe("database", db.PingContext),
 			handler.ErrProbe("transactionService", coinsClient.Health),
 			handler.ErrProbe("hrEntity", hrClient.Health),
+			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
 		}),
-		catalog: handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
-		users:   handler.NewUsersHandler(employees),
-		wallets: handler.NewWalletsHandler(coinsClient),
+		catalog:  handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
+		users:    handler.NewUsersHandler(employees),
+		wallets:  handler.NewWalletsHandler(coinsClient),
+		evidence: handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes),
 	}
+
+	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopJobs()
+	blobs.Start(jobsCtx) // fetches and renews the evidence-signing key in the background
 
 	gin.SetMode(gin.ReleaseMode)
 	router := newRouter(routerDeps{
@@ -145,9 +159,22 @@ func run() error {
 	case <-ctx.Done():
 	}
 	slog.Info("shutting down")
+	stopJobs()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// newEvidenceClient builds the Blob client from the settings: the disabled client when EVIDENCE_ACCOUNT_URL
+// is unset. It calls nothing; Start fetches the first signing key.
+func newEvidenceClient(ev EvidenceConfig, timeout time.Duration) (*evidence.Client, error) {
+	if ev.AccountURL == "" {
+		return evidence.Disabled(), nil
+	}
+	return evidence.New(evidence.Config{
+		AccountURL: ev.AccountURL, Container: ev.Container, AccountKey: ev.AccountKey,
+		TenantID: ev.TenantID, ClientID: ev.ClientID, ClientSecret: ev.ClientSecret, Timeout: timeout,
+	})
 }
 
 func openDB(ctx context.Context, cfg *Config) (*sql.DB, error) {

@@ -43,11 +43,16 @@ type routeDef struct {
 // app holds every handler. routeTable only takes method values, so a zero
 // app is enough for the route tests.
 type app struct {
-	health  *handler.HealthHandler
-	catalog *handler.CatalogHandler
-	users   *handler.UsersHandler
-	wallets *handler.WalletsHandler
+	health   *handler.HealthHandler
+	catalog  *handler.CatalogHandler
+	users    *handler.UsersHandler
+	wallets  *handler.WalletsHandler
+	evidence *handler.EvidenceHandler
 }
+
+// Rate limits, one bucket per name and user. An upload costs storage and bandwidth, so uploads and their
+// deletes share a small bucket (backend-spec §6.2).
+var limitEvidence = &rateLimit{"evidence", 20}
 
 // routeTable is the whole API except /health and /health/dependencies, which
 // skip auth. Gin params use the same name as their neighbours in a segment.
@@ -55,12 +60,16 @@ type app struct {
 func routeTable(a *app) []routeDef {
 	const (
 		get       = http.MethodGet
+		post      = http.MethodPost
+		del       = http.MethodDelete
 		permAuthn = handler.PermAuthenticated
 	)
 	return []routeDef{
 		{get, "/users/me", permAuthn, nil, a.users.Me},
 		{get, "/catalog", permAuthn, nil, a.catalog.Get},
 		{get, "/wallets", permAuthn, nil, a.wallets.List},
+		{post, "/evidence", permAuthn, limitEvidence, a.evidence.Upload},
+		{del, "/evidence/:id", permAuthn, limitEvidence, a.evidence.Delete},
 	}
 }
 

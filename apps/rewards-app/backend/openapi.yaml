@@ -101,6 +101,105 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
+  /evidence:
+    post:
+      summary: "Upload one evidence file"
+      description: "multipart/form-data with exactly one part named file; any other part, a second file or an empty file is 400. The type is decided from the file's bytes (PDF, JPEG or PNG): the part's own Content-Type and file name are not trusted. The whole upload is read before any refusal. At most 5 MiB (EVIDENCE_MAX_UPLOAD_BYTES), and at most 10 uploads that no claim has taken yet. The file is private: it is read back only through a 15-minute signed URL on GET /claims/{claimNo}. The upload belongs to no claim until POST /claims names its id in evidenceIds; one that is never sent is deleted after 24 hours. Rate limited to 20 requests a minute together with DELETE /evidence/{id}."
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: "object"
+              required: ["file"]
+              properties:
+                file:
+                  type: "string"
+                  format: "binary"
+            encoding:
+              file:
+                contentType: "application/pdf, image/jpeg, image/png"
+      responses:
+        "201":
+          description: "Stored"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EvidenceUpload"
+        "400":
+          description: "Malformed multipart, no file, more than one file, another field, or an empty file"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "The caller already holds 10 uploads not yet sent with a claim (errorCode upload_limit)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The file is over EVIDENCE_MAX_UPLOAD_BYTES (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "415":
+          description: "Not multipart/form-data, or a file that is not PDF, JPEG or PNG judged from its bytes (errorCode unsupported_file)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "Storage is not set up (errorCode evidence_not_configured) or Blob refused the file (errorCode evidence_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+  /evidence/{id}:
+    delete:
+      summary: "Delete one of the caller's own uploads that no claim has taken"
+      description: "Removes the file and its row. Someone else's upload, one already sent with a claim and an unknown id are all the same 404. If the file cannot be removed from storage the upload stays and the answer is 503, so the call can be repeated."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        "204":
+          description: "Deleted"
+        "400":
+          description: "id is not a UUID"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "Storage is not set up (errorCode evidence_not_configured) or Blob refused the delete (errorCode evidence_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
 components:
   securitySchemes:
     jwtAssertion:
@@ -293,7 +392,7 @@ components:
         - "defaultWallet"
     DependencyHealth:
       type: "object"
-      description: "One entry per dependency: ok, error or not_configured"
+      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"
       properties:
         database:
           type: "string"
@@ -301,3 +400,30 @@ components:
           type: "string"
         hrEntity:
           type: "string"
+        evidence:
+          type: "string"
+          description: "ok, not_configured, or key_unavailable when read URLs cannot be signed (no delegation key)"
+    EvidenceUpload:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+          description: "Send this in evidenceIds on POST /claims"
+        fileName:
+          type: "string"
+          description: "The name shown back to the user: base name, no control characters, at most 120 characters. Text only"
+        sizeBytes:
+          type: "integer"
+          format: "int64"
+        contentType:
+          type: "string"
+          enum:
+            - "application/pdf"
+            - "image/jpeg"
+            - "image/png"
+      required:
+        - "id"
+        - "fileName"
+        - "sizeBytes"
+        - "contentType"

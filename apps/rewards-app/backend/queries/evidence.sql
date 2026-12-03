@@ -1,0 +1,37 @@
+-- Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+--
+-- WSO2 LLC. licenses this file to you under the Apache License,
+-- Version 2.0 (the "License"); you may not use this file except
+-- in compliance with the License.
+-- You may obtain a copy of the License at
+--
+-- http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing,
+-- software distributed under the License is distributed on an
+-- "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+-- KIND, either express or implied.  See the License for the
+-- specific language governing permissions and limitations
+-- under the License.
+
+-- Evidence uploads (backend-spec §7.2, §8.4). A row is unattached (claim_id and attached_at NULL) from the
+-- upload until a claim is sent with it.
+
+-- name: CreateEvidenceFile :exec
+INSERT INTO rw_evidence_files (id, owner_email, blob_path, file_name, content_type, size_bytes, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+-- name: CountUnattachedEvidence :one
+-- How many uploads a user holds that no claim has taken. Behind the 10-upload limit.
+SELECT COUNT(*) FROM rw_evidence_files WHERE owner_email = ? AND claim_id IS NULL;
+
+-- name: GetUnattachedEvidenceForUpdate :one
+-- The caller's own unattached upload, locked: a claim that wants to take it waits until the delete is done,
+-- then finds it gone. Someone else's, an attached one and an unknown id all give no row.
+SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
+FROM rw_evidence_files
+WHERE id = ? AND owner_email = ? AND claim_id IS NULL
+FOR UPDATE;
+
+-- name: DeleteEvidenceFile :exec
+DELETE FROM rw_evidence_files WHERE id = ?;

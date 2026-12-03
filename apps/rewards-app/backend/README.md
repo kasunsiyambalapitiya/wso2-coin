@@ -22,14 +22,15 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets` |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets`, `POST /evidence`, `DELETE /evidence/{id}` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read and the seed's `SyncCatalog` |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, and the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds) |
+| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
-The packages for claims and evidence arrive with their features.
+The package for claims arrives with its feature.
 
 ## Developer guide
 
@@ -112,13 +113,17 @@ Every base URL must be `https` (loopback `http` is allowed). Malformed values st
 
 `openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
 `TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user.
-`GET /health` and `GET /health/dependencies` skip auth (dependencies: `database`, `transactionService`, `hrEntity`).
+`GET /health` and `GET /health/dependencies` skip auth (dependencies: `database`, `transactionService`, `hrEntity`, `evidence`).
 `GET /catalog` returns the launch date, the claim window and the active activity tree
 (`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.
 `GET /users/me` returns `{email, firstName, lastName, hrAvailable, employeeStatus, canClaim, leadName, house}`; it
 never fails because of HR (`hrAvailable: false` and four nulls when the caller's own lookup fails) and never returns
 the lead's email. `GET /wallets` proxies the caller's own wallets, default first, `Cache-Control: no-store`; 503
 `coins_unavailable` when transaction-service fails.
+`POST /evidence` takes one `file` part of `multipart/form-data` (at most `EVIDENCE_MAX_UPLOAD_BYTES`, PDF, JPEG or PNG
+judged from the bytes, at most 10 not yet sent per user) and answers 201 `{id, fileName, sizeBytes, contentType}`;
+`DELETE /evidence/{id}` removes an own upload no claim has taken (204, otherwise 404). Both share the `evidence`
+rate limit of 20 a minute. Unset `EVIDENCE_ACCOUNT_URL` makes uploads answer 503 `evidence_not_configured`.
 
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
@@ -140,8 +145,8 @@ first deploy, and again for each environment:
   assertion, as for the Swag Store.
 - **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
   has DML only. The service refuses to start unless the newest migration is applied.
-- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence` (arrives with the evidence
-  endpoints); the Swag Store confirmed this for its own upload endpoint, so confirm it for this one.
+- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
+  for its own upload endpoint, so confirm it for this one.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
 - **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
   Storage Blob Data Contributor on the container and Storage Blob Delegator on the account.

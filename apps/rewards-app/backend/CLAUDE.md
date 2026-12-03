@@ -23,6 +23,10 @@ user assertion in the request context so slog and the clients never import Gin.
   `correlationID` are added by the slog handler. An upstream failure is logged as `apierror.LogSafe(err)`
   (the status, never the body, which can echo an address), not as `err`: `Error()` includes the body.
   `LogSafe` exists only in this copy of `apierror`; the Swag Store logs bodies.
+- **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
+  browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or
+  name. A file name is text only: never in a blob path, a log line or a URL. Read URLs are signed per request,
+  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`.
 - **No approver email** in any response.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
@@ -35,7 +39,8 @@ user assertion in the request context so slog and the clients never import Gin.
 1. Add the handler method (and its interface methods) in `internal/handler/<resource>.go`.
 2. Add a row to `routeTable` in `cmd/server/routes.go` with its `Perm*` and a rate limit if the spec gives one.
    Use the same Gin param name as neighbouring paths (Gin panics on `:id` vs `:slug` in one segment).
-3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`.
+3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`, and to `expectedLimits` if the route has a
+   rate limit (`TestRouteRateLimitsMatchSpec` fails on a limit that is not written there).
 4. Document the operation in `openapi.yaml` with a `403` response.
 
 ## Gotchas
