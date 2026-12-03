@@ -144,7 +144,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
 | `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
-| `EVIDENCE_ORPHAN_TTL` | No | `24h` | A send refuses an upload older than this, and the cleanup job deletes unattached uploads older than this plus one hour |
+| `EVIDENCE_ORPHAN_TTL` | No | `24h` | A send refuses an upload older than this, and the cleanup job deletes unattached uploads older than this plus one hour. Change it only with the job paused (see Background jobs) |
 | `AZURE_TENANT_ID` | No | none | Entra tenant of the app registration for Blob |
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
@@ -234,9 +234,25 @@ the TTL, so nothing older can still be attached) and does two things, at most 50
 2. **Blobs under `claims/` with no row** (a crash between the upload and its insert leaves one), older than the
    same cutoff and named like an upload. Any other name is never touched.
 
-The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `rowsFailed`, `blobsListed`,
-`blobsDeleted`, `blobsFailed`). A run with a failed delete ends as failed: a `job_run` line with `status=failed`
-and the cause, and `rw_job_state.last_status = 'failed'`.
+The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `rowsFailed`, `rowsAttached`,
+`blobsListed`, `blobsDeleted`, `blobsFailed`). A run with a failed delete ends as failed: a `job_run` line with
+`status=failed` and the cause, and `rw_job_state.last_status = 'failed'`.
+
+**Two things the job takes for granted, and what happens when they are false.**
+
+- *Every replica has the same `EVIDENCE_ORPHAN_TTL`, and the clocks agree to within the one-hour margin.* Then a
+  send can never attach an upload the job has chosen. If a replica's TTL is shorter than another's, the job on
+  the shorter one deletes uploads (25 h to 72 h old, say) that the longer one still accepts; if a claim takes one
+  after its blob was deleted, that claim has lost its file. The job cannot undo that, but it does not hide it: the
+  row delete finds the row attached, so it logs an error naming the upload id, counts it in `rowsAttached`,
+  stops the run (the sweep too) and ends failed. Treat any `rowsAttached` above 0 as an incident: find the
+  mismatched replica. To change the TTL safely, set `JOBS_ENABLED=false` on every replica, roll out the new
+  `EVIDENCE_ORPHAN_TTL` until every replica runs it, then turn the jobs back on. The other way is to accept
+  the window of the rolling deploy.
+- *The container belongs to this database alone.* Step 2 deletes any upload-shaped blob under `claims/` that has
+  no row, so a database that does not match its container (the wrong environment's settings, an empty local
+  database with Entra credentials for a shared container, a point-in-time restore of the database) loses up to 500
+  old files an hour, attached claims' files included. See "Evidence storage" below.
 
 ## Deployment and open items
 
@@ -259,5 +275,9 @@ first deploy, and again for each environment:
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
 - **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
   Storage Blob Data Contributor on the container (it writes, lists and deletes blobs: the cleanup job does the
-  last two) and Storage Blob Delegator on the account (it signs the read URLs). No lifecycle rule is needed: claims
-  keep their evidence, and the job removes what no claim took.
+  last two) and Storage Blob Delegator on the account (it signs the read URLs). **One container per database;
+  never share a container between databases or environments**, and never point a restored or empty database at
+  a container that holds another database's files: the cleanup sweep deletes every upload-shaped blob that
+  has no row. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
+  net: a deleted blob can then be undeleted. No lifecycle rule is needed: claims keep their evidence, and the job
+  removes what no claim took.

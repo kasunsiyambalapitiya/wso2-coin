@@ -30,5 +30,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] Another user's claim or upload answers 404, not 403.
 - [ ] Notes and event names are counted in characters, not bytes.
 - [ ] A malformed path id answers 400 before any database call.
+- [ ] An evidence container serves exactly one database (the cleanup sweep deletes upload-shaped blobs without a
+      row), and `EVIDENCE_ORPHAN_TTL` is the same on every replica.
 - [ ] A background job takes the job lock, logs a failure through `apierror.LogSafe`, and deletes nothing a
       request can still use (the cleanup's cutoff is the orphan TTL plus the margin; blob before row).

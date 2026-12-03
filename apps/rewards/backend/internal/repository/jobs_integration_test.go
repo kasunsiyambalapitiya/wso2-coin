@@ -19,6 +19,7 @@ package repository_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -81,11 +82,15 @@ func TestEvidenceCleanupRows(t *testing.T) {
 		t.Fatalf("limit 1 = %v, %v", uploadIDs(one), err)
 	}
 
-	// Deleting: the old unattached row goes; an attached row and an unknown id are left alone, without an error.
-	for _, id := range []string{oldest.ID, taken.ID, "0192f3c4-7d1e-7a40-9b2c-999999999999"} {
+	// Deleting: the old unattached row goes, and an id that is already gone is fine. A row a claim took is left
+	// alone and reported as attached, so the job can say its blob was deleted under a claim.
+	for _, id := range []string{oldest.ID, "0192f3c4-7d1e-7a40-9b2c-999999999999"} {
 		if err := s.DeleteUpload(ctx, id); err != nil {
 			t.Fatalf("DeleteUpload(%s) = %v", id, err)
 		}
+	}
+	if err := s.DeleteUpload(ctx, taken.ID); !errors.Is(err, repository.ErrUploadAttached) {
+		t.Fatalf("DeleteUpload of an attached upload = %v, want ErrUploadAttached", err)
 	}
 	rows := scalar[int](t, db, `SELECT COUNT(*) FROM rw_evidence_files`)
 	if rows != 3 {
@@ -99,7 +104,8 @@ func TestEvidenceCleanupRows(t *testing.T) {
 	}
 }
 
-// A row that a claim took after the cleanup chose it is not deleted: the delete itself checks claim_id.
+// A row that a claim took after the cleanup chose it is not deleted: the delete itself checks claim_id. It is
+// reported, not ignored: the caller deleted the blob first, so a claim has lost its file.
 func TestEvidenceCleanupDeleteChecksTheClaim(t *testing.T) {
 	db, s := openClaims(t)
 	ctx := context.Background()
@@ -110,8 +116,8 @@ func TestEvidenceCleanupDeleteChecksTheClaim(t *testing.T) {
 	if _, err := send(s, newClaim(t, s, "you@wso2.com", "external-certification", "2027-03-02"), u.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteUpload(ctx, u.ID); err != nil {
-		t.Fatal(err)
+	if err := s.DeleteUpload(ctx, u.ID); !errors.Is(err, repository.ErrUploadAttached) {
+		t.Fatalf("DeleteUpload = %v, want ErrUploadAttached", err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_evidence_files WHERE id = ?`, u.ID); n != 1 {
 		t.Fatalf("an attached upload was deleted by the cleanup")

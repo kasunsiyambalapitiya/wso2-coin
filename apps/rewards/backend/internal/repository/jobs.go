@@ -25,6 +25,9 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
+// ErrUploadAttached is DeleteUpload's answer for a row a claim has taken.
+var ErrUploadAttached = errors.New("upload attached to a claim")
+
 // JobState is a job's last run and cursor (rw_job_state).
 type JobState struct {
 	Cursor    string
@@ -90,11 +93,24 @@ func (s *Store) OrphanUploads(ctx context.Context, cutoff time.Time, limit int) 
 	return out, nil
 }
 
-// DeleteUpload removes the row of an upload that no claim has taken. A row a claim took meanwhile, and an id
-// that is gone, are left as they are without an error: the claim keeps its file, and the row is already deleted.
+// DeleteUpload removes the row of an upload that no claim has taken. The row goes only while it is unattached
+// (a conditional delete). An id that is already gone is fine: nil. A row a claim took meanwhile is left as it is
+// and answers ErrUploadAttached: the cleanup job deletes the blob before the row, so by then the claim's file is
+// gone, and the job must say so. That cannot happen while every replica has the same EVIDENCE_ORPHAN_TTL and the
+// clocks agree to within the cleanup margin, since a send refuses uploads older than the TTL.
 func (s *Store) DeleteUpload(ctx context.Context, id string) error {
-	_, err := s.q.DeleteOrphanUpload(ctx, id)
-	return err
+	n, err := s.q.DeleteOrphanUpload(ctx, id)
+	if err != nil || n > 0 {
+		return err
+	}
+	attached, err := s.q.UploadIsAttached(ctx, id)
+	if err != nil {
+		return err
+	}
+	if attached > 0 {
+		return ErrUploadAttached
+	}
+	return nil
 }
 
 // KnownBlobPaths returns which of paths have a row in rw_evidence_files, attached or not. The cleanup job's

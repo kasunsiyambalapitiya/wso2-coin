@@ -178,7 +178,8 @@ func TestEvidenceCleanup(t *testing.T) {
 		if !slices.Equal(store.deletedRows, []string{gone.ID}) || !slices.Equal(blobs.deleted, []string{gone.BlobPath}) {
 			t.Fatalf("rows %v, blobs %v: the row of a missing blob must go", store.deletedRows, blobs.deleted)
 		}
-		if !strings.Contains(logs.String(), "rowsDeleted=1") || !strings.Contains(logs.String(), "rowsFailed=0") {
+		if !strings.Contains(logs.String(), "rowsDeleted=1") || !strings.Contains(logs.String(), "rowsFailed=0") ||
+			!strings.Contains(logs.String(), "rowsAttached=0") {
 			t.Errorf("log = %s", logs)
 		}
 	})
@@ -214,6 +215,37 @@ func TestEvidenceCleanup(t *testing.T) {
 		}
 		if !slices.Equal(store.deletedRows, []string{b.ID}) {
 			t.Fatalf("rows deleted %v", store.deletedRows)
+		}
+	})
+
+	// The cutoff keeps this from happening while every replica has the same EVIDENCE_ORPHAN_TTL and the clocks
+	// agree to within the margin. If it does happen (a TTL raised on some replicas only), the blob is already
+	// gone, so the run says so loudly and stops before it takes more.
+	t.Run("a claim that took the upload meanwhile is an error and stops the run", func(t *testing.T) {
+		store, blobs, run := newCleanup()
+		a, b, c := uploadAt(1), uploadAt(2), uploadAt(3)
+		store.orphans = []repository.Upload{a, b, c}
+		store.deleteErr[b.ID] = repository.ErrUploadAttached
+		blobs.listed = []evidence.StoredBlob{blobAt(9, cutoffAge+time.Hour)}
+		logs := captureLogs(t)
+		err := run(context.Background())
+		if !errors.Is(err, repository.ErrUploadAttached) {
+			t.Fatalf("run = %v, want the attached upload reported so the job shows failed", err)
+		}
+		if !slices.Equal(store.deletedRows, []string{a.ID}) {
+			t.Fatalf("rows deleted %v, want only a's", store.deletedRows)
+		}
+		if slices.Contains(*store.ops, "blob "+c.BlobPath) || slices.Contains(*store.ops, "list") {
+			t.Fatalf("the run went on after a claim's file was lost: %v", *store.ops)
+		}
+		out := logs.String()
+		for _, want := range []string{"level=ERROR", "uploadID=" + b.ID, "rowsAttached=1", "rowsDeleted=1", "rowsFailed=0"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("log lacks %q: %s", want, out)
+			}
+		}
+		if strings.Contains(out, "claims/") {
+			t.Errorf("the log carries a blob path: %s", out)
 		}
 	})
 

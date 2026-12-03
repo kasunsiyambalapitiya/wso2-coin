@@ -65,8 +65,13 @@ ORDER BY created_at, id
 LIMIT ?;
 
 -- name: DeleteOrphanUpload :execrows
--- The cleanup's delete: a claim that took the upload after it was chosen keeps it.
+-- The cleanup's delete of a row. It removes the row only while it is unattached: a row a claim took is left,
+-- but the caller has already deleted its blob (blob first), so 0 rows is for the caller to report, not hide.
 DELETE FROM rw_evidence_files WHERE id = ? AND claim_id IS NULL;
+
+-- name: UploadIsAttached :one
+-- Whether a claim has taken the upload: told apart from "already deleted" after DeleteOrphanUpload removed 0 rows.
+SELECT COUNT(*) FROM rw_evidence_files WHERE id = ? AND claim_id IS NOT NULL;
 
 -- name: ListKnownBlobPaths :many
 -- Which of these blob paths have a row, attached or not.

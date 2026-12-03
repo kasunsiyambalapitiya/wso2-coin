@@ -112,7 +112,8 @@ const deleteOrphanUpload = `-- name: DeleteOrphanUpload :execrows
 DELETE FROM rw_evidence_files WHERE id = ? AND claim_id IS NULL
 `
 
-// The cleanup's delete: a claim that took the upload after it was chosen keeps it.
+// The cleanup's delete of a row. It removes the row only while it is unattached: a row a claim took is left,
+// but the caller has already deleted its blob (blob first), so 0 rows is for the caller to report, not hide.
 func (q *Queries) DeleteOrphanUpload(ctx context.Context, id string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteOrphanUpload, id)
 	if err != nil {
@@ -331,4 +332,16 @@ func (q *Queries) LockEvidenceForClaim(ctx context.Context, arg LockEvidenceForC
 		return nil, err
 	}
 	return items, nil
+}
+
+const uploadIsAttached = `-- name: UploadIsAttached :one
+SELECT COUNT(*) FROM rw_evidence_files WHERE id = ? AND claim_id IS NOT NULL
+`
+
+// Whether a claim has taken the upload: told apart from "already deleted" after DeleteOrphanUpload removed 0 rows.
+func (q *Queries) UploadIsAttached(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, uploadIsAttached, id)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }

@@ -49,7 +49,11 @@ user assertion in the request context so slog and the clients never import Gin.
   row. The sweep touches only `claims/` blobs of an upload's name that have no row. Both steps stop at 500 a run.
   Its log carries counts only (`evidence_cleanup`). `cmd/server/jobs.go` builds the job only when evidence storage
   is set up; `JOBS_ENABLED=false` turns it off. A new job goes in `backgroundJobs` and logs failures through
-  `apierror.LogSafe`, as the runner does.
+  `apierror.LogSafe`, as the runner does. `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after
+  the blob was deleted: the job logs it loudly (`rowsAttached`) and stops, never ignores it. The TTL must be the
+  same on every replica (change `EVIDENCE_ORPHAN_TTL` only with `JOBS_ENABLED=false` until all run the new value),
+  and a container belongs to exactly one database: the sweep deletes any upload-shaped blob without a row, so
+  never share one and keep blob soft-delete on (README, "Evidence storage").
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every

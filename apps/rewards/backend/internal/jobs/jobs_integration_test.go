@@ -17,7 +17,10 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -164,5 +167,86 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 	st, err := s.GetJobState(ctx, "evidence_cleanup")
 	if err != nil || st.Status != "ok" || st.LastRunAt == nil {
 		t.Fatalf("job state = %+v, %v", st, err)
+	}
+}
+
+// attachingStore is the real store, except that a claim takes the upload at the moment the job has chosen it:
+// the claim is sent by a replica whose EVIDENCE_ORPHAN_TTL is longer than the job's (72 h against 24 h, as in a
+// rolling deploy that raises it). The job's cutoff no longer protects the upload.
+type attachingStore struct {
+	*repository.Store
+	attach func(uploadID string)
+}
+
+func (a attachingStore) OrphanUploads(ctx context.Context, cutoff time.Time, limit int) ([]repository.Upload, error) {
+	ups, err := a.Store.OrphanUploads(ctx, cutoff, limit)
+	for _, u := range ups {
+		a.attach(u.ID)
+	}
+	return ups, err
+}
+
+// When a claim takes an upload after the job chose it, its blob is deleted before the row delete finds the row
+// attached. The job must not hide that: the row stays, the run fails, the log says so with the upload id, and
+// the job's saved status is failed.
+func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.UseLockPool(testdb.SecondPool(t, db))
+	ctx := context.Background()
+	if err := s.SyncCatalog(ctx, repository.CatalogSeed{
+		Categories:    []repository.SeedCategory{{ID: "safety", Name: "Safety"}},
+		Subcategories: []repository.SeedSubcategory{{ID: "fire", CategoryID: "safety", Name: "Fire"}},
+		Activities: []repository.SeedActivity{{ID: "fire-marshal", SubcategoryID: "fire", Name: "Fire Marshal",
+			Coins: 5, Approver: catalog.ApproverPeopleOps}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	blobs := &memBlobs{blobs: map[string]time.Time{}}
+	id := uuid.NewString()
+	u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: "claims/2027/03/" + id + ".pdf",
+		FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
+	if err := s.CreateUpload(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_evidence_files SET created_at = ? WHERE id = ?`, now.Add(-30*time.Hour), id); err != nil {
+		t.Fatal(err)
+	}
+	blobs.put(u.BlobPath, now.Add(-30*time.Hour))
+
+	store := attachingStore{Store: s, attach: func(uploadID string) {
+		if _, err := s.InsertClaim(ctx, repository.NewClaim{
+			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
+			Note: "Did it.", WalletAddress: "0xAbC1",
+		}, []string{uploadID}, []string{"https://example.com/x"}, 72*time.Hour); err != nil {
+			t.Errorf("the other replica's send: %v", err)
+		}
+	}}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+
+	job := Job{Name: "evidence_cleanup", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+		return "", EvidenceCleanup(store, blobs, 24*time.Hour, time.Now)(ctx)
+	}}
+	NewRunner(s).tick(ctx, job)
+
+	var claimID sql.NullString
+	if err := db.QueryRow(`SELECT claim_id FROM rw_evidence_files WHERE id = ?`, id).Scan(&claimID); err != nil || !claimID.Valid {
+		t.Fatalf("the attached row = %v, %v: it must stay with its claim", claimID, err)
+	}
+	out := logs.String()
+	for _, want := range []string{"level=ERROR", "uploadID=" + id, "rowsAttached=1", "rowsDeleted=0", "status=failed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	st, err := s.GetJobState(ctx, "evidence_cleanup")
+	if err != nil || st.Status != "failed" {
+		t.Fatalf("job state = %+v, %v; want failed", st, err)
 	}
 }
