@@ -19,11 +19,14 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 |---|---|
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
+| `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog` |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read and the seed's `SyncCatalog` |
+| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
-The packages for the catalog, claims, evidence, wallets and HR arrive with their features.
+The packages for claims, evidence, wallets and HR arrive with their features.
 
 ## Developer guide
 
@@ -34,6 +37,7 @@ cp .env.example .env
 docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
   -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # the catalog; safe to run again
 go run ./cmd/server   # or: make build && ./server
 curl http://localhost:8080/health/dependencies
 ```
@@ -47,6 +51,7 @@ any JWT shape is decoded without a signature check; startup refuses that unless 
 | `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
 | `make migrate` | Applies new migrations. Needs schema-owner rights |
+| `make seed` | Loads or updates the activity catalog. Idempotent |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
 ## Configuration reference
@@ -85,4 +90,5 @@ Every base URL must be `https` (loopback `http` is allowed). Malformed values st
 
 `openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
 `TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user.
-`GET /health` and `GET /health/dependencies` skip auth.
+`GET /health` and `GET /health/dependencies` skip auth. `GET /catalog` returns the launch date, the claim window and
+the active activity tree (`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.

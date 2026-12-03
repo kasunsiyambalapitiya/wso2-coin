@@ -38,6 +38,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
 )
 
@@ -86,10 +87,12 @@ func run() error {
 	}
 
 	guard := handler.NewAccessGuard(cfg.Access)
+	repo := repository.New(db)
 	a := &app{
 		health: handler.NewHealthHandler([]handler.Probe{
 			handler.ErrProbe("database", db.PingContext),
 		}),
+		catalog: handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
 	}
 
 	gin.SetMode(gin.ReleaseMode)

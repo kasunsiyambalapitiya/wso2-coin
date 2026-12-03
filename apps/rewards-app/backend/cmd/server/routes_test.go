@@ -44,7 +44,9 @@ func init() { gin.SetMode(gin.TestMode) }
 // route needs PermAuthenticated in milestone 1. A route added to the table
 // without a row here, or with another permission, fails the test. Each
 // feature adds its rows.
-var expectedPerms = map[string]handler.Permission{}
+var expectedPerms = map[string]handler.Permission{
+	"GET /catalog": handler.PermAuthenticated,
+}
 
 func gin2openapi(path string) string {
 	return regexp.MustCompile(`:([A-Za-z]+)`).ReplaceAllString(path, `{$1}`)

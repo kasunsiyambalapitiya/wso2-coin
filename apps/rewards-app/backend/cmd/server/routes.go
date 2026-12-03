@@ -17,6 +17,8 @@
 package main
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
@@ -41,14 +43,21 @@ type routeDef struct {
 // app holds every handler. routeTable only takes method values, so a zero
 // app is enough for the route tests.
 type app struct {
-	health *handler.HealthHandler
+	health  *handler.HealthHandler
+	catalog *handler.CatalogHandler
 }
 
 // routeTable is the whole API except /health and /health/dependencies, which
 // skip auth. Gin params use the same name as their neighbours in a segment.
 // Each feature adds its rows here, with its permission and rate limit.
 func routeTable(a *app) []routeDef {
-	return []routeDef{}
+	const (
+		get       = http.MethodGet
+		permAuthn = handler.PermAuthenticated
+	)
+	return []routeDef{
+		{get, "/catalog", permAuthn, nil, a.catalog.Get},
+	}
 }
 
 type routerDeps struct {

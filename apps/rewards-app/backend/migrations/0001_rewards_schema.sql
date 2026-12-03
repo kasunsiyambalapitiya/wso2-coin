@@ -14,5 +14,182 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Rewards schema, milestone 1. Every table carries the rw_ prefix (database team rule).
--- The tables are defined in this file. rw_applied_migrations is created by the migrator itself, not here.
+-- Rewards schema, milestone 1: the activity catalog, claims with their evidence, yearly quotas and the
+-- job state (backend-spec §7). Every table carries the rw_ prefix (database team rule); constraint and
+-- index names leave it out: uq_ unique, idx_ plain, fk_ foreign key, ck_ check. Constraint names are unique
+-- per schema in MySQL, so each names its table.
+-- Slugs (catalog ids) are ASCII and compared byte for byte; claim, upload and request ids are CHAR(36) ascii
+-- generated in Go. Times are DATETIME(6) in UTC. Rows that claims point at are never hard-deleted: a retired
+-- activity is set active = false.
+-- user_email and owner_email compare byte for byte (utf8mb4_bin): an accent-insensitive collation would let
+-- two different addresses share a claim list, a quota or a hackathon name. event_key is the same: Go has
+-- already folded case, accents and punctuation (claims.EventKey), so MySQL must not fold any further.
+-- Text lengths count characters, not bytes (utf8mb4): a 500-character note of emoji, Sinhala or Tamil fits.
+-- rw_applied_migrations is created by the migrator itself, not here.
+-- The whole milestone 1 schema is in this one file; later milestones add new numbered files.
+
+CREATE TABLE IF NOT EXISTS rw_categories (
+    id         VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    name       VARCHAR(120) NOT NULL,
+    caption    VARCHAR(200) NOT NULL DEFAULT '',
+    sort_order INT          NOT NULL DEFAULT 0,
+    active     BOOLEAN      NOT NULL DEFAULT TRUE,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS rw_subcategories (
+    id          VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    category_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    name        VARCHAR(120) NOT NULL,
+    sort_order  INT          NOT NULL DEFAULT 0,
+    active      BOOLEAN      NOT NULL DEFAULT TRUE,
+    PRIMARY KEY (id),
+    KEY idx_subcategories_category_sort (category_id, sort_order),
+    CONSTRAINT fk_subcategories_category FOREIGN KEY (category_id) REFERENCES rw_categories (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS rw_activities (
+    id             VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    subcategory_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    name           VARCHAR(200) NOT NULL,
+    hint           VARCHAR(300) NULL,
+    coins          INT          NOT NULL,
+    max_per_year   TINYINT      NULL,
+    limit_text     VARCHAR(60)  NULL, -- overrides the UI's limit wording ("Once", "Every anniversary")
+    approver       ENUM('LEAD','PEOPLE_OPS','HOUSE_OR_PEOPLE_OPS','ORGANIZER','ORGANIZER_OR_PEOPLE_OPS','AUTOMATIC') NOT NULL,
+    event_group    VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL, -- 'hackathon' on both hackathon rows
+    automatic      BOOLEAN      NOT NULL DEFAULT FALSE,
+    sort_order     INT          NOT NULL DEFAULT 0,
+    active         BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at     DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at     DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (id),
+    KEY idx_activities_subcategory_sort (subcategory_id, sort_order),
+    CONSTRAINT fk_activities_subcategory FOREIGN KEY (subcategory_id) REFERENCES rw_subcategories (id),
+    CONSTRAINT ck_activities_coins CHECK (coins > 0),
+    CONSTRAINT ck_activities_max_per_year CHECK (max_per_year IS NULL OR max_per_year > 0),
+    CONSTRAINT ck_activities_automatic CHECK (automatic = (approver = 'AUTOMATIC'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- A claim carries a snapshot of its activity, approver and House, so it stays readable and its coins stay
+-- fixed when the catalog changes (design D6). claim_no is NULL for the instant between the insert, which
+-- gives the row its seq, and the update that sets RW- + seq in the same transaction; a unique index allows
+-- any number of NULLs.
+CREATE TABLE IF NOT EXISTS rw_claims (
+    id                CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    seq               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    claim_no          VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    user_email        VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    user_id           VARCHAR(128) NOT NULL,
+    client_request_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    activity_id       VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    activity_name     VARCHAR(200) NOT NULL,
+    category_name     VARCHAR(120) NOT NULL,
+    subcategory_name  VARCHAR(120) NOT NULL,
+    coins             INT          NOT NULL,
+    approver_kind     ENUM('LEAD','ORGANIZER','PEOPLE_OPS','HOUSE_OR_PEOPLE_OPS') NOT NULL,
+    approver_email    VARCHAR(320) NULL,
+    approver_name     VARCHAR(200) NULL,
+    house_id          INT          NULL,
+    house_name        VARCHAR(120) NULL,
+    event_name        VARCHAR(120) NULL,
+    event_key         VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    date_completed    DATE         NOT NULL,
+    note              VARCHAR(500) NOT NULL,
+    wallet_address    VARCHAR(128) NOT NULL,
+    organizer_email   VARCHAR(320) NULL,
+    status            ENUM('WAITING','APPROVED','REJECTED','WITHDRAWN') NOT NULL,
+    decision_reason   VARCHAR(500) NULL,
+    decided_by_email  VARCHAR(320) NULL,
+    decided_by_name   VARCHAR(200) NULL,
+    decided_at        DATETIME(6)  NULL,
+    version           INT          NOT NULL DEFAULT 1,
+    created_at        DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at        DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_claims_seq (seq),
+    UNIQUE KEY uq_claims_claim_no (claim_no),
+    UNIQUE KEY uq_claims_request (user_email, client_request_id),
+    KEY idx_claims_user_created (user_email, created_at),
+    KEY idx_claims_user_status (user_email, status),
+    KEY idx_claims_activity (activity_id),
+    CONSTRAINT fk_claims_activity FOREIGN KEY (activity_id) REFERENCES rw_activities (id),
+    CONSTRAINT ck_claims_coins CHECK (coins > 0),
+    CONSTRAINT ck_claims_version CHECK (version > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS rw_claim_links (
+    id         BIGINT NOT NULL AUTO_INCREMENT,
+    claim_id   CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    url        VARCHAR(2048) NOT NULL,
+    sort_order INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    KEY idx_claim_links_claim_sort (claim_id, sort_order),
+    CONSTRAINT fk_claim_links_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS rw_claim_events (
+    id          BIGINT NOT NULL AUTO_INCREMENT,
+    claim_id    CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    type        ENUM('SUBMITTED','WITHDRAWN','APPROVED','REJECTED') NOT NULL,
+    actor_email VARCHAR(320) NOT NULL,
+    actor_name  VARCHAR(200) NULL,
+    at          DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    detail      JSON         NULL,
+    PRIMARY KEY (id),
+    KEY idx_claim_events_claim (claim_id, id),
+    CONSTRAINT fk_claim_events_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- Yearly limits: the single count of waiting and approved claims per user, activity and year. It changes only
+-- in the same transaction as the claim's state change (backend-spec §8.3).
+CREATE TABLE IF NOT EXISTS rw_claim_quota (
+    user_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    activity_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    year        SMALLINT NOT NULL,
+    used        TINYINT  NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_email, activity_id, year),
+    CONSTRAINT fk_claim_quota_activity FOREIGN KEY (activity_id) REFERENCES rw_activities (id),
+    CONSTRAINT ck_claim_quota_used CHECK (used >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- One row per waiting or approved claim that has an event name (a hackathon). The primary key is what
+-- stops two parallel claims for one hackathon in a year (design §5.9).
+CREATE TABLE IF NOT EXISTS rw_claim_event_keys (
+    user_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    event_group VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    event_key   VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    year        SMALLINT NOT NULL,
+    claim_id    CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (user_email, event_group, event_key, year),
+    KEY idx_claim_event_keys_claim (claim_id),
+    CONSTRAINT fk_claim_event_keys_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- An upload is unattached (claim_id and attached_at NULL) until a claim is sent with it; the cleanup job
+-- deletes unattached rows and their blobs after the orphan TTL.
+CREATE TABLE IF NOT EXISTS rw_evidence_files (
+    id           CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    owner_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    claim_id     CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    blob_path    VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    file_name    VARCHAR(255) NOT NULL,
+    content_type VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    size_bytes   BIGINT      NOT NULL,
+    created_at   DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    attached_at  DATETIME(6) NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_evidence_files_blob_path (blob_path),
+    KEY idx_evidence_files_owner_claim (owner_email, claim_id),
+    KEY idx_evidence_files_claim_created (claim_id, created_at),
+    CONSTRAINT fk_evidence_files_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id),
+    CONSTRAINT ck_evidence_files_size CHECK (size_bytes > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS rw_job_state (
+    job         VARCHAR(40)  NOT NULL,
+    job_cursor  VARCHAR(100) NULL,
+    last_run_at DATETIME(6)  NULL,
+    last_status VARCHAR(20)  NULL,
+    PRIMARY KEY (job)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

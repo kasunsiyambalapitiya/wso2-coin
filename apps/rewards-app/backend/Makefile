@@ -1,6 +1,6 @@
 BINARY := server
 
-.PHONY: all vet test test-integration build generate migrate lint clean
+.PHONY: all vet test test-integration build generate migrate seed lint clean
 
 all: build
 
@@ -15,7 +15,7 @@ test: vet
 # whose user may create and drop databases, e.g. root:pw@tcp(127.0.0.1:3306)/
 test-integration:
 	@test -n "$$REWARDS_TEST_DATABASE_URL" || (echo "set REWARDS_TEST_DATABASE_URL"; exit 1)
-	go test -race -count=1 ./internal/migrate/...
+	go test -race -count=1 ./internal/migrate/... ./internal/repository/... ./cmd/seed/...
 
 build: test
 	go build -o $(BINARY) ./cmd/server
@@ -28,6 +28,10 @@ generate:
 # Reads DATABASE_URL, or DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME (DB_TLS=false locally).
 migrate:
 	go run ./cmd/migrate
+
+# Loads the activity catalog (design §4) by slug. Idempotent; run it after migrate. Same database settings.
+seed:
+	go run ./cmd/seed
 
 lint:
 	go vet ./...

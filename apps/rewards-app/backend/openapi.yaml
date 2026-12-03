@@ -32,6 +32,28 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/DependencyHealth"
+  /catalog:
+    get:
+      summary: "Claim rules and the activity catalog"
+      description: "The launch date, the claim window and every active category with its sub-categories and activities, in shelf order. Cached by the browser for five minutes (Cache-Control: private, max-age=300). Needs no HR check: browsing works while HR is down."
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              description: "private, max-age=300"
+              schema:
+                type: "string"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Catalog"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
 components:
   securitySchemes:
     jwtAssertion:
@@ -56,6 +78,110 @@ components:
           description: "Stable snake_case code. Clients branch on this, never on message"
       required:
         - "message"
+    Approver:
+      type: "string"
+      enum:
+        - "LEAD"
+        - "PEOPLE_OPS"
+        - "HOUSE_OR_PEOPLE_OPS"
+        - "ORGANIZER"
+        - "ORGANIZER_OR_PEOPLE_OPS"
+        - "AUTOMATIC"
+      description: "Who reviews the activity's claims. AUTOMATIC activities (tenure) are never claimed"
+    CatalogActivity:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          description: "Stable slug from the seed"
+        name:
+          type: "string"
+        coins:
+          type: "integer"
+        maxPerYear:
+          type: "integer"
+          nullable: true
+          description: "Yearly limit, null when there is none"
+        approver:
+          "$ref": "#/components/schemas/Approver"
+        takesOrganizer:
+          type: "boolean"
+          description: "True for ORGANIZER and ORGANIZER_OR_PEOPLE_OPS: the claim may name an organizer"
+        eventGroup:
+          type: "string"
+          nullable: true
+          description: "\"hackathon\" for both hackathon activities, else null. A claim for an activity with an event group needs eventName"
+        automatic:
+          type: "boolean"
+        limitText:
+          type: "string"
+          nullable: true
+          description: "Overrides the UI's limit wording when set (\"Once\", \"Every anniversary\")"
+        hint:
+          type: "string"
+          nullable: true
+      required:
+        - "id"
+        - "name"
+        - "coins"
+        - "maxPerYear"
+        - "approver"
+        - "takesOrganizer"
+        - "eventGroup"
+        - "automatic"
+        - "limitText"
+        - "hint"
+    CatalogSubcategory:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        name:
+          type: "string"
+        activities:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/CatalogActivity"
+      required:
+        - "id"
+        - "name"
+        - "activities"
+    CatalogCategory:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        name:
+          type: "string"
+        caption:
+          type: "string"
+        subcategories:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/CatalogSubcategory"
+      required:
+        - "id"
+        - "name"
+        - "caption"
+        - "subcategories"
+    Catalog:
+      type: "object"
+      properties:
+        launchDate:
+          type: "string"
+          format: "date"
+          description: "REWARDS_LAUNCH_DATE: the earliest date a claim may name"
+        claimWindowDays:
+          type: "integer"
+          description: "REWARDS_CLAIM_WINDOW_DAYS: how many days back a claim may name; 0 = no window"
+        categories:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/CatalogCategory"
+      required:
+        - "launchDate"
+        - "claimWindowDays"
+        - "categories"
     DependencyHealth:
       type: "object"
       description: "One entry per dependency: ok, error or not_configured"
