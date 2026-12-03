@@ -21,9 +21,11 @@
 -- Slugs (catalog ids) are ASCII and compared byte for byte; claim, upload and request ids are CHAR(36) ascii
 -- generated in Go. Times are DATETIME(6) in UTC. Rows that claims point at are never hard-deleted: a retired
 -- activity is set active = false.
--- user_email and owner_email compare byte for byte (utf8mb4_bin): an accent-insensitive collation would let
--- two different addresses share a claim list, a quota or a hackathon name. event_key is the same: Go has
--- already folded case, accents and punctuation (claims.EventKey), so MySQL must not fold any further.
+-- Every stored email (user_email, owner_email, approver_email, organizer_email, decided_by_email, actor_email)
+-- compares byte for byte (utf8mb4_bin): an accent-insensitive collation would let two different addresses share
+-- a claim list, a quota or a hackathon name, and milestone 2 authorizes leads, organizers and deciders by
+-- comparing these columns, so a look-alike address must not match. event_key is the same: Go has already folded
+-- case, accents and punctuation (claims.EventKey), so MySQL must not fold any further.
 -- Text lengths count characters, not bytes (utf8mb4): a 500-character note of emoji, Sinhala or Tamil fits.
 -- rw_applied_migrations is created by the migrator itself, not here.
 -- The whole milestone 1 schema is in this one file; later milestones add new numbered files.
@@ -88,7 +90,7 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     subcategory_name  VARCHAR(120) NOT NULL,
     coins             INT          NOT NULL,
     approver_kind     ENUM('LEAD','ORGANIZER','PEOPLE_OPS','HOUSE_OR_PEOPLE_OPS') NOT NULL,
-    approver_email    VARCHAR(320) NULL,
+    approver_email    VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     approver_name     VARCHAR(200) NULL,
     house_id          INT          NULL,
     house_name        VARCHAR(120) NULL,
@@ -97,10 +99,10 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     date_completed    DATE         NOT NULL,
     note              VARCHAR(500) NOT NULL,
     wallet_address    VARCHAR(128) NOT NULL,
-    organizer_email   VARCHAR(320) NULL,
+    organizer_email   VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     status            ENUM('WAITING','APPROVED','REJECTED','WITHDRAWN') NOT NULL,
     decision_reason   VARCHAR(500) NULL,
-    decided_by_email  VARCHAR(320) NULL,
+    decided_by_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     decided_by_name   VARCHAR(200) NULL,
     decided_at        DATETIME(6)  NULL,
     version           INT          NOT NULL DEFAULT 1,
@@ -132,7 +134,7 @@ CREATE TABLE IF NOT EXISTS rw_claim_events (
     id          BIGINT NOT NULL AUTO_INCREMENT,
     claim_id    CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     type        ENUM('SUBMITTED','WITHDRAWN','APPROVED','REJECTED') NOT NULL,
-    actor_email VARCHAR(320) NOT NULL,
+    actor_email VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     actor_name  VARCHAR(200) NULL,
     at          DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     detail      JSON         NULL,
