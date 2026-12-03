@@ -351,6 +351,15 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
   };
 
   const handleAllowSending = async () => {
+    // The list can change while the confirmation is open. Granting is an upsert, so
+    // confirming for someone no longer listed would add them back with send rights.
+    const stillListed = grants.some(
+      (g) => g.email.toLowerCase() === toAllowSending.toLowerCase()
+    );
+    if (isError || !canShare || !stillListed) {
+      setToAllowSending(null);
+      return;
+    }
     await changeLevel(toAllowSending, WALLET_ROLE.TRANSACT);
     setToAllowSending(null);
   };
