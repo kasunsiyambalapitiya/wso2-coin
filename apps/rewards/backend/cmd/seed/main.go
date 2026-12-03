@@ -29,9 +29,9 @@ import (
 
 	_ "github.com/go-sql-driver/mysql" // registers the "mysql" driver
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/catalog"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/dbconn"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/dbconn"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 // The catalog, in shelf order: a row's place in its list is its sort order. The slugs are the ids of the API

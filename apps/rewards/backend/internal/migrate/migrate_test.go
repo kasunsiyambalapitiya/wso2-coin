@@ -20,7 +20,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
 func TestFilesSortedAndFiltered(t *testing.T) {

@@ -23,7 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
 )
 
 // Fixed messages. Clients branch on errorCode, never on these. Each feature

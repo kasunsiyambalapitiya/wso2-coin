@@ -35,13 +35,13 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/coins"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/hr"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/coins"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
 func main() {

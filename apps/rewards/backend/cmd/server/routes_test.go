@@ -34,8 +34,8 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"gopkg.in/yaml.v3"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 )
 
 func init() { gin.SetMode(gin.TestMode) }

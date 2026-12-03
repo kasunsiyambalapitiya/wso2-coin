@@ -1,4 +1,4 @@
-module github.com/wso2/wso2-coin/apps/rewards-app/backend
+module github.com/wso2/wso2-coin/apps/rewards/backend
 
 go 1.27.4
 

@@ -1,4 +1,4 @@
-# Pre-PR checklist — rewards-app/backend
+# Pre-PR checklist — rewards/backend
 
 Walk this against the diff before every commit and PR. Call out anything that matches.
 

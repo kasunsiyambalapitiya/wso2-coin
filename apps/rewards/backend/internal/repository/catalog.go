@@ -22,8 +22,8 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/catalog"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/store"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
 // Activity is one claimable (or automatic) activity with the names of its shelf. Hint, LimitText and

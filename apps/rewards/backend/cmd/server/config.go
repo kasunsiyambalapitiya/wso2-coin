@@ -29,10 +29,10 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/dbconn"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/httpsec"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/dbconn"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 )
 
 // upstreamConfig is one upstream service: its base URL and the OAuth2

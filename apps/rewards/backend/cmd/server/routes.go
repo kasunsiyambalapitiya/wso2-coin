@@ -21,8 +21,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/handler"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 )
 
 // rateLimit is a per-user token bucket shared by every route that names it.

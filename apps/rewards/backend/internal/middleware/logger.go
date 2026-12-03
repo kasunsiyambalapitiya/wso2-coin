@@ -24,7 +24,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
 // contextHandler adds correlationID and userID from the context to every

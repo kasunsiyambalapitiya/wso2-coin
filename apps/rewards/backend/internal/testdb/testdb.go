@@ -31,8 +31,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
 // EnvVar names the DSN of the test server.

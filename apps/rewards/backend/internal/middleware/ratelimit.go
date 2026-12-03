@@ -24,7 +24,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/time/rate"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
 // limiterIdle is how long an unused bucket is kept before it is dropped.

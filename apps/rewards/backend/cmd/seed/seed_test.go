@@ -23,9 +23,9 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/catalog"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/testdb"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
 
 func activity(t *testing.T, id string) repository.SeedActivity {

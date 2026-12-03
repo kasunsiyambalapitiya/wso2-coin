@@ -34,8 +34,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/httpsec"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
 // JWTAssertionHeader is the header the Choreo gateway sets with the caller's token.

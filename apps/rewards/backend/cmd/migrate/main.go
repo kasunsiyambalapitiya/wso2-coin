@@ -28,9 +28,9 @@ import (
 
 	_ "github.com/go-sql-driver/mysql" // registers the "mysql" driver
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/dbconn"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/dbconn"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
 func main() {

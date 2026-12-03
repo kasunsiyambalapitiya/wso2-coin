@@ -24,9 +24,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/hr"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
 var errDown = errors.New("upstream down")

@@ -29,7 +29,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/store"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
 // MySQL error numbers the repository handles.

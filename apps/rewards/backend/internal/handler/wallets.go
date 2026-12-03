@@ -23,8 +23,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/coins"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/coins"
 )
 
 // WalletLister lists the caller's own wallets (coins.Client).

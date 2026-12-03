@@ -24,11 +24,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/catalog"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/testdb"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
 func scalar[T any](t *testing.T, db *sql.DB, query string, args ...any) T {

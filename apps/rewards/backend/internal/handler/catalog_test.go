@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/catalog"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 type fakeCatalog struct {

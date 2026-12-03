@@ -24,7 +24,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
 )
 
 // mapUpstreamErrorGeneric serves the claim handlers that arrive later. Like every upstream log line it

@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/apierror"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/reqctx"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
 // fakeHR serves the GraphQL endpoint; answer gets the query text and the email variable.

@@ -22,9 +22,9 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/migrate"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/testdb"
-	"github.com/wso2/wso2-coin/apps/rewards-app/backend/migrations"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
 )
 
 func TestMigrationsApplyOnEmptyDB(t *testing.T) {
