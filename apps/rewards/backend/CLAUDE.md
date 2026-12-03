@@ -29,8 +29,8 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
   browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or
   name. A file name is text only: never in a blob path, a log line or a URL. Read URLs are signed per request,
-  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`, and only on `GET /claims/{claimNo}`: a send and a list answer
-  `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
+  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`, and only by `GET /claims/{claimNo}` and the withdrawal response
+  (deliberate: it returns the whole claim); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
   stored blob with no row (the client's own timeout still bounds it); a blob that cannot be removed after a failed
   row insert is logged by upload id (`removeBlob`), never by path or name, and the cleanup sweep takes it later.
 - **No approver email** in any response.

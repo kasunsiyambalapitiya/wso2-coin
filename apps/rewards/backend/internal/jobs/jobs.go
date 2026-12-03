@@ -16,7 +16,9 @@
 
 // Package jobs runs the in-process background jobs. Each job runs on its own
 // ticker, and a run happens only on the replica that gets the job's MySQL
-// GET_LOCK, so each job runs once across replicas.
+// GET_LOCK, so a job runs on one replica at a time. Every replica's tick can win
+// the lock, so with N replicas an hourly job can run up to N times an hour; that
+// is harmless, as the jobs are idempotent.
 package jobs
 
 import (

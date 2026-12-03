@@ -357,7 +357,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Claim"
         "400":
-          description: "Bad JSON, an unknown or mistyped field, a clientRequestId or evidenceIds entry that is not a UUID, an evidenceIds entry named twice, a malformed dateCompleted, no walletAddress or an unknown activityId (no errorCode, the message names the field); or a rule: date_before_launch, date_in_future, date_outside_window, note_required, note_too_long, evidence_required, too_many_files, too_many_links, invalid_link, activity_not_claimable, organizer_not_allowed, organizer_is_self, organizer_not_found, event_name_required, event_name_not_allowed, event_name_too_long, evidence_not_usable (an upload that is not the caller's, already sent, or older than 24 hours)"
+          description: "Bad JSON, an unknown or mistyped field, a clientRequestId or evidenceIds entry that is not a UUID, an evidenceIds entry named twice, a malformed dateCompleted, no walletAddress or an unknown activityId (no errorCode, the message names the field); or a rule: date_before_launch, date_in_future, date_outside_window, note_required, note_too_long, evidence_required, too_many_files, too_many_links, invalid_link, activity_not_claimable, organizer_not_allowed, organizer_is_self, organizer_not_found, event_name_required, event_name_not_allowed, event_name_too_long, evidence_not_usable (an upload that is not the caller's, already sent, or older than EVIDENCE_ORPHAN_TTL, 24 hours by default)"
           content:
             application/json:
               schema:
@@ -823,7 +823,7 @@ components:
         url:
           type: "string"
           nullable: true
-          description: "A 15-minute read URL on GET /claims/{claimNo} only; null in a send or a list, and null there too when evidence storage is off or holds no signing key"
+          description: "A 15-minute read URL, given by GET /claims/{claimNo} and the withdrawal response; null in POST /claims and in lists, and null everywhere when evidence storage is off or holds no signing key"
       required:
         - "id"
         - "fileName"

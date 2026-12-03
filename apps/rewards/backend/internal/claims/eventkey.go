@@ -33,9 +33,13 @@ var folder = cases.Fold()
 // with the non-spacing marks removed (accents), then every run of characters that are neither letters nor
 // digits becomes one space, trimmed at both ends. The result is empty for a name with no letter or digit.
 //
-// Two kinds of character never separate words. Spacing marks (category Mc), the vowel signs of Sinhala and
-// Tamil, belong to their letter, so they stay. Invisible format characters (Cf: zero-width space, joiner,
-// byte-order mark) are dropped, as non-spacing marks are, so inserting one cannot make a name look new.
+// Two kinds of character never separate words. Spacing marks (category Mc) belong to their letter, so they
+// stay: that keeps many Sinhala and Tamil vowel signs inside the word. It does not keep all of them. Some vowel
+// signs (Sinhala U+0DD2 to U+0DD4 and U+0DD6, Tamil U+0BC0) and the viramas (U+0DCA, U+0BCD) are non-spacing
+// (Mn), so they are removed like accents, and two names that differ only in those signs share a key. That is
+// accepted (backend-spec §7.2: equal keys are a hint, not proof). Invisible format characters (Cf: zero-width
+// space, joiner, byte-order mark) are dropped, as non-spacing marks are, so inserting one cannot make a name
+// look new.
 //
 // The key can be longer than the name (NFKC turns ﬃ into "ffi"); CheckEventName holds it to the column's
 // 120 characters. Equal keys are a hint for the same event, not proof: People Operations catches the rest.

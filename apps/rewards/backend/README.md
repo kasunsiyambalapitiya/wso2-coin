@@ -171,7 +171,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /wallets` | The caller's own wallets, default first | |
 | `GET /employees` | Organizer search over active employees (`?q=`, at least 3 characters) | 60 a minute |
 | `POST /evidence` | Uploads one file (`multipart/form-data`, part `file`): 201 `{id, fileName, sizeBytes, contentType}` | 20 a minute |
-| `DELETE /evidence/{id}` | Removes an own upload no claim has taken: 204, otherwise 404 | 20 a minute |
+| `DELETE /evidence/{id}` | Removes an own upload no claim has taken: 204; 404 if it is not the caller's, was sent or is unknown; 503 `evidence_not_configured` or `evidence_unavailable` if the file cannot be deleted (the row is put back, so it can be retried); 500 on a database error | 20 a minute |
 | `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId` | 10 a minute |
 | `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | |
 | `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | |
@@ -192,8 +192,9 @@ caller left out, rate limited to 60 a minute. The list of active employees is re
 503 `hr_unavailable`. `hr.Directory.Find` checks one email against the same list (used to validate an organizer).
 `POST /evidence` takes one `file` part of `multipart/form-data` (at most `EVIDENCE_MAX_UPLOAD_BYTES`, PDF, JPEG or PNG
 judged from the bytes, at most 10 not yet sent per user) and answers 201 `{id, fileName, sizeBytes, contentType}`;
-`DELETE /evidence/{id}` removes an own upload no claim has taken (204, otherwise 404). Both share the `evidence`
-rate limit of 20 a minute. Unset `EVIDENCE_ACCOUNT_URL` makes uploads answer 503 `evidence_not_configured`.
+`DELETE /evidence/{id}` removes an own upload no claim has taken (204; 404 for someone else's, a sent or an unknown
+upload; 503 `evidence_not_configured` or `evidence_unavailable` when the blob cannot be deleted, with the row put back so
+the delete can be retried; 500 on a database error). Both share the `evidence` rate limit of 20 a minute. Unset `EVIDENCE_ACCOUNT_URL` makes uploads answer 503 `evidence_not_configured`.
 `POST /claims` sends a claim (201 `Claim`; 200 with the first claim for a repeated `clientRequestId`), rate limited
 to 10 a minute. It runs the claim rules first, then HR (status `Active` or `Marked leaver`, the lead for a Lead
 activity, the House for a House activity; HR down is 503 `hr_unavailable`), the organizer directory and the caller's
@@ -204,7 +205,7 @@ year (the current UTC year by default).
 the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says
 (`status` takes `WAITING`, `APPROVED`, `REJECTED` or `WITHDRAWN`, in either case; anything else is 400).
 `GET /claims/{claimNo}` is the whole `Claim`, each file with a 15-minute read URL (`null` when evidence storage is off
-or has no signing key); read URLs come from this route only, and a send or a list answers `url: null`. A claim number
+or has no signing key); read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`. A claim number
 that is not `RW-` and four or more digits is 400; someone else's claim is 404. Both answer `Cache-Control: no-store`.
 `POST /claims/{claimNo}/withdrawal` withdraws a waiting claim (no body, 10 a minute with `POST /claims`) and answers the
 whole `Claim` as GET does, `Cache-Control: no-store`. One transaction moves it to `WITHDRAWN` (only while it is still
@@ -282,3 +283,8 @@ first deploy, and again for each environment:
   has no row. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
   net: a deleted blob can then be undeleted. No lifecycle rule is needed: claims keep their evidence, and the job
   removes what no claim took.
+- **HR answer for an unknown `managerEmail` (check on Stage).** A Lead activity looks up the claimant's lead by
+  `managerEmail`. HR may answer an email it does not know with `errors[]` instead of `employee: null`. If it does,
+  every Lead claim for an employee whose `managerEmail` HR cannot find returns 503 `hr_unavailable`, not a claim
+  that People Operations reviews. Check with a real lead lookup on Stage (an employee with a stale `managerEmail`,
+  or a made-up address). The code stays fail-closed on purpose: an `errors[]` answer is never read as "no lead".
