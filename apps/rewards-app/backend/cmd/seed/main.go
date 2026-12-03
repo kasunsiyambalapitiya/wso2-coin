@@ -119,6 +119,11 @@ func dsn() (string, error) {
 		return "", err
 	}
 	mc.ParseTime, mc.Loc = true, time.UTC
+	// created_at and updated_at come from column defaults, so the session zone is UTC like the server's.
+	if mc.Params == nil {
+		mc.Params = map[string]string{}
+	}
+	mc.Params["time_zone"] = "'+00:00'"
 	return mc.FormatDSN(), nil
 }
 

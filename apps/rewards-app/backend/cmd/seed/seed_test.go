@@ -19,6 +19,9 @@ package main
 import (
 	"context"
 	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards-app/backend/internal/repository"
@@ -151,5 +154,25 @@ func TestSeedIsIdempotent(t *testing.T) {
 		if len(tree) != 6 || n != 16 {
 			t.Fatalf("run %d: catalog has %d categories and %d activities, want 6 and 16", run, len(tree), n)
 		}
+	}
+}
+
+// The seed writes created_at and updated_at through column defaults, so its session must be UTC like the
+// server's, whatever the MySQL server's own zone is.
+func TestSeedSessionIsUTC(t *testing.T) {
+	t.Setenv("DATABASE_URL", "u:p@tcp(127.0.0.1:3306)/db")
+	d, err := dsn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := mysql.ParseDSN(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mc.Loc != time.UTC || !mc.ParseTime {
+		t.Errorf("loc = %v, parseTime = %v, want UTC and true", mc.Loc, mc.ParseTime)
+	}
+	if got := mc.Params["time_zone"]; got != "'+00:00'" {
+		t.Errorf("time_zone = %q, want '+00:00'", got)
 	}
 }

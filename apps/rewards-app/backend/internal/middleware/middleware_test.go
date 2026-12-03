@@ -132,9 +132,6 @@ func TestCORSAllowedOrigin(t *testing.T) {
 	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
 		t.Fatalf("Access-Control-Allow-Credentials must never be set, got %q", got)
 	}
-	if !strings.Contains(strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")), "idempotency-key") {
-		t.Fatalf("Idempotency-Key not allowed: %q", rec.Header().Get("Access-Control-Allow-Headers"))
-	}
 }
 
 func TestLoggerWritesOneLinePerRequestWithIDs(t *testing.T) {

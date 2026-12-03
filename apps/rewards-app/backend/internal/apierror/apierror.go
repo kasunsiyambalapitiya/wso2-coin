@@ -59,8 +59,10 @@ func Status(err error) int {
 
 // LogSafe is what to log for an error from an upstream call: the status for
 // an *Error, found through any wrapping, with no body; the error's own text
-// otherwise (a transport error or a timeout carries no upstream body). Every
-// log line that records an upstream failure uses it.
+// otherwise. That text carries no upstream body for a transport error or a
+// timeout. An oauth2 token-fetch error does carry the identity provider's
+// response, which holds no user data. Every log line that records an upstream
+// failure uses it.
 func LogSafe(err error) string {
 	if err == nil {
 		return ""

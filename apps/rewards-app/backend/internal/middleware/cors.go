@@ -19,14 +19,13 @@ package middleware
 import (
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
 const (
 	corsAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-	corsAllowHeaders = "Content-Type, Accept, x-jwt-assertion, Idempotency-Key, X-Correlation-ID"
+	corsAllowHeaders = "Content-Type, Accept, x-jwt-assertion, X-Correlation-ID"
 )
 
 // CORS allows cross-origin calls from the listed origins only. An empty list
@@ -63,15 +62,4 @@ func CORS(allowed []string) gin.HandlerFunc {
 		}
 		c.Next()
 	}
-}
-
-// SplitOrigins is a helper for tests and config: it trims each origin.
-func SplitOrigins(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }

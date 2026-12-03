@@ -63,8 +63,10 @@ func ConfigureLogger() {
 	slog.SetDefault(slog.New(NewContextHandler(slog.NewTextHandler(os.Stderr, nil))))
 }
 
-// Logger writes one "request completed" line per request. It runs after Auth,
-// so the line carries both correlationID and userID.
+// Logger writes one "request completed" line per request. It wraps CORS and
+// Auth, so a refused request is logged too. It reads the request context after
+// the handlers have run, so the line carries the correlationID and, when Auth
+// let the request through, the userID.
 func Logger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()

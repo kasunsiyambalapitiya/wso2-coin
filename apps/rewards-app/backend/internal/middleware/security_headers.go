@@ -15,7 +15,7 @@
 // under the License.
 
 // Package middleware holds the Gin middleware chain, outermost first:
-// SecurityHeaders → CORS → CorrelationID → Auth → Logger → Recovery.
+// SecurityHeaders → CorrelationID → Logger → Recovery → CORS → Auth (cmd/server/routes.go).
 package middleware
 
 import (

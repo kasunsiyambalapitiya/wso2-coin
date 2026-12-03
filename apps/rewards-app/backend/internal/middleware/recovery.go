@@ -25,9 +25,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Recovery turns a handler panic into a 500 with the fixed message. It is the
-// innermost middleware, so Logger still records the 500. The panic value and
-// stack go to the log only.
+// Recovery turns a handler panic into a 500 with the fixed message. It sits
+// inside Logger, so Logger still records the 500, and outside CORS and Auth, so
+// a panic there answers the fixed 500 too. The panic value and stack go to the
+// log only.
 func Recovery() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {

@@ -33,10 +33,6 @@ import (
 // maxBodyBytes caps every request body (larger → 413).
 const maxBodyBytes = 1 << 20
 
-// rawBodyKey holds the decoded body's bytes in the Gin context, for handlers
-// that must tell a JSON null from an absent field.
-const rawBodyKey = "rewards.rawBody"
-
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // validator is implemented by request bodies with required fields. The error
@@ -58,7 +54,6 @@ func readJSON(c *gin.Context, dst any) bool {
 		writeError(c, http.StatusBadRequest, ErrMsgBadRequest)
 		return false
 	}
-	c.Set(rawBodyKey, raw)
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
