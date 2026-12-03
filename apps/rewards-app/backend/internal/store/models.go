@@ -216,36 +216,37 @@ type Category struct {
 }
 
 type Claim struct {
-	ID              string
-	Seq             uint64
-	ClaimNo         sql.NullString
-	UserEmail       string
-	UserID          string
-	ClientRequestID string
-	ActivityID      string
-	ActivityName    string
-	CategoryName    string
-	SubcategoryName string
-	Coins           int32
-	ApproverKind    ApproverKind
-	ApproverEmail   sql.NullString
-	ApproverName    sql.NullString
-	HouseID         sql.NullInt32
-	HouseName       sql.NullString
-	EventName       sql.NullString
-	EventKey        sql.NullString
-	DateCompleted   time.Time
-	Note            string
-	WalletAddress   string
-	OrganizerEmail  sql.NullString
-	Status          ClaimStatus
-	DecisionReason  sql.NullString
-	DecidedByEmail  sql.NullString
-	DecidedByName   sql.NullString
-	DecidedAt       sql.NullTime
-	Version         int32
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                string
+	Seq               uint64
+	ClaimNo           sql.NullString
+	UserEmail         string
+	UserID            string
+	ClientRequestID   string
+	ActivityID        string
+	ActivityName      string
+	CategoryName      string
+	SubcategoryName   string
+	Coins             int32
+	ApproverKind      ApproverKind
+	ApproverEmail     sql.NullString
+	ApproverName      sql.NullString
+	HouseID           sql.NullInt32
+	HouseName         sql.NullString
+	EventName         sql.NullString
+	EventKey          sql.NullString
+	DateCompleted     time.Time
+	Note              string
+	WalletAddress     string
+	CountsTowardLimit bool
+	OrganizerEmail    sql.NullString
+	Status            ClaimStatus
+	DecisionReason    sql.NullString
+	DecidedByEmail    sql.NullString
+	DecidedByName     sql.NullString
+	DecidedAt         sql.NullTime
+	Version           int32
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 type ClaimEvent struct {

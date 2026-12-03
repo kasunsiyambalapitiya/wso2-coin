@@ -161,6 +161,93 @@ func TestSchemaConstraints(t *testing.T) {
 	}
 }
 
+// A claim has a House exactly when its approver kind is HOUSE_OR_PEOPLE_OPS (a missing House falls back to
+// PEOPLE_OPS at send time), and an evidence upload is attached to a claim exactly when attached_at is set.
+// Each rule is a CHECK, so a bug in the claim flow fails loudly instead of leaving a half-set row.
+func TestSchemaChecksKeepRowsConsistent(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	if err := repository.New(db).SyncCatalog(ctx, schemaSeed); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(id, kind string, houseID any) error {
+		_, err := db.Exec(`INSERT INTO rw_claims (id, user_email, user_id, client_request_id, activity_id, activity_name,
+			category_name, subcategory_name, coins, approver_kind, house_id, date_completed, note, wallet_address, status)
+			VALUES (?, 'you@wso2.com', 'u-1', ?, 'act', 'Act', 'Cat', 'Sub', 5, ?, ?, '2027-03-02', 'n', '0xabc', 'WAITING')`,
+			id, id, kind, houseID)
+		return err
+	}
+	refused := func(err error, name string) bool { return err != nil && strings.Contains(err.Error(), name) }
+
+	if err := claim("c-house", "HOUSE_OR_PEOPLE_OPS", 3); err != nil {
+		t.Errorf("a House approver with a House was refused: %v", err)
+	}
+	if err := claim("c-plain", "PEOPLE_OPS", nil); err != nil {
+		t.Errorf("People Operations without a House was refused: %v", err)
+	}
+	if err := claim("c-nohouse", "HOUSE_OR_PEOPLE_OPS", nil); !refused(err, "ck_claims_house") {
+		t.Errorf("HOUSE_OR_PEOPLE_OPS without a house_id: %v, want a violation of ck_claims_house", err)
+	}
+	if err := claim("c-stray", "PEOPLE_OPS", 3); !refused(err, "ck_claims_house") {
+		t.Errorf("a house_id on a PEOPLE_OPS claim: %v, want a violation of ck_claims_house", err)
+	}
+
+	upload := func(id string, claimID, attachedAt any) error {
+		_, err := db.Exec(`INSERT INTO rw_evidence_files (id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, attached_at)
+			VALUES (?, 'you@wso2.com', ?, ?, 'f.pdf', 'application/pdf', 10, ?)`, id, claimID, "blob/"+id, attachedAt)
+		return err
+	}
+	if err := upload("e-free", nil, nil); err != nil {
+		t.Errorf("an unattached upload was refused: %v", err)
+	}
+	if err := upload("e-bound", "c-house", "2027-03-02 10:00:00"); err != nil {
+		t.Errorf("an attached upload was refused: %v", err)
+	}
+	if err := upload("e-no-time", "c-house", nil); !refused(err, "ck_evidence_files_attached") {
+		t.Errorf("a claim_id without attached_at: %v, want a violation of ck_evidence_files_attached", err)
+	}
+	if err := upload("e-no-claim", nil, "2027-03-02 10:00:00"); !refused(err, "ck_evidence_files_attached") {
+		t.Errorf("attached_at without a claim_id: %v, want a violation of ck_evidence_files_attached", err)
+	}
+
+	// The quota marker (backend-spec §7) starts false; the claim flow sets it when a claim takes a slot.
+	if got := scalar[bool](t, db, `SELECT counts_toward_limit FROM rw_claims WHERE id = 'c-plain'`); got {
+		t.Error("counts_toward_limit is not false by default")
+	}
+}
+
+// Every stored email and event key compares byte for byte (utf8mb4_bin), see the header of 0001. The query
+// covers every column named *_email, so a column a later migration adds is held to the same rule.
+func TestEmailColumnsAreBinary(t *testing.T) {
+	db := testdb.Open(t)
+	rows, err := db.Query(`SELECT table_name, column_name, collation_name FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND (column_name LIKE '%\_email' OR column_name = 'event_key')
+		ORDER BY table_name, column_name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var table, column string
+		var collation sql.NullString
+		if err := rows.Scan(&table, &column, &collation); err != nil {
+			t.Fatal(err)
+		}
+		seen++
+		if collation.String != "utf8mb4_bin" {
+			t.Errorf("%s.%s has collation %q, want utf8mb4_bin", table, column, collation.String)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	// Ten at milestone 1; a lower bound keeps a query that matches nothing from passing.
+	if seen < 10 {
+		t.Errorf("found %d email and event_key columns, want at least 10", seen)
+	}
+}
+
 func activityIDs(tree []repository.CategoryTree) []string {
 	var ids []string
 	for _, c := range tree {

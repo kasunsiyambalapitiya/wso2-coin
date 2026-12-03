@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     date_completed    DATE         NOT NULL,
     note              VARCHAR(500) NOT NULL,
     wallet_address    VARCHAR(128) NOT NULL,
+    -- Set when the claim took a rw_claim_quota slot at send time. Withdraw and reject give the slot back only
+    -- when it is set, so a catalog change after the send cannot unbalance the count: it snapshots the limit
+    -- the way coins snapshots the value.
+    counts_toward_limit BOOLEAN    NOT NULL DEFAULT FALSE,
     organizer_email   VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     status            ENUM('WAITING','APPROVED','REJECTED','WITHDRAWN') NOT NULL,
     decision_reason   VARCHAR(500) NULL,
@@ -117,7 +121,10 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     KEY idx_claims_activity (activity_id),
     CONSTRAINT fk_claims_activity FOREIGN KEY (activity_id) REFERENCES rw_activities (id),
     CONSTRAINT ck_claims_coins CHECK (coins > 0),
-    CONSTRAINT ck_claims_version CHECK (version > 0)
+    CONSTRAINT ck_claims_version CHECK (version > 0),
+    -- A House exists exactly when the House approves; with no House on the HR record the claim falls back to
+    -- PEOPLE_OPS (backend-spec §8).
+    CONSTRAINT ck_claims_house CHECK ((approver_kind = 'HOUSE_OR_PEOPLE_OPS') = (house_id IS NOT NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS rw_claim_links (
@@ -185,7 +192,8 @@ CREATE TABLE IF NOT EXISTS rw_evidence_files (
     KEY idx_evidence_files_owner_claim (owner_email, claim_id),
     KEY idx_evidence_files_claim_created (claim_id, created_at),
     CONSTRAINT fk_evidence_files_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id),
-    CONSTRAINT ck_evidence_files_size CHECK (size_bytes > 0)
+    CONSTRAINT ck_evidence_files_size CHECK (size_bytes > 0),
+    CONSTRAINT ck_evidence_files_attached CHECK ((claim_id IS NULL) = (attached_at IS NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS rw_job_state (
