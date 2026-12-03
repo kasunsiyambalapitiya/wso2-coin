@@ -165,7 +165,7 @@ func (h *EvidenceHandler) Delete(c *gin.Context) {
 	if err := h.blobs.Delete(done, up.BlobPath); err != nil {
 		if restoreErr := h.store.CreateUpload(done, *up); restoreErr != nil {
 			slog.ErrorContext(ctx, "evidence: put back after a failed blob delete failed; the blob is left without a row",
-				"uploadID", up.ID, "err", restoreErr)
+				"uploadID", up.ID, "err", apierror.LogSafe(restoreErr))
 		}
 		h.writeBlobError(c, "evidence: delete failed", err)
 		return

@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestLogSafeNeverShowsAnUpstreamBody(t *testing.T) {
@@ -62,5 +64,24 @@ func TestLogSafeKeepsTransportErrorText(t *testing.T) {
 func TestLogSafeNil(t *testing.T) {
 	if got := LogSafe(nil); got != "" {
 		t.Fatalf("LogSafe(nil) = %q", got)
+	}
+}
+
+// A MySQL error's message echoes the values it is about: a duplicate entry quotes the key, which can hold an
+// email. Only its number is logged.
+func TestLogSafeHidesTheMySQLMessage(t *testing.T) {
+	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'you@wso2.com-0192f3a4' for key 'rw_claims.uq_claims_request'"}
+	for name, err := range map[string]error{
+		"direct":        dup,
+		"wrapped":       fmt.Errorf("insert claim: %w", dup),
+		"wrapped twice": fmt.Errorf("submit: %w", fmt.Errorf("repository: %w", dup)),
+	} {
+		got := LogSafe(err)
+		if strings.Contains(got, "wso2.com") || strings.Contains(got, "Duplicate entry") || strings.Contains(got, "uq_claims") {
+			t.Errorf("%s: LogSafe leaked the MySQL message: %q", name, got)
+		}
+		if !strings.Contains(got, "1062") {
+			t.Errorf("%s: LogSafe = %q, want the error number 1062", name, got)
+		}
 	}
 }

@@ -21,8 +21,9 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   never logged, never returned (`apierror.LogSafe`).
 - **Logs.** Never log emails, names, notes, links, file names, tokens or balances. `userID` and
-  `correlationID` are added by the slog handler. An upstream failure is logged as `apierror.LogSafe(err)`
-  (the status, never the body, which can echo an address), not as `err`: `Error()` includes the body.
+  `correlationID` are added by the slog handler. An upstream or database failure is logged as
+  `apierror.LogSafe(err)` (the status, never the body, which can echo an address; a MySQL error's number,
+  never its message, as a duplicate entry quotes the key), not as `err`. `writeInternal` does this.
   `LogSafe` exists only in this copy of `apierror`; the Swag Store logs bodies.
 - **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
   browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or

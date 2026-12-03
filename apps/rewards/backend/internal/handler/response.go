@@ -69,9 +69,10 @@ func writeJSON(c *gin.Context, status int, v any) {
 	c.JSON(status, v)
 }
 
-// writeInternal logs err with the correlation id and writes the fixed 500.
+// writeInternal logs err with the correlation id and writes the fixed 500. The log holds apierror.LogSafe(err):
+// a MySQL error's number and an upstream status, never their text, which can quote an email.
 func writeInternal(c *gin.Context, msg string, err error) {
-	slog.ErrorContext(c.Request.Context(), msg, "err", err)
+	slog.ErrorContext(c.Request.Context(), msg, "err", apierror.LogSafe(err))
 	writeError(c, http.StatusInternalServerError, ErrMsgInternal)
 }
 
