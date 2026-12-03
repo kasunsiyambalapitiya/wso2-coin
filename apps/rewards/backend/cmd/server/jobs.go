@@ -30,13 +30,19 @@ func simple(f func(ctx context.Context) error) func(context.Context, repository.
 	return func(ctx context.Context, _ repository.JobState) (string, error) { return "", f(ctx) }
 }
 
-// backgroundJobs is the job table (backend-spec §9): one job, the evidence cleanup, hourly. It exists only
-// when evidence storage is set up, since without storage there are no uploads to clean.
+// firstCleanup is the wait before the cleanup's first run. Stage redeploys more often than hourly, so a replica
+// would be replaced before an hourly tick ever came; the run a few minutes after the start still takes the job's
+// lock, so replicas starting together do not all run it.
+const firstCleanup = 2 * time.Minute
+
+// backgroundJobs is the job table (backend-spec §9): one job, the evidence cleanup, hourly with its first run
+// firstCleanup after the start. It exists only when evidence storage is set up, since without storage there are
+// no uploads to clean.
 func backgroundJobs(cfg *Config, store jobs.OrphanStore, blobs *evidence.Client) []jobs.Job {
 	if blobs.Health() == evidence.HealthNotConfigured {
 		return nil
 	}
 	return []jobs.Job{
-		{Name: "evidence_cleanup", Every: time.Hour, Run: simple(jobs.EvidenceCleanup(store, blobs, cfg.Evidence.OrphanTTL, time.Now))},
+		{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(jobs.EvidenceCleanup(store, blobs, cfg.Evidence.OrphanTTL, time.Now))},
 	}
 }

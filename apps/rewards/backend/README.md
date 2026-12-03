@@ -73,8 +73,8 @@ curl -H "x-jwt-assertion: $JWT" -F file=@receipt.pdf http://localhost:8080/evide
 ```
 
 `make seed` creates the container only when `EVIDENCE_ACCOUNT_KEY` is set, which the service accepts only for a
-loopback account URL; in Azure, ops create it (see Deployment). The evidence cleanup job runs hourly whenever
-evidence storage is set up; `JOBS_ENABLED=false` turns it off for a local run.
+loopback account URL; in Azure, ops create it (see Deployment). The evidence cleanup job runs hourly (its first run
+two minutes after the start) whenever evidence storage is set up; `JOBS_ENABLED=false` turns it off for a local run.
 
 To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
 without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
@@ -222,8 +222,9 @@ and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who
 
 ## Background jobs
 
-One job, `evidence_cleanup`, runs hourly (its first run is an hour after the replica starts). It exists only where
-evidence storage is set up, and `JOBS_ENABLED=false` turns it off on a replica. A MySQL `GET_LOCK` per job, taken on
+One job, `evidence_cleanup`, runs hourly, with its first run two minutes after the replica starts (Stage redeploys
+more often than hourly, so an hourly first tick might never come; that run takes the job's lock too). It exists only
+where evidence storage is set up, and `JOBS_ENABLED=false` turns it off on a replica. A MySQL `GET_LOCK` per job, taken on
 a connection from a small pool of its own, lets one replica run it at a time; `rw_job_state` keeps the last run
 and its status. Each run takes the cutoff `EVIDENCE_ORPHAN_TTL` plus one hour (a send refuses an upload older than
 the TTL, so nothing older can still be attached) and does two things, at most 500 of each:

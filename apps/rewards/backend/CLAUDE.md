@@ -42,7 +42,8 @@ user assertion in the request context so slog and the clients never import Gin.
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
   the columns are `utf8mb4_bin`.
-- **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`), runs through the runner: a MySQL `GET_LOCK`
+- **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`; its first run is 2 minutes after the start,
+  `Job.FirstAfter`, because Stage redeploys more often than hourly), runs through the runner: a MySQL `GET_LOCK`
   per job on its own small pool, one replica at a time. It deletes only what is older than `EVIDENCE_ORPHAN_TTL`
   plus the 1 h margin (`jobs.CleanupMargin`), because a send refuses uploads older than the TTL and so cannot
   attach them. The blob goes before its row, and the row only `WHERE claim_id IS NULL`; a blob error keeps the

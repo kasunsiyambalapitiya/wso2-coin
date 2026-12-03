@@ -189,6 +189,62 @@ func TestNewDailyJobWaitsForItsHour(t *testing.T) {
 	}
 }
 
+// A job that ticks hourly must not wait an hour for its first run: Stage redeploys more often than that, so a
+// replica could be replaced before it ever ran the job. FirstAfter is the wait before the first tick; the lock
+// and the run are the same as for any other tick.
+func TestRunnerFirstTickIsNotAFullIntervalAway(t *testing.T) {
+	r := NewRunner(&fakeLocks{})
+	ran := make(chan struct{}, 8)
+	job := Job{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: 10 * time.Millisecond,
+		Run: func(context.Context, repository.JobState) (string, error) { ran <- struct{}{}; return "", nil }}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{job})
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("an hourly job with FirstAfter 10ms did not run within 5s of the start")
+	}
+	cancel()
+	r.Stop(context.Background())
+	select {
+	case <-ran:
+		t.Fatal("the job ran a second time within the hour")
+	default:
+	}
+}
+
+// Without FirstAfter a job's first tick is one interval away, as before; a daily job ticks every minute.
+func TestRunnerFirstTickDefaults(t *testing.T) {
+	for name, tc := range map[string]struct {
+		job          Job
+		wantFirst    time.Duration
+		wantInterval time.Duration
+	}{
+		"hourly, no first delay": {Job{Every: time.Hour}, time.Hour, time.Hour},
+		"hourly, first after 2m": {Job{Every: time.Hour, FirstAfter: 2 * time.Minute}, 2 * time.Minute, time.Hour},
+		"daily":                  {Job{Daily: &Daily{Hour: 2, Loc: time.UTC}}, time.Minute, time.Minute},
+	} {
+		first, every := tc.job.schedule()
+		if first != tc.wantFirst || every != tc.wantInterval {
+			t.Errorf("%s: schedule = %v, %v; want %v, %v", name, first, every, tc.wantFirst, tc.wantInterval)
+		}
+	}
+}
+
+// A replica that is stopped before the first tick never runs the job.
+func TestRunnerStopBeforeFirstTick(t *testing.T) {
+	r := NewRunner(&fakeLocks{})
+	job := Job{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: time.Hour,
+		Run: func(context.Context, repository.JobState) (string, error) {
+			t.Error("ran after the shutdown")
+			return "", nil
+		}}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{job})
+	cancel()
+	r.Stop(context.Background())
+}
+
 // Shutdown stops new runs but lets a run in progress finish, so a cleanup is not left halfway.
 func TestRunnerStopLetsARunInProgressFinish(t *testing.T) {
 	r := NewRunner(&fakeLocks{})

@@ -63,6 +63,10 @@ func TestBackgroundJobs(t *testing.T) {
 	if len(list) != 1 || list[0].Name != "evidence_cleanup" || list[0].Every != time.Hour || list[0].Daily != nil {
 		t.Fatalf("jobs = %+v, want evidence_cleanup every hour", list)
 	}
+	// Stage redeploys more often than hourly, so the first run comes minutes after the start, not an hour.
+	if first := list[0].FirstAfter; first <= 0 || first > 5*time.Minute {
+		t.Fatalf("first run %v after the start, want a few minutes", first)
+	}
 	cursor, err := list[0].Run(context.Background(), repository.JobState{})
 	if err == nil || cursor != "" {
 		t.Fatalf("Run = %q, %v, want the store's failure and no cursor", cursor, err)

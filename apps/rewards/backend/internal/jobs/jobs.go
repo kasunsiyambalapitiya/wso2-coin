@@ -61,13 +61,30 @@ func (d Daily) due(lastRun *time.Time, now time.Time) bool {
 }
 
 // Job is one background job. Every is the tick; a Daily job checks each tick
-// whether today's run is still due. Run gets the saved state and returns the
-// cursor to save.
+// whether today's run is still due. FirstAfter, when set, is the wait before
+// the first tick, so a job that ticks hourly does not wait an hour after the
+// replica starts (a replica that is redeployed more often than that would
+// never run it); every tick after it is Every apart. Run gets the saved state
+// and returns the cursor to save.
 type Job struct {
-	Name  string
-	Every time.Duration
-	Daily *Daily
-	Run   func(ctx context.Context, st repository.JobState) (string, error)
+	Name       string
+	Every      time.Duration
+	FirstAfter time.Duration
+	Daily      *Daily
+	Run        func(ctx context.Context, st repository.JobState) (string, error)
+}
+
+// schedule is the wait before the job's first tick and the interval after it.
+func (j Job) schedule() (first, every time.Duration) {
+	every = j.Every
+	if j.Daily != nil && every == 0 {
+		every = time.Minute
+	}
+	first = every
+	if j.FirstAfter > 0 {
+		first = j.FirstAfter
+	}
+	return first, every
 }
 
 // LockStore is the job lock and state (repository.Store).
@@ -94,13 +111,23 @@ func (r *Runner) Start(ctx context.Context, jobs []Job) {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	r.cancelRuns = cancel
 	for _, j := range jobs {
-		every := j.Every
-		if j.Daily != nil && every == 0 {
-			every = time.Minute
-		}
+		first, every := j.schedule()
 		r.running.Add(1)
 		go func(j Job) {
 			defer r.running.Done()
+			// The first tick comes after its own wait, then the job ticks every interval. Each tick, the
+			// first included, takes the job's lock like any other.
+			wait := time.NewTimer(first)
+			select {
+			case <-ctx.Done():
+				wait.Stop()
+				return
+			case <-wait.C:
+				if ctx.Err() != nil {
+					return
+				}
+				r.tick(runCtx, j)
+			}
 			t := time.NewTicker(every)
 			defer t.Stop()
 			for {
