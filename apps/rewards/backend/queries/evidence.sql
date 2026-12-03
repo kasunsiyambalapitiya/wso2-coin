@@ -55,3 +55,19 @@ SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes
 FROM rw_evidence_files
 WHERE claim_id = ?
 ORDER BY created_at, id;
+
+-- name: ListOrphanUploads :many
+-- The cleanup job's candidates: unattached uploads created before the cutoff, oldest first.
+SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
+FROM rw_evidence_files
+WHERE claim_id IS NULL AND created_at < ?
+ORDER BY created_at, id
+LIMIT ?;
+
+-- name: DeleteOrphanUpload :execrows
+-- The cleanup's delete: a claim that took the upload after it was chosen keeps it.
+DELETE FROM rw_evidence_files WHERE id = ? AND claim_id IS NULL;
+
+-- name: ListKnownBlobPaths :many
+-- Which of these blob paths have a row, attached or not.
+SELECT blob_path FROM rw_evidence_files WHERE blob_path IN (sqlc.slice('paths'));

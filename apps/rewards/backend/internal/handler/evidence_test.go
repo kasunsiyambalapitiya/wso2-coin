@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -123,8 +124,10 @@ type fakeBlobs struct {
 	health    string
 	puts      []fakePut
 	putErr    error
+	putCtxErr error // the context's error when Put was called
 	deletes   []string
 	deleteErr error
+	deleteCtx []error // the context's error at each Delete
 }
 
 type fakePut struct {
@@ -132,7 +135,8 @@ type fakePut struct {
 	body                        []byte
 }
 
-func (f *fakeBlobs) Put(_ context.Context, path string, body []byte, contentType, fileName string) error {
+func (f *fakeBlobs) Put(ctx context.Context, path string, body []byte, contentType, fileName string) error {
+	f.putCtxErr = ctx.Err()
 	if f.putErr != nil {
 		return f.putErr
 	}
@@ -140,8 +144,9 @@ func (f *fakeBlobs) Put(_ context.Context, path string, body []byte, contentType
 	return nil
 }
 
-func (f *fakeBlobs) Delete(_ context.Context, path string) error {
+func (f *fakeBlobs) Delete(ctx context.Context, path string) error {
 	f.deletes = append(f.deletes, path)
+	f.deleteCtx = append(f.deleteCtx, ctx.Err())
 	return f.deleteErr
 }
 
@@ -428,6 +433,44 @@ func TestEvidenceRowFailureRemovesTheBlob(t *testing.T) {
 	}
 	if len(blobs.puts) != 1 || len(blobs.deletes) != 1 || blobs.deletes[0] != blobs.puts[0].path {
 		t.Fatalf("puts %v, deletes %v", blobs.puts, blobs.deletes)
+	}
+}
+
+// A blob that is left without a row is named in the log by its upload id: the path and the file name never
+// appear there, and the id is what finds the blob again.
+func TestEvidenceRemoveBlobFailureLogsTheUploadID(t *testing.T) {
+	logs := captureLogs(t)
+	store := &fakeEvidenceStore{createErr: []error{errors.New("db down")}}
+	blobs := &fakeBlobs{deleteErr: errors.New("evidence: delete failed: 503 ServerBusy")}
+	body, ct := formBody(t, part{name: "file", filename: "secret-name.pdf", contentType: "application/pdf", body: pdfBytes})
+	rec := upload(uploadRouter(newEvidenceHandler(store, blobs), nil), body, ct)
+	if rec.Code != http.StatusInternalServerError || len(blobs.puts) != 1 {
+		t.Fatalf("row failed = %d %s, puts %d", rec.Code, rec.Body, len(blobs.puts))
+	}
+	id := strings.TrimSuffix(path.Base(blobs.puts[0].path), ".pdf")
+	out := logs.String()
+	if !strings.Contains(out, "uploadID="+id) || !strings.Contains(out, "ServerBusy") {
+		t.Errorf("the log does not name the upload and the cause: %q", out)
+	}
+	for _, leak := range []string{"claims/", "secret-name", employee.Email} {
+		if strings.Contains(out, leak) {
+			t.Errorf("the log carries %q: %s", leak, out)
+		}
+	}
+}
+
+// A browser that gives up while the file is going to storage must not leave a blob that no row points at: the
+// storage call goes on without the request's cancellation, and the client's own timeout still bounds it.
+func TestEvidenceUploadPutSurvivesAClientAbort(t *testing.T) {
+	store, blobs := &fakeEvidenceStore{}, &fakeBlobs{}
+	body, ct := formBody(t, file(pdfBytes))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the browser is already gone when the file reaches storage
+	req := httptest.NewRequest(http.MethodPost, "/evidence", strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Content-Type", ct)
+	uploadRouter(newEvidenceHandler(store, blobs), nil).ServeHTTP(httptest.NewRecorder(), req)
+	if len(blobs.puts) != 1 || blobs.putCtxErr != nil {
+		t.Fatalf("puts %d, the context at Put = %v, want it live", len(blobs.puts), blobs.putCtxErr)
 	}
 }
 

@@ -24,20 +24,32 @@ user assertion in the request context so slog and the clients never import Gin.
   `correlationID` are added by the slog handler. An upstream or database failure is logged as
   `apierror.LogSafe(err)` (the status, never the body, which can echo an address; a MySQL error's number,
   never its message, as a duplicate entry quotes the key), not as `err`. `writeInternal` does this.
-  `LogSafe` exists only in this copy of `apierror`; the Swag Store logs bodies.
+  `LogSafe` exists only in this copy of `apierror`; the Swag Store logs bodies. The job runner is a copy of the
+  Swag Store's too, with its two `err` log fields changed to `LogSafe`.
 - **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
   browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or
   name. A file name is text only: never in a blob path, a log line or a URL. Read URLs are signed per request,
   15 minutes, `sp=r`, `sr=b`, `rscd=attachment`, and only on `GET /claims/{claimNo}`: a send and a list answer
-  `url: null`.
+  `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
+  stored blob with no row (the client's own timeout still bounds it); a blob that cannot be removed after a failed
+  row insert is logged by upload id (`removeBlob`), never by path or name, and the cleanup sweep takes it later.
 - **No approver email** in any response.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec
   §8.1 step 8, and leaves WAITING only through the transactions of its state changes (`WithdrawClaim`, §8.2: a
   conditional `UPDATE … status = 'WAITING' AND version = ?`). A yearly limit changes only through the conditional
-  `UPDATE … used < max` (never a count) and the guarded `used > 0` release, and `counts_toward_limit` records
-  whether the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are told apart by index name
-  (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased: the columns are `utf8mb4_bin`.
+  `UPDATE … used < max` (never a count) and the guarded `used > 0` release. `counts_toward_limit` records whether
+  the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
+  told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
+  the columns are `utf8mb4_bin`.
+- **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`), runs through the runner: a MySQL `GET_LOCK`
+  per job on its own small pool, one replica at a time. It deletes only what is older than `EVIDENCE_ORPHAN_TTL`
+  plus the 1 h margin (`jobs.CleanupMargin`), because a send refuses uploads older than the TTL and so cannot
+  attach them. The blob goes before its row, and the row only `WHERE claim_id IS NULL`; a blob error keeps the
+  row. The sweep touches only `claims/` blobs of an upload's name that have no row. Both steps stop at 500 a run.
+  Its log carries counts only (`evidence_cleanup`). `cmd/server/jobs.go` builds the job only when evidence storage
+  is set up; `JOBS_ENABLED=false` turns it off. A new job goes in `backgroundJobs` and logs failures through
+  `apierror.LogSafe`, as the runner does.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every

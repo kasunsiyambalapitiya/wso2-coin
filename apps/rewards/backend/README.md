@@ -20,16 +20,17 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
-| `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
+| `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the reads (`ListClaims`, `ClaimDetail`) and the yearly limits (`Limits`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
-| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`) |
+| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of `claims/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`) |
+| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it) and `EvidenceCleanup`, the hourly job (see Background jobs) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
 ## Developer guide
@@ -53,6 +54,28 @@ curl http://localhost:8080/health/dependencies
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` and `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass).
 Without the fakes running, `/users/me` reports `hrAvailable: false`, `/wallets` answers 503 and `GET /employees` answers 503 `hr_unavailable`.
 
+### Evidence files with Azurite
+
+Evidence files go to a private Blob container. To try uploads locally, run Azurite, Microsoft's Blob emulator,
+and point the service at it with its published development key (the commented block in `.env.example`). Without
+`EVIDENCE_ACCOUNT_URL` the service still runs: uploads answer 503 `evidence_not_configured` and a claim can be
+sent with links only.
+
+```bash
+docker run -d --name rewards-azurite -p 127.0.0.1:10000:10000 \
+  mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+# the server reads .env (uncomment EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY there); make seed reads only the
+# environment, so export the same two for it:
+export EVIDENCE_ACCOUNT_URL=http://127.0.0.1:10000/devstoreaccount1 EVIDENCE_ACCOUNT_KEY=<Azurite's key>
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # also creates the rewards-evidence container
+go run ./cmd/server
+curl -H "x-jwt-assertion: $JWT" -F file=@receipt.pdf http://localhost:8080/evidence     # 201 {"id": ...}
+```
+
+`make seed` creates the container only when `EVIDENCE_ACCOUNT_KEY` is set, which the service accepts only for a
+loopback account URL; in Azure, ops create it (see Deployment). The evidence cleanup job runs hourly whenever
+evidence storage is set up; `JOBS_ENABLED=false` turns it off for a local run.
+
 To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
 without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
 
@@ -73,47 +96,89 @@ employee, change `email`; the fakes' special names are listed under "API surface
 | `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
 | `make migrate` | Applies new migrations. Needs schema-owner rights |
-| `make seed` | Loads or updates the activity catalog. Idempotent |
+| `make seed` | Loads or updates the activity catalog. Idempotent. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container |
 | `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
 ## Configuration reference
 
+Env vars only; real environment variables win over `.env`. **Required** means startup exits, naming the variable,
+when it is unset or empty. A malformed value stops startup too, and every problem is named at once.
+
 | Var | Required | Default | Description |
 |---|---|---|---|
 | `PORT` | No | `8080` | Listen port |
-| `REST_READ_TIMEOUT` · `REST_WRITE_TIMEOUT` | No | `60s` | Server timeouts |
-| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call |
+| `REST_READ_TIMEOUT` | No | `60s` | HTTP server read timeout |
+| `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` turns the background jobs off on this replica |
-| `AUTH_JWKS_ENDPOINT` · `AUTH_ISSUER` · `AUTH_AUDIENCE` | Yes | — | Token checks. Audience is a comma list |
-| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only; loopback upstreams only |
-| `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Other domains get 403 `not_wso2` |
-| `DATABASE_URL` or `DB_HOST` · `DB_PORT` · `DB_USER` · `DB_PASSWORD` · `DB_NAME` | Yes | port `3306` | MySQL |
-| `DB_TLS` · `DB_CA_CERT` | No | `true` · none | TLS to MySQL; PEM for a private CA (`\n` allowed) |
-| `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle = half |
-| `OAUTH2_CLIENT_ID` · `OAUTH2_CLIENT_SECRET` · `OAUTH2_TOKEN_URL` | Yes | — | Rewards' own client-credentials app (secret in a Choreo secret) |
-| `TRANSACTION_SERVICE_BASE_URL` · `_SCOPES` | URL yes | — | wso2-coin transaction-service |
-| `HR_ENTITY_BASE_URL` · `_SCOPES` | URL yes | — | HR Entity GraphQL endpoint |
-| `HR_ENTITY_TOKEN_URL` · `_CLIENT_ID` · `_CLIENT_SECRET` | No | shared app | HR's own app, if it needs one |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs, the evidence cleanup, off on this replica. Anything but a boolean stops startup |
+| `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
+| `AUTH_ISSUER` | Yes | none | Expected token issuer |
+| `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream is loopback |
+| `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Comma list; other domains get 403 `not_wso2` |
+| `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
+| `DB_HOST` | With `DB_*` | none | MySQL host |
+| `DB_PORT` | No | `3306` | MySQL port |
+| `DB_USER` | With `DB_*` | none | MySQL user (DML only in Choreo) |
+| `DB_PASSWORD` | With `DB_*` | none | MySQL password (a Choreo secret) |
+| `DB_NAME` | With `DB_*` | none | Database name |
+| `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database |
+| `DB_CA_CERT` | No | none | PEM of a private CA for the MySQL server; `\n` is allowed in a one-line value |
+| `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle is half. The job locks use a small pool of their own |
+| `OAUTH2_CLIENT_ID` | Yes | none | Rewards' own client-credentials app |
+| `OAUTH2_CLIENT_SECRET` | Yes | none | Its secret (a Choreo secret) |
+| `OAUTH2_TOKEN_URL` | Yes | none | Its token endpoint (`https`) |
+| `TRANSACTION_SERVICE_BASE_URL` | Yes | none | wso2-coin transaction-service (`https`) |
+| `TRANSACTION_SERVICE_SCOPES` | No | none | Scopes asked for it; a comma list |
+| `HR_ENTITY_BASE_URL` | Yes | none | HR Entity GraphQL endpoint, ending in `/graphql` (`https`) |
+| `HR_ENTITY_SCOPES` | No | none | Scopes asked for HR; a comma list |
+| `HR_ENTITY_TOKEN_URL` | No | `OAUTH2_TOKEN_URL` | HR's own token endpoint, if HR needs its own app |
+| `HR_ENTITY_CLIENT_ID` | No | the shared app | HR's own client id. Needs `HR_ENTITY_CLIENT_SECRET` |
+| `HR_ENTITY_CLIENT_SECRET` | With `HR_ENTITY_CLIENT_ID` | none | HR's own client secret |
 | `HR_CACHE_TTL` | No | `1h` | One employee's status and lead |
-| `HR_DIRECTORY_TTL` | No | `24h` | The active-employee list behind the organizer search |
-| `REWARDS_LAUNCH_DATE` | Yes | — | `YYYY-MM-DD`. The earliest date a claim may name |
+| `HR_DIRECTORY_TTL` | No | `24h` | The active-employee list behind the organizer search; an older copy is served while HR is down |
+| `REWARDS_LAUNCH_DATE` | Yes | none | `YYYY-MM-DD`. The earliest date a claim may name. Malformed stops startup |
 | `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
-| `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`. Unset = uploads off. No path or query (a path only for the loopback emulator) |
+| `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
-| `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted |
-| `EVIDENCE_ORPHAN_TTL` | No | `24h` | Unattached uploads older than this are deleted |
-| `AZURE_TENANT_ID` · `AZURE_CLIENT_ID` · `AZURE_CLIENT_SECRET` | No | managed identity | An app registration for Blob (secret in a Choreo secret). Without a secret the managed identity is used |
-| `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL |
+| `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
+| `EVIDENCE_ORPHAN_TTL` | No | `24h` | A send refuses an upload older than this, and the cleanup job deletes unattached uploads older than this plus one hour |
+| `AZURE_TENANT_ID` | No | none | Entra tenant of the app registration for Blob |
+| `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
+| `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
+| `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL. Required with an `http` account URL |
 
-Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
+Every base URL must be `https` (loopback `http` is allowed). Startup never calls Azure: a Blob outage or a
+missing role cannot stop the service from starting.
 
 ## API surface
 
-`openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
-`TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user.
-`GET /health` and `GET /health/dependencies` skip auth (dependencies: `database`, `transactionService`, `hrEntity`, `evidence`).
+`openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete,
+`TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user, and
+`TestReadmeListsEveryRoute` keeps this table complete. There is no `/api` prefix and no version segment. Every
+route but the two health checks needs a valid WSO2 token (`x-jwt-assertion`); a row in the third column is a
+per-user rate limit, over which the answer is 429 `rate_limited`.
+
+| Route | What it does | Limit |
+|---|---|---|
+| `GET /health` | Liveness; skips auth | |
+| `GET /health/dependencies` | `database`, `transactionService`, `hrEntity`, `evidence`; skips auth | |
+| `GET /catalog` | The launch date, the claim window and the active activity tree | |
+| `GET /users/me` | The caller, their `canClaim`, lead name and House; never fails because of HR | |
+| `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | |
+| `GET /wallets` | The caller's own wallets, default first | |
+| `GET /employees` | Organizer search over active employees (`?q=`, at least 3 characters) | 60 a minute |
+| `POST /evidence` | Uploads one file (`multipart/form-data`, part `file`): 201 `{id, fileName, sizeBytes, contentType}` | 20 a minute |
+| `DELETE /evidence/{id}` | Removes an own upload no claim has taken: 204, otherwise 404 | 20 a minute |
+| `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId` | 10 a minute |
+| `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | |
+| `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | |
+| `POST /claims/{claimNo}/withdrawal` | Withdraws a waiting claim; answers the whole `Claim` | 10 a minute, shared with `POST /claims` |
+
+### Details
+
 `GET /catalog` returns the launch date, the claim window and the active activity tree
 (`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.
 `GET /users/me` returns `{email, firstName, lastName, hrAvailable, employeeStatus, canClaim, leadName, house}`; it
@@ -147,11 +212,31 @@ whole `Claim` as GET does, `Cache-Control: no-store`. One transaction moves it t
 name and adds a `WITHDRAWN` event. A claim that is not waiting is 409 `state_conflict`; of two parallel withdrawals one is
 200 and the other 409. Someone else's or an unknown claim is 404.
 
+### The local fakes
+
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
 and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none. The directory query behind
 `GET /employees` lists ten people of every status (`jane.doe`, `john.smith`, `alex.kim`, `priya.shah`,
 `sam.taylor`, the lead, and others), and honours the `Active` filter, so `GET /employees?q=jane` finds someone.
+
+## Background jobs
+
+One job, `evidence_cleanup`, runs hourly (its first run is an hour after the replica starts). It exists only where
+evidence storage is set up, and `JOBS_ENABLED=false` turns it off on a replica. A MySQL `GET_LOCK` per job, taken on
+a connection from a small pool of its own, lets one replica run it at a time; `rw_job_state` keeps the last run
+and its status. Each run takes the cutoff `EVIDENCE_ORPHAN_TTL` plus one hour (a send refuses an upload older than
+the TTL, so nothing older can still be attached) and does two things, at most 500 of each:
+
+1. **Unattached uploads** older than the cutoff, oldest first: the blob first, then the row (`WHERE claim_id IS
+   NULL`). A blob that is already gone counts as deleted. A blob that cannot be deleted keeps its row, so the
+   next run finds it again.
+2. **Blobs under `claims/` with no row** (a crash between the upload and its insert leaves one), older than the
+   same cutoff and named like an upload. Any other name is never touched.
+
+The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `rowsFailed`, `blobsListed`,
+`blobsDeleted`, `blobsFailed`). A run with a failed delete ends as failed: a `job_run` line with `status=failed`
+and the cause, and `rw_job_state.last_status = 'failed'`.
 
 ## Deployment and open items
 
@@ -173,4 +258,6 @@ first deploy, and again for each environment:
   for its own upload endpoint, so confirm it for this one.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
 - **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
-  Storage Blob Data Contributor on the container and Storage Blob Delegator on the account.
+  Storage Blob Data Contributor on the container (it writes, lists and deletes blobs: the cleanup job does the
+  last two) and Storage Blob Delegator on the account (it signs the read URLs). No lifecycle rule is needed: claims
+  keep their evidence, and the job removes what no claim took.

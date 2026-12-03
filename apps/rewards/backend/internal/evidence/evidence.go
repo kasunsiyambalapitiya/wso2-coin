@@ -211,6 +211,52 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 	return nil
 }
 
+// StoredBlob is one blob under a prefix, with when it last changed.
+type StoredBlob struct {
+	Path     string
+	Modified time.Time
+}
+
+// List lists every blob under prefix, page by page: the cleanup job's view of what the container holds. A blob
+// the service reports without a modified time is left out, as its age is unknown.
+func (c *Client) List(ctx context.Context, prefix string) ([]StoredBlob, error) {
+	if c.disabled {
+		return nil, ErrNotConfigured
+	}
+	var out []StoredBlob
+	pager := c.blobs.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: to.Ptr(prefix)})
+	for pager.More() {
+		pageCtx, cancel := context.WithTimeout(ctx, c.timeout)
+		page, err := pager.NextPage(pageCtx)
+		cancel()
+		if err != nil {
+			return nil, describe("list", err)
+		}
+		for _, b := range page.Segment.BlobItems {
+			if b.Name == nil || b.Properties == nil || b.Properties.LastModified == nil {
+				continue
+			}
+			out = append(out, StoredBlob{Path: *b.Name, Modified: *b.Properties.LastModified})
+		}
+	}
+	return out, nil
+}
+
+// EnsureContainer creates the container if it isn't there. Only the local seed uses it, with the emulator; in
+// Azure, ops create the container.
+func (c *Client) EnsureContainer(ctx context.Context) error {
+	if c.disabled {
+		return ErrNotConfigured
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	_, err := c.blobs.Create(ctx, nil)
+	if err != nil && !bloberror.HasCode(err, bloberror.ContainerAlreadyExists) {
+		return describe("create container", err)
+	}
+	return nil
+}
+
 // Health reports whether read URLs can be signed right now. It makes no network call.
 func (c *Client) Health() string {
 	if c.disabled {

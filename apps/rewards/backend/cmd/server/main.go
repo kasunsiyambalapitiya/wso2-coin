@@ -39,6 +39,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/jobs"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
@@ -133,6 +134,26 @@ func run() error {
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopJobs()
 	blobs.Start(jobsCtx) // fetches and renews the evidence-signing key in the background
+	var runner *jobs.Runner
+	if cfg.JobsEnabled {
+		if jobList := backgroundJobs(cfg, repo, blobs); len(jobList) > 0 {
+			// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
+			// which may be as small as one connection.
+			lockDB, err := openDB(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			defer lockDB.Close()
+			lockDB.SetMaxOpenConns(len(jobList))
+			repo.UseLockPool(lockDB)
+			runner = jobs.NewRunner(repo)
+			runner.Start(jobsCtx, jobList)
+		} else {
+			slog.Info("no background jobs: evidence storage is not configured")
+		}
+	} else {
+		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
+	}
 
 	gin.SetMode(gin.ReleaseMode)
 	router := newRouter(routerDeps{
@@ -167,10 +188,14 @@ func run() error {
 	case <-ctx.Done():
 	}
 	slog.Info("shutting down")
-	stopJobs()
+	stopJobs() // no new job runs; the ones in progress go on
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
+	if runner != nil {
+		runner.Stop(shutdownCtx) // within the same deadline
+	}
+	return err
 }
 
 // newEvidenceClient builds the Blob client from the settings: the disabled client when EVIDENCE_ACCOUNT_URL

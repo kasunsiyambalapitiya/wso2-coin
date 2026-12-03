@@ -15,12 +15,20 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] New behaviour has a test that failed first.
 - [ ] Config stays flat, single-line env vars.
 - [ ] `go vet`, `gosec -fmt=text ./...` and `govulncheck ./...` are clean. Bump the `go` patch for a stdlib CVE.
-- [ ] `make test-integration` passed on MySQL 8.4 if `repository` or `migrations` changed.
+- [ ] `make test-integration` passed on MySQL 8.4 if `repository`, `jobs` or `migrations` changed.
 - [ ] `CLAUDE.md` updated for a new convention or gotcha.
 
 ## Rewards
 
-- [ ] No response carries an approver's email.
+- [ ] A limit change goes through the conditional quota update (`UPDATE … used < max`, and the guarded
+      `used > 0` release), never a count.
+- [ ] Withdraw and reject (milestone 2) decrement the quota only when `counts_toward_limit` is set on the claim,
+      never by looking at the live catalog.
+- [ ] No handler returns an approver's email.
+- [ ] Every claim state change writes its event in the same transaction as the change.
+- [ ] No log line holds a note, link or file name (a blob is named by its upload id, never its path).
 - [ ] Another user's claim or upload answers 404, not 403.
 - [ ] Notes and event names are counted in characters, not bytes.
 - [ ] A malformed path id answers 400 before any database call.
+- [ ] A background job takes the job lock, logs a failure through `apierror.LogSafe`, and deletes nothing a
+      request can still use (the cleanup's cutoff is the orphan TTL plus the margin; blob before row).

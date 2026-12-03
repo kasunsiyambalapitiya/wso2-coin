@@ -60,8 +60,9 @@ type EvidenceStore interface {
 	DeleteUnattached(ctx context.Context, id, email string) (*repository.Upload, error)
 }
 
-// EvidenceBlobs is the file storage (evidence.Client). Put never overwrites. Delete treats a file that is
-// already gone as deleted. Health is "ok", "not_configured" or "key_unavailable".
+// EvidenceBlobs is the file storage (evidence.Client). Put never overwrites and is bounded by the client's own
+// timeout, whatever its context. Delete treats a file that is already gone as deleted. Health is "ok",
+// "not_configured" or "key_unavailable".
 type EvidenceBlobs interface {
 	Put(ctx context.Context, path string, body []byte, contentType, fileName string) error
 	Delete(ctx context.Context, path string) error
@@ -122,7 +123,10 @@ func (h *EvidenceHandler) Upload(c *gin.Context) {
 	id := uuid.Must(uuid.NewV7()).String()
 	path := evidence.BlobPath(id, ext, h.now())
 	fileName := evidence.CleanFileName(name)
-	if err := h.blobs.Put(ctx, path, body, contentType, fileName); err != nil {
+	// The browser may give up while the file is on its way to storage, and storage may keep it anyway: the put
+	// goes on without the request's cancellation, so a blob is never stored that nothing records. The client's
+	// own timeout (UPSTREAM_TIMEOUT) still bounds it.
+	if err := h.blobs.Put(context.WithoutCancel(ctx), path, body, contentType, fileName); err != nil {
 		h.writeBlobError(c, "evidence: upload failed", err)
 		return
 	}
@@ -131,7 +135,7 @@ func (h *EvidenceHandler) Upload(c *gin.Context) {
 	}
 	if err := h.store.CreateUpload(ctx, row); err != nil {
 		// Nothing would point at the file now: take it out again.
-		h.removeBlob(ctx, path)
+		h.removeBlob(ctx, id, path)
 		writeInternal(c, "evidence: save upload failed", err)
 		return
 	}
@@ -184,11 +188,14 @@ func (h *EvidenceHandler) writeBlobError(c *gin.Context, msg string, err error) 
 	writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgEvidenceUnavailable, CodeEvidenceUnavailable)
 }
 
-// removeBlob deletes a blob that has no row, on a best-effort basis, and says so in the log when it cannot.
-func (h *EvidenceHandler) removeBlob(ctx context.Context, path string) {
+// removeBlob deletes the blob of upload id, which has no row, on a best-effort basis, and says so in the log
+// when it cannot. The log names the upload id, never the path or the file name; the cleanup job's sweep of
+// unrecorded blobs picks up what is left.
+func (h *EvidenceHandler) removeBlob(ctx context.Context, id, path string) {
 	ctx = context.WithoutCancel(ctx)
 	if err := h.blobs.Delete(ctx, path); err != nil {
-		slog.ErrorContext(ctx, "evidence: remove unsaved blob failed; the blob is left without a row", "err", apierror.LogSafe(err))
+		slog.ErrorContext(ctx, "evidence: remove unsaved blob failed; the blob is left without a row",
+			"uploadID", id, "err", apierror.LogSafe(err))
 	}
 }
 

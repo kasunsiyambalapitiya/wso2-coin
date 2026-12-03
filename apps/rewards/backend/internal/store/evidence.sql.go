@@ -108,6 +108,19 @@ func (q *Queries) DeleteEvidenceFile(ctx context.Context, id string) error {
 	return err
 }
 
+const deleteOrphanUpload = `-- name: DeleteOrphanUpload :execrows
+DELETE FROM rw_evidence_files WHERE id = ? AND claim_id IS NULL
+`
+
+// The cleanup's delete: a claim that took the upload after it was chosen keeps it.
+func (q *Queries) DeleteOrphanUpload(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteOrphanUpload, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const getUnattachedEvidenceForUpdate = `-- name: GetUnattachedEvidenceForUpdate :one
 SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
 FROM rw_evidence_files
@@ -149,6 +162,91 @@ ORDER BY created_at, id
 // A claim's files, in upload order.
 func (q *Queries) ListClaimEvidence(ctx context.Context, claimID sql.NullString) ([]EvidenceFile, error) {
 	rows, err := q.db.QueryContext(ctx, listClaimEvidence, claimID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EvidenceFile
+	for rows.Next() {
+		var i EvidenceFile
+		if err := rows.Scan(
+			&i.ID,
+			&i.OwnerEmail,
+			&i.ClaimID,
+			&i.BlobPath,
+			&i.FileName,
+			&i.ContentType,
+			&i.SizeBytes,
+			&i.CreatedAt,
+			&i.AttachedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listKnownBlobPaths = `-- name: ListKnownBlobPaths :many
+SELECT blob_path FROM rw_evidence_files WHERE blob_path IN (/*SLICE:paths*/?)
+`
+
+// Which of these blob paths have a row, attached or not.
+func (q *Queries) ListKnownBlobPaths(ctx context.Context, paths []string) ([]string, error) {
+	query := listKnownBlobPaths
+	var queryParams []interface{}
+	if len(paths) > 0 {
+		for _, v := range paths {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:paths*/?", strings.Repeat(",?", len(paths))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:paths*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var blob_path string
+		if err := rows.Scan(&blob_path); err != nil {
+			return nil, err
+		}
+		items = append(items, blob_path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOrphanUploads = `-- name: ListOrphanUploads :many
+SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
+FROM rw_evidence_files
+WHERE claim_id IS NULL AND created_at < ?
+ORDER BY created_at, id
+LIMIT ?
+`
+
+type ListOrphanUploadsParams struct {
+	CreatedAt time.Time
+	Limit     int32
+}
+
+// The cleanup job's candidates: unattached uploads created before the cutoff, oldest first.
+func (q *Queries) ListOrphanUploads(ctx context.Context, arg ListOrphanUploadsParams) ([]EvidenceFile, error) {
+	rows, err := q.db.QueryContext(ctx, listOrphanUploads, arg.CreatedAt, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
