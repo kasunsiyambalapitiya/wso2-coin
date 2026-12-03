@@ -56,6 +56,7 @@ import {
   CONFIRM_REMOVE_ACCESS,
   ERROR,
   ERROR_LOADING_ACCESS,
+  NO_LONGER_HAS_ACCESS,
   ERROR_SAVING_WALLET_NAME,
   ERROR_UPDATING_ACCESS,
   MANAGE_ACCESS,
@@ -94,9 +95,13 @@ const SEARCH_DELAY_MS = 300;
 // The service throws "<status> - <message>". A 400 carries a message written for
 // the user (e.g. the person is outside the organization), so show that one.
 const errorText = (error, fallback) => {
+  if (error?.notice) return error.notice;
   const match = /^400 - (.+)$/.exec(error?.message || "");
   return match ? match[1] : fallback;
 };
+
+// An error whose text is already written for the user.
+const notice = (text) => Object.assign(new Error(text), { notice: text });
 
 const LEVELS = [
   {
@@ -332,10 +337,20 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
     if (removed) setToRemove(null);
   };
 
+  // Granting is an upsert, so a level change for someone another session has removed
+  // would add them back. Read the list again first; the cached copy can be stale.
   const changeLevel = (target, next) =>
     run(
       target,
-      () => grantWalletAccess(address, target, next),
+      async () => {
+        const fresh = await refetch();
+        if (fresh.isError) throw notice(ERROR_LOADING_ACCESS);
+        const listed = (fresh.data || []).some(
+          (g) => g.email.toLowerCase() === target.toLowerCase(),
+        );
+        if (!listed) throw notice(NO_LONGER_HAS_ACCESS);
+        await grantWalletAccess(address, target, next);
+      },
       // The switch itself shows the new level; a toast per tap only piles up.
       null,
       ERROR_UPDATING_ACCESS,
@@ -351,16 +366,7 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
   };
 
   const handleAllowSending = async () => {
-    // The list can change while the confirmation is open. Granting is an upsert, so
-    // confirming for someone no longer listed would add them back with send rights.
-    const stillListed = grants.some(
-      (g) => g.email.toLowerCase() === toAllowSending.toLowerCase()
-    );
-    if (isError || !canShare || !stillListed) {
-      setToAllowSending(null);
-      return;
-    }
-    await changeLevel(toAllowSending, WALLET_ROLE.TRANSACT);
+    if (canShare) await changeLevel(toAllowSending, WALLET_ROLE.TRANSACT);
     setToAllowSending(null);
   };
 
