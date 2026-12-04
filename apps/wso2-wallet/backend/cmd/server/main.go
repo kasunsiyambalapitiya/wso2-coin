@@ -94,15 +94,15 @@ func run() error {
 		Enabled:       cfg.InitialCoins.Enabled,
 		Amount:        cfg.InitialCoins.Amount,
 		FundingWallet: cfg.InitialCoins.FundingWallet,
-		EmailDomain:   cfg.InitialCoins.EmailDomain,
-	}, wallet.Sharing{EmailDomain: cfg.CompanyEmailDomain})
+		EmailDomains:  cfg.InitialCoins.EmailDomains,
+	}, wallet.Sharing{EmailDomains: cfg.CompanyEmailDomains})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	wallet.NewHandler(svc).RegisterRoutes(mux)
-	appconfig.NewHandler(cfg.Maintenance.Mode, cfg.Maintenance.Message, cfg.CompanyEmailDomain).RegisterRoutes(mux)
+	appconfig.NewHandler(cfg.Maintenance.Mode, cfg.Maintenance.Message, cfg.CompanyEmailDomains).RegisterRoutes(mux)
 
 	var directory *people.Directory
 	if cfg.People != nil {
@@ -113,7 +113,7 @@ func run() error {
 			ClientSecret: cfg.People.ClientSecret,
 			Scopes:       cfg.People.Scopes,
 			Filter:       cfg.People.Filter,
-		}), cfg.CompanyEmailDomain)
+		}), cfg.CompanyEmailDomains)
 	} else {
 		slog.InfoContext(ctx, "employee search disabled (PEOPLE_API_URL not set); people are added by email")
 	}

@@ -31,6 +31,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/model"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/money"
 )
@@ -73,13 +74,15 @@ type InitialCoins struct {
 	Enabled       bool
 	Amount        string
 	FundingWallet string
-	EmailDomain   string
+	// EmailDomains are the domains whose members get the allocation.
+	EmailDomains company.Domains
 }
 
 // Sharing configures who may take part in wallet sharing.
 type Sharing struct {
-	// EmailDomain is the domain both the owner and the grantee must belong to.
-	EmailDomain string
+	// EmailDomains are the domains both the owner and the grantee must belong to;
+	// the two may be in different ones.
+	EmailDomains company.Domains
 }
 
 // Service holds wallet business logic.
@@ -184,8 +187,7 @@ func (s *Service) CreateWallet(ctx context.Context, email string) (model.Wallet,
 }
 
 func (s *Service) allocationApplies(email string) bool {
-	return s.initialCoins.Enabled &&
-		strings.HasSuffix(strings.ToLower(strings.TrimSpace(email)), "@"+strings.ToLower(s.initialCoins.EmailDomain))
+	return s.initialCoins.Enabled && s.initialCoins.EmailDomains.Has(email)
 }
 
 // allocateFirstWallet inserts the caller's first wallet with the initial coin
@@ -601,8 +603,7 @@ func (s *Service) initiator(ctx context.Context, row TxnRow, dir model.Direction
 }
 
 func (s *Service) inSharingDomain(email string) bool {
-	domain := strings.ToLower(strings.TrimSpace(s.sharing.EmailDomain))
-	return domain != "" && strings.HasSuffix(normEmail(email), "@"+domain)
+	return s.sharing.EmailDomains.Has(email)
 }
 
 func (s *Service) ownedWallet(ctx context.Context, email, address string) (*WalletRow, error) {

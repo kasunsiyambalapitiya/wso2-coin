@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/crypto"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/model"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/money"
@@ -271,7 +272,7 @@ func TestCreateWalletWithAllocation(t *testing.T) {
 	enc := newEnc(t)
 	repo := &fakeRepo{}
 	seed(t, enc, repo, "0xfund", "system", "100", false)
-	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomain: "example.com"}, Sharing{EmailDomain: "example.com"})
+	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomains: company.Parse("example.com")}, Sharing{EmailDomains: company.Parse("example.com")})
 
 	wallet, err := svc.CreateWallet(context.Background(), "alice@example.com")
 	if err != nil {
@@ -303,11 +304,31 @@ func TestCreateWalletWithAllocation(t *testing.T) {
 	}
 }
 
+func TestCreateWalletAllocationForEachCompanyDomain(t *testing.T) {
+	enc := newEnc(t)
+	repo := &fakeRepo{}
+	seed(t, enc, repo, "0xfund", "system", "100", false)
+	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomains: company.Parse("example.com,example.org")}, Sharing{})
+
+	for _, email := range []string{"alice@example.com", "bob@example.org"} {
+		wallet, err := svc.CreateWallet(context.Background(), email)
+		if err != nil {
+			t.Fatalf("CreateWallet(%s): %v", email, err)
+		}
+		if got := balanceOf(t, enc, repo, wallet.Address); got != "10.000000000" {
+			t.Errorf("%s wallet balance = %q, want 10.000000000", email, got)
+		}
+	}
+	if got := balanceOf(t, enc, repo, "0xfund"); got != "80.000000000" {
+		t.Errorf("funding balance = %q, want 80.000000000", got)
+	}
+}
+
 func TestCreateWalletNoAllocationForExternalDomain(t *testing.T) {
 	enc := newEnc(t)
 	repo := &fakeRepo{}
 	seed(t, enc, repo, "0xfund", "system", "100", false)
-	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomain: "example.com"}, Sharing{EmailDomain: "example.com"})
+	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomains: company.Parse("example.com")}, Sharing{EmailDomains: company.Parse("example.com")})
 
 	wallet, err := svc.CreateWallet(context.Background(), "bob@gmail.com")
 	if err != nil {
@@ -331,7 +352,7 @@ func TestCreateWalletSecondHasNoAllocation(t *testing.T) {
 	enc := newEnc(t)
 	repo := &fakeRepo{}
 	seed(t, enc, repo, "0xfund", "system", "100", false)
-	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomain: "example.com"}, Sharing{EmailDomain: "example.com"})
+	svc := NewService(repo, enc, InitialCoins{Enabled: true, Amount: "10", FundingWallet: "0xfund", EmailDomains: company.Parse("example.com")}, Sharing{EmailDomains: company.Parse("example.com")})
 
 	if _, err := svc.CreateWallet(context.Background(), "alice@example.com"); err != nil {
 		t.Fatalf("first CreateWallet: %v", err)
@@ -362,7 +383,7 @@ func TestTransfer(t *testing.T) {
 	repo := &fakeRepo{}
 	seed(t, enc, repo, "0xaaa", "alice@example.com", "30", true)
 	seed(t, enc, repo, "0xbbb", "bob@example.com", "5", true)
-	svc := NewService(repo, enc, InitialCoins{}, Sharing{EmailDomain: "example.com"})
+	svc := NewService(repo, enc, InitialCoins{}, Sharing{EmailDomains: company.Parse("example.com")})
 
 	res, err := svc.Transfer(context.Background(), "alice@example.com",
 		model.TransferRequest{FromAddress: "0xaaa", ToAddress: "0xbbb", Amount: "12"})
@@ -406,7 +427,7 @@ func TestTransferErrors(t *testing.T) {
 			repo := &fakeRepo{}
 			seed(t, enc, repo, "0xaaa", "alice@example.com", "30", true)
 			seed(t, enc, repo, "0xbbb", "bob@example.com", "5", true)
-			svc := NewService(repo, enc, InitialCoins{}, Sharing{EmailDomain: "example.com"})
+			svc := NewService(repo, enc, InitialCoins{}, Sharing{EmailDomains: company.Parse("example.com")})
 
 			_, err := svc.Transfer(context.Background(), tt.caller, tt.req)
 			if !errors.Is(err, tt.wantErr) {
@@ -426,7 +447,7 @@ func TestBalance(t *testing.T) {
 	enc := newEnc(t)
 	repo := &fakeRepo{}
 	seed(t, enc, repo, "0xaaa", "alice@example.com", "30", true)
-	svc := NewService(repo, enc, InitialCoins{}, Sharing{EmailDomain: "example.com"})
+	svc := NewService(repo, enc, InitialCoins{}, Sharing{EmailDomains: company.Parse("example.com")})
 
 	bal, err := svc.Balance(context.Background(), "alice@example.com", "0xaaa")
 	if err != nil {

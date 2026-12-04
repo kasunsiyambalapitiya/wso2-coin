@@ -40,7 +40,7 @@ go run ./cmd/server
 | `INITIAL_COINS_ENABLED` | no | `true` | Grant coins on a user's first wallet |
 | `INITIAL_COINS_AMOUNT` | no | `10` | Amount to grant; positive and below 10^10 |
 | `INITIAL_COINS_FUNDING_WALLET` | yes (if enabled) | — | Wallet the grant is debited from |
-| `COMPANY_EMAIL_DOMAIN` | no | `wso2.com` | The organization's email domain. Only its members get the initial coin grant, and wallet sharing requires both the owner and the other person to belong to it. Replaces `INITIAL_COINS_EMAIL_DOMAIN`, which is no longer read |
+| `COMPANY_EMAIL_DOMAIN` | no | `wso2.com,choreolabs.com` | The organization's email domains, comma-separated. Only their members get the initial coin grant, and wallet sharing requires both the owner and the other person to belong to one of them. A subdomain of a listed domain does not count. Replaces `INITIAL_COINS_EMAIL_DOMAIN`, which is no longer read |
 | `PEOPLE_API_URL` | no | — | HR entity GraphQL endpoint for the employee search. Empty turns the search off |
 | `PEOPLE_TOKEN_URL` / `PEOPLE_CLIENT_ID` / `PEOPLE_CLIENT_SECRET` | yes (if `PEOPLE_API_URL` is set) | — | OAuth2 client credentials for the HR entity |
 | `PEOPLE_SCOPES` | no | — | Scopes to request for the HR entity token |
@@ -85,9 +85,9 @@ it cannot reappear when the wallet is shared again. Each transfer records who ma
 wallet's history shows it.
 
 When the HR entity is configured (`PEOPLE_API_URL`), the owner can pick a person by
-name: `GET /api/v1/employees?q=` searches active employees in the company domain. A
+name: `GET /api/v1/employees?q=` searches active employees in the company domains. A
 search needs at least 3 characters and returns at most 10 people, and only callers
-in the company domain may use it. The employee list
+in the company domains may use it. The employee list
 is cached for 24 hours, and an older copy is served if the HR entity is down. Without
 the HR entity the search returns 503 and people are added by email, as before.
 
@@ -109,6 +109,11 @@ it, so editing it does not change a balance.
 
 `COMPANY_EMAIL_DOMAIN` is checked when a grant is created or changed. Changing it
 later does not remove existing grants; the owner has to revoke them.
+
+A person is identified by their email. Someone who has both a `wso2.com` and a
+`choreolabs.com` address is two users to this service: each address gets its own
+first wallet and initial coin grant, and wallets and grants do not follow the person
+from one address to the other.
 
 Existing databases need `resources/migration_add_shared_wallets.sql`. It only adds
 nullable columns and one table, so it can be applied before this version is deployed.

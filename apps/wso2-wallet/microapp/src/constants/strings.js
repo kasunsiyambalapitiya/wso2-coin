@@ -149,9 +149,13 @@ export const RETRY = "Retry";
 export const ALREADY_HAS_ACCESS =
   "This person already has access. Change their level in the list instead.";
 export const ERROR_UPDATING_ACCESS = "Couldn't update access";
+export const NO_LONGER_HAS_ACCESS = "This person no longer has access to this wallet.";
 export const REMOVE_ACCESS = "Remove access";
 export const CONFIRM_REMOVE_ACCESS = "will no longer be able to use this wallet.";
 export const REMOVE = "Remove";
+export const ALLOW_SENDING = "Allow sending";
+export const CONFIRM_ALLOW_SENDING = "will be able to send coins from this wallet.";
+export const ALLOW = "Allow";
 export const SAVE = "Save";
 
 // Which wallet is being viewed, shown on the home screen
