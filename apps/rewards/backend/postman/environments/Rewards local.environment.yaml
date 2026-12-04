@@ -19,7 +19,7 @@ values:
   value: you@wso2.com
   enabled: true
   type: default
-  description: email claim. With the fakes, any @wso2.com address is an active employee; leaver.* is a marked leaver, left.* has left, nowallet.* has no wallet
+  description: email claim. With the fakes, any @wso2.com address is an active employee; leaver.* is a marked leaver, left.* has left, nowallet.* has no wallet, nolead.* has no lead (a Lead activity gets 409 no_lead)
 - key: userId
   value: 00000000-0000-4000-8000-000000000001
   enabled: true
