@@ -312,8 +312,8 @@ func TestSubmitHRDownFailsClosed(t *testing.T) {
 			tc.mutate(&req)
 		}
 		_, _, err := w.svc.Submit(context.Background(), you, req)
-		if !errors.Is(err, ErrHRUnavailable) {
-			t.Errorf("%s: err = %v, want ErrHRUnavailable", name, err)
+		if !errors.Is(err, ErrHRUnavailable) || errors.Is(err, ErrNoLead) {
+			t.Errorf("%s: err = %v, want ErrHRUnavailable and not ErrNoLead", name, err)
 		}
 		if w.wallets.calls != 0 || len(w.claims.inserted) != 0 {
 			t.Errorf("%s: went on after HR failed (wallet calls %d, inserts %d)", name, w.wallets.calls, len(w.claims.inserted))
@@ -321,32 +321,77 @@ func TestSubmitHRDownFailsClosed(t *testing.T) {
 	}
 }
 
-// A gap in the HR record falls back to People Operations; a status that does not allow claiming, or no record
-// at all, is not_active_employee. Never a 500.
+// A gap in the HR record falls back to People Operations (House, organizer) or refuses: no lead for a Lead
+// activity is no_lead, a status that does not allow claiming, or no record at all, is not_active_employee.
+// Never a 500.
 func TestSubmitHRGaps(t *testing.T) {
-	t.Run("no managerEmail on a LEAD activity", func(t *testing.T) {
+	// A Lead claim needs a lead: no managerEmail, or one HR has no record of, refuses it before the wallets are
+	// read and before anything is stored (so the uploads stay unattached for a corrected send).
+	for name, tc := range map[string]struct {
+		mutate func(*world)
+		asked  int // HR lookups made: the claimant, and the lead when there is a managerEmail
+	}{
+		"no managerEmail":    {func(w *world) { w.employees.byEmail["you@wso2.com"].ManagerEmail = "" }, 1},
+		"blank managerEmail": {func(w *world) { w.employees.byEmail["you@wso2.com"].ManagerEmail = "  " }, 1},
+		"lead unknown to HR": {func(w *world) { delete(w.employees.byEmail, "lead@wso2.com") }, 2},
+	} {
+		t.Run("LEAD activity, "+name, func(t *testing.T) {
+			w := newWorld()
+			tc.mutate(w)
+			req := request("external-certification")
+			req.EvidenceIDs = []string{uploadA}
+			claim, replayed, err := w.svc.Submit(context.Background(), you, req)
+			if !errors.Is(err, ErrNoLead) || claim != nil || replayed {
+				t.Fatalf("got (%v, %v, %v), want ErrNoLead", claim, replayed, err)
+			}
+			if len(w.employees.asked) != tc.asked {
+				t.Fatalf("HR asked %v, want %d lookups", w.employees.asked, tc.asked)
+			}
+			if w.wallets.calls != 0 || len(w.claims.inserted) != 0 {
+				t.Fatalf("went on after the refusal (wallet calls %d, inserts %d)", w.wallets.calls, len(w.claims.inserted))
+			}
+		})
+	}
+	t.Run("no lead, but not an active employee", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["you@wso2.com"].ManagerEmail = "  "
-		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); err != nil {
-			t.Fatal(err)
-		}
-		if got := w.onlyInsert(t).claim.Approver; !reflect.DeepEqual(got, catalog.Resolved{Kind: catalog.ApproverPeopleOps}) {
-			t.Fatalf("approver = %+v, want PEOPLE_OPS", got)
-		}
-		if len(w.employees.asked) != 1 {
-			t.Fatalf("HR asked %v, want the claimant only", w.employees.asked)
+		w.employees.byEmail["you@wso2.com"].ManagerEmail = ""
+		w.employees.byEmail["you@wso2.com"].EmployeeStatus = "Resigned"
+		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); !errors.Is(err, ErrNotActive) {
+			t.Fatalf("err = %v, want ErrNotActive before ErrNoLead", err)
 		}
 	})
-	t.Run("lead unknown to HR", func(t *testing.T) {
-		w := newWorld()
-		delete(w.employees.byEmail, "lead@wso2.com")
-		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); err != nil {
-			t.Fatal(err)
-		}
-		if got := w.onlyInsert(t).claim.Approver; got.Kind != catalog.ApproverPeopleOps || got.Email != "" {
-			t.Fatalf("approver = %+v, want PEOPLE_OPS", got)
-		}
-	})
+	// Only a Lead activity needs a lead: the other kinds never read the managerEmail.
+	for name, tc := range map[string]struct {
+		activity string
+		mutate   func(*Request)
+		want     catalog.Resolved
+	}{
+		"PEOPLE_OPS":                          {"green-office-lead", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}},
+		"HOUSE_OR_PEOPLE_OPS, no House":       {"house-role", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}},
+		"ORGANIZER, left blank":               {"volunteer", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}},
+		"ORGANIZER_OR_PEOPLE_OPS, left blank": {"csr-lead", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}},
+		"ORGANIZER, named": {"volunteer", func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") },
+			catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "amaya@wso2.com", Name: "Amaya Silva"}},
+	} {
+		t.Run("no lead, "+name+" activity still sends", func(t *testing.T) {
+			w := newWorld()
+			emp := w.employees.byEmail["you@wso2.com"]
+			emp.ManagerEmail, emp.HouseID, emp.House = "", nil, ""
+			req := request(tc.activity)
+			if tc.mutate != nil {
+				tc.mutate(&req)
+			}
+			if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+				t.Fatal(err)
+			}
+			if got := w.onlyInsert(t).claim.Approver; !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("approver = %+v, want %+v", got, tc.want)
+			}
+			if len(w.employees.asked) != 1 {
+				t.Fatalf("HR asked %v, want the claimant only", w.employees.asked)
+			}
+		})
+	}
 	t.Run("houseId null on a HOUSE activity", func(t *testing.T) {
 		w := newWorld()
 		w.employees.byEmail["you@wso2.com"].HouseID = nil

@@ -68,8 +68,10 @@ type Resolved struct {
 
 // ResolveApprover turns the activity's approver kind and what HR and the directory returned into the approver
 // the claim records (backend-spec §8.1 step 7). lead, house and organizer are nil when absent; only the one
-// the kind needs is read. A missing lead, House or organizer falls back to People Operations. A person
-// without an email cannot be routed to, so counts as absent.
+// the kind needs is read. A missing House or organizer falls back to People Operations. A missing lead no
+// longer reaches here: submit refuses a Lead-approved claim with no lead (no_lead). The fallback stays as a
+// safe answer, so a LEAD claim is never recorded without an approver. A person without an email cannot be
+// routed to, so counts as absent.
 func ResolveApprover(a Approver, lead *Person, house *House, organizer *Person) Resolved {
 	switch a {
 	case ApproverLead:

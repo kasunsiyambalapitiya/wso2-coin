@@ -33,7 +33,9 @@ func TestResolveApprover(t *testing.T) {
 		want      Resolved
 	}{
 		{"lead with a lead", ApproverLead, lead, nil, nil, Resolved{Kind: ApproverLead, Email: lead.Email, Name: lead.Name}},
-		{"lead without a lead", ApproverLead, nil, nil, nil, Resolved{Kind: ApproverPeopleOps}},
+		// submit refuses a Lead claim with no lead before this runs (no_lead); the fallback is only the safe
+		// answer, so a LEAD claim is never recorded with no approver.
+		{"lead without a lead (submit refuses first)", ApproverLead, nil, nil, nil, Resolved{Kind: ApproverPeopleOps}},
 		{"lead with an empty-email lead", ApproverLead, &Person{Name: "No Email"}, nil, nil, Resolved{Kind: ApproverPeopleOps}},
 		{"lead ignores house and organizer", ApproverLead, lead, house, org, Resolved{Kind: ApproverLead, Email: lead.Email, Name: lead.Name}},
 		{"house with a house", ApproverHouseOrPeopleOps, nil, house, nil, Resolved{Kind: ApproverHouseOrPeopleOps, House: house}},
