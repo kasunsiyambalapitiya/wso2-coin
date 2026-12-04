@@ -176,6 +176,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		"limit":            {repository.ErrLimitReached, 409, "limit_reached"},
 		"event claimed":    {repository.ErrEventClaimed{ClaimNo: "RW-0009"}, 409, "event_already_claimed"},
 		"no wallet":        {submit.ErrNoWallet, 409, "no_wallet"},
+		"no lead":          {submit.ErrNoLead, 409, "no_lead"},
 		"inactive":         {repository.ErrActivityInactive, 409, "activity_inactive"},
 		"hr down":          {fmt.Errorf("%w: %w", submit.ErrHRUnavailable, errors.New("dial tcp: refused")), 503, "hr_unavailable"},
 		"coins down":       {fmt.Errorf("%w: %w", submit.ErrCoinsUnavailable, errors.New("timeout")), 503, "coins_unavailable"},
@@ -195,6 +196,13 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 	h := NewClaimsHandler(&fakeSubmitter{err: repository.ErrEventClaimed{ClaimNo: "RW-0009"}}, &fakeStore{}, noURLs())
 	if _, body := send(h, sendBody); !strings.Contains(body, `"message":"You already claimed this hackathon in RW-0009."`) {
 		t.Errorf("event_already_claimed body = %s", body)
+	}
+	// The no-lead refusal tells the employee what to do about it.
+	h = NewClaimsHandler(&fakeSubmitter{err: fmt.Errorf("lead: %w", submit.ErrNoLead)}, &fakeStore{}, noURLs())
+	_, body := send(h, sendBody)
+	if got := decodeString[errorBody](t, body); got.Message !=
+		"HR has no lead on your record, so no one can approve this claim. Ask People Operations to add your lead, then send it again." {
+		t.Errorf("no_lead body = %s", body)
 	}
 	if strings.Contains(logs.String(), "wso2.com") {
 		t.Errorf("log holds an email:\n%s", logs)

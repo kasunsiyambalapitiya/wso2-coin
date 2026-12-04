@@ -43,6 +43,7 @@ const (
 	ErrMsgNotActiveEmployee = "Only current employees can claim coins."
 	ErrMsgWalletNotOwned    = "That wallet isn't one of yours any more. Pick another."
 	ErrMsgNoWallet          = "You need a wallet to claim coins."
+	ErrMsgNoLead            = "HR has no lead on your record, so no one can approve this claim. Ask People Operations to add your lead, then send it again."
 	ErrMsgLimitReached      = "You have already used this activity's yearly limit for that year."
 	ErrMsgActivityInactive  = "This activity can no longer be claimed."
 	ErrMsgHRUnavailable     = "Your HR record can't be read right now, so the claim can't be sent. Please try again later."
@@ -55,6 +56,7 @@ const (
 	CodeNotActiveEmployee   = "not_active_employee"
 	CodeWalletNotOwned      = "wallet_not_owned"
 	CodeNoWallet            = "no_wallet"
+	CodeNoLead              = "no_lead"
 	CodeLimitReached        = "limit_reached"
 	CodeEventAlreadyClaimed = "event_already_claimed"
 	CodeActivityInactive    = "activity_inactive"
@@ -172,6 +174,8 @@ func writeSubmitError(c *gin.Context, err error) {
 		writeErrorCode(c, http.StatusConflict, held.Error(), CodeEventAlreadyClaimed)
 	case errors.Is(err, submit.ErrNoWallet):
 		writeErrorCode(c, http.StatusConflict, ErrMsgNoWallet, CodeNoWallet)
+	case errors.Is(err, submit.ErrNoLead):
+		writeErrorCode(c, http.StatusConflict, ErrMsgNoLead, CodeNoLead)
 	case errors.Is(err, repository.ErrActivityInactive):
 		writeErrorCode(c, http.StatusConflict, ErrMsgActivityInactive, CodeActivityInactive)
 	case errors.Is(err, submit.ErrHRUnavailable):

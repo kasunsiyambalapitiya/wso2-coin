@@ -222,7 +222,8 @@ upload; 503 `evidence_not_configured` or `evidence_unavailable` when the blob ca
 the delete can be retried; 500 on a database error). Both share the `evidence` rate limit of 20 a minute. Unset `EVIDENCE_ACCOUNT_URL` makes uploads answer 503 `evidence_not_configured`.
 `POST /claims` sends a claim (201 `Claim`; 200 with the first claim for a repeated `clientRequestId`), rate limited
 to 10 a minute. It runs the claim rules first, then HR (status `Active` or `Marked leaver`, the lead for a Lead
-activity, the House for a House activity; HR down is 503 `hr_unavailable`), the organizer directory and the caller's
+activity, the House for a House activity; HR down is 503 `hr_unavailable`; a Lead activity for an employee with no
+lead, or a lead HR has no record of, is 409 `no_lead`), the organizer directory and the caller's
 own wallets, and stores the claim in one transaction with its yearly-limit slot, links, uploads, `SUBMITTED` event
 and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
 year (the current UTC year by default).
@@ -242,8 +243,9 @@ name and adds a `WITHDRAWN` event. A claim that is not waiting is 409 `state_con
 
 The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
 `left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
-and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none. The directory query behind
-`GET /employees` lists ten people of every status (`jane.doe`, `john.smith`, `alex.kim`, `priya.shah`,
+and `nohouse…` (no House). `nolead…` and the lead themselves (who has no lead of their own) get 409 `no_lead` on a Lead
+activity; a House activity for `nohouse…` goes to People Operations. Everyone has two wallets, except `nowallet…`, who
+has none. The directory query behind `GET /employees` lists ten people of every status (`jane.doe`, `john.smith`, `alex.kim`, `priya.shah`,
 `sam.taylor`, the lead, and others), and honours the `Active` filter, so `GET /employees?q=jane` finds someone.
 
 ## Background jobs
@@ -289,10 +291,9 @@ first deploy, and again for each environment:
 - **Build variable `GOOGLE_BUILDABLE=./cmd/server`.** Without it the buildpack builds `.`, which has no Go files.
 - **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
 - **transaction-service audience.** It reads `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and
-  checks it only when set. Check both in each Choreo environment. Unset: nothing to do. Set to another app's
-  client id (the Swag Store's, say): Rewards' `GET /wallets/me` gets 401, which surfaces as 503
-  `coins_unavailable`, and nobody can claim. Then transaction-service must accept a list of audiences and
-  include Rewards' client id, a change to another service that needs its owners' agreement.
+  checks it only when set. Not set in any environment (confirmed 2026-12-04), so nothing to do. If it is ever set to
+  another app's client id, Rewards' `GET /wallets/me` gets 401, which surfaces as 503 `coins_unavailable`, and nobody
+  can claim.
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
 - **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
@@ -309,7 +310,9 @@ first deploy, and again for each environment:
   net: a deleted blob can then be undeleted. No lifecycle rule is needed: claims keep their evidence, and the job
   removes what no claim took.
 - **HR answer for an unknown `managerEmail` (check on Stage).** A Lead activity looks up the claimant's lead by
-  `managerEmail`. HR may answer an email it does not know with `errors[]` instead of `employee: null`. If it does,
-  every Lead claim for an employee whose `managerEmail` HR cannot find returns 503 `hr_unavailable`, not a claim
-  that People Operations reviews. Check with a real lead lookup on Stage (an employee with a stale `managerEmail`,
-  or a made-up address). The code stays fail-closed on purpose: an `errors[]` answer is never read as "no lead".
+  `managerEmail`. No `managerEmail`, or one HR answers with `employee: null`, refuses the claim with 409 `no_lead`
+  (nothing is stored; the employee asks People Operations to add a lead and sends again). HR may answer an email it
+  does not know with `errors[]` instead of `employee: null`. If it does, every Lead claim for an employee whose
+  `managerEmail` HR cannot find returns 503 `hr_unavailable`, not `no_lead`. Check with a real lead lookup on Stage
+  (an employee with a stale `managerEmail`, or a made-up address). The code stays fail-closed on purpose: an
+  `errors[]` answer is never read as "no lead".

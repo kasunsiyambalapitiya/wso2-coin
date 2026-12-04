@@ -26,7 +26,8 @@ import (
 // The default employee has this lead, in House 3 (Phoenix). The lead is an employee too, so a second
 // lookup resolves; the lead has no lead of their own. An email whose local part starts with
 // noLeadPrefix has no managerEmail, and one starting with noHousePrefix has no House: the gaps the
-// backend must survive.
+// backend must survive. A Lead activity for a user with no lead is refused (409 no_lead); a missing House
+// goes to People Operations.
 const (
 	fakeLeadEmail = "lead.manager@wso2.com"
 	noLeadPrefix  = "nolead"

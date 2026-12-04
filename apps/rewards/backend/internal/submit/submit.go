@@ -54,6 +54,9 @@ var (
 	ErrNotActive = errors.New("submit: the HR status does not allow claiming")
 	// ErrNoWallet: the caller has no wallet (409 no_wallet).
 	ErrNoWallet = errors.New("submit: the caller has no wallet")
+	// ErrNoLead: the activity is approved by the employee's lead and HR has none: no managerEmail, or a
+	// managerEmail HR has no record of (409 no_lead).
+	ErrNoLead = errors.New("submit: HR has no lead for the caller")
 	// ErrWalletNotOwned: walletAddress is not one of the caller's own wallets (403 wallet_not_owned).
 	ErrWalletNotOwned = errors.New("submit: the wallet is not the caller's")
 	// ErrHRUnavailable: HR or its directory failed, so the claim is not sent (503 hr_unavailable; fails closed).
@@ -269,7 +272,9 @@ func uploadIDs(raw []string) ([]string, error) {
 }
 
 // approver reads HR (status, lead, House) and the directory (organizer) and resolves who reviews the claim
-// (backend-spec §8.1 steps 5 and 7). HR is asked only for what the activity's approver kind needs.
+// (backend-spec §8.1 steps 5 and 7). HR is asked only for what the activity's approver kind needs. A Lead
+// activity for an employee with no lead is refused (ErrNoLead) after the status check; a House or organizer
+// that is missing still goes to People Operations.
 func (s *Service) approver(ctx context.Context, a *repository.Activity, email string, organizerEmail *string) (catalog.Resolved, error) {
 	emp, err := s.deps.Employees.Lookup(ctx, email)
 	if err != nil {
@@ -307,19 +312,20 @@ func (s *Service) approver(ctx context.Context, a *repository.Activity, email st
 	return catalog.ResolveApprover(a.Approver, lead, house, organizer), nil
 }
 
-// lead is the employee's lead from HR: the managerEmail, named from the lead's own record. No managerEmail, or
-// a lead HR has no record of, is no lead (People Operations reviews the claim).
+// lead is the employee's lead from HR: the managerEmail, named from the lead's own record. Every employee has
+// a lead, so no managerEmail, or a lead HR has no record of, refuses the claim (ErrNoLead). A failed lookup is
+// ErrHRUnavailable, never "no lead": an error is not an answer.
 func (s *Service) lead(ctx context.Context, managerEmail string) (*catalog.Person, error) {
 	m := normEmail(managerEmail)
 	if m == "" {
-		return nil, nil
+		return nil, ErrNoLead
 	}
 	rec, err := s.deps.Employees.Lookup(ctx, m)
 	if err != nil {
 		return nil, fmt.Errorf("%w: lead: %w", ErrHRUnavailable, err)
 	}
 	if rec == nil {
-		return nil, nil
+		return nil, ErrNoLead
 	}
 	return &catalog.Person{Email: m, Name: fullName(rec.FirstName, rec.LastName)}, nil
 }
