@@ -22,10 +22,11 @@
 -- generated in Go. Times are DATETIME(6) in UTC. Rows that claims point at are never hard-deleted: a retired
 -- activity is set active = false.
 -- Every stored email (user_email, owner_email, approver_email, organizer_email, decided_by_email, actor_email)
--- compares byte for byte (utf8mb4_bin): an accent-insensitive collation would let two different addresses share
--- a claim list, a quota or a hackathon name, and milestone 2 authorizes leads, organizers and deciders by
--- comparing these columns, so a look-alike address must not match. event_key is the same: Go has already folded
--- case, accents and punctuation (claims.EventKey), so MySQL must not fold any further.
+-- compares byte for byte (utf8mb4_0900_bin, a NO PAD collation: a trailing space is a difference too, which
+-- utf8mb4_bin, PAD SPACE in MySQL 8.4, would ignore): an accent-insensitive collation would let two different
+-- addresses share a claim list, a quota or a hackathon name, and milestone 2 authorizes leads, organizers and
+-- deciders by comparing these columns, so a look-alike address must not match. event_key is the same: Go has
+-- already folded case, accents and punctuation (claims.EventKey), so MySQL must not fold any further.
 -- Text lengths count characters, not bytes (utf8mb4): a 500-character note of emoji, Sinhala or Tamil fits.
 -- rw_applied_migrations is created by the migrator itself, not here.
 -- The whole milestone 1 schema is in this one file; later milestones add new numbered files.
@@ -81,7 +82,7 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     id                CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     seq               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     claim_no          VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NULL,
-    user_email        VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    user_email        VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     user_id           VARCHAR(128) NOT NULL,
     client_request_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     activity_id       VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -90,12 +91,12 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     subcategory_name  VARCHAR(120) NOT NULL,
     coins             INT          NOT NULL,
     approver_kind     ENUM('LEAD','ORGANIZER','PEOPLE_OPS','HOUSE_OR_PEOPLE_OPS') NOT NULL,
-    approver_email    VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    approver_email    VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
     approver_name     VARCHAR(200) NULL,
     house_id          INT          NULL,
     house_name        VARCHAR(120) NULL,
     event_name        VARCHAR(120) NULL,
-    event_key         VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    event_key         VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
     date_completed    DATE         NOT NULL,
     note              VARCHAR(500) NOT NULL,
     wallet_address    VARCHAR(128) NOT NULL,
@@ -103,10 +104,10 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     -- when it is set, so a catalog change after the send cannot unbalance the count: it snapshots the limit
     -- the way coins snapshots the value.
     counts_toward_limit BOOLEAN    NOT NULL DEFAULT FALSE,
-    organizer_email   VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    organizer_email   VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
     status            ENUM('WAITING','APPROVED','REJECTED','WITHDRAWN') NOT NULL,
     decision_reason   VARCHAR(500) NULL,
-    decided_by_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    decided_by_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
     decided_by_name   VARCHAR(200) NULL,
     decided_at        DATETIME(6)  NULL,
     version           INT          NOT NULL DEFAULT 1,
@@ -141,7 +142,7 @@ CREATE TABLE IF NOT EXISTS rw_claim_events (
     id          BIGINT NOT NULL AUTO_INCREMENT,
     claim_id    CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     type        ENUM('SUBMITTED','WITHDRAWN','APPROVED','REJECTED') NOT NULL,
-    actor_email VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    actor_email VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     actor_name  VARCHAR(200) NULL,
     at          DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     detail      JSON         NULL,
@@ -153,7 +154,7 @@ CREATE TABLE IF NOT EXISTS rw_claim_events (
 -- Yearly limits: the single count of waiting and approved claims per user, activity and year. It changes only
 -- in the same transaction as the claim's state change (backend-spec §8.3).
 CREATE TABLE IF NOT EXISTS rw_claim_quota (
-    user_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    user_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     activity_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     year        SMALLINT NOT NULL,
     used        TINYINT  NOT NULL DEFAULT 0,
@@ -165,9 +166,9 @@ CREATE TABLE IF NOT EXISTS rw_claim_quota (
 -- One row per waiting or approved claim that has an event name (a hackathon). The primary key is what
 -- stops two parallel claims for one hackathon in a year (design §5.9).
 CREATE TABLE IF NOT EXISTS rw_claim_event_keys (
-    user_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    user_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     event_group VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    event_key   VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    event_key   VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     year        SMALLINT NOT NULL,
     claim_id    CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (user_email, event_group, event_key, year),
@@ -179,7 +180,7 @@ CREATE TABLE IF NOT EXISTS rw_claim_event_keys (
 -- deletes unattached rows and their blobs after the orphan TTL.
 CREATE TABLE IF NOT EXISTS rw_evidence_files (
     id           CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    owner_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    owner_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     claim_id     CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
     blob_path    VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     file_name    VARCHAR(255) NOT NULL,

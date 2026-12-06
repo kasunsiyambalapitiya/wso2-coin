@@ -36,6 +36,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
@@ -86,8 +87,13 @@ type Client struct {
 // NewClient builds the client. It never contacts anything when built.
 func NewClient(cfg Config) *Client {
 	cc := clientcredentials.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes}
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenFetchTimeout})
+	// Neither client follows a redirect: the token call would carry the client credentials to
+	// another origin and the service call the bearer. oauth2 builds its own client from the
+	// token one, so CheckRedirect is set on the returned client explicitly.
+	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
+		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
 	hc := cc.Client(tokenCtx)
+	hc.CheckRedirect = httpsec.RefuseRedirects
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout

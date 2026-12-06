@@ -640,11 +640,20 @@ components:
           type: "string"
           nullable: true
           description: "The lead's display name, from a second HR lookup. Null when there is no lead, HR has no record of them, or that lookup failed"
+        # The House schema inline: OpenAPI 3.0 applies nullable only beside an explicit type, and an allOf member
+        # would still reject null.
         house:
+          type: "object"
           nullable: true
-          allOf:
-            - "$ref": "#/components/schemas/House"
           description: "Null when HR has no House for the caller"
+          properties:
+            id:
+              type: "integer"
+            name:
+              type: "string"
+          required:
+            - "id"
+            - "name"
       required:
         - "email"
         - "firstName"
@@ -880,10 +889,32 @@ components:
           type: "string"
           nullable: true
           description: "The hackathon name as typed; null for other activities"
+        # The ClaimDecision schema inline, as for Me.house: OpenAPI 3.0 applies nullable only beside an explicit
+        # type, and an allOf member would still reject null.
         decision:
+          type: "object"
           nullable: true
-          allOf:
-            - "$ref": "#/components/schemas/ClaimDecision"
+          properties:
+            outcome:
+              type: "string"
+              enum:
+                - "APPROVED"
+                - "REJECTED"
+            reason:
+              type: "string"
+              nullable: true
+              description: "Set when rejected"
+            byName:
+              type: "string"
+              nullable: true
+            at:
+              type: "string"
+              format: "date-time"
+          required:
+            - "outcome"
+            - "reason"
+            - "byName"
+            - "at"
         createdAt:
           type: "string"
           format: "date-time"

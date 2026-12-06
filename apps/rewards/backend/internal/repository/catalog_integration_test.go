@@ -216,8 +216,9 @@ func TestSchemaChecksKeepRowsConsistent(t *testing.T) {
 	}
 }
 
-// Every stored email and event key compares byte for byte (utf8mb4_bin), see the header of 0001. The query
-// covers every column named *_email, so a column a later migration adds is held to the same rule.
+// Every stored email and event key compares byte for byte with a NO PAD binary collation (utf8mb4_0900_bin; plain
+// utf8mb4_bin is PAD SPACE, so 'a@x.com' = 'a@x.com '), see the header of 0001. The query covers every column named
+// *_email, so a column a later migration adds is held to the same rule.
 func TestEmailColumnsAreBinary(t *testing.T) {
 	db := testdb.Open(t)
 	rows, err := db.Query(`SELECT table_name, column_name, collation_name FROM information_schema.columns
@@ -235,8 +236,8 @@ func TestEmailColumnsAreBinary(t *testing.T) {
 			t.Fatal(err)
 		}
 		seen++
-		if collation.String != "utf8mb4_bin" {
-			t.Errorf("%s.%s has collation %q, want utf8mb4_bin", table, column, collation.String)
+		if collation.String != "utf8mb4_0900_bin" {
+			t.Errorf("%s.%s has collation %q, want utf8mb4_0900_bin", table, column, collation.String)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -245,6 +246,62 @@ func TestEmailColumnsAreBinary(t *testing.T) {
 	// Ten at milestone 1; a lower bound keeps a query that matches nothing from passing.
 	if seen < 10 {
 		t.Errorf("found %d email and event_key columns, want at least 10", seen)
+	}
+}
+
+// The collation name is not the behaviour: against real columns, a trailing space and a different case are each a
+// different value. A temporary copy of rw_claim_event_keys (its user_email and event_key columns and primary
+// key, no foreign key) on one pinned connection takes the probe rows; under PAD SPACE or a case-insensitive
+// collation the second insert of a pair would collide with the first on the primary key.
+func TestEmailAndEventKeyDistinguishTrailingSpaceAndCase(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	conn, err := db.Conn(ctx) // temporary tables belong to one connection
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `CREATE TEMPORARY TABLE rw_collation_probe LIKE rw_claim_event_keys`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, `DROP TEMPORARY TABLE rw_collation_probe`) }()
+
+	insert := func(email, eventKey string) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, `INSERT INTO rw_collation_probe (user_email, event_group, event_key, year, claim_id)
+			VALUES (?, 'hackathon', ?, 2027, 'claim-1')`, email, eventKey); err != nil {
+			t.Fatalf("insert (%q, %q): %v; a value that differs only by a trailing space or case collided with another", email, eventKey, err)
+		}
+	}
+	insert("a@x.com", "event one")
+	insert("a@x.com ", "event one") // trailing space in the email
+	insert("A@x.com", "event one")  // different case in the email
+	insert("a@x.com", "event one ") // trailing space in the event key
+	insert("a@x.com", "Event one")  // different case in the event key
+
+	count := func(column, value string) int {
+		t.Helper()
+		var n int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM rw_collation_probe WHERE `+column+` = ?`, value).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Each lookup finds only the row stored with exactly that value: three rows hold a@x.com (the first, fourth and fifth), one holds each variant.
+	for _, tc := range []struct {
+		column, value string
+		want          int
+	}{
+		{"user_email", "a@x.com", 3},
+		{"user_email", "a@x.com ", 1},
+		{"user_email", "A@x.com", 1},
+		{"event_key", "event one", 3},
+		{"event_key", "event one ", 1},
+		{"event_key", "Event one", 1},
+	} {
+		if got := count(tc.column, tc.value); got != tc.want {
+			t.Errorf("%s = %q matched %d rows, want %d", tc.column, tc.value, got, tc.want)
+		}
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"fmt"
 
 	"github.com/go-sql-driver/mysql"
+	"golang.org/x/oauth2"
 )
 
 // MaxBody is the longest upstream body excerpt kept in an Error.
@@ -63,10 +64,11 @@ func Status(err error) int {
 // LogSafe is what to log for an error from an upstream call or the database:
 // the status for an *Error, with no body; the error number for a MySQL error,
 // with no message (a duplicate entry quotes the key, which can hold an email);
-// the error's own text otherwise. Both are found through any wrapping. That text
-// carries no upstream body for a transport error or a timeout. An oauth2
-// token-fetch error does carry the identity provider's response, which holds no
-// user data. Every log line that records an upstream or database failure uses it.
+// the status and the RFC 6749 error code for a failed oauth2 token fetch, with
+// no response body or error_description (both are the identity provider's
+// text); the error's own text otherwise. All are found through any wrapping.
+// That text carries no upstream body for a transport error or a timeout. Every
+// log line that records an upstream or database failure uses it.
 func LogSafe(err error) string {
 	if err == nil {
 		return ""
@@ -78,6 +80,17 @@ func LogSafe(err error) string {
 	var me *mysql.MySQLError
 	if errors.As(err, &me) {
 		return fmt.Sprintf("mysql error %d", me.Number)
+	}
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		status := 0
+		if re.Response != nil {
+			status = re.Response.StatusCode
+		}
+		if re.ErrorCode != "" {
+			return fmt.Sprintf("token endpoint returned %d (%s)", status, re.ErrorCode)
+		}
+		return fmt.Sprintf("token endpoint returned %d", status)
 	}
 	return err.Error()
 }
