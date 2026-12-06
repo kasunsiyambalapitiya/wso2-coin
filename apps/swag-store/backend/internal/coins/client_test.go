@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,5 +247,56 @@ func TestPayHasItsOwnDeadline(t *testing.T) {
 	}
 	if apierror.Status(err) != 0 {
 		t.Fatalf("a timeout must not look like an upstream status: %v", err)
+	}
+}
+
+// A redirect would carry X-User-Assertion and the service bearer to another origin, so the client stops at
+// the 3xx. It then takes the ordinary non-2xx path, like any other refusal.
+func TestServiceRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		t.Errorf("redirect followed to %s with user=%q auth=%q", r.URL.Path, r.Header.Get("X-User-Assertion"), r.Header.Get("Authorization"))
+	}))
+	defer other.Close()
+	f := newFakeTS(t, func(w http.ResponseWriter, r *http.Request, _ string) {
+		http.Redirect(w, r, other.URL+"/steal", http.StatusFound)
+	})
+	_, err := f.client().Wallets(userCtx())
+	if err == nil {
+		t.Fatal("a redirect answer was accepted")
+	}
+	if got := apierror.Status(err); got != http.StatusFound {
+		t.Fatalf("status = %d (%v), want 302 through the non-2xx path", got, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the redirect target was hit %d times", hits.Load())
+	}
+}
+
+// A token endpoint that redirects would carry the client credentials on (307 resends the POST body).
+func TestTokenEndpointRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer other.Close()
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	defer tokens.Close()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the service was called without a token")
+	}))
+	defer ts.Close()
+
+	c := NewClient(Config{BaseURL: ts.URL, TokenURL: tokens.URL + "/token", ClientID: "c", ClientSecret: "s", Timeout: 5 * time.Second})
+	if _, err := c.Wallets(userCtx()); err == nil {
+		t.Fatal("a redirecting token endpoint was accepted")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the token redirect target was hit %d times", hits.Load())
 	}
 }

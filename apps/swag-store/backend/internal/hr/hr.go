@@ -35,10 +35,14 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/reqctx"
 )
 
 var tokenFetchTimeout = 10 * time.Second
+
+// defaultTimeout is the call timeout when Config.Timeout is unset.
+const defaultTimeout = 25 * time.Second
 
 // Config holds the GraphQL endpoint and its OAuth2 app.
 type Config struct {
@@ -72,19 +76,29 @@ func CanBuy(e *Employee) bool {
 type Client struct {
 	http    *http.Client
 	baseURL string
+	timeout time.Duration
 }
 
 // NewClient builds the client. It never contacts anything when built.
 func NewClient(cfg Config) *Client {
 	cc := clientcredentials.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes}
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenFetchTimeout})
+	// Neither client follows a redirect: the token call would carry the client credentials to
+	// another origin and the service call the bearer and the query. oauth2 builds its
+	// own client from the token one, so CheckRedirect is set on the returned client explicitly.
+	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
+		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
 	hc := cc.Client(tokenCtx)
-	hc.Timeout = cfg.Timeout
-	if hc.Timeout == 0 {
-		hc.Timeout = 25 * time.Second
+	hc.CheckRedirect = httpsec.RefuseRedirects
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
 	}
-	return &Client{http: hc, baseURL: cfg.BaseURL}
+	hc.Timeout = timeout
+	return &Client{http: hc, baseURL: cfg.BaseURL, timeout: timeout}
 }
+
+// Timeout is how long one call to HR may take.
+func (c *Client) Timeout() time.Duration { return c.timeout }
 
 const employeeQuery = `query employee($email: String!) {
   employee(email: $email) { workEmail firstName lastName employeeStatus location } }`
@@ -157,18 +171,30 @@ func doGraphQL[T any](ctx context.Context, hc *http.Client, endpoint, query stri
 	return env.Data, nil
 }
 
+// fetchTimeout is how long a shared fetch may run: the fetcher's own timeout when it has one (the Client),
+// else defaultTimeout.
+func fetchTimeout(f any) time.Duration {
+	if t, ok := f.(interface{ Timeout() time.Duration }); ok && t.Timeout() > 0 {
+		return t.Timeout()
+	}
+	return defaultTimeout
+}
+
 // Fetcher is what Cache wraps (the Client, or a fake in tests).
 type Fetcher interface {
 	GetEmployee(ctx context.Context, email string) (*Employee, error)
 }
 
 // Cache keeps HR answers for ttl, keyed by lower-cased email. Concurrent
-// misses for one email share one upstream call. Errors are not cached.
+// misses for one email share one upstream call, which runs under its own
+// context with a timeout so that no caller's cancellation fails it for the
+// others. Errors are not cached.
 type Cache struct {
-	fetch Fetcher
-	ttl   time.Duration
-	now   func() time.Time
-	sf    singleflight.Group
+	fetch   Fetcher
+	ttl     time.Duration
+	timeout time.Duration
+	now     func() time.Time
+	sf      singleflight.Group
 
 	mu      sync.Mutex
 	entries map[string]cacheEntry
@@ -181,10 +207,11 @@ type cacheEntry struct {
 
 // NewCache wraps f with a ttl cache.
 func NewCache(f Fetcher, ttl time.Duration) *Cache {
-	return &Cache{fetch: f, ttl: ttl, now: time.Now, entries: map[string]cacheEntry{}}
+	return &Cache{fetch: f, ttl: ttl, timeout: fetchTimeout(f), now: time.Now, entries: map[string]cacheEntry{}}
 }
 
-// Lookup returns the employee for email, or (nil, nil) when HR has none.
+// Lookup returns the employee for email, or (nil, nil) when HR has none. A caller whose ctx ends returns
+// at once with ctx's error; the shared fetch carries on for the callers still waiting.
 func (c *Cache) Lookup(ctx context.Context, email string) (*Employee, error) {
 	key := strings.ToLower(strings.TrimSpace(email))
 	c.mu.Lock()
@@ -194,26 +221,37 @@ func (c *Cache) Lookup(ctx context.Context, email string) (*Employee, error) {
 	}
 	c.mu.Unlock()
 
-	v, err, _ := c.sf.Do(key, func() (any, error) {
-		emp, err := c.fetch.GetEmployee(ctx, key)
-		if err != nil {
-			return nil, err
+	ch := c.sf.DoChan(key, func() (any, error) { return c.fetchAndStore(ctx, key) })
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
 		}
-		c.mu.Lock()
-		c.entries[key] = cacheEntry{emp: emp, expires: c.now().Add(c.ttl)}
-		if len(c.entries) > 10000 {
-			for k, e := range c.entries {
-				if !c.now().Before(e.expires) {
-					delete(c.entries, k)
-				}
-			}
-		}
-		c.mu.Unlock()
+		emp, _ := r.Val.(*Employee)
 		return emp, nil
-	})
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// fetchAndStore asks HR for key and keeps a good answer. It keeps the values of ctx (the correlation id)
+// but not its cancellation: the first caller to miss does not decide whether the others get an answer.
+func (c *Cache) fetchAndStore(ctx context.Context, key string) (*Employee, error) {
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout)
+	defer cancel()
+	emp, err := c.fetch.GetEmployee(fetchCtx, key)
 	if err != nil {
 		return nil, err
 	}
-	emp, _ := v.(*Employee)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries[key] = cacheEntry{emp: emp, expires: c.now().Add(c.ttl)}
+	if len(c.entries) > 10000 {
+		for k, e := range c.entries {
+			if !c.now().Before(e.expires) {
+				delete(c.entries, k)
+			}
+		}
+	}
 	return emp, nil
 }

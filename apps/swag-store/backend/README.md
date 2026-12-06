@@ -67,6 +67,19 @@ The token needs `email`, `userid` (or, without it, `sub`) and (for admin) `group
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` any JWT shape is decoded without a signature check; startup refuses
 that unless every upstream is loopback.
 
+### Migrations
+
+`migrations/NNNN_*.sql` are applied in order by `make migrate` and recorded in `swag_applied_migrations`.
+An applied file is never edited (Stage's schema is live); a change is a new numbered file. At startup the
+server checks that the newest file is recorded and refuses to start otherwise (`database schema is behind;
+run make migrate`). **Run `make migrate` on each environment before deploying a build that adds a migration.**
+
+`0003_email_columns_no_pad.sql` moves the three `user_email` columns (cart lines, orders, stock alerts) from
+`utf8mb4_bin` to `utf8mb4_0900_bin`. Both compare byte for byte, but `utf8mb4_bin` is PAD SPACE in MySQL 8.4
+(`'a@x.com' = 'a@x.com '`) and `utf8mb4_0900_bin` is NO PAD. MySQL copies each of the three tables for this
+change, so writes to them wait while it runs; they are small. Existing rows cannot collide on a unique key
+because values only become more distinct. So run `make migrate` first when deploying this change.
+
 ### Product photos
 
 Photos go to a private Blob container; the API returns each one with a signed, read-only URL for that blob
