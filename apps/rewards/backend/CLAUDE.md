@@ -6,6 +6,9 @@ backend's (`apps/swag-store/backend`); they live in another module's `internal/`
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
 `Wallets` and the employee queries only); a fix to their shared code (token, GraphQL, cache) goes in both. The
 organizer search's `hr.Directory` is ported from the wallet backend's `internal/people`.
+Rewards-only so far, to carry over when the copies are next synced: `apierror.LogSafe`, `httpsec.RefuseRedirects`
+(both upstream clients refuse redirects, on the token client too), the `hr.Cache` shared fetch that outlives its
+first caller, and the health probe deadline that holds when a probe ignores its context.
 
 ## Layout and layering
 
@@ -41,7 +44,7 @@ user assertion in the request context so slog and the clients never import Gin.
   `UPDATE … used < max` (never a count) and the guarded `used > 0` release. `counts_toward_limit` records whether
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
-  the columns are `utf8mb4_bin`.
+  the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
 - **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`; its first run is 2 minutes after the start,
   `Job.FirstAfter`, because Stage redeploys more often than hourly), runs through the runner: a MySQL `GET_LOCK`
   per job on its own small pool, one replica at a time. It deletes only what is older than `EVIDENCE_ORPHAN_TTL`

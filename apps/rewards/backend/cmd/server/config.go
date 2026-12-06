@@ -381,7 +381,7 @@ func loadDotEnv(path string) error {
 			continue
 		}
 		key = strings.TrimSpace(key)
-		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		value = unquoteDotEnv(strings.TrimSpace(value))
 		if _, set := os.LookupEnv(key); set {
 			continue
 		}
@@ -390,4 +390,14 @@ func loadDotEnv(path string) error {
 		}
 	}
 	return sc.Err()
+}
+
+// unquoteDotEnv removes exactly one pair of matching outer quotes ("..." or
+// '...') and keeps everything inside, so a password that ends in a quote
+// survives. An unmatched quote, or a lone quote character, stays as is.
+func unquoteDotEnv(v string) string {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return v[1 : len(v)-1]
+	}
+	return v
 }

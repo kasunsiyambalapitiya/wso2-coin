@@ -20,10 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/go-sql-driver/mysql"
+	"golang.org/x/oauth2"
 )
 
 func TestLogSafeNeverShowsAnUpstreamBody(t *testing.T) {
@@ -83,5 +85,43 @@ func TestLogSafeHidesTheMySQLMessage(t *testing.T) {
 		if !strings.Contains(got, "1062") {
 			t.Errorf("%s: LogSafe = %q, want the error number 1062", name, got)
 		}
+	}
+}
+
+// A failed token fetch is a *oauth2.RetrieveError inside a *url.Error. Its text holds the
+// token endpoint's response body and error_description, so LogSafe keeps only the status and
+// the RFC 6749 error code.
+func TestLogSafeNeverShowsATokenEndpointResponse(t *testing.T) {
+	retrieve := func(code string, resp *http.Response) error {
+		return &oauth2.RetrieveError{
+			Response:         resp,
+			Body:             []byte(`{"error":"invalid_client","detail":"BODY-MARKER"}`),
+			ErrorCode:        code,
+			ErrorDescription: "DESCRIPTION-MARKER",
+		}
+	}
+	wrap := func(err error) error {
+		return fmt.Errorf("hr: token: %w", &url.Error{Op: "Post", URL: "https://idp.example/token", Err: err})
+	}
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"status and code", wrap(retrieve("invalid_client", &http.Response{StatusCode: http.StatusUnauthorized})), "token endpoint returned 401 (invalid_client)"},
+		{"status only without a code", wrap(retrieve("", &http.Response{StatusCode: http.StatusBadGateway})), "token endpoint returned 502"},
+		{"nil response", wrap(retrieve("invalid_grant", nil)), "token endpoint returned 0 (invalid_grant)"},
+		{"unwrapped", retrieve("invalid_client", &http.Response{StatusCode: http.StatusUnauthorized}), "token endpoint returned 401 (invalid_client)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := LogSafe(tc.err)
+			if strings.Contains(got, "BODY-MARKER") || strings.Contains(got, "DESCRIPTION-MARKER") {
+				t.Fatalf("LogSafe leaked the token endpoint response: %q", got)
+			}
+			if got != tc.want {
+				t.Fatalf("LogSafe = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

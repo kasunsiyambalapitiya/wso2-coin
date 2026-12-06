@@ -416,10 +416,12 @@ func (g *gate) outcomes() []error {
 	return append([]error(nil), g.ended...)
 }
 
+// activeEmployees answers every email as an active employee with a lead, so a Lead-approved activity sends
+// (an employee with no lead is refused with no_lead).
 type activeEmployees struct{}
 
 func (activeEmployees) Lookup(_ context.Context, email string) (*hr.Employee, error) {
-	return &hr.Employee{WorkEmail: email, EmployeeStatus: "Active"}, nil
+	return &hr.Employee{WorkEmail: email, EmployeeStatus: "Active", ManagerEmail: "lead@example.com"}, nil
 }
 
 type noDirectory struct{}

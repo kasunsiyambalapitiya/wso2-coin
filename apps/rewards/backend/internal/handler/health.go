@@ -32,11 +32,11 @@ const (
 	StatusNotConfigured = "not_configured"
 )
 
-// probeTimeout bounds each probe; healthCacheTTL is how long a result is reused.
-var (
-	probeTimeout   = 5 * time.Second
-	healthCacheTTL = 10 * time.Second
-)
+// probeTimeout bounds each probe (NewHealthHandler copies it into the handler, so a test can lower it);
+// healthCacheTTL is how long a result is reused.
+const probeTimeout = 5 * time.Second
+
+var healthCacheTTL = 10 * time.Second
 
 // Probe is one dependency check. Check returns a state string.
 type Probe struct {
@@ -46,8 +46,9 @@ type Probe struct {
 
 // HealthHandler serves GET /health and GET /health/dependencies. Both skip auth.
 type HealthHandler struct {
-	probes []Probe
-	now    func() time.Time
+	probes  []Probe
+	timeout time.Duration
+	now     func() time.Time
 
 	mu       sync.Mutex
 	cached   map[string]string
@@ -57,7 +58,7 @@ type HealthHandler struct {
 // NewHealthHandler builds the handler. The probes never run on a request
 // path other than /health/dependencies.
 func NewHealthHandler(probes []Probe) *HealthHandler {
-	return &HealthHandler{probes: probes, now: time.Now}
+	return &HealthHandler{probes: probes, timeout: probeTimeout, now: time.Now}
 }
 
 // Live answers an empty 200.
@@ -90,9 +91,18 @@ func (h *HealthHandler) result(ctx context.Context) map[string]string {
 		wg.Add(1)
 		go func(p Probe) {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeTimeout)
+			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.timeout)
 			defer cancel()
-			state := p.Check(pctx)
+			// Check runs in its own goroutine so the deadline holds even when it ignores pctx. The
+			// channel is buffered, so an abandoned Check can still finish and exit.
+			done := make(chan string, 1)
+			go func() { done <- p.Check(pctx) }()
+			var state string
+			select {
+			case state = <-done:
+			case <-pctx.Done():
+				state = StatusError
+			}
 			mu.Lock()
 			out[p.Name] = state
 			mu.Unlock()
