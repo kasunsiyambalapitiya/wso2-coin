@@ -248,6 +248,35 @@ func TestLoadDotEnvNeverOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadDotEnvStripsOneMatchingPairOfOuterQuotes(t *testing.T) {
+	cases := []struct{ name, raw, want string }{
+		{"double quotes keep inner single quotes", `"ab'cd'"`, `ab'cd'`},
+		{"single quotes keep inner double quote", `'x"'`, `x"`},
+		{"mismatched quotes stay", `"abc'`, `"abc'`},
+		{"empty double-quoted pair", `""`, ``},
+		{"single quote char stays", `"`, `"`},
+		{"unquoted stays", `plain`, `plain`},
+		{"spaces around the pair are trimmed first", `  "padded"  `, `padded`},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "REWARDS_TEST_QUOTE_" + string(rune('A'+i))
+			os.Unsetenv(key)
+			defer os.Unsetenv(key)
+			path := filepath.Join(t.TempDir(), ".env")
+			if err := os.WriteFile(path, []byte(key+"="+tc.raw+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := loadDotEnv(path); err != nil {
+				t.Fatal(err)
+			}
+			if got := os.Getenv(key); got != tc.want {
+				t.Fatalf("%s=%s loaded as %q, want %q", key, tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEvidenceConfigChecks(t *testing.T) {
 	const azure = "https://acc.blob.core.windows.net"
 	bad := map[string]map[string]string{

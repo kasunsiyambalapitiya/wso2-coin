@@ -226,3 +226,179 @@ func TestCacheKeepsNoSuchEmployee(t *testing.T) {
 		t.Fatalf("an empty answer was fetched %d times", f.calls)
 	}
 }
+
+// A redirect would carry the service bearer to another origin, so the client stops at the 3xx, which then
+// takes the ordinary non-2xx path.
+func TestServiceRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		t.Errorf("redirect followed to %s with auth=%q", r.URL.Path, r.Header.Get("Authorization"))
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		http.Redirect(w, r, other.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL + "/graphql", TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s"})
+	_, err := c.GetEmployee(ctx(), "you@wso2.com")
+	if got := apierror.Status(err); got != http.StatusTemporaryRedirect {
+		t.Fatalf("status = %d (%v), want 307 through the non-2xx path", got, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the redirect target was hit %d times", hits.Load())
+	}
+}
+
+// A token endpoint that redirects would carry the client credentials on.
+func TestTokenEndpointRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer other.Close()
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	defer tokens.Close()
+	hrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("HR was called without a token")
+	}))
+	defer hrSrv.Close()
+
+	c := NewClient(Config{BaseURL: hrSrv.URL + "/graphql", TokenURL: tokens.URL + "/token", ClientID: "c", ClientSecret: "s"})
+	if _, err := c.GetEmployee(ctx(), "you@wso2.com"); err == nil {
+		t.Fatal("a redirecting token endpoint was accepted")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the token redirect target was hit %d times", hits.Load())
+	}
+}
+
+// gatedFetcher blocks every GetEmployee until release is closed and records the context it was given.
+type gatedFetcher struct {
+	release chan struct{}
+	started chan struct{}
+	calls   atomic.Int32
+	emp     *Employee
+	err     error
+
+	mu      sync.Mutex
+	ctxErrs []error // ctx.Err() seen by each call once released
+}
+
+func (f *gatedFetcher) GetEmployee(ctx context.Context, email string) (*Employee, error) {
+	if f.calls.Add(1) == 1 {
+		close(f.started)
+	}
+	<-f.release
+	f.mu.Lock()
+	f.ctxErrs = append(f.ctxErrs, ctx.Err())
+	f.mu.Unlock()
+	return f.emp, f.err
+}
+
+// One caller giving up must not fail the callers that joined its lookup: the shared fetch is not tied to the
+// first caller's context, the caller that left gets its own ctx error, and the joined caller gets the answer,
+// which is cached.
+func TestCacheCancelledCallerDoesNotFailJoinedCallers(t *testing.T) {
+	f := &gatedFetcher{release: make(chan struct{}), started: make(chan struct{}), emp: &Employee{EmployeeStatus: "Active"}}
+	cache := NewCache(f, time.Hour)
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	type result struct {
+		emp *Employee
+		err error
+	}
+	resA, resB := make(chan result, 1), make(chan result, 1)
+	go func() {
+		e, err := cache.Lookup(ctxA, "you@wso2.com")
+		resA <- result{e, err}
+	}()
+	<-f.started
+	go func() {
+		e, err := cache.Lookup(context.Background(), "you@wso2.com")
+		resB <- result{e, err}
+	}()
+	// B must be waiting on A's flight before A leaves; the fetch is still blocked, so give it time to join.
+	time.Sleep(50 * time.Millisecond)
+
+	cancelA()
+	select {
+	case r := <-resA:
+		if !errors.Is(r.err, context.Canceled) || r.emp != nil {
+			t.Fatalf("A = %+v, %v; want context.Canceled", r.emp, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("A did not return when its context was cancelled")
+	}
+
+	close(f.release)
+	select {
+	case r := <-resB:
+		if r.err != nil || r.emp == nil || r.emp.EmployeeStatus != "Active" {
+			t.Fatalf("B = %+v, %v; want the employee", r.emp, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("B never got the answer")
+	}
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("fetches = %d, want one shared fetch", n)
+	}
+	f.mu.Lock()
+	for _, err := range f.ctxErrs {
+		if err != nil {
+			t.Errorf("the shared fetch saw its context cancelled: %v", err)
+		}
+	}
+	f.mu.Unlock()
+	if e, err := cache.Lookup(context.Background(), "you@wso2.com"); err != nil || e == nil || f.calls.Load() != 1 {
+		t.Fatalf("answer not cached: %+v, %v, %d fetches", e, err, f.calls.Load())
+	}
+}
+
+// A shared fetch that fails is not cached, and the caller that stayed gets the error.
+func TestCacheSharedFetchErrorStaysUncached(t *testing.T) {
+	f := &gatedFetcher{release: make(chan struct{}), started: make(chan struct{}), err: errors.New("down")}
+	cache := NewCache(f, time.Hour)
+	close(f.release)
+	if _, err := cache.Lookup(context.Background(), "you@wso2.com"); err == nil {
+		t.Fatal("error swallowed")
+	}
+	if _, err := cache.Lookup(context.Background(), "you@wso2.com"); err == nil {
+		t.Fatal("error was cached")
+	}
+	if f.calls.Load() != 2 {
+		t.Fatalf("fetches = %d, want 2", f.calls.Load())
+	}
+}
+
+// The shared fetch keeps the request-scoped values (the correlation id used for logging).
+func TestCacheSharedFetchKeepsContextValues(t *testing.T) {
+	var got string
+	cache := NewCache(fetcherFunc(func(ctx context.Context, email string) (*Employee, error) {
+		got = reqctx.CorrelationID(ctx)
+		return &Employee{}, nil
+	}), time.Hour)
+	if _, err := cache.Lookup(reqctx.WithCorrelationID(context.Background(), "cid-9"), "you@wso2.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got != "cid-9" {
+		t.Fatalf("correlation id in the shared fetch = %q", got)
+	}
+}
+
+type fetcherFunc func(ctx context.Context, email string) (*Employee, error)
+
+func (f fetcherFunc) GetEmployee(ctx context.Context, email string) (*Employee, error) {
+	return f(ctx, email)
+}

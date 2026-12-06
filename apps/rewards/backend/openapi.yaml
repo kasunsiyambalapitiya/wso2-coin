@@ -263,11 +263,20 @@ components:
           type: "string"
           nullable: true
           description: "The lead's display name, from a second HR lookup. Null when there is no lead, HR has no record of them, or that lookup failed"
+        # The House schema inline: OpenAPI 3.0 applies nullable only beside an explicit type, and an allOf member
+        # would still reject null.
         house:
+          type: "object"
           nullable: true
-          allOf:
-            - "$ref": "#/components/schemas/House"
           description: "Null when HR has no House for the caller"
+          properties:
+            id:
+              type: "integer"
+            name:
+              type: "string"
+          required:
+            - "id"
+            - "name"
       required:
         - "email"
         - "firstName"

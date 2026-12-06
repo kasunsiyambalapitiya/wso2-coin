@@ -127,10 +127,21 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 	}
 }
 
+type openapiSchema struct {
+	Type       string                   `yaml:"type"`
+	Nullable   bool                     `yaml:"nullable"`
+	Properties map[string]openapiSchema `yaml:"properties"`
+	Required   []string                 `yaml:"required"`
+	AllOf      []any                    `yaml:"allOf"`
+}
+
 type openapiDoc struct {
 	Paths map[string]map[string]struct {
 		Responses map[string]any `yaml:"responses"`
 	} `yaml:"paths"`
+	Components struct {
+		Schemas map[string]openapiSchema `yaml:"schemas"`
+	} `yaml:"components"`
 }
 
 func loadOpenAPI(t *testing.T) openapiDoc {
@@ -174,6 +185,29 @@ func TestEveryRegisteredRouteIsInOpenAPI(t *testing.T) {
 				t.Errorf("openapi.yaml documents %s, which is not registered", key)
 			}
 		}
+	}
+}
+
+// OpenAPI 3.0.x applies nullable only beside an explicit type, and an allOf member still rejects null, so a
+// nullable property must carry its own type. /users/me answers house: null when HR has no House.
+func TestOpenAPINullablePropertiesCarryAType(t *testing.T) {
+	doc := loadOpenAPI(t)
+	for name, schema := range doc.Components.Schemas {
+		for prop, ps := range schema.Properties {
+			if ps.Nullable && ps.Type == "" {
+				t.Errorf("%s.%s is nullable without a type", name, prop)
+			}
+		}
+	}
+	house, ok := doc.Components.Schemas["Me"].Properties["house"]
+	if !ok {
+		t.Fatal("Me has no house property")
+	}
+	if house.Type != "object" || !house.Nullable || len(house.AllOf) != 0 {
+		t.Fatalf("Me.house = %+v, want an inline nullable object", house)
+	}
+	if house.Properties["id"].Type != "integer" || house.Properties["name"].Type != "string" || strings.Join(house.Required, ",") != "id,name" {
+		t.Fatalf("Me.house carries %+v, want House's id and name, both required", house)
 	}
 }
 

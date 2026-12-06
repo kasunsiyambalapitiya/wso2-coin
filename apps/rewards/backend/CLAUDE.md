@@ -5,6 +5,9 @@ Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infra
 backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
 `Wallets` and the employee query only); a fix to their shared code (token, GraphQL, cache) goes in both.
+Rewards-only so far, to carry over when the copies are next synced: `apierror.LogSafe`, `httpsec.RefuseRedirects`
+(both upstream clients refuse redirects, on the token client too), the `hr.Cache` shared fetch that outlives its
+first caller, and the health probe deadline that holds when a probe ignores its context.
 
 ## Layout and layering
 

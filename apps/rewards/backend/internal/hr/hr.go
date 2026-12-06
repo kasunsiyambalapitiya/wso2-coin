@@ -35,10 +35,14 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
 var tokenFetchTimeout = 10 * time.Second
+
+// sharedFetchTimeout bounds the one upstream call that every concurrent Lookup of an email shares.
+const sharedFetchTimeout = 30 * time.Second
 
 // Config holds the GraphQL endpoint and its OAuth2 app.
 type Config struct {
@@ -81,8 +85,13 @@ type Client struct {
 // NewClient builds the client. It never contacts anything when built.
 func NewClient(cfg Config) *Client {
 	cc := clientcredentials.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes}
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenFetchTimeout})
+	// Neither client follows a redirect: the token call would carry the client credentials to
+	// another origin and the service call the bearer. oauth2 builds its own client from the
+	// token one, so CheckRedirect is set on the returned client explicitly.
+	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
+		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
 	hc := cc.Client(tokenCtx)
+	hc.CheckRedirect = httpsec.RefuseRedirects
 	hc.Timeout = cfg.Timeout
 	if hc.Timeout == 0 {
 		hc.Timeout = 25 * time.Second
@@ -198,8 +207,13 @@ func (c *Cache) Lookup(ctx context.Context, email string) (*Employee, error) {
 	}
 	c.mu.Unlock()
 
-	v, err, _ := c.sf.Do(key, func() (any, error) {
-		emp, err := c.fetch.GetEmployee(ctx, key)
+	// The fetch is shared, so it must not run on the first caller's context: that caller leaving would fail
+	// every caller that joined it. It runs on a context cut loose from cancellation (request-scoped values
+	// stay, for logging) with its own bound; each caller waits for it or for its own context.
+	ch := c.sf.DoChan(key, func() (any, error) {
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedFetchTimeout)
+		defer cancel()
+		emp, err := c.fetch.GetEmployee(fctx, key)
 		if err != nil {
 			return nil, err
 		}
@@ -215,9 +229,14 @@ func (c *Cache) Lookup(ctx context.Context, email string) (*Employee, error) {
 		c.mu.Unlock()
 		return emp, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		emp, _ := r.Val.(*Employee)
+		return emp, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	emp, _ := v.(*Employee)
-	return emp, nil
 }
