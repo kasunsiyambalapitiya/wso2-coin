@@ -13,6 +13,9 @@ request context so slog and the clients never import Gin.
 
 ## Rules that are easy to break
 
+- **Auth.** Accounts come only from the company directory, so the token's `email` is authoritative. A token whose
+  `email_verified` is false is refused (401, logged as `email not verified`); a token without the claim is
+  accepted, because the gateway may leave it out. The claim's type never fails the parse (`emailVerified`).
 - **Payee.** `checkout.payRequest` is the only code that builds a `coins.PayRequest`, and `toAddress` is
   always the treasury pin. Never add a payee field to a request type. A payment is confirmed only after the
   reply check (`Service.matches`).

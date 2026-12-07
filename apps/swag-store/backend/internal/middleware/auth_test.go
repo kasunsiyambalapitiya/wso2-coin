@@ -17,10 +17,12 @@
 package middleware
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -169,6 +171,7 @@ func TestAuthRejects(t *testing.T) {
 		"expired":          sign(t, testKey, with("exp", time.Now().Add(-time.Hour).Unix())),
 		"no expiry":        sign(t, testKey, without("exp")),
 		"missing email":    sign(t, testKey, without("email")),
+		"email unverified": sign(t, testKey, with("email_verified", false)),
 		"no userid or sub": sign(t, testKey, without("userid")),
 		"bad groups type":  sign(t, testKey, with("groups", 7)),
 		"garbage":          "not.a.token",
@@ -190,6 +193,77 @@ func TestAuthRejects(t *testing.T) {
 	for _, b := range bodies[1:] {
 		if b != bodies[0] {
 			t.Fatalf("401 bodies differ, the reason leaks: %q vs %q", b, bodies[0])
+		}
+	}
+}
+
+// Accounts come only from the company directory, so only an explicit false is
+// refused. A claim that is missing, null or the wrong type is accepted, and
+// must not make the whole token fail to parse.
+func TestAuthEmailVerified(t *testing.T) {
+	cases := []struct {
+		name    string
+		claim   any
+		present bool
+		want    int
+	}{
+		{"bool false", false, true, http.StatusUnauthorized},
+		{`string "false"`, "false", true, http.StatusUnauthorized},
+		{`string "FALSE"`, "FALSE", true, http.StatusUnauthorized},
+		{`string " False "`, " False ", true, http.StatusUnauthorized},
+		{"bool true", true, true, http.StatusOK},
+		{`string "true"`, "true", true, http.StatusOK},
+		{"absent", nil, false, http.StatusOK},
+		{"null", nil, true, http.StatusOK},
+		{"number 1", 1, true, http.StatusOK},
+		{"number 0", 0, true, http.StatusOK},
+		{"object", map[string]any{}, true, http.StatusOK},
+		{"array", []string{"false"}, true, http.StatusOK},
+		{"other string", "maybe", true, http.StatusOK},
+		{"empty string", "", true, http.StatusOK},
+	}
+	for _, validator := range []bool{true, false} {
+		for _, tc := range cases {
+			name := tc.name + " (validator on)"
+			if !validator {
+				name = tc.name + " (decode only)"
+			}
+			t.Run(name, func(t *testing.T) {
+				var buf bytes.Buffer
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+				defer slog.SetDefault(prev)
+
+				cfg := testAuthConfig()
+				cfg.ValidatorEnabled = validator
+				r, user, _ := authRouter(cfg)
+				c := goodClaims()
+				if tc.present {
+					c["email_verified"] = tc.claim
+				}
+				req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+				req.Header.Set("x-jwt-assertion", sign(t, testKey, c))
+				rec := serve(r, req)
+				if rec.Code != tc.want {
+					t.Fatalf("status = %d, want %d (body %s)", rec.Code, tc.want, rec.Body)
+				}
+				if tc.want == http.StatusOK {
+					if user.Email != "you@wso2.com" {
+						t.Fatalf("user = %+v", *user)
+					}
+					return
+				}
+				if !strings.Contains(rec.Body.String(), errMsgUnauthorized) {
+					t.Errorf("401 body = %s, want the standard message", rec.Body)
+				}
+				out := buf.String()
+				if !strings.Contains(out, "email not verified") {
+					t.Errorf("refusal not logged: %s", out)
+				}
+				if strings.Contains(strings.ToLower(out), "you@wso2.com") {
+					t.Errorf("log leaked the email: %s", out)
+				}
+			})
 		}
 	}
 }

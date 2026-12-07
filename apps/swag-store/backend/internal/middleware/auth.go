@@ -57,12 +57,34 @@ type AuthConfig struct {
 }
 
 type jwtClaims struct {
-	Email     string     `json:"email"`
-	UserID    string     `json:"userid"`
-	FirstName string     `json:"given_name"`
-	LastName  string     `json:"family_name"`
-	Groups    stringList `json:"groups"`
+	Email         string        `json:"email"`
+	EmailVerified emailVerified `json:"email_verified"`
+	UserID        string        `json:"userid"`
+	FirstName     string        `json:"given_name"`
+	LastName      string        `json:"family_name"`
+	Groups        stringList    `json:"groups"`
 	jwt.RegisteredClaims
+}
+
+// emailVerified reads the email_verified claim. Accounts come only from the
+// company directory, so the email is authoritative and the claim may be absent
+// from the gateway's assertion. Only an explicit false (JSON false, or the
+// string "false" in any case) counts as false. Everything else (absent, null,
+// true, "true", a number, an object, any other string) is not false. It never
+// returns an error, so a malformed claim can't fail the whole token.
+type emailVerified struct{ explicitFalse bool }
+
+func (v *emailVerified) UnmarshalJSON(b []byte) error {
+	v.explicitFalse = false
+	if bytes.Equal(bytes.TrimSpace(b), []byte("false")) {
+		v.explicitFalse = true
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		v.explicitFalse = strings.EqualFold(strings.TrimSpace(s), "false")
+	}
+	return nil
 }
 
 // stringList accepts a claim given as one string or as an array of strings.
@@ -114,7 +136,9 @@ func jwksHTTPClient() *http.Client {
 
 // Auth validates x-jwt-assertion on every request except GET /health and
 // GET /health/dependencies. It stores the user and the raw assertion in the
-// request context. Every 401 carries the same message; the reason is logged.
+// request context. Every 401 carries the same message; the reason is logged
+// (never the email). A token whose email_verified claim is false is refused; a
+// token without the claim is accepted.
 func Auth(cfg AuthConfig, keyFunc jwt.Keyfunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodGet &&
@@ -169,6 +193,9 @@ func parseToken(token string, cfg AuthConfig, keyFunc jwt.Keyfunc) (*reqctx.User
 	email := strings.ToLower(strings.TrimSpace(c.Email))
 	if email == "" {
 		return nil, errors.New("token missing email claim")
+	}
+	if c.EmailVerified.explicitFalse {
+		return nil, errors.New("email not verified")
 	}
 	// userid is Asgardeo's user id. Tokens without it (the One WSO2 access
 	// token, for one) carry the same id in sub, so sub is the fallback.

@@ -164,6 +164,14 @@ When a route changes, update `openapi.yaml` and the matching request file.
 
 Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
 
+## Authentication
+
+Accounts come only from the company directory (there is no self sign-up), so the `email` in the gateway's
+`x-jwt-assertion` is authoritative. A token whose `email_verified` claim is false (JSON `false`, or the string
+`"false"` in any case) is refused with 401, and the log says only `email not verified`. A token without the claim
+is accepted, because the gateway may leave it out. Any other value (`null`, `true`, a number, an object) counts as
+not false. The same 401 message is used for every refusal, and no log line holds an email.
+
 ## API surface
 
 `openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
