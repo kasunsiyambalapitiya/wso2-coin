@@ -1,0 +1,109 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package main
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+)
+
+// rateLimit is a per-user token bucket shared by every route that names it.
+type rateLimit struct {
+	name      string
+	perMinute int
+}
+
+// routeDef is one row of the route table. Perm is required; there is no default.
+type routeDef struct {
+	Method  string
+	Path    string
+	Perm    handler.Permission
+	Limit   *rateLimit
+	Handler gin.HandlerFunc
+}
+
+// app holds every handler. routeTable only takes method values, so a zero
+// app is enough for the route tests.
+type app struct {
+	health  *handler.HealthHandler
+	catalog *handler.CatalogHandler
+	users   *handler.UsersHandler
+	wallets *handler.WalletsHandler
+}
+
+// routeTable is the whole API except /health and /health/dependencies, which
+// skip auth. Gin params use the same name as their neighbours in a segment.
+// Each feature adds its rows here, with its permission and rate limit.
+func routeTable(a *app) []routeDef {
+	const (
+		get       = http.MethodGet
+		permAuthn = handler.PermAuthenticated
+	)
+	return []routeDef{
+		{get, "/users/me", permAuthn, nil, a.users.Me},
+		{get, "/catalog", permAuthn, nil, a.catalog.Get},
+		{get, "/wallets", permAuthn, nil, a.wallets.List},
+	}
+}
+
+type routerDeps struct {
+	auth        gin.HandlerFunc
+	guard       *handler.AccessGuard
+	limiter     *middleware.Limiter
+	corsOrigins []string
+	app         *app
+}
+
+// newRouter builds the Gin engine with the middleware chain, outermost first.
+func newRouter(d routerDeps) *gin.Engine {
+	r := gin.New()
+	r.HandleMethodNotAllowed = true
+	r.ContextWithFallback = true
+	_ = r.SetTrustedProxies(nil)
+	// Logger and Recovery wrap CORS and auth, so a refused request is still
+	// logged and a panic there still answers the fixed 500.
+	r.Use(
+		middleware.SecurityHeaders(),
+		middleware.CorrelationID(),
+		middleware.Logger(),
+		middleware.Recovery(),
+		middleware.CORS(d.corsOrigins),
+		d.auth,
+	)
+	r.NoRoute(handler.NoRoute)
+	r.NoMethod(handler.NoMethod)
+	r.GET("/health", d.app.health.Live)
+	r.GET("/health/dependencies", d.app.health.Dependencies)
+	mount(r, d.guard, d.limiter, routeTable(d.app))
+	return r
+}
+
+// mount registers each route behind its permission guard and rate limit.
+func mount(r gin.IRoutes, guard *handler.AccessGuard, limiter *middleware.Limiter, table []routeDef) {
+	for _, rt := range table {
+		chain := []gin.HandlerFunc{guard.Require(rt.Perm)}
+		if rt.Limit != nil {
+			chain = append(chain, limiter.Limit(rt.Limit.name, rt.Limit.perMinute))
+		}
+		chain = append(chain, rt.Handler)
+		r.Handle(rt.Method, rt.Path, chain...)
+	}
+}

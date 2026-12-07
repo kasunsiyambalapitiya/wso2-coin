@@ -1,0 +1,312 @@
+openapi: "3.0.3"
+info:
+  title: "Rewards API"
+  version: "1.0.0"
+  description: "WSO2 Rewards backend: the activity catalog, coin claims with evidence, and claim tracking. The Choreo gateway validates the caller's token and passes it as x-jwt-assertion. Errors are {message, errorCode}; clients branch on errorCode only."
+servers:
+  - url: "/"
+security:
+  - jwtAssertion: []
+paths:
+  /health:
+    get:
+      summary: "Liveness"
+      security: []
+      responses:
+        "200":
+          description: "The process is up"
+  /health/dependencies:
+    get:
+      summary: "Dependency health (cached 10 s)"
+      security: []
+      responses:
+        "200":
+          description: "Every dependency is ok or not configured"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/DependencyHealth"
+        "503":
+          description: "A dependency failed"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/DependencyHealth"
+  /users/me:
+    get:
+      summary: "The signed-in user and what HR says about them"
+      description: "Used for the claim form's approver line only. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null."
+      responses:
+        "200":
+          description: "OK"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Me"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /catalog:
+    get:
+      summary: "Claim rules and the activity catalog"
+      description: "The launch date, the claim window and every active category with its sub-categories and activities, in shelf order. Cached by the browser for five minutes (Cache-Control: private, max-age=300). Needs no HR check: browsing works while HR is down."
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              description: "private, max-age=300"
+              schema:
+                type: "string"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Catalog"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /wallets:
+    get:
+      summary: "The caller's own wallets, default first. Never cached"
+      description: "Proxy of transaction-service GET /wallets/me. Shared wallets are not listed. A caller with no wallet gets an empty array. Cache-Control: no-store."
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              description: "no-store"
+              schema:
+                type: "string"
+          content:
+            application/json:
+              schema:
+                type: "array"
+                items:
+                  "$ref": "#/components/schemas/Wallet"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "transaction-service failed (errorCode coins_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+components:
+  securitySchemes:
+    jwtAssertion:
+      type: "apiKey"
+      in: "header"
+      name: "x-jwt-assertion"
+  responses:
+    Error:
+      description: "Error"
+      content:
+        application/json:
+          schema:
+            "$ref": "#/components/schemas/ErrorPayload"
+  schemas:
+    ErrorPayload:
+      type: "object"
+      properties:
+        message:
+          type: "string"
+        errorCode:
+          type: "string"
+          description: "Stable snake_case code. Clients branch on this, never on message"
+      required:
+        - "message"
+    Approver:
+      type: "string"
+      enum:
+        - "LEAD"
+        - "PEOPLE_OPS"
+        - "HOUSE_OR_PEOPLE_OPS"
+        - "ORGANIZER"
+        - "ORGANIZER_OR_PEOPLE_OPS"
+        - "AUTOMATIC"
+      description: "Who reviews the activity's claims. AUTOMATIC activities (tenure) are never claimed"
+    CatalogActivity:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          description: "Stable slug from the seed"
+        name:
+          type: "string"
+        coins:
+          type: "integer"
+        maxPerYear:
+          type: "integer"
+          nullable: true
+          description: "Yearly limit, null when there is none"
+        approver:
+          "$ref": "#/components/schemas/Approver"
+        takesOrganizer:
+          type: "boolean"
+          description: "True for ORGANIZER and ORGANIZER_OR_PEOPLE_OPS: the claim may name an organizer"
+        eventGroup:
+          type: "string"
+          nullable: true
+          description: "\"hackathon\" for both hackathon activities, else null. A claim for an activity with an event group needs eventName"
+        automatic:
+          type: "boolean"
+        limitText:
+          type: "string"
+          nullable: true
+          description: "Overrides the UI's limit wording when set (\"Once\", \"Every anniversary\")"
+        hint:
+          type: "string"
+          nullable: true
+      required:
+        - "id"
+        - "name"
+        - "coins"
+        - "maxPerYear"
+        - "approver"
+        - "takesOrganizer"
+        - "eventGroup"
+        - "automatic"
+        - "limitText"
+        - "hint"
+    CatalogSubcategory:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        name:
+          type: "string"
+        activities:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/CatalogActivity"
+      required:
+        - "id"
+        - "name"
+        - "activities"
+    CatalogCategory:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        name:
+          type: "string"
+        caption:
+          type: "string"
+        subcategories:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/CatalogSubcategory"
+      required:
+        - "id"
+        - "name"
+        - "caption"
+        - "subcategories"
+    Catalog:
+      type: "object"
+      properties:
+        launchDate:
+          type: "string"
+          format: "date"
+          description: "REWARDS_LAUNCH_DATE: the earliest date a claim may name"
+        claimWindowDays:
+          type: "integer"
+          description: "REWARDS_CLAIM_WINDOW_DAYS: how many days back a claim may name; 0 = no window"
+        categories:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/CatalogCategory"
+      required:
+        - "launchDate"
+        - "claimWindowDays"
+        - "categories"
+    House:
+      type: "object"
+      properties:
+        id:
+          type: "integer"
+        name:
+          type: "string"
+      required:
+        - "id"
+        - "name"
+    Me:
+      type: "object"
+      properties:
+        email:
+          type: "string"
+        firstName:
+          type: "string"
+        lastName:
+          type: "string"
+        hrAvailable:
+          type: "boolean"
+          description: "False only when the caller's own HR lookup failed; then the four HR fields below are null"
+        employeeStatus:
+          type: "string"
+          nullable: true
+          description: "HR status, for example Active or Marked leaver. Null when HR could not be read or has no record"
+        canClaim:
+          type: "boolean"
+          nullable: true
+          description: "True for Active and Marked leaver. False when HR has no record of the caller. Null when HR could not be read"
+        leadName:
+          type: "string"
+          nullable: true
+          description: "The lead's display name, from a second HR lookup. Null when there is no lead, HR has no record of them, or that lookup failed"
+        # The House schema inline: OpenAPI 3.0 applies nullable only beside an explicit type, and an allOf member
+        # would still reject null.
+        house:
+          type: "object"
+          nullable: true
+          description: "Null when HR has no House for the caller"
+          properties:
+            id:
+              type: "integer"
+            name:
+              type: "string"
+          required:
+            - "id"
+            - "name"
+      required:
+        - "email"
+        - "firstName"
+        - "lastName"
+        - "hrAvailable"
+        - "employeeStatus"
+        - "canClaim"
+        - "leadName"
+        - "house"
+    Wallet:
+      type: "object"
+      properties:
+        walletAddress:
+          type: "string"
+        balance:
+          type: "string"
+          description: "Decimal as a string"
+        defaultWallet:
+          type: "boolean"
+      required:
+        - "walletAddress"
+        - "balance"
+        - "defaultWallet"
+    DependencyHealth:
+      type: "object"
+      description: "One entry per dependency: ok, error or not_configured"
+      properties:
+        database:
+          type: "string"
+        transactionService:
+          type: "string"
+        hrEntity:
+          type: "string"

@@ -1,0 +1,28 @@
+version: "2"
+sql:
+  - engine: mysql
+    schema: migrations
+    queries: queries
+    gen:
+      go:
+        package: store
+        out: internal/store
+        emit_interface: false
+        emit_result_struct_pointers: false
+        # Every table is rw_*; the Go names drop the prefix. sqlc singularizes table names by itself
+        # ("quota" becomes "quotum"), so the keys below are its singular forms.
+        rename:
+          rw_category: Category
+          rw_subcategory: Subcategory
+          rw_activity: Activity
+          rw_claim: Claim
+          rw_claim_link: ClaimLink
+          rw_claim_event: ClaimEvent
+          rw_claim_quotum: ClaimQuota
+          rw_claim_event_key: ClaimEventKey
+          rw_evidence_file: EvidenceFile
+          rw_job_state: JobState
+          rw_activities_approver: ActivityApprover
+          rw_claims_approver_kind: ApproverKind
+          rw_claims_status: ClaimStatus
+          rw_claim_events_type: ClaimEventType

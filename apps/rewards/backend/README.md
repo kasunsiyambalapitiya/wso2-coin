@@ -1,0 +1,166 @@
+# Rewards backend
+
+Go service for WSO2 Rewards: the activity catalog, coin claims with evidence, and claim tracking. One WSO2
+is its only client. It runs on Choreo and owns its own MySQL database. In milestone 1 it moves no coins.
+
+Conventions: [CLAUDE.md](CLAUDE.md). Pre-PR checklist: [review.md](review.md).
+
+## Architecture
+
+```
+One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
+                                                   │  SecurityHeaders → CorrelationID → Logger → Recovery → CORS → Auth
+                                                   │  route(method, path, Perm*, [rate limit], handler)
+                                                   ▼
+                                          handler ──► repository ──► MySQL (sqlc in internal/store)
+```
+
+| Package | Role |
+|---|---|
+| `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
+| `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
+| `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
+| `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted) |
+| `internal/middleware` | Gin middleware chain and per-user rate limits |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /wallets` |
+| `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
+| `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read and the seed's `SyncCatalog` |
+| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds) |
+| `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
+
+The packages for claims and evidence arrive with their features.
+
+## Developer guide
+
+Requires Go 1.27.4 (the toolchain downloads it), MySQL 8.4 and `openssl` (for the test token).
+
+```bash
+cp .env.example .env
+docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
+  -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # the catalog; safe to run again
+make fakes            # in another terminal: fakes on 127.0.0.1:8081
+go run ./cmd/server   # or: make build && ./server
+curl http://localhost:8080/health/dependencies
+```
+
+`.env.example` already points the server at the fakes, so no further setup is needed:
+`TRANSACTION_SERVICE_BASE_URL=http://127.0.0.1:8081`, `HR_ENTITY_BASE_URL=http://127.0.0.1:8081/graphql`,
+`OAUTH2_TOKEN_URL=http://127.0.0.1:8081/token` (any client id and secret are accepted),
+`AUTH_TOKEN_VALIDATOR_ENABLED=false` and `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass).
+Without the fakes running, `/users/me` reports `hrAvailable: false` and `/wallets` answers 503.
+
+To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
+without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
+
+```bash
+b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }   # base64url, no padding
+JWT="$(printf '{"alg":"none"}' | b64).$(printf '{"email":"you@wso2.com","userid":"u-1","given_name":"Ada","family_name":"Lovelace"}' | b64)."
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/users/me
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/wallets
+curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
+```
+
+Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream is loopback. To act as another
+employee, change `email`; the fakes' special names are listed under "API surface".
+
+| Command | What it does |
+|---|---|
+| `make test` | `go vet` + unit tests with `-race`. No services needed |
+| `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
+| `make generate` | `sqlc generate` (output in `internal/store` is committed) |
+| `make migrate` | Applies new migrations. Needs schema-owner rights |
+| `make seed` | Loads or updates the activity catalog. Idempotent |
+| `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
+| `make lint` | `go vet`, `gosec`, `govulncheck` |
+
+## Configuration reference
+
+| Var | Required | Default | Description |
+|---|---|---|---|
+| `PORT` | No | `8080` | Listen port |
+| `REST_READ_TIMEOUT` · `REST_WRITE_TIMEOUT` | No | `60s` | Server timeouts |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call |
+| `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
+| `JOBS_ENABLED` | No | `true` | `false` turns the background jobs off on this replica |
+| `AUTH_JWKS_ENDPOINT` · `AUTH_ISSUER` · `AUTH_AUDIENCE` | Yes | — | Token checks. Audience is a comma list |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only; loopback upstreams only |
+| `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Other domains get 403 `not_wso2` |
+| `DATABASE_URL` or `DB_HOST` · `DB_PORT` · `DB_USER` · `DB_PASSWORD` · `DB_NAME` | Yes | port `3306` | MySQL |
+| `DB_TLS` · `DB_CA_CERT` | No | `true` · none | TLS to MySQL; PEM for a private CA (`\n` allowed) |
+| `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle = half |
+| `OAUTH2_CLIENT_ID` · `OAUTH2_CLIENT_SECRET` · `OAUTH2_TOKEN_URL` | Yes | — | Rewards' own client-credentials app (secret in a Choreo secret) |
+| `TRANSACTION_SERVICE_BASE_URL` · `_SCOPES` | URL yes | — | wso2-coin transaction-service |
+| `HR_ENTITY_BASE_URL` · `_SCOPES` | URL yes | — | HR Entity GraphQL endpoint |
+| `HR_ENTITY_TOKEN_URL` · `_CLIENT_ID` · `_CLIENT_SECRET` | No | shared app | HR's own app, if it needs one |
+| `HR_CACHE_TTL` | No | `1h` | One employee's status and lead |
+| `HR_DIRECTORY_TTL` | No | `24h` | The active-employee list behind the organizer search |
+| `REWARDS_LAUNCH_DATE` | Yes | — | `YYYY-MM-DD`. The earliest date a claim may name |
+| `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
+| `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`. Unset = uploads off. No path or query (a path only for the loopback emulator) |
+| `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
+| `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted |
+| `EVIDENCE_ORPHAN_TTL` | No | `24h` | Unattached uploads older than this are deleted |
+| `AZURE_TENANT_ID` · `AZURE_CLIENT_ID` · `AZURE_CLIENT_SECRET` | No | managed identity | An app registration for Blob (secret in a Choreo secret). Without a secret the managed identity is used |
+| `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL |
+
+Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
+
+## Authentication
+
+Accounts come only from the company directory (there is no self sign-up), so the `email` in the gateway's
+`x-jwt-assertion` is authoritative. A token whose `email_verified` claim is false (JSON `false`, or the string
+`"false"` in any case) is refused with 401, and the log says only `email not verified`. A token without the claim
+is accepted, because the gateway may leave it out. Any other value (`null`, `true`, a number, an object) counts as
+not false. The same 401 message is used for every refusal, and no log line holds an email.
+
+## API surface
+
+`openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and
+`TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user.
+`GET /health` and `GET /health/dependencies` skip auth (dependencies: `database`, `transactionService`, `hrEntity`).
+`GET /catalog` returns the launch date, the claim window and the active activity tree
+(`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.
+`GET /users/me` returns `{email, firstName, lastName, hrAvailable, employeeStatus, canClaim, leadName, house}`; it
+never fails because of HR (`hrAvailable: false` and four nulls when the caller's own lookup fails) and never returns
+the lead's email. `GET /wallets` proxies the caller's own wallets, default first, `Cache-Control: no-store`; 503
+`coins_unavailable` when transaction-service fails.
+
+The fakes (`make fakes`) treat any `@wso2.com` email as an employee: `Active` by default, `leaver…` is `Marked leaver`,
+`left…` is `Left`. Every employee has the lead `lead.manager@wso2.com` and House 3 (Phoenix), except `nolead…` (no lead)
+and `nohouse…` (no House). Everyone has two wallets, except `nowallet…`, who has none.
+
+## Deployment and open items
+
+Choreo Service `rewards-api`, Go buildpack, port 8080, `schemaFilePath: openapi.yaml`; see `.choreo/`. Before the
+first deploy, and again for each environment:
+
+- **Build variable `GOOGLE_BUILDABLE=./cmd/server`.** Without it the buildpack builds `.`, which has no Go files.
+- **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
+- **transaction-service audience.** It reads `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and
+  checks it only when set. Check both in each Choreo environment. Unset: nothing to do. Set to another app's
+  client id (the Swag Store's, say): Rewards' `GET /wallets/me` gets 401, which surfaces as 503
+  `coins_unavailable`, and nobody can claim. Then transaction-service must accept a list of audiences and
+  include Rewards' client id, a change to another service that needs its owners' agreement.
+- **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
+  assertion, as for the Swag Store.
+- **Migrations before the first deploy.** Nothing is deployed yet, so `0001` is still edited in place. Once it has
+  run in any environment it is never edited again: `rw_applied_migrations` records file names, not contents, so a
+  changed file that was already applied would not run again and nothing would notice. Every later change is a new
+  numbered file.
+- **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
+  has DML only. The service refuses to start unless the newest migration is applied.
+- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence` (arrives with the evidence
+  endpoints); the Swag Store confirmed this for its own upload endpoint, so confirm it for this one.
+- **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
+- **HR entity fields (checked against the HR entity source, 2026-12-07).** `employee(email: String!)` returns an
+  `Employee` or null, and `workEmail`, `firstName`, `lastName`, `employeeStatus`, `managerEmail`, `houseId` (an
+  `Int`) and `house` are all fields of it (the House comes from a join on HR's `house` table). An email HR has no
+  record of answers `employee: null`, not `errors[]`, so `GetEmployee` returns no employee and no error; `errors[]`
+  comes only from a failure inside HR, which Rewards treats as HR being down. The local fakes accept any query, so
+  only a call to the real service proves the fields: after the first deploy, check that `/users/me` shows
+  `hrAvailable: true` with a lead and a House for an employee who has both.
+- **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
+  Storage Blob Data Contributor on the container and Storage Blob Delegator on the account.
