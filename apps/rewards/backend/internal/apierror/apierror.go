@@ -15,13 +15,15 @@
 // under the License.
 
 // Package apierror defines the typed error that upstream clients return for a
-// non-2xx response, so handlers can map the upstream status to their own.
+// non-2xx response, so handlers can map the upstream status to their own, and
+// LogSafe, the one way to log an error that may carry user data.
 package apierror
 
 import (
 	"errors"
 	"fmt"
 
+	"github.com/go-sql-driver/mysql"
 	"golang.org/x/oauth2"
 )
 
@@ -59,12 +61,14 @@ func Status(err error) int {
 	return 0
 }
 
-// LogSafe is what to log for an error from an upstream call: the status for
-// an *Error, found through any wrapping, with no body; the status and the
-// RFC 6749 error code for a failed oauth2 token fetch, with no response body or
-// error_description (both are the identity provider's text); the error's own
-// text otherwise. That text carries no upstream body for a transport error or a
-// timeout. Every log line that records an upstream failure uses it.
+// LogSafe is what to log for an error from an upstream call or the database:
+// the status for an *Error, with no body; the error number for a MySQL error,
+// with no message (a duplicate entry quotes the key, which can hold an email);
+// the status and the RFC 6749 error code for a failed oauth2 token fetch, with
+// no response body or error_description (both are the identity provider's
+// text); the error's own text otherwise. All are found through any wrapping.
+// That text carries no upstream body for a transport error or a timeout. Every
+// log line that records an upstream or database failure uses it.
 func LogSafe(err error) string {
 	if err == nil {
 		return ""
@@ -72,6 +76,10 @@ func LogSafe(err error) string {
 	var e *Error
 	if errors.As(err, &e) {
 		return fmt.Sprintf("upstream returned %d", e.StatusCode)
+	}
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		return fmt.Sprintf("mysql error %d", me.Number)
 	}
 	var re *oauth2.RetrieveError
 	if errors.As(err, &re) {

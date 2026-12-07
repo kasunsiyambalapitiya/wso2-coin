@@ -27,9 +27,15 @@
 -- addresses share a claim list, a quota or a hackathon name, and milestone 2 authorizes leads, organizers and
 -- deciders by comparing these columns, so a look-alike address must not match. event_key is the same: Go has
 -- already folded case, accents and punctuation (claims.EventKey), so MySQL must not fold any further.
+-- Because they compare byte for byte, every email is stored lower-cased, as the signed-in user's email is: a
+-- ck_<table>_<column>_lower CHECK on each column refuses a capital, so a stray one fails the write instead of
+-- hiding the row from its owner or approver.
 -- Text lengths count characters, not bytes (utf8mb4): a 500-character note of emoji, Sinhala or Tamil fits.
 -- rw_applied_migrations is created by the migrator itself, not here.
--- The whole milestone 1 schema is in this one file; later milestones add new numbered files.
+-- The whole milestone 1 schema is in this one file; later milestones add new numbered files. Until the first
+-- deploy this file is still edited in place. Once it has been applied anywhere it is never edited again:
+-- rw_applied_migrations records file names, not contents, so an edited applied file would go unnoticed (and
+-- CREATE TABLE IF NOT EXISTS would hide it). Every change after that is a new numbered file.
 
 CREATE TABLE IF NOT EXISTS rw_categories (
     id         VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -120,12 +126,31 @@ CREATE TABLE IF NOT EXISTS rw_claims (
     KEY idx_claims_user_created (user_email, created_at),
     KEY idx_claims_user_status (user_email, status),
     KEY idx_claims_activity (activity_id),
+    -- The approver queues of milestone 2, waiting claims oldest first: a lead's or an organizer's by the email on
+    -- the claim; People Operations' (every waiting claim, or one approver kind) and a House's by status and kind;
+    -- and an approver's own past decisions, newest first.
+    KEY idx_claims_approver_status_created (approver_email, status, created_at),
+    KEY idx_claims_organizer_status_created (organizer_email, status, created_at),
+    KEY idx_claims_status_kind_created (status, approver_kind, created_at),
+    KEY idx_claims_decided_by_decided (decided_by_email, decided_at),
     CONSTRAINT fk_claims_activity FOREIGN KEY (activity_id) REFERENCES rw_activities (id),
     CONSTRAINT ck_claims_coins CHECK (coins > 0),
     CONSTRAINT ck_claims_version CHECK (version > 0),
     -- A House exists exactly when the House approves; with no House on the HR record the claim falls back to
     -- PEOPLE_OPS (backend-spec §8).
-    CONSTRAINT ck_claims_house CHECK ((approver_kind = 'HOUSE_OR_PEOPLE_OPS') = (house_id IS NOT NULL))
+    CONSTRAINT ck_claims_house CHECK ((approver_kind = 'HOUSE_OR_PEOPLE_OPS') = (house_id IS NOT NULL)),
+    -- A Lead or Organizer claim names the person who decides it, and an Organizer claim keeps the organizer the
+    -- employee named: without them it would wait in nobody's queue. The claim flow falls back to PEOPLE_OPS
+    -- rather than store either kind without its email.
+    CONSTRAINT ck_claims_approver_named CHECK (approver_kind NOT IN ('LEAD', 'ORGANIZER') OR approver_email IS NOT NULL),
+    CONSTRAINT ck_claims_organizer_named CHECK (approver_kind <> 'ORGANIZER' OR organizer_email IS NOT NULL),
+    -- A claim has a decision time exactly when it is decided. WAITING and WITHDRAWN carry none, so a withdrawal
+    -- must leave decided_at NULL, and a decision sets it in the same statement as the status.
+    CONSTRAINT ck_claims_decided CHECK ((status IN ('APPROVED', 'REJECTED')) = (decided_at IS NOT NULL)),
+    CONSTRAINT ck_claims_user_email_lower CHECK (user_email = LOWER(user_email)),
+    CONSTRAINT ck_claims_approver_email_lower CHECK (approver_email = LOWER(approver_email)),
+    CONSTRAINT ck_claims_organizer_email_lower CHECK (organizer_email = LOWER(organizer_email)),
+    CONSTRAINT ck_claims_decided_by_email_lower CHECK (decided_by_email = LOWER(decided_by_email))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS rw_claim_links (
@@ -148,7 +173,8 @@ CREATE TABLE IF NOT EXISTS rw_claim_events (
     detail      JSON         NULL,
     PRIMARY KEY (id),
     KEY idx_claim_events_claim (claim_id, id),
-    CONSTRAINT fk_claim_events_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id)
+    CONSTRAINT fk_claim_events_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id),
+    CONSTRAINT ck_claim_events_actor_email_lower CHECK (actor_email = LOWER(actor_email))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- Yearly limits: the single count of waiting and approved claims per user, activity and year. It changes only
@@ -160,7 +186,8 @@ CREATE TABLE IF NOT EXISTS rw_claim_quota (
     used        TINYINT  NOT NULL DEFAULT 0,
     PRIMARY KEY (user_email, activity_id, year),
     CONSTRAINT fk_claim_quota_activity FOREIGN KEY (activity_id) REFERENCES rw_activities (id),
-    CONSTRAINT ck_claim_quota_used CHECK (used >= 0)
+    CONSTRAINT ck_claim_quota_used CHECK (used >= 0),
+    CONSTRAINT ck_claim_quota_user_email_lower CHECK (user_email = LOWER(user_email))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- One row per waiting or approved claim that has an event name (a hackathon). The primary key is what
@@ -173,7 +200,8 @@ CREATE TABLE IF NOT EXISTS rw_claim_event_keys (
     claim_id    CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (user_email, event_group, event_key, year),
     KEY idx_claim_event_keys_claim (claim_id),
-    CONSTRAINT fk_claim_event_keys_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id)
+    CONSTRAINT fk_claim_event_keys_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id),
+    CONSTRAINT ck_claim_event_keys_user_email_lower CHECK (user_email = LOWER(user_email))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- An upload is unattached (claim_id and attached_at NULL) until a claim is sent with it; the cleanup job
@@ -194,7 +222,8 @@ CREATE TABLE IF NOT EXISTS rw_evidence_files (
     KEY idx_evidence_files_claim_created (claim_id, created_at),
     CONSTRAINT fk_evidence_files_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id),
     CONSTRAINT ck_evidence_files_size CHECK (size_bytes > 0),
-    CONSTRAINT ck_evidence_files_attached CHECK ((claim_id IS NULL) = (attached_at IS NULL))
+    CONSTRAINT ck_evidence_files_attached CHECK ((claim_id IS NULL) = (attached_at IS NULL)),
+    CONSTRAINT ck_evidence_files_owner_email_lower CHECK (owner_email = LOWER(owner_email))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS rw_job_state (

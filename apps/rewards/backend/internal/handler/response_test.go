@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
 )
@@ -39,6 +40,23 @@ func TestMapUpstreamErrorLogsNoBody(t *testing.T) {
 	}
 	out := logs.String()
 	if strings.Contains(out, "wso2.com") || strings.Contains(out, "no such wallet") || !strings.Contains(out, "503") {
+		t.Errorf("log = %s", out)
+	}
+}
+
+// A database failure is logged by its MySQL error number only: a duplicate entry's message quotes the key,
+// which can hold the caller's email. The caller gets the fixed 500.
+func TestWriteInternalLogsNoDatabaseText(t *testing.T) {
+	logs := captureLogs(t)
+	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'you@wso2.com-0192f3a4' for key 'rw_claims.uq_claims_request'"}
+	h := func(c *gin.Context) { writeInternal(c, "claims: send failed", fmt.Errorf("insert claim: %w", dup)) }
+	rec := do(testRouter(employee, http.MethodPost, "/x", h), http.MethodPost, "/x", "")
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), ErrMsgInternal) || strings.Contains(rec.Body.String(), "wso2.com") {
+		t.Fatalf("answer = %d %s", rec.Code, rec.Body)
+	}
+	out := logs.String()
+	if strings.Contains(out, "wso2.com") || strings.Contains(out, "Duplicate entry") || !strings.Contains(out, "1062") ||
+		!strings.Contains(out, "claims: send failed") {
 		t.Errorf("log = %s", out)
 	}
 }
