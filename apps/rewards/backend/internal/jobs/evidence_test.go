@@ -33,13 +33,19 @@ import (
 
 const testTTL = 24 * time.Hour
 
+// testInstall is this database's install id; otherInstall is another database's, in the same container.
+const (
+	testInstall  = "6ccd780c-baba-1026-9564-5b8c656024db"
+	otherInstall = "7ddd780c-baba-1026-9564-5b8c656024db"
+)
+
 var cleanupNow = time.Date(2027, 3, 10, 12, 0, 0, 0, time.UTC)
 
 // cutoffAge is how old an upload must be before the job touches it: the TTL plus the margin.
 const cutoffAge = testTTL + CleanupMargin
 
 // fakeStore is the upload rows. ops records every call in order, shared with fakeBlobs, so a test can check
-// that a blob goes before its row and the sweep comes after the rows.
+// that a row goes before its blob and the sweep comes after the rows.
 type fakeStore struct {
 	ops         *[]string
 	orphans     []repository.Upload
@@ -118,12 +124,12 @@ func (f *fakeBlobs) List(_ context.Context, prefix string) ([]evidence.StoredBlo
 func newCleanup() (*fakeStore, *fakeBlobs, func(context.Context) error) {
 	ops := &[]string{}
 	s, b := &fakeStore{ops: ops, deleteErr: map[string]error{}, knownRows: map[string]bool{}}, &fakeBlobs{ops: ops, deleteErr: map[string]error{}}
-	return s, b, EvidenceCleanup(s, b, testTTL, func() time.Time { return cleanupNow })
+	return s, b, EvidenceCleanup(s, b, testInstall, testTTL, func() time.Time { return cleanupNow })
 }
 
 func uploadAt(n int) repository.Upload {
 	id := fmt.Sprintf("0192f3c4-7d1e-7a40-9b2c-%012d", n)
-	return repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: "claims/2027/03/" + id + ".pdf", FileName: "receipt.pdf"}
+	return repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: "claims/" + testInstall + "/2027/03/" + id + ".pdf", FileName: "receipt.pdf"}
 }
 
 func blobAt(n int, age time.Duration) evidence.StoredBlob {
@@ -151,14 +157,14 @@ func TestEvidenceCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("the blob goes before its row", func(t *testing.T) {
+	t.Run("the row goes before its blob", func(t *testing.T) {
 		store, blobs, run := newCleanup()
 		a, b := uploadAt(1), uploadAt(2)
 		store.orphans = []repository.Upload{a, b}
 		if err := run(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"orphans", "blob " + a.BlobPath, "row " + a.ID, "blob " + b.BlobPath, "row " + b.ID, "list"}
+		want := []string{"orphans", "row " + a.ID, "blob " + a.BlobPath, "row " + b.ID, "blob " + b.BlobPath, "list"}
 		if got := *store.ops; !slices.Equal(got, want) {
 			t.Fatalf("calls = %v\nwant    %v", got, want)
 		}
@@ -184,7 +190,8 @@ func TestEvidenceCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("a blob error keeps the row for the next run", func(t *testing.T) {
+	// The row is gone by then, so the blob is one with no row: the sweep deletes it, in this run or the next.
+	t.Run("a blob error leaves the blob to the sweep", func(t *testing.T) {
 		store, blobs, run := newCleanup()
 		a, b, c := uploadAt(1), uploadAt(2), uploadAt(3)
 		store.orphans = []repository.Upload{a, b, c}
@@ -194,52 +201,60 @@ func TestEvidenceCleanup(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "503 ServerBusy") {
 			t.Fatalf("run = %v, want the failure reported so the job shows failed", err)
 		}
-		if !slices.Equal(store.deletedRows, []string{a.ID, c.ID}) {
-			t.Fatalf("rows deleted %v: b's row must stay, a's and c's go", store.deletedRows)
-		}
-		if slices.Contains(*store.ops, "row "+b.ID) {
-			t.Fatal("the row was deleted although its blob was not")
+		if !slices.Equal(store.deletedRows, []string{a.ID, b.ID, c.ID}) || !slices.Equal(blobs.deleted, []string{a.BlobPath, c.BlobPath}) {
+			t.Fatalf("rows deleted %v, blobs deleted %v: every row goes, b's blob stays", store.deletedRows, blobs.deleted)
 		}
 		if !strings.Contains(logs.String(), "rowsDeleted=2") || !strings.Contains(logs.String(), "rowsFailed=1") {
 			t.Errorf("log = %s", logs)
 		}
+
+		// The next run: b has no row now, and the storage answers again.
+		store.orphans, blobs.deleteErr = nil, map[string]error{}
+		blobs.listed = []evidence.StoredBlob{{Path: b.BlobPath, Modified: cleanupNow.Add(-(cutoffAge + time.Hour))}}
+		if err := run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(blobs.deleted, b.BlobPath) {
+			t.Fatalf("blobs deleted %v: the sweep must take b's blob", blobs.deleted)
+		}
 	})
 
 	t.Run("a row error does not stop the rest", func(t *testing.T) {
-		store, _, run := newCleanup()
+		store, blobs, run := newCleanup()
 		a, b := uploadAt(1), uploadAt(2)
 		store.orphans = []repository.Upload{a, b}
 		store.deleteErr[a.ID] = errors.New("db down")
 		if err := run(context.Background()); err == nil {
 			t.Fatal("a failed row delete was not reported")
 		}
-		if !slices.Equal(store.deletedRows, []string{b.ID}) {
-			t.Fatalf("rows deleted %v", store.deletedRows)
+		if !slices.Equal(store.deletedRows, []string{b.ID}) || !slices.Equal(blobs.deleted, []string{b.BlobPath}) {
+			t.Fatalf("rows deleted %v, blobs deleted %v: a's blob stays with its row", store.deletedRows, blobs.deleted)
 		}
 	})
 
 	// The cutoff keeps this from happening while every replica has the same EVIDENCE_ORPHAN_TTL and the clocks
-	// agree to within the margin. If it does happen (a TTL raised on some replicas only), the blob is already
-	// gone, so the run says so loudly and stops before it takes more.
-	t.Run("a claim that took the upload meanwhile is an error and stops the run", func(t *testing.T) {
+	// agree to within the margin. If it does happen (a TTL raised on some replicas only), the row goes first, so
+	// the claim keeps its file. The run goes on, but ends failed, so the mismatch is seen.
+	t.Run("a claim that took the upload meanwhile keeps its file, and the run ends failed", func(t *testing.T) {
 		store, blobs, run := newCleanup()
 		a, b, c := uploadAt(1), uploadAt(2), uploadAt(3)
 		store.orphans = []repository.Upload{a, b, c}
 		store.deleteErr[b.ID] = repository.ErrUploadAttached
-		blobs.listed = []evidence.StoredBlob{blobAt(9, cutoffAge+time.Hour)}
+		stray := blobAt(9, cutoffAge+time.Hour)
+		blobs.listed = []evidence.StoredBlob{stray}
 		logs := captureLogs(t)
 		err := run(context.Background())
 		if !errors.Is(err, repository.ErrUploadAttached) {
 			t.Fatalf("run = %v, want the attached upload reported so the job shows failed", err)
 		}
-		if !slices.Equal(store.deletedRows, []string{a.ID}) {
-			t.Fatalf("rows deleted %v, want only a's", store.deletedRows)
+		if !slices.Equal(store.deletedRows, []string{a.ID, c.ID}) {
+			t.Fatalf("rows deleted %v, want a's and c's", store.deletedRows)
 		}
-		if slices.Contains(*store.ops, "blob "+c.BlobPath) || slices.Contains(*store.ops, "list") {
-			t.Fatalf("the run went on after a claim's file was lost: %v", *store.ops)
+		if !slices.Equal(blobs.deleted, []string{a.BlobPath, c.BlobPath, stray.Path}) {
+			t.Fatalf("blobs deleted %v: b's file must stay with its claim, the rest and the sweep go on", blobs.deleted)
 		}
 		out := logs.String()
-		for _, want := range []string{"level=ERROR", "uploadID=" + b.ID, "rowsAttached=1", "rowsDeleted=1", "rowsFailed=0"} {
+		for _, want := range []string{"level=WARN", "uploadID=" + b.ID, "rowsAttached=1", "rowsDeleted=2", "rowsFailed=0"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("log lacks %q: %s", want, out)
 			}
@@ -274,30 +289,34 @@ func TestEvidenceCleanup(t *testing.T) {
 	})
 }
 
-// After the rows, the job lists claims/ and deletes the blobs that are older than the same cutoff, look like
-// an upload and have no row: what a crash between the upload and its insert leaves behind.
+// After the rows, the job lists its own claims/{installId}/ and deletes the blobs that are older than the same
+// cutoff, look like an upload and have no row: what a crash between the upload and its insert leaves behind.
+// Another database's blobs in the same container are never touched, even if a listing returned them.
 func TestEvidenceCleanupSweepsBlobsWithoutRows(t *testing.T) {
 	store, blobs, run := newCleanup()
-	stray := blobAt(1, cutoffAge+time.Minute)                                                                 // old, no row: goes
-	withRow := blobAt(2, 90*24*time.Hour)                                                                     // old, has a row (a claim's file): stays
-	young := blobAt(3, cutoffAge-time.Minute)                                                                 // inside the margin: stays
-	justUploaded := blobAt(4, time.Minute)                                                                    // stays
-	foreign := evidence.StoredBlob{Path: "claims/readme.txt", Modified: cleanupNow.Add(-90 * 24 * time.Hour)} // not an upload's name: never touched
+	old := cleanupNow.Add(-90 * 24 * time.Hour)
+	stray := blobAt(1, cutoffAge+time.Minute)                                                        // old, no row: goes
+	withRow := blobAt(2, 90*24*time.Hour)                                                            // old, has a row (a claim's file): stays
+	young := blobAt(3, cutoffAge-time.Minute)                                                        // inside the margin: stays
+	justUploaded := blobAt(4, time.Minute)                                                           // stays
+	foreign := evidence.StoredBlob{Path: evidence.Prefix(testInstall) + "readme.txt", Modified: old} // not an upload's name: never touched
+	otherDB := evidence.StoredBlob{Path: "claims/" + otherInstall + "/2027/03/" + uploadAt(5).ID + ".pdf", Modified: old}
+	beforeInstallIDs := evidence.StoredBlob{Path: "claims/2027/03/" + uploadAt(6).ID + ".pdf", Modified: old}
 	store.knownRows[withRow.Path] = true
-	blobs.listed = []evidence.StoredBlob{stray, withRow, young, justUploaded, foreign}
+	blobs.listed = []evidence.StoredBlob{stray, withRow, young, justUploaded, foreign, otherDB, beforeInstallIDs}
 	logs := captureLogs(t)
 
 	if err := run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(blobs.prefixes, []string{"claims/"}) {
-		t.Fatalf("listed %v, want claims/ only", blobs.prefixes)
+	if want := []string{"claims/" + testInstall + "/"}; !slices.Equal(blobs.prefixes, want) {
+		t.Fatalf("listed %v, want %v only", blobs.prefixes, want)
 	}
 	if !slices.Equal(blobs.deleted, []string{stray.Path}) {
 		t.Fatalf("deleted %v, want only %s", blobs.deleted, stray.Path)
 	}
 	out := logs.String()
-	if !strings.Contains(out, "blobsListed=5") || !strings.Contains(out, "blobsDeleted=1") || !strings.Contains(out, "blobsFailed=0") {
+	if !strings.Contains(out, "blobsListed=7") || !strings.Contains(out, "blobsDeleted=1") || !strings.Contains(out, "blobsFailed=0") {
 		t.Errorf("log = %s", out)
 	}
 	if len(store.deletedRows) != 0 {
@@ -313,7 +332,7 @@ func TestEvidenceCleanupSweepsAfterTheRows(t *testing.T) {
 	if err := run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"orphans", "blob " + a.BlobPath, "row " + a.ID, "list", "blob " + blobs.listed[0].Path}
+	want := []string{"orphans", "row " + a.ID, "blob " + a.BlobPath, "list", "blob " + blobs.listed[0].Path}
 	if got := *store.ops; !slices.Equal(got, want) {
 		t.Fatalf("calls = %v\nwant    %v", got, want)
 	}

@@ -37,12 +37,12 @@ const firstCleanup = 2 * time.Minute
 
 // backgroundJobs is the job table (backend-spec §9): one job, the evidence cleanup, hourly with its first run
 // firstCleanup after the start. It exists only when evidence storage is set up, since without storage there are
-// no uploads to clean.
-func backgroundJobs(cfg *Config, store jobs.OrphanStore, blobs *evidence.Client) []jobs.Job {
+// no uploads to clean. installID is the database's install id: the cleanup deletes only under its prefix.
+func backgroundJobs(cfg *Config, store jobs.OrphanStore, blobs *evidence.Client, installID string) []jobs.Job {
 	if blobs.Health() == evidence.HealthNotConfigured {
 		return nil
 	}
 	return []jobs.Job{
-		{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(jobs.EvidenceCleanup(store, blobs, cfg.Evidence.OrphanTTL, time.Now))},
+		{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(jobs.EvidenceCleanup(store, blobs, installID, cfg.Evidence.OrphanTTL, time.Now))},
 	}
 }

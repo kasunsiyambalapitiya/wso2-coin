@@ -33,7 +33,8 @@ import (
 const (
 	testContainer = "rewards-evidence"
 	testID        = "0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4d"
-	testPath      = "claims/2027/03/" + testID + ".pdf"
+	testInstall   = "6ccd780c-baba-1026-9564-5b8c656024db"
+	testPath      = "claims/" + testInstall + "/2027/03/" + testID + ".pdf"
 )
 
 type recorded struct {

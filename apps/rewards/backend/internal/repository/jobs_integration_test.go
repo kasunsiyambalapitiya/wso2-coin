@@ -105,7 +105,7 @@ func TestEvidenceCleanupRows(t *testing.T) {
 }
 
 // A row that a claim took after the cleanup chose it is not deleted: the delete itself checks claim_id. It is
-// reported, not ignored: the caller deleted the blob first, so a claim has lost its file.
+// reported, not ignored: the caller then keeps the blob, and replicas disagree on the TTL.
 func TestEvidenceCleanupDeleteChecksTheClaim(t *testing.T) {
 	db, s := openClaims(t)
 	ctx := context.Background()
@@ -217,6 +217,41 @@ func TestWithJobLock(t *testing.T) {
 	again, err := other.WithJobLock(ctx, "evidence_cleanup", func(context.Context) error { return nil })
 	if !again || err != nil {
 		t.Fatalf("after release: ran = %v, err = %v", again, err)
+	}
+}
+
+// MySQL user locks belong to the server, so the lock name carries the database: two environments on one server
+// run the same job at once, each under its own name, rewards:<16 hex of SHA2(DATABASE())>:job:<name>.
+func TestJobLockIsPerDatabase(t *testing.T) {
+	dbA, dbB := testdb.Open(t), testdb.Open(t)
+	a, b := repository.New(dbA), repository.New(dbB)
+	a.UseLockPool(testdb.SecondPool(t, dbA))
+	b.UseLockPool(testdb.SecondPool(t, dbB))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	ran, err := a.WithJobLock(ctx, "evidence_cleanup", func(ctx context.Context) error {
+		var name string
+		if err := dbA.QueryRowContext(ctx,
+			"SELECT CONCAT('rewards:', LEFT(SHA2(DATABASE(), 256), 16), ':job:evidence_cleanup')").Scan(&name); err != nil {
+			return err
+		}
+		var holder, unscoped sql.NullInt64
+		if err := dbA.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?), IS_USED_LOCK('rewards:job:evidence_cleanup')", name).
+			Scan(&holder, &unscoped); err != nil {
+			return err
+		}
+		if !holder.Valid || unscoped.Valid {
+			t.Errorf("lock %q held = %v, unscoped name held = %v; want only the scoped name", name, holder.Valid, unscoped.Valid)
+		}
+		ranB, err := b.WithJobLock(ctx, "evidence_cleanup", func(context.Context) error { return nil })
+		if !ranB || err != nil {
+			t.Errorf("the other database's job: ran = %v, err = %v; want it to run", ranB, err)
+		}
+		return nil
+	})
+	if !ran || err != nil {
+		t.Fatalf("ran = %v, err = %v", ran, err)
 	}
 }
 

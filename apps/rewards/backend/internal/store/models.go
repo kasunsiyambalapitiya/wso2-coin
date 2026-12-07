@@ -293,6 +293,12 @@ type EvidenceFile struct {
 	AttachedAt  sql.NullTime
 }
 
+type Install struct {
+	ID        uint8
+	InstallID string
+	CreatedAt time.Time
+}
+
 type JobState struct {
 	Job        string
 	JobCursor  sql.NullString

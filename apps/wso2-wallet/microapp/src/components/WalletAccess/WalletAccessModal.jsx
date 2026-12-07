@@ -46,6 +46,9 @@ import {
   WALLET_NAME_INFO,
   ACCESS_REMOVED,
   ACCESS_UPDATED,
+  ALLOW,
+  ALLOW_SENDING,
+  CONFIRM_ALLOW_SENDING,
   ADD_PERSON,
   ADD_PERSON_PLACEHOLDER,
   ALREADY_HAS_ACCESS,
@@ -53,6 +56,7 @@ import {
   CONFIRM_REMOVE_ACCESS,
   ERROR,
   ERROR_LOADING_ACCESS,
+  NO_LONGER_HAS_ACCESS,
   ERROR_SAVING_WALLET_NAME,
   ERROR_UPDATING_ACCESS,
   MANAGE_ACCESS,
@@ -91,9 +95,13 @@ const SEARCH_DELAY_MS = 300;
 // The service throws "<status> - <message>". A 400 carries a message written for
 // the user (e.g. the person is outside the organization), so show that one.
 const errorText = (error, fallback) => {
+  if (error?.notice) return error.notice;
   const match = /^400 - (.+)$/.exec(error?.message || "");
   return match ? match[1] : fallback;
 };
+
+// An error whose text is already written for the user.
+const notice = (text) => Object.assign(new Error(text), { notice: text });
 
 const LEVELS = [
   {
@@ -142,36 +150,38 @@ function PersonAvatar({ person }) {
   );
 }
 
-// The two access levels as cards, each saying what the person will be able to do.
+// The two access levels side by side, with a line under them saying what the
+// selected one lets the person do.
 function LevelCards({ value, onChange, disabled, label }) {
+  const selectedInfo = LEVELS.find((l) => l.value === value)?.info;
   return (
-    <div className="wallet-access-cards" role="radiogroup" aria-label={label}>
-      {LEVELS.map(({ value: v, label: text, info, Icon }) => {
-        const selected = v === value;
-        return (
-          <button
-            key={v}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            tabIndex={selected ? 0 : -1}
-            className={`wallet-access-card ${selected ? "is-selected" : ""}`}
-            onClick={() => onChange(v)}
-            onKeyDown={(e) => onRadioKeyDown(e, value, onChange)}
-            disabled={disabled}
-          >
-            <span className="wallet-access-card-icon">
-              <Icon />
-            </span>
-            <span className="wallet-access-card-text">
+    <>
+      <div className="wallet-access-cards" role="radiogroup" aria-label={label}>
+        {LEVELS.map(({ value: v, label: text, Icon }) => {
+          const selected = v === value;
+          return (
+            <button
+              key={v}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              tabIndex={selected ? 0 : -1}
+              className={`wallet-access-card ${selected ? "is-selected" : ""}`}
+              onClick={() => onChange(v)}
+              onKeyDown={(e) => onRadioKeyDown(e, value, onChange)}
+              disabled={disabled}
+            >
+              <Icon className="wallet-access-card-icon" />
               <span className="wallet-access-card-title">{text}</span>
-              <span className="wallet-access-card-info">{info}</span>
-            </span>
-            {selected && <CheckCircleFilled className="wallet-access-card-check" />}
-          </button>
-        );
-      })}
-    </div>
+              {selected && <CheckCircleFilled className="wallet-access-card-check" />}
+            </button>
+          );
+        })}
+      </div>
+      <div className="wallet-access-card-info" aria-live="polite">
+        {selectedInfo}
+      </div>
+    </>
   );
 }
 
@@ -227,6 +237,8 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
   const [level, setLevel] = useState(WALLET_ROLE.READ);
   const [busy, setBusy] = useState(""); // "name" | "add" | an email being changed
   const [toRemove, setToRemove] = useState(null);
+  // The person about to be allowed to send, held until the owner confirms.
+  const [toAllowSending, setToAllowSending] = useState(null);
 
   const savedName = wallet?.name || "";
 
@@ -264,6 +276,7 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
       setPickedEmail("");
       setLevel(WALLET_ROLE.READ);
       setToRemove(null);
+      setToAllowSending(null);
     }
   }, [open, address]);
 
@@ -324,6 +337,39 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
     if (removed) setToRemove(null);
   };
 
+  // Granting is an upsert, so a level change for someone another session has removed
+  // would add them back. Read the list again first; the cached copy can be stale.
+  const changeLevel = (target, next) =>
+    run(
+      target,
+      async () => {
+        const fresh = await refetch();
+        if (fresh.isError) throw notice(ERROR_LOADING_ACCESS);
+        const listed = (fresh.data || []).some(
+          (g) => g.email.toLowerCase() === target.toLowerCase(),
+        );
+        if (!listed) throw notice(NO_LONGER_HAS_ACCESS);
+        await grantWalletAccess(address, target, next);
+      },
+      // The switch itself shows the new level; a toast per tap only piles up.
+      null,
+      ERROR_UPDATING_ACCESS,
+    );
+
+  // Letting someone send coins is confirmed first; taking that away is not.
+  const handleLevelChange = (target, next) => {
+    if (next === WALLET_ROLE.TRANSACT) {
+      setToAllowSending(target);
+      return;
+    }
+    changeLevel(target, next);
+  };
+
+  const handleAllowSending = async () => {
+    if (canShare) await changeLevel(toAllowSending, WALLET_ROLE.TRANSACT);
+    setToAllowSending(null);
+  };
+
   // A failed read means we do not know who has access, which is not the same as nobody.
   const isShared = !isError && grants.length > 0;
   const locked = !!busy || isFetching;
@@ -366,16 +412,7 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
                       value={g.accessLevel}
                       label={`Access level for ${g.email}`}
                       disabled={grantLocked}
-                      onChange={(next) =>
-                        run(
-                          g.email,
-                          () => grantWalletAccess(address, g.email, next),
-                          // The switch itself shows the new level; a toast per
-                          // tap only piles up.
-                          null,
-                          ERROR_UPDATING_ACCESS,
-                        )
-                      }
+                      onChange={(next) => handleLevelChange(g.email, next)}
                     />
                   </span>
                   <button
@@ -538,6 +575,16 @@ function WalletAccessModal({ open, wallet, onClose, canShare = true }) {
         loading={!!busy}
         onConfirm={handleRemove}
         onCancel={() => setToRemove(null)}
+      />
+      <ConfirmModal
+        open={toAllowSending !== null}
+        title={ALLOW_SENDING}
+        description={`${toAllowSending || ""} ${CONFIRM_ALLOW_SENDING}`}
+        confirmText={ALLOW}
+        cancelText={CANCEL}
+        loading={!!busy}
+        onConfirm={handleAllowSending}
+        onCancel={() => setToAllowSending(null)}
       />
     </>
   );

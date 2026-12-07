@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/model"
 )
 
@@ -39,7 +40,7 @@ func sharingSvc(t *testing.T) (*Service, *fakeRepo, Encryptor) {
 	repo := &fakeRepo{}
 	seed(t, enc, repo, team, owner, "100", true)
 	seed(t, enc, repo, "0xother", "other@example.com", "0", true)
-	return NewService(repo, enc, InitialCoins{}, Sharing{EmailDomain: "example.com"}), repo, enc
+	return NewService(repo, enc, InitialCoins{}, Sharing{EmailDomains: company.Parse("example.com,example.org")}), repo, enc
 }
 
 func grant(t *testing.T, svc *Service, email string, level model.Role) {
@@ -60,6 +61,7 @@ func TestGrantAccessRules(t *testing.T) {
 		{"read grant", owner, model.AccessRequest{Email: member, AccessLevel: model.RoleRead}, nil},
 		{"email is normalized", owner, model.AccessRequest{Email: "  Member@EXAMPLE.com ", AccessLevel: model.RoleTransact}, nil},
 		{"non-owner cannot grant", member, model.AccessRequest{Email: "x@example.com", AccessLevel: model.RoleRead}, ErrForbidden},
+		{"second organization domain", owner, model.AccessRequest{Email: "member@example.org", AccessLevel: model.RoleTransact}, nil},
 		{"outside the organization", owner, model.AccessRequest{Email: "x@gmail.com", AccessLevel: model.RoleRead}, ErrDomainNotAllowed},
 		{"lookalike domain", owner, model.AccessRequest{Email: "x@notexample.com", AccessLevel: model.RoleRead}, ErrDomainNotAllowed},
 		{"owner level cannot be granted", owner, model.AccessRequest{Email: member, AccessLevel: model.RoleOwner}, ErrInvalidGrant},

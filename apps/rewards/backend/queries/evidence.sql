@@ -67,8 +67,8 @@ ORDER BY created_at, id
 LIMIT ?;
 
 -- name: DeleteOrphanUpload :execrows
--- The cleanup's delete of a row. It removes the row only while it is unattached: a row a claim took is left,
--- but the caller has already deleted its blob (blob first), so 0 rows is for the caller to report, not hide.
+-- The cleanup's delete of a row, before its blob. It removes the row only while it is unattached: a row a claim
+-- took is left, with its blob, and 0 rows is for the caller to report, not hide.
 DELETE FROM rw_evidence_files WHERE id = ? AND claim_id IS NULL;
 
 -- name: UploadIsAttached :one

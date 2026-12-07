@@ -42,7 +42,10 @@ func (a Approver) Valid() bool {
 	return false
 }
 
-// TakesOrganizer is true for the two approver kinds that let the employee name an organizer.
+// TakesOrganizer is true for the two approver kinds that let the employee name an organizer. The two resolve
+// the same way on purpose (design §5.5): the organizer is optional for both, and a claim with none goes to
+// People Operations. They stay two kinds because the concept document names them apart, and the catalog
+// returns each activity's kind as the seed gives it.
 func TakesOrganizer(a Approver) bool {
 	return a == ApproverOrganizer || a == ApproverOrganizerOrPeopleOps
 }

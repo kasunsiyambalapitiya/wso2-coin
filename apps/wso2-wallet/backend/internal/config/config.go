@@ -26,25 +26,25 @@ import (
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 
 	"github.com/joho/godotenv"
 
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/money"
 )
 
 const encryptionKeySize = 32
 
-// defaultCompanyEmailDomain is the organization's email domain unless
-// COMPANY_EMAIL_DOMAIN overrides it. Everything limited to people in the
-// organization reads it: the initial coin grant and wallet sharing.
+// defaultCompanyEmailDomains are the organization's email domains unless
+// COMPANY_EMAIL_DOMAIN overrides them. Everything limited to people in the
+// organization reads them: the initial coin grant and wallet sharing.
 //
-// Rebrand note: when the organization moves to choreolabs.com, set
-// COMPANY_EMAIL_DOMAIN in the deployment, then update this default. Only one domain
-// is accepted at a time, and wallets and grants are tied to the email they were
-// created with, so people whose address changes need their wallets and grants moved
-// to the new address as well.
-const defaultCompanyEmailDomain = "wso2.com"
+// Both domains are accepted while the organization moves from wso2.com to
+// choreolabs.com. Wallets and grants are tied to the email they were created with,
+// so a person who signs in with a new address is a new user: they get their own
+// first wallet and grant, and their old wallets and grants stay with the old address
+// until they are moved.
+const defaultCompanyEmailDomains = "wso2.com,choreolabs.com"
 
 // defaultPeopleEmployeeFilter selects active employees in the HR entity.
 const defaultPeopleEmployeeFilter = `{"employeeStatus": ["Active"]}`
@@ -56,8 +56,8 @@ type Config struct {
 	DB                DBConfig
 	EncryptionKey     []byte
 	InitialCoins      InitialCoinsConfig
-	// CompanyEmailDomain is the organization's email domain.
-	CompanyEmailDomain string
+	// CompanyEmailDomains are the organization's email domains.
+	CompanyEmailDomains company.Domains
 	// People is the HR entity connection; nil when it is not configured.
 	People      *PeopleConfig
 	Maintenance MaintenanceConfig
@@ -93,7 +93,7 @@ type InitialCoinsConfig struct {
 	Enabled       bool
 	Amount        string
 	FundingWallet string
-	EmailDomain   string
+	EmailDomains  company.Domains
 }
 
 // PeopleConfig is how to reach the HR entity GraphQL service, used to look up
@@ -141,12 +141,15 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	companyDomain := strings.TrimSpace(envOrDefault("COMPANY_EMAIL_DOMAIN", defaultCompanyEmailDomain))
+	companyDomains := company.Parse(envOrDefault("COMPANY_EMAIL_DOMAIN", defaultCompanyEmailDomains))
+	if len(companyDomains) == 0 {
+		slog.Warn("COMPANY_EMAIL_DOMAIN holds no domain; nobody gets the initial coin grant or wallet sharing")
+	}
 	if old := os.Getenv("INITIAL_COINS_EMAIL_DOMAIN"); old != "" {
 		slog.Warn("INITIAL_COINS_EMAIL_DOMAIN is no longer read; set COMPANY_EMAIL_DOMAIN instead",
-			"ignoredValue", old, "companyEmailDomain", companyDomain)
+			"ignoredValue", old, "companyEmailDomains", companyDomains.String())
 	}
-	initialCoins, err := loadInitialCoins(companyDomain)
+	initialCoins, err := loadInitialCoins(companyDomains)
 	if err != nil {
 		return Config{}, err
 	}
@@ -170,10 +173,10 @@ func Load() (Config, error) {
 			ConnMaxLifetimeSecond: envIntOrDefault("DB_CONN_MAX_LIFETIME_SECONDS", 300),
 			ConnectTimeoutSecond:  envIntOrDefault("DB_CONNECT_TIMEOUT_SECONDS", 10),
 		},
-		EncryptionKey:      key,
-		InitialCoins:       initialCoins,
-		CompanyEmailDomain: companyDomain,
-		People:             people,
+		EncryptionKey:       key,
+		InitialCoins:        initialCoins,
+		CompanyEmailDomains: companyDomains,
+		People:              people,
 		Maintenance: MaintenanceConfig{
 			Mode:    envBool("MAINTENANCE_MODE", false),
 			Message: os.Getenv("MAINTENANCE_MESSAGE"),
@@ -197,13 +200,13 @@ func loadEncryptionKey() ([]byte, error) {
 }
 
 // loadInitialCoins reads the initial coin grant settings. The grant goes to people
-// in the company domain.
-func loadInitialCoins(companyDomain string) (InitialCoinsConfig, error) {
+// in the company domains.
+func loadInitialCoins(companyDomains company.Domains) (InitialCoinsConfig, error) {
 	enabled := envBool("INITIAL_COINS_ENABLED", true)
 	cfg := InitialCoinsConfig{
-		Enabled:     enabled,
-		Amount:      envOrDefault("INITIAL_COINS_AMOUNT", "10"),
-		EmailDomain: companyDomain,
+		Enabled:      enabled,
+		Amount:       envOrDefault("INITIAL_COINS_AMOUNT", "10"),
+		EmailDomains: companyDomains,
 	}
 	if !enabled {
 		return cfg, nil

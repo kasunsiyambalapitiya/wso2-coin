@@ -88,7 +88,7 @@ func TestEvidenceReadSAS(t *testing.T) {
 	assertEq(t, parsedQuery(t, *c.ReadURL(testPath, "a.pdf", 5*time.Minute)).Get("se"), "2027-03-10T10:10:00Z")
 
 	// One URL reads one blob: another path gets another signature.
-	other := "claims/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4e.png"
+	other := "claims/" + testInstall + "/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4e.png"
 	if parsedQuery(t, *c.ReadURL(other, "Q1 receipt.pdf", ReadTTL)).Get("sig") == parsedQuery(t, next).Get("sig") {
 		t.Fatal("two blobs share a signature")
 	}
@@ -104,7 +104,8 @@ func TestEvidenceReadSAS(t *testing.T) {
 		t.Fatalf("rscd = %q", rscd)
 	}
 
-	for _, bad := range []string{"claims/2027/03/../" + testID + ".pdf", "", testPath + "?a=b", "products/" + testID + "/front-3f9a2c1d.jpg"} {
+	for _, bad := range []string{"claims/" + testInstall + "/2027/03/../" + testID + ".pdf", "", testPath + "?a=b",
+		"products/" + testID + "/front-3f9a2c1d.jpg", "claims/2027/03/" + testID + ".pdf"} {
 		if c.ReadURL(bad, "a.pdf", ReadTTL) != nil {
 			t.Errorf("signed %q", bad)
 		}

@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 )
 
 type fakeSource struct {
@@ -50,7 +52,7 @@ func staff() []Employee {
 }
 
 func TestSearchRanksPrefixMatchesAndFilters(t *testing.T) {
-	dir := NewDirectory(&fakeSource{employees: staff()}, "example.com")
+	dir := NewDirectory(&fakeSource{employees: staff()}, company.Parse("example.com"))
 	got, err := dir.Search(context.Background(), "  ANN ", "ME@example.com")
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -74,7 +76,7 @@ func TestSearchRanksPrefixMatchesAndFilters(t *testing.T) {
 
 func TestSearchNeedsMinimumLength(t *testing.T) {
 	src := &fakeSource{employees: staff()}
-	dir := NewDirectory(src, "example.com")
+	dir := NewDirectory(src, company.Parse("example.com"))
 	got, err := dir.Search(context.Background(), "an", "")
 	if err != nil || len(got) != 0 {
 		t.Fatalf("short query = %+v, %v; want no results", got, err)
@@ -89,7 +91,7 @@ func TestSearchCapsResults(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		many = append(many, Employee{FirstName: "Test", LastName: fmt.Sprint(i), Email: fmt.Sprintf("test%d@example.com", i)})
 	}
-	dir := NewDirectory(&fakeSource{employees: many}, "example.com")
+	dir := NewDirectory(&fakeSource{employees: many}, company.Parse("example.com"))
 	got, err := dir.Search(context.Background(), "test", "")
 	if err != nil || len(got) != MaxResults {
 		t.Fatalf("got %d results, %v; want %d", len(got), err, MaxResults)
@@ -98,7 +100,7 @@ func TestSearchCapsResults(t *testing.T) {
 
 func TestDirectoryCachesAndSurvivesOutage(t *testing.T) {
 	src := &fakeSource{employees: staff()}
-	dir := NewDirectory(src, "example.com")
+	dir := NewDirectory(src, company.Parse("example.com"))
 	now := time.Now()
 	dir.now = func() time.Time { return now }
 	ctx := context.Background()
@@ -131,7 +133,7 @@ func TestDirectoryCachesAndSurvivesOutage(t *testing.T) {
 // A caller who gives up mid-refresh must not fail the refresh for everyone else.
 func TestRefreshIgnoresCallerCancellation(t *testing.T) {
 	src := &ctxSource{employees: staff()}
-	dir := NewDirectory(src, "example.com")
+	dir := NewDirectory(src, company.Parse("example.com"))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -162,7 +164,7 @@ func waitIdle(d *Directory) {
 // without waiting for it.
 func TestStaleCopyServedWhileRefreshRuns(t *testing.T) {
 	src := &blockingSource{employees: staff(), release: make(chan struct{}), started: make(chan struct{}, 4)}
-	dir := NewDirectory(src, "example.com")
+	dir := NewDirectory(src, company.Parse("example.com"))
 	now := time.Now()
 	dir.now = func() time.Time { return now }
 	dir.employees, dir.fetchedAt = staff(), now.Add(-cacheTTL-time.Second)
@@ -209,7 +211,7 @@ func (c *ctxSource) Employees(ctx context.Context) ([]Employee, error) {
 
 func TestDirectoryUnavailableWithNoCopy(t *testing.T) {
 	src := &fakeSource{err: errors.New("hr down")}
-	dir := NewDirectory(src, "example.com")
+	dir := NewDirectory(src, company.Parse("example.com"))
 	for i := 0; i < 2; i++ {
 		if _, err := dir.Search(context.Background(), "anna", ""); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("Search = %v, want ErrUnavailable", err)
@@ -359,7 +361,7 @@ func TestClientDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestBlankDomainMatchesNobody(t *testing.T) {
-	d := NewDirectory(&fakeSource{employees: staff()}, "  ")
+	d := NewDirectory(&fakeSource{employees: staff()}, company.Parse("  "))
 	if d.InCompany("anna@example.com") {
 		t.Error("InCompany with a blank domain = true, want false")
 	}
@@ -374,7 +376,7 @@ func TestBlankDomainMatchesNobody(t *testing.T) {
 
 func TestEmptyDirectoryIsCached(t *testing.T) {
 	src := &fakeSource{}
-	dir := NewDirectory(src, "example.com")
+	dir := NewDirectory(src, company.Parse("example.com"))
 	for i := 0; i < 2; i++ {
 		got, err := dir.Search(context.Background(), "anna", "")
 		if err != nil || len(got) != 0 {

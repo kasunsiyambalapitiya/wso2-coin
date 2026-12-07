@@ -79,6 +79,98 @@ func (m *memBlobs) paths() []string {
 	return out
 }
 
+// installID is the test database's install id, as the server reads it at startup.
+func installID(t *testing.T, s *repository.Store) string {
+	t.Helper()
+	id, err := s.InstallID(context.Background())
+	if err != nil || !evidence.ValidInstallID(id) {
+		t.Fatalf("install id = %q, %v", id, err)
+	}
+	return id
+}
+
+// fireMarshal is the one activity the job tests send claims for.
+var fireMarshal = repository.CatalogSeed{
+	Categories:    []repository.SeedCategory{{ID: "safety", Name: "Safety"}},
+	Subcategories: []repository.SeedSubcategory{{ID: "fire", CategoryID: "safety", Name: "Fire"}},
+	Activities: []repository.SeedActivity{{ID: "fire-marshal", SubcategoryID: "fire", Name: "Fire Marshal",
+		Coins: 5, Approver: catalog.ApproverPeopleOps}},
+}
+
+// Two databases pointed at one container (copied settings, or a database recreated next to an old container):
+// each database's job deletes only under its own claims/{installId}/, so neither touches the other's files,
+// not even a claim's file, which the other database has no row for.
+func TestEvidenceCleanupKeepsToItsOwnDatabase(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	blobs := &memBlobs{blobs: map[string]time.Time{}}
+	type env struct {
+		db                     *sql.DB
+		s                      *repository.Store
+		install                string
+		orphan, claimed, stray string
+	}
+	setUp := func() env {
+		db := testdb.Open(t)
+		s := repository.New(db)
+		s.UseLockPool(testdb.SecondPool(t, db))
+		if err := s.SyncCatalog(ctx, fireMarshal); err != nil {
+			t.Fatal(err)
+		}
+		e := env{db: db, s: s, install: installID(t, s)}
+		mk := func() repository.Upload {
+			id := uuid.NewString()
+			u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(e.install, id, "pdf", now),
+				FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
+			if err := s.CreateUpload(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+			return u
+		}
+		orphan, claimed := mk(), mk()
+		if _, err := s.InsertClaim(ctx, repository.NewClaim{
+			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
+			Note: "Did it.", WalletAddress: "0xAbC1",
+		}, []string{claimed.ID}, nil, 24*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE rw_evidence_files SET created_at = ?`, now.Add(-90*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		e.orphan, e.claimed = orphan.BlobPath, claimed.BlobPath
+		e.stray = evidence.BlobPath(e.install, uuid.NewString(), "png", now)
+		for _, p := range []string{e.orphan, e.claimed, e.stray} {
+			blobs.put(p, now.Add(-90*24*time.Hour))
+		}
+		return e
+	}
+	a, b := setUp(), setUp()
+	if a.install == b.install {
+		t.Fatalf("two databases share the install id %s", a.install)
+	}
+	run := func(e env) {
+		t.Helper()
+		if err := EvidenceCleanup(e.s, blobs, e.install, 24*time.Hour, time.Now)(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run(a)
+	want := []string{a.claimed, b.orphan, b.claimed, b.stray}
+	slices.Sort(want)
+	if got := blobs.paths(); !slices.Equal(got, want) {
+		t.Fatalf("after A's run, blobs = %v\nwant %v: A deletes its own orphan and stray, and nothing of B's", got, want)
+	}
+	run(b)
+	want = []string{a.claimed, b.claimed}
+	slices.Sort(want)
+	if got := blobs.paths(); !slices.Equal(got, want) {
+		t.Fatalf("after B's run, blobs = %v\nwant %v: only the two claims' files are left", got, want)
+	}
+}
+
 // The whole job on MySQL, run by the runner under its lock: old unattached uploads lose blob and row, a stray
 // old blob loses itself, and attached uploads, young ones and the blobs of both stay.
 func TestEvidenceCleanupOnMySQL(t *testing.T) {
@@ -95,11 +187,12 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	install := installID(t, s)
 	now := time.Now().UTC()
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
 	mk := func(n int, age time.Duration) repository.Upload {
 		id := uuid.NewString()
-		u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: "claims/2027/03/" + id + ".pdf",
+		u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
 			FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: int64(100 + n)}
 		if err := s.CreateUpload(ctx, u); err != nil {
 			t.Fatal(err)
@@ -126,13 +219,13 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	blobs.put(taken.BlobPath, now.Add(-90*24*time.Hour))
-	strayPath := "claims/2027/03/" + uuid.NewString() + ".png"
+	strayPath := evidence.BlobPath(install, uuid.NewString(), "png", now)
 	blobs.put(strayPath, now.Add(-72*time.Hour))
-	recentStray := "claims/2027/03/" + uuid.NewString() + ".png" // an upload in flight: its row is about to be written
+	recentStray := evidence.BlobPath(install, uuid.NewString(), "png", now) // an upload in flight: its row is about to be written
 	blobs.put(recentStray, now.Add(-time.Minute))
 
 	job := Job{Name: "evidence_cleanup", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
-		return "", EvidenceCleanup(s, blobs, 24*time.Hour, time.Now)(ctx)
+		return "", EvidenceCleanup(s, blobs, install, 24*time.Hour, time.Now)(ctx)
 	}}
 	NewRunner(s).tick(ctx, job)
 
@@ -186,9 +279,9 @@ func (a attachingStore) OrphanUploads(ctx context.Context, cutoff time.Time, lim
 	return ups, err
 }
 
-// When a claim takes an upload after the job chose it, its blob is deleted before the row delete finds the row
-// attached. The job must not hide that: the row stays, the run fails, the log says so with the upload id, and
-// the job's saved status is failed.
+// When a claim takes an upload after the job chose it, the row delete finds the row attached before any blob is
+// touched, so the claim keeps its file. The job still says so: the row and the blob stay, the log names the
+// upload id, and the job's saved status is failed, so the TTL mismatch is seen.
 func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	db := testdb.Open(t)
 	s := repository.New(db)
@@ -202,10 +295,11 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	install := installID(t, s)
 	now := time.Now().UTC()
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
 	id := uuid.NewString()
-	u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: "claims/2027/03/" + id + ".pdf",
+	u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
 		FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
 	if err := s.CreateUpload(ctx, u); err != nil {
 		t.Fatal(err)
@@ -231,7 +325,7 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	defer slog.SetDefault(prev)
 
 	job := Job{Name: "evidence_cleanup", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
-		return "", EvidenceCleanup(store, blobs, 24*time.Hour, time.Now)(ctx)
+		return "", EvidenceCleanup(store, blobs, install, 24*time.Hour, time.Now)(ctx)
 	}}
 	NewRunner(s).tick(ctx, job)
 
@@ -239,8 +333,11 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	if err := db.QueryRow(`SELECT claim_id FROM rw_evidence_files WHERE id = ?`, id).Scan(&claimID); err != nil || !claimID.Valid {
 		t.Fatalf("the attached row = %v, %v: it must stay with its claim", claimID, err)
 	}
+	if !slices.Contains(blobs.paths(), u.BlobPath) {
+		t.Fatal("the attached upload's blob was deleted: the claim lost its file")
+	}
 	out := logs.String()
-	for _, want := range []string{"level=ERROR", "uploadID=" + id, "rowsAttached=1", "rowsDeleted=0", "status=failed"} {
+	for _, want := range []string{"level=WARN", "its file is kept", "uploadID=" + id, "rowsAttached=1", "rowsDeleted=0", "status=failed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}

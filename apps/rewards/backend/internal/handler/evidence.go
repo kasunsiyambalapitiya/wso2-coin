@@ -74,15 +74,17 @@ type EvidenceBlobs interface {
 type EvidenceHandler struct {
 	store     EvidenceStore
 	blobs     EvidenceBlobs
+	installID string
 	maxUpload int64
 	orphanTTL time.Duration
 	now       func() time.Time
 }
 
-// NewEvidenceHandler builds the handler. maxUpload is EVIDENCE_MAX_UPLOAD_BYTES and orphanTTL is
+// NewEvidenceHandler builds the handler. installID is the database's install id (rw_install): every upload's
+// blob goes under claims/{installID}/. maxUpload is EVIDENCE_MAX_UPLOAD_BYTES and orphanTTL is
 // EVIDENCE_ORPHAN_TTL: the upload limit does not count an upload older than that, which no claim can take.
-func NewEvidenceHandler(store EvidenceStore, blobs EvidenceBlobs, maxUpload int64, orphanTTL time.Duration) *EvidenceHandler {
-	return &EvidenceHandler{store: store, blobs: blobs, maxUpload: maxUpload, orphanTTL: orphanTTL, now: time.Now}
+func NewEvidenceHandler(store EvidenceStore, blobs EvidenceBlobs, installID string, maxUpload int64, orphanTTL time.Duration) *EvidenceHandler {
+	return &EvidenceHandler{store: store, blobs: blobs, installID: installID, maxUpload: maxUpload, orphanTTL: orphanTTL, now: time.Now}
 }
 
 // evidenceUploadJSON is the 201 body: what the form needs to show the file and to send its id with a claim.
@@ -109,7 +111,10 @@ func (h *EvidenceHandler) Upload(c *gin.Context) {
 	}
 	email := reqctx.UserFrom(ctx).Email
 	// Only uploads a claim can still take count: an expired one can never be sent and the form cannot list it, so
-	// it must not hold the user at the limit until the cleanup job deletes it.
+	// it must not hold the user at the limit until the cleanup job deletes it. The count runs before the insert
+	// and takes no lock, so uploads sent in parallel can pass it together and end a few over the limit. The
+	// evidence rate limit bounds that, and the cleanup job removes what no claim takes: the limit stops a runaway
+	// form, it is not an exact quota.
 	held, err := h.store.CountUnattached(ctx, email, h.now().Add(-h.orphanTTL))
 	if err != nil {
 		writeInternal(c, "evidence: count uploads failed", err)
@@ -126,7 +131,7 @@ func (h *EvidenceHandler) Upload(c *gin.Context) {
 		return
 	}
 	id := uuid.Must(uuid.NewV7()).String()
-	path := evidence.BlobPath(id, ext, h.now())
+	path := evidence.BlobPath(h.installID, id, ext, h.now())
 	fileName := evidence.CleanFileName(name)
 	// The browser may give up while the file is on its way to storage, and storage may keep it anyway: the put
 	// goes on without the request's cancellation, so a blob is never stored that nothing records. The client's
