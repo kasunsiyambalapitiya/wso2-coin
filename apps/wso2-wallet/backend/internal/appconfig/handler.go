@@ -19,8 +19,8 @@ package appconfig
 
 import (
 	"net/http"
-	"strings"
 
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/model"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/response"
@@ -30,16 +30,16 @@ import (
 type Handler struct {
 	maintenanceMode    bool
 	maintenanceMessage string
-	companyDomain      string
+	companyDomains     company.Domains
 }
 
 // NewHandler returns an app-config Handler over the given maintenance settings.
-// companyDomain decides who is offered wallet sharing.
-func NewHandler(maintenanceMode bool, maintenanceMessage, companyDomain string) *Handler {
+// companyDomains decide who is offered wallet sharing.
+func NewHandler(maintenanceMode bool, maintenanceMessage string, companyDomains company.Domains) *Handler {
 	return &Handler{
 		maintenanceMode:    maintenanceMode,
 		maintenanceMessage: maintenanceMessage,
-		companyDomain:      strings.ToLower(strings.TrimSpace(companyDomain)),
+		companyDomains:     companyDomains,
 	}
 }
 
@@ -61,8 +61,5 @@ func (h *Handler) appConfig(w http.ResponseWriter, r *http.Request) {
 // is shown; the wallet service enforces the rule when a grant is made.
 func (h *Handler) inCompany(r *http.Request) bool {
 	user := middleware.UserInfoFromContext(r.Context())
-	if user == nil || h.companyDomain == "" {
-		return false
-	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(user.Email)), "@"+h.companyDomain)
+	return user != nil && h.companyDomains.Has(user.Email)
 }

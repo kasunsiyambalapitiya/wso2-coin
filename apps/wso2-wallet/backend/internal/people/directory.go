@@ -27,6 +27,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/company"
 	"github.com/wso2/wso2-coin/apps/wso2-wallet/backend/internal/model"
 )
 
@@ -64,9 +65,9 @@ type Source interface {
 
 // Directory answers searches from a cached copy of the employee list.
 type Directory struct {
-	source Source
-	domain string
-	now    func() time.Time
+	source  Source
+	domains company.Domains
+	now     func() time.Time
 
 	mu        sync.Mutex
 	employees []Employee
@@ -77,9 +78,9 @@ type Directory struct {
 }
 
 // NewDirectory returns a Directory over source that only returns people whose email
-// is in domain.
-func NewDirectory(source Source, domain string) *Directory {
-	return &Directory{source: source, domain: strings.ToLower(strings.TrimSpace(domain)), now: time.Now}
+// is in one of domains.
+func NewDirectory(source Source, domains company.Domains) *Directory {
+	return &Directory{source: source, domains: domains, now: time.Now}
 }
 
 // Search returns up to MaxResults people whose name or email contains query,
@@ -143,12 +144,9 @@ func (d *Directory) Search(ctx context.Context, query, exclude string) ([]model.
 }
 
 // InCompany reports whether email belongs to the directory's organization. With no
-// domain configured nobody does, since a bare "@" suffix would match every email.
+// domain configured nobody does.
 func (d *Directory) InCompany(email string) bool {
-	if d.domain == "" {
-		return false
-	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(email)), "@"+d.domain)
+	return d.domains.Has(email)
 }
 
 // list returns the cached employees. A missing or old copy is refreshed by one
