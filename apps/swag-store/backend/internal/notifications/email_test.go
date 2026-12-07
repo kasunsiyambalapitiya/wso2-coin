@@ -214,10 +214,12 @@ func TestEmailHealth(t *testing.T) {
 	}
 }
 
+// A zero or negative Timeout falls back to the 25 s default (a negative one would otherwise mean no timeout).
 func TestNewEmailClientDefaultTimeout(t *testing.T) {
-	c := NewEmailClient(EmailConfig{})
-	if c.http.Timeout != 25*time.Second {
-		t.Errorf("timeout = %v, want 25s", c.http.Timeout)
+	for _, in := range []time.Duration{0, -time.Second} {
+		if got := NewEmailClient(EmailConfig{Timeout: in}).http.Timeout; got != 25*time.Second {
+			t.Errorf("Timeout %v: client timeout = %v, want 25s", in, got)
+		}
 	}
 }
 

@@ -95,7 +95,7 @@ func NewEmailClient(cfg EmailConfig) *EmailClient {
 	hc := cc.Client(tokenCtx)
 	hc.CheckRedirect = httpsec.RefuseRedirects
 	hc.Timeout = cfg.Timeout
-	if hc.Timeout == 0 {
+	if hc.Timeout <= 0 {
 		hc.Timeout = 25 * time.Second
 	}
 	return &EmailClient{http: hc, baseURL: strings.TrimRight(cfg.BaseURL, "/"), fromAddress: cfg.FromAddress}
