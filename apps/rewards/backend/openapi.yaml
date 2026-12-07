@@ -698,7 +698,7 @@ components:
       description: "Only the claims for this activity. A catalog id: lower-case letters and digits in runs split by single hyphens, at most 64 characters. Absent or empty: no filter"
       schema:
         type: "string"
-        pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+        pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
         maxLength: 64
     CategoryFilter:
       name: "categoryId"
@@ -707,7 +707,7 @@ components:
       description: "Only the claims for an activity of this category, retired activities included. A catalog id, as activityId. Absent or empty: no filter"
       schema:
         type: "string"
-        pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+        pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
         maxLength: 64
     PageLimit:
       name: "limit"

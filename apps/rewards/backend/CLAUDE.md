@@ -71,6 +71,8 @@ user assertion in the request context so slog and the clients never import Gin.
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
+- **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
+  the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
 - **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`; its first run is 2 minutes after the start,
   `Job.FirstAfter`, because Stage redeploys more often than hourly), runs through the runner: a MySQL `GET_LOCK`
   per job on its own small pool, one replica at a time. User locks are server-wide, so the lock name carries the

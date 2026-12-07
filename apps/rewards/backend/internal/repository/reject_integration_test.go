@@ -417,7 +417,7 @@ func TestRejectRacesWithdraw(t *testing.T) {
 		for _, target := range pair {
 			out, errs := parallel(2, func(i int) (*repository.Claim, error) {
 				if i == 0 {
-					time.Sleep(time.Duration(round) * 40 * time.Microsecond) // both orders happen
+					time.Sleep(time.Duration(round) * 40 * time.Microsecond) // stagger the start; which order wins is up to the scheduler
 					return reject(s, target, nimal)
 				}
 				return withdraw(s, email, target.ClaimNo)

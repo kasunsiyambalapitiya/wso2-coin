@@ -48,7 +48,7 @@ const deleteEventKeyByClaim = `-- name: DeleteEventKeyByClaim :exec
 DELETE FROM rw_claim_event_keys WHERE claim_id = ?
 `
 
-// Frees the hackathon name a withdrawn claim held, so it can be claimed again (design §5.9).
+// Frees the hackathon name a withdrawn or rejected claim held, so it can be claimed again (design §5.9).
 func (q *Queries) DeleteEventKeyByClaim(ctx context.Context, claimID string) error {
 	_, err := q.db.ExecContext(ctx, deleteEventKeyByClaim, claimID)
 	return err
@@ -579,7 +579,7 @@ type WithdrawClaimParams struct {
 }
 
 // The state change of a withdrawal: one row when the claim was still WAITING at the version the caller read,
-// none when a parallel withdrawal (or, later, a decision) got there first. Naming updated_at keeps it on the
+// none when a parallel withdrawal or a rejection got there first. Naming updated_at keeps it on the
 // store's clock, as the WITHDRAWN event's time is.
 func (q *Queries) WithdrawClaim(ctx context.Context, arg WithdrawClaimParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, withdrawClaim, arg.UpdatedAt, arg.ID, arg.Version)

@@ -184,7 +184,8 @@ admin endpoint reads the token again; the roles `GET /users/me` returns are a co
 Two kinds of approver hold no group: the lead a Lead claim goes to and the organizer the employee picked. A claim
 names them by address, so they see it in their queue whatever their groups, and `namedApprover` in `/users/me` is
 true while any claim names them. Nobody sees or decides their own claim, whatever they hold. A claim a caller may
-not open is 404, never 403. A setting left unset means nobody holds that role, and startup logs a warning naming it.
+not open is 404, never 403, except the caller's own claim, which is 403 `own_claim`. A setting left unset means
+nobody holds that role, and startup logs a warning naming it.
 
 To try a role locally, set the group in `.env` (the commented lines hold examples), restart the server, and put the
 same group in the token's `groups` claim (`b64` is the function from the Developer guide):

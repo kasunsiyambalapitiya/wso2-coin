@@ -453,7 +453,7 @@ func TestPrivateRoutesAreNotCached(t *testing.T) {
 			check("over the limit", serve(withAuth, rt, user), http.StatusTooManyRequests)
 		}
 	}
-	if private < 5 {
-		t.Errorf("only %d private routes were checked; the probe and the four approver routes are the least", private)
+	if private < 6 {
+		t.Errorf("only %d private routes were checked; the probe and the five approver routes are the least", private)
 	}
 }

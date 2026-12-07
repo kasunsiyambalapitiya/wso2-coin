@@ -33,8 +33,9 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
-// Messages and codes of the approver side (plan call 6). A claim the caller may not see is the ordinary 404. The
-// "already decided" messages name who decided when the token gave a name; they are formats for that name.
+// Messages and codes of the approver side. The caller's own claim is 403 own_claim; a claim the caller may not see
+// is the ordinary 404, as an unknown one is. The "already decided" messages name who decided when the token gave a
+// name; they are formats for that name.
 const (
 	ErrMsgOwnClaim              = "You can't decide your own claim."
 	ErrMsgAlreadyApprovedBy     = "This claim was already approved by %s."

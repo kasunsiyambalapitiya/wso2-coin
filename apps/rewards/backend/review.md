@@ -26,8 +26,8 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       by looking at the live catalog.
 - [ ] A route that reads someone else's claim goes through `approvals.MayView` (or `approvals.MayDecide` to
       decide), not a role check of its own; a claim the caller may not reach is 404, as an unknown one is.
-- [ ] A decision checks the caller's own claim first (403 `own_claim`, People Operations included), before the
-      record rule and the version.
+- [ ] A decision checks the caller's own claim (403 `own_claim`, People Operations included) before the record
+      rule and the version. The reason is validated before the claim is read at all.
 - [ ] A change to `approvals.RoutedTo` or the routed queue's SQL changes the other too, and
       `TestQueueMatchesRoutingRule` still covers it.
 - [ ] No handler returns an approver's email.

@@ -64,6 +64,7 @@ func call(r *gin.Engine) *httptest.ResponseRecorder {
 }
 
 func TestAccessGuard(t *testing.T) {
+	captureLogs(t) // the guard logs every refusal the cases provoke
 	g := NewAccessGuard(testAccess())
 	outsider := &reqctx.User{Email: "x@partner.com", UserID: "u-2", Groups: []string{"anything"}}
 
@@ -103,6 +104,7 @@ func TestAccessGuard(t *testing.T) {
 
 // The domain is the text after the last @, compared whole and without case.
 func TestEmailDomainMatch(t *testing.T) {
+	captureLogs(t) // the unset role groups warn at startup, and every refusal is logged
 	g := NewAccessGuard(AccessConfig{AllowedDomains: []string{"WSO2.com"}})
 	cases := map[string]int{
 		"you@wso2.com":            204,
