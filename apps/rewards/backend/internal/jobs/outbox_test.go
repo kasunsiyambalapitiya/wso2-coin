@@ -359,8 +359,8 @@ func TestOutboxRunMarksSentAfterCancel(t *testing.T) {
 
 // A batch is leased for repository.OutboxLease from its claim. A send that would start in the last minute of the
 // lease is left for the next claim, since another replica may take the row once the lease is over (the job lock
-// keeps two replicas from running the job together, so this is the guard for a slow service). The rows left stay
-// leased and come due after it.
+// keeps two replicas from running the job together; this is the guard for a run that outlasts its lease anyway,
+// a slow service or a lock connection lost mid-run). The rows left stay leased and come due after it.
 func TestOutboxRunStopsBeforeTheLeaseEnds(t *testing.T) {
 	lines := logLines(t)
 	t0 := time.Unix(1_800_000_000, 0)

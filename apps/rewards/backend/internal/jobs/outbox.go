@@ -58,7 +58,8 @@ type OutboxStore interface {
 // Outbox renders and sends the emails queued in rw_email_outbox (backend-spec §9). It logs the outbox id and the
 // template name and nothing else about an email: never an address, a subject or a body. A failure is logged, and
 // kept as the row's reason, as apierror.LogSafe(err), which is the status or the error number and never an
-// upstream body or a database message.
+// upstream body or a database message. After its sends a run also deletes the settled rows older than
+// outboxRetention, and logs how many (a count, nothing else).
 type Outbox struct {
 	store   OutboxStore
 	sender  notifications.Sender
@@ -83,8 +84,8 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // the mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
 // email arrives twice; one is never lost without a trace (a FAILED row keeps its reason). The batch is leased for
 // repository.OutboxLease from its claim, and no send starts in the last outboxLeaseMargin of it: the rows left are
-// still leased and come due after it. The job lock lets one replica run the job at a time, so this guards a slow
-// email service, not two replicas.
+// still leased and come due after it. The job lock lets one replica run the job at a time; this is the guard for a
+// run that would outlast its lease anyway (a slow email service, or a lock connection lost while it still sends).
 func (o *Outbox) Run(ctx context.Context) error {
 	claimedAt := o.now() // before the claim: the lease ends no earlier than claimedAt + OutboxLease
 	emails, err := o.store.ClaimDueEmails(ctx)

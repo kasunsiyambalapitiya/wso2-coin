@@ -147,6 +147,7 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 
 func TestEvidenceCleanup(t *testing.T) {
 	t.Run("the cutoff is the TTL plus the margin, a batch is 500", func(t *testing.T) {
+		captureLogs(t) // the job logs its counts; this case is about its cutoff
 		store, _, run := newCleanup()
 		if err := run(context.Background()); err != nil {
 			t.Fatal(err)
@@ -158,6 +159,7 @@ func TestEvidenceCleanup(t *testing.T) {
 	})
 
 	t.Run("the row goes before its blob", func(t *testing.T) {
+		captureLogs(t) // the job logs its counts; this case is about the order of its calls
 		store, blobs, run := newCleanup()
 		a, b := uploadAt(1), uploadAt(2)
 		store.orphans = []repository.Upload{a, b}
