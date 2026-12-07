@@ -22,10 +22,10 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`; `NoStore` |
+| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`; `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) and rejects one (`Reject`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
@@ -168,11 +168,44 @@ Accounts come only from the company directory (there is no self sign-up), so the
 is accepted, because the gateway may leave it out. Any other value (`null`, `true`, a number, an object) counts as
 not false. The same 401 message is used for every refusal, and no log line holds an email.
 
+## Roles
+
+A role comes from the token's `groups` claim and nowhere else: each group is matched exactly against the lists in
+the configuration, and nothing about a person's roles is stored or cached between requests. Every approver and
+admin endpoint reads the token again; the roles `GET /users/me` returns are a convenience for the page, never a gate.
+`groups` may be an array of strings or a single string.
+
+| Role (`roles` in `/users/me`) | Held by a member of | What it reaches |
+|---|---|---|
+| `people_ops` | a group of `AUTH_PEOPLE_OPS_GROUPS` | `GET /approvals/waiting`; any claim but their own to open and reject; the queue holds the People Operations claims and the House claims of a House with no group |
+| `catalog_manager` | a group of `AUTH_CATALOG_MANAGER_GROUPS` | The `manage_catalog` permission; no route needs it yet |
+| `house_organizer` | a group of a House in `REWARDS_HOUSE_APPROVER_GROUPS` | That House's claims in their queue (`organizedHouseIds` lists the House ids) |
+
+Two kinds of approver hold no group: the lead a Lead claim goes to and the organizer the employee picked. A claim
+names them by address, so they see it in their queue whatever their groups, and `namedApprover` in `/users/me` is
+true while any claim names them. Nobody sees or decides their own claim, whatever they hold. A claim a caller may
+not open is 404, never 403. A setting left unset means nobody holds that role, and startup logs a warning naming it.
+
+To try a role locally, set the group in `.env` (the commented lines hold examples), restart the server, and put the
+same group in the token's `groups` claim (`b64` is the function from the Developer guide):
+
+```bash
+# .env: AUTH_PEOPLE_OPS_GROUPS=rewards-people-ops   and   REWARDS_HOUSE_APPROVER_GROUPS=3:house-phoenix-organizers
+JWT_PO="$(printf '{"alg":"none"}' | b64).$(printf '{"email":"po@wso2.com","userid":"u-9","groups":["rewards-people-ops"]}' | b64)."
+curl -H "x-jwt-assertion: $JWT_PO" http://localhost:8080/users/me             # "roles":["people_ops"]
+curl -H "x-jwt-assertion: $JWT_PO" http://localhost:8080/approvals/waiting    # every waiting claim but theirs
+```
+
+The lead of the fakes, `lead.manager@wso2.com`, needs no group: send a Lead claim as `you@wso2.com` (`POST /claims`,
+with a wallet address from `GET /wallets` and a link), then `GET /approvals/queue` as the lead lists it, and
+`POST /approvals/claims/{claimNo}/rejection` with `{"version": 1, "reason": "…"}` rejects it.
+
 ## API surface
 
 `openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete,
-`TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain and a valid user, and
-`TestReadmeListsEveryRoute` keeps this table complete. There is no `/api` prefix and no version segment. Every
+`TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain, a valid user, and People
+Operations and Catalog Manager tokens against the row's `Perm`, and `TestReadmeListsEveryRoute` keeps this table
+complete. There is no `/api` prefix and no version segment. Every
 route but the two health checks needs a valid WSO2 token (`x-jwt-assertion`); a row in the third column is a
 per-user rate limit, over which the answer is 429 `rate_limited`.
 
@@ -240,8 +273,10 @@ name and adds a `WITHDRAWN` event. A claim that is not waiting is 409 `state_con
 200 and the other 409. Someone else's or an unknown claim is 404.
 
 The approver side lives under `/approvals`. Every answer of a route whose path starts with `/approvals/` or `/admin/`,
-a 401, 403 or 429 included, carries `Cache-Control: no-store`: `mount` puts `handler.NoStore()` first in the chain of
-such a route, and its handler sets no header of its own (`TestPrivateRoutesAreNotCached`). Nothing about who the caller approves for is remembered between requests: the
+the guard's 401 and 403 and the limiter's 429 included, carries `Cache-Control: no-store`: `mount` puts
+`handler.NoStore()` first in the chain of such a route, and its handler sets no header of its own
+(`TestPrivateRoutesAreNotCached`). The auth middleware's 401 (no token, or one that fails) and Gin's 404 and 405 run
+before the route chain and carry none. Nothing about who the caller approves for is remembered between requests: the
 `approvals.Viewer` is built from the token's groups on each call (`AccessGuard.Viewer`), and the queue is a SQL
 filter that mirrors `approvals.RoutedTo` (`TestQueueMatchesRoutingRule` keeps the two equal). A claim is in the
 caller's queue when it is waiting, is not the caller's own, and is sent to them by name (lead or organizer), to a House
@@ -332,10 +367,9 @@ first deploy, and again for each environment:
   can claim.
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
-- **Migrations before the first deploy.** Nothing is deployed yet, so `0001` is still edited in place. Once it has
-  run in any environment it is never edited again: `rw_applied_migrations` records file names, not contents, so a
-  changed file that was already applied would not run again and nothing would notice. Every later change is a new
-  numbered file.
+- **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
+  M1 table. An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
+  changed file that was already applied would not run again and nothing would notice.
 - **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
   has DML only. The service refuses to start unless the newest migration is applied and `rw_install` holds the
   install id (`0001` makes it). The service user needs `SELECT` on `rw_install`.

@@ -22,8 +22,26 @@ user assertion in the request context so slog and the clients never import Gin.
   `email_verified` is false is refused (401, logged as `email not verified`); a token without the claim is
   accepted, because the gateway may leave it out. The claim's type never fails the parse (`emailVerified`).
   Rewards-only: the Swag Store's copy of the middleware has no such check.
-- **One permission.** `handler.PermAuthenticated` (any valid token from an allowed email domain) is the only
-  permission in milestone 1. Every route names one; an unknown permission is refused.
+- **Permissions.** Every route names one `handler.Perm*`; an unknown permission is refused. `PermAuthenticated`
+  is any valid token from an allowed email domain. `PermPeopleOps` and `PermManageCatalog` need a token group of
+  `AUTH_PEOPLE_OPS_GROUPS` or `AUTH_CATALOG_MANAGER_GROUPS`. Groups come only from the token's `groups` claim,
+  matched exactly, read again on every request and never cached; `/users/me` roles are a convenience, not a gate.
+  A House organizer (`REWARDS_HOUSE_APPROVER_GROUPS`, `houseId:group`) and a named approver (the lead, or the
+  organizer the employee picked) are not route permissions: their reach is per claim. A route that reads or
+  decides someone else's claim is `PermAuthenticated` and applies a record rule inside: the claim detail asks
+  `approvals.MayView` and the rejection `approvals.MayDecide`. A claim the caller may not reach is the same 404
+  as an unknown one; their own claim is 403 `own_claim`. The three lists filter in SQL instead (the waiting list
+  is `PermPeopleOps`).
+- **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `CheckReason`), built
+  from a `Viewer` that `AccessGuard.Viewer` makes from the token on each request. The routed queue's SQL
+  (`queries/approvals.sql`) mirrors `RoutedTo`; `TestQueueMatchesRoutingRule` keeps the two in step, so change
+  both together. The repository always adds `-1` (`noHouse`) to the list of Houses that have a group, because
+  `NOT IN` an empty list is `NOT IN (NULL)`, which is never true, and People Operations would lose the Houses
+  with no group; no House has that id.
+- **No-store.** `handler.NoStore()` heads the chain of every `/approvals/` and `/admin/` route (`mount`), so the
+  guard's refusals and the limiter's 429 carry `Cache-Control: no-store` as the answer does; the handler sets no
+  header of its own (`TestPrivateRoutesAreNotCached`). The auth middleware's 401 and Gin's 404 and 405 run before
+  the chain and carry none.
 - **Another user's row** answers 404, never 403.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   never logged, never returned (`apierror.LogSafe`).
@@ -40,13 +58,16 @@ user assertion in the request context so slog and the clients never import Gin.
   (deliberate: it returns the whole claim); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
   stored blob with no row (the client's own timeout still bounds it); a blob that cannot be removed after a failed
   row insert is logged by upload id (`removeBlob`), never by path or name, and the cleanup sweep takes it later.
-- **No approver email** in any response.
+- **No approver email** in any response. The claimant's email (`employee.email`) is returned on the approver
+  routes only; an employee's own claim reads carry none.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec
   §8.1 step 8, and leaves WAITING only through the transactions of its state changes (`WithdrawClaim`, §8.2, and
   `RejectClaim`: a conditional `UPDATE … status = 'WAITING' AND version = ?`, with the quota slot and the name key
   given back by the one `releaseHolds`). A yearly limit changes only through the conditional
-  `UPDATE … used < max` (never a count) and the guarded `used > 0` release. `counts_toward_limit` records whether
+  `UPDATE … used < max` (never a count) and the guarded `used > 0` release. A decision goes through `decide`
+  (one conditional UPDATE setting status, reason, decider and `decided_at`, then the event) and a rejection then
+  through `releaseHolds`; never write a decision any other way. `counts_toward_limit` records whether
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
@@ -89,9 +110,9 @@ user assertion in the request context so slog and the clients never import Gin.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
   halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
-- `0001` is still edited in place until the first deploy. After that an applied migration is never edited:
-  `rw_applied_migrations` records file names only, so an edited file would not run again and nobody would notice.
-  Every later change is a new numbered file.
+- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table. An
+  applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
+  run again and nobody would notice.
 - `rw_claims.decided_at` is set exactly when the status is APPROVED or REJECTED (`ck_claims_decided`). A decision
   sets the status and `decided_at` in one statement; a withdrawal leaves it NULL. A test that fakes a decision
   sets `decided_at = UTC_TIMESTAMP(6)` too.

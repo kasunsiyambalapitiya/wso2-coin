@@ -481,7 +481,7 @@ paths:
   /approvals/queue:
     get:
       summary: "The waiting claims routed to the caller"
-      description: "The caller's approver queue: waiting claims sent to them by name (as the lead or as the organizer the employee picked), to a House whose group they are in, and, for People Operations, to People Operations or to a House that has no group, oldest first. Never the caller's own claim, whatever their roles. What they hold is read from the token and the claims table on every request. Narrow it with activityId, categoryId or both. total is the number of claims in the queue before paging. An item has no links, files or history (GET /approvals/claims/{claimNo} has those). Every answer, refusals included, has Cache-Control no-store."
+      description: "The caller's approver queue: waiting claims sent to them by name (as the lead or as the organizer the employee picked), to a House whose group they are in, and, for People Operations, to People Operations or to a House that has no group, oldest first. Never the caller's own claim, whatever their roles. What they hold is read from the token and the claims table on every request. Narrow it with activityId, categoryId or both. total is the number of claims in the queue before paging. An item has no links, files or history (GET /approvals/claims/{claimNo} has those). Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       parameters:
         - "$ref": "#/components/parameters/ActivityFilter"
         - "$ref": "#/components/parameters/CategoryFilter"
@@ -515,7 +515,7 @@ paths:
   /approvals/waiting:
     get:
       summary: "Every waiting claim but the caller's (People Operations)"
-      description: "Every waiting claim, whoever it is routed to, oldest first, except the caller's own. For People Operations only: a token without a People Operations group is 403, with no errorCode. The same filters, paging and item as GET /approvals/queue. Every answer, refusals included, has Cache-Control no-store."
+      description: "Every waiting claim, whoever it is routed to, oldest first, except the caller's own. For People Operations only: a token without a People Operations group is 403, with no errorCode. The same filters, paging and item as GET /approvals/queue. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       parameters:
         - "$ref": "#/components/parameters/ActivityFilter"
         - "$ref": "#/components/parameters/CategoryFilter"
@@ -549,7 +549,7 @@ paths:
   /approvals/decided:
     get:
       summary: "The claims the caller decided"
-      description: "The claims the caller approved or rejected, the newest decision first. total is the number before paging. Only limit and offset apply. Every answer, refusals included, has Cache-Control no-store."
+      description: "The claims the caller approved or rejected, the newest decision first. total is the number before paging. Only limit and offset apply. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       parameters:
         - "$ref": "#/components/parameters/PageLimit"
         - "$ref": "#/components/parameters/PageOffset"
@@ -581,7 +581,7 @@ paths:
   /approvals/claims/{claimNo}:
     get:
       summary: "One claim, as its approver sees it"
-      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer, refusals included, has Cache-Control no-store."
+      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       parameters:
         - name: "claimNo"
           in: "path"
@@ -624,7 +624,7 @@ paths:
   /approvals/claims/{claimNo}/rejection:
     post:
       summary: "Reject a waiting claim with a reason"
-      description: "Rejects a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}) and the reason, 1 to 500 characters after trimming. One transaction moves the claim to REJECTED (its version goes up by one, and the decision time is set with the status), stores the reason and who decided it, gives back the yearly-limit slot it took (to the year of its dateCompleted, only if it took one, whatever the catalog says now), frees the hackathon name it held so it can be claimed again, and adds a REJECTED event by the caller to its history. Its files and links stay. The decision is final. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome REJECTED and the reason; canDecide is false. Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided. A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer, refusals included, has Cache-Control no-store. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes."
+      description: "Rejects a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}) and the reason, 1 to 500 characters after trimming. One transaction moves the claim to REJECTED (its version goes up by one, and the decision time is set with the status), stores the reason and who decided it, gives back the yearly-limit slot it took (to the year of its dateCompleted, only if it took one, whatever the catalog says now), frees the hackathon name it held so it can be claimed again, and adds a REJECTED event by the caller to its history. Its files and links stay. The decision is final. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome REJECTED and the reason; canDecide is false. Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided. A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes."
       parameters:
         - name: "claimNo"
           in: "path"
