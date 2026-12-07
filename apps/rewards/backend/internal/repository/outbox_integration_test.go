@@ -372,3 +372,88 @@ func TestOutboxTableRules(t *testing.T) {
 		}
 	}
 }
+
+// A claim takes the rows whose turn came first: by next_attempt_at, then by id, the order of idx_email_outbox_due
+// (status, next_attempt_at). A row retried earlier than a newer one, with the higher id, is not behind it.
+func TestOutboxClaimOrdersByDueTimeThenID(t *testing.T) {
+	db, s := openOutbox(t)
+	queueDue(t, db, s, 4, "u") // ids a < b < c < d, all due at the same instant
+	ids := scalarIDs(t, db)
+	for id, at := range map[int64]string{ids[0]: "2020-01-03 00:00:00", ids[1]: "2020-01-04 00:00:00", ids[2]: "2020-01-01 00:00:00", ids[3]: "2020-01-03 00:00:00"} {
+		if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = ? WHERE id = ?`, at, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ClaimDueEmails(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int64{ids[2], ids[0], ids[3], ids[1]}; !slices.Equal(emailIDs(got), want) {
+		t.Fatalf("claimed %v, want %v: by next_attempt_at, then id", emailIDs(got), want)
+	}
+}
+
+// scalarIDs is every outbox id, ascending.
+func scalarIDs(t *testing.T, db *sql.DB) []int64 {
+	t.Helper()
+	rows, err := db.Query(`SELECT id FROM rw_email_outbox ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// DeleteSettledEmails removes SENT and FAILED rows created before the cutoff, oldest first, up to the limit, and
+// says how many it removed. A PENDING row is never touched, however old (it is still to be sent), nor is a settled
+// row from after the cutoff.
+func TestDeleteSettledEmails(t *testing.T) {
+	db, s := openOutbox(t)
+	ctx := context.Background()
+	queueDue(t, db, s, 7, "u")
+	ids := scalarIDs(t, db)
+	cutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
+	old, recent := cutoff.Add(-24*time.Hour), cutoff.Add(24*time.Hour)
+	for i, tc := range []struct {
+		status  string
+		created time.Time
+	}{
+		{"SENT", old}, {"FAILED", old}, {"PENDING", old}, {"SENT", recent}, {"FAILED", recent}, {"SENT", old}, {"FAILED", old},
+	} {
+		if _, err := db.Exec(`UPDATE rw_email_outbox SET status = ?, created_at = ? WHERE id = ?`, tc.status, tc.created, ids[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remaining := func() []int64 { return scalarIDs(t, db) }
+
+	// Four old settled rows (ids 0, 1, 5, 6); a batch of 3 takes the three oldest.
+	n, err := s.DeleteSettledEmails(ctx, cutoff, 3)
+	if err != nil || n != 3 {
+		t.Fatalf("first batch: %d, %v; want 3", n, err)
+	}
+	if want := []int64{ids[2], ids[3], ids[4], ids[6]}; !slices.Equal(remaining(), want) {
+		t.Fatalf("after a batch of 3: %v, want %v (the oldest three settled rows gone)", remaining(), want)
+	}
+	n, err = s.DeleteSettledEmails(ctx, cutoff, 500)
+	if err != nil || n != 1 {
+		t.Fatalf("second batch: %d, %v; want the last old settled row", n, err)
+	}
+	// What is left: the old PENDING row and the two settled rows from after the cutoff.
+	if want := []int64{ids[2], ids[3], ids[4]}; !slices.Equal(remaining(), want) {
+		t.Fatalf("left %v, want %v: PENDING and recent rows stay", remaining(), want)
+	}
+	if n, err := s.DeleteSettledEmails(ctx, cutoff, 500); err != nil || n != 0 {
+		t.Fatalf("third batch: %d, %v; want 0", n, err)
+	}
+}

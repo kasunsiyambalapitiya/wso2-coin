@@ -29,6 +29,21 @@ import (
 // retryBackoff is the wait after the first to the fifth failed attempt; the sixth failure is final.
 var retryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 2 * time.Hour, 12 * time.Hour}
 
+const (
+	// outboxLeaseMargin is how long before its lease ends a batch stops starting sends: a send that begins later
+	// could still be going when another replica takes the row. It is longer than the email client's own timeout
+	// at its default (UPSTREAM_TIMEOUT, 25 s), so the send in flight at the cut has finished by then.
+	outboxLeaseMargin = time.Minute
+
+	// markTimeout bounds the write that marks a delivered email SENT. It runs on a context of its own (see Run).
+	markTimeout = 5 * time.Second
+
+	// outboxRetention is how long a SENT or FAILED row is kept: a row holds an address and a name, and nothing
+	// reads it once the email is settled (the claim's history is the record). pruneBatch is how many go in a run.
+	outboxRetention = 30 * 24 * time.Hour
+	pruneBatch      = 500
+)
+
 // OutboxStore is the outbox persistence (repository.Store). ClaimDueEmails leases the rows it returns, counting
 // the attempt, so a row that is sent, retried or failed here is not claimed again meanwhile.
 type OutboxStore interface {
@@ -36,6 +51,8 @@ type OutboxStore interface {
 	EmailSent(ctx context.Context, id int64) error
 	EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error
 	EmailFailed(ctx context.Context, id int64, reason string) error
+	// DeleteSettledEmails deletes up to limit SENT or FAILED rows created before the given time, and says how many.
+	DeleteSettledEmails(ctx context.Context, before time.Time, limit int) (int, error)
 }
 
 // Outbox renders and sends the emails queued in rw_email_outbox (backend-spec §9). It logs the outbox id and the
@@ -56,10 +73,20 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 	return &Outbox{store: s, sender: sender, common: common, replyTo: replyTo, now: time.Now}
 }
 
-// Run sends one batch of due emails. An email that cannot be rendered is FAILED at once, since a retry cannot
-// help; a failed send is retried after the next backoff, and its sixth failure is final. A store error ends the
-// run and is returned: the rows left in the batch are leased, so they come due again after the lease.
+// Run sends one batch of due emails, then deletes the settled rows older than outboxRetention (pruneBatch a run).
+// An email that cannot be rendered is FAILED at once, since a retry cannot help; a failed send is retried after the
+// next backoff, and its sixth failure is final. A store error ends the run and is returned: the rows left in the
+// batch are leased, so they come due again after the lease.
+//
+// The outbox is at-least-once. A row is marked SENT after its send, on a context that outlives a cancelled run
+// (markTimeout), so a shutdown does not leave a delivered row PENDING; but a replica that dies between the send and
+// the mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
+// email arrives twice; one is never lost without a trace (a FAILED row keeps its reason). The batch is leased for
+// repository.OutboxLease from its claim, and no send starts in the last outboxLeaseMargin of it: the rows left are
+// still leased and come due after it. The job lock lets one replica run the job at a time, so this guards a slow
+// email service, not two replicas.
 func (o *Outbox) Run(ctx context.Context) error {
+	claimedAt := o.now() // before the claim: the lease ends no earlier than claimedAt + OutboxLease
 	emails, err := o.store.ClaimDueEmails(ctx)
 	if err != nil {
 		return err
@@ -68,7 +95,12 @@ func (o *Outbox) Run(ctx context.Context) error {
 	if o.replyTo != "" {
 		replyTo = []string{o.replyTo}
 	}
-	for _, e := range emails {
+	stopAt := claimedAt.Add(repository.OutboxLease - outboxLeaseMargin)
+	for i, e := range emails {
+		if !o.now().Before(stopAt) {
+			slog.WarnContext(ctx, "outbox_lease_nearly_over", "left", len(emails)-i)
+			break
+		}
 		r, err := notifications.Render(e.Template, e.Payload, o.common)
 		if err != nil {
 			reason := apierror.LogSafe(err)
@@ -95,9 +127,30 @@ func (o *Outbox) Run(ctx context.Context) error {
 			continue
 		}
 		slog.InfoContext(ctx, "outbox_sent", "id", e.ID, "template", e.Template)
-		if err := o.store.EmailSent(ctx, e.ID); err != nil {
+		if err := o.markSent(ctx, e.ID); err != nil {
 			return err
 		}
+	}
+	return o.prune(ctx)
+}
+
+// markSent marks a delivered email SENT. It does not take the run's context: that is cancelled at the shutdown
+// deadline, which can come right after the send, and the mark must still land.
+func (o *Outbox) markSent(ctx context.Context, id int64) error {
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+	defer cancel()
+	return o.store.EmailSent(markCtx, id)
+}
+
+// prune deletes the SENT and FAILED rows older than outboxRetention, up to pruneBatch of them, and logs how many
+// went (a count, never a row).
+func (o *Outbox) prune(ctx context.Context) error {
+	n, err := o.store.DeleteSettledEmails(ctx, o.now().Add(-outboxRetention), pruneBatch)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		slog.InfoContext(ctx, "outbox_pruned", "deleted", n)
 	}
 	return nil
 }

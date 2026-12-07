@@ -22,10 +22,12 @@ INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key) VALUE
 ON DUPLICATE KEY UPDATE id = id;
 
 -- name: DueEmails :many
--- At most 20 PENDING rows that are due, oldest first. SKIP LOCKED lets replicas claim side by side without waiting.
+-- At most 20 PENDING rows that are due, the one due longest ago first (then by id). That is the order of
+-- idx_email_outbox_due (status, next_attempt_at), so the index serves the scan and the sort. SKIP LOCKED lets
+-- two claims run side by side without waiting for each other's rows.
 SELECT id, template, to_email, payload_json, attempts FROM rw_email_outbox
 WHERE status = 'PENDING' AND next_attempt_at <= ?
-ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED;
+ORDER BY next_attempt_at, id LIMIT 20 FOR UPDATE SKIP LOCKED;
 
 -- name: LeaseEmails :exec
 -- Keeps the claimed rows from the next claim until next_attempt_at, and counts the attempt now, so a replica that
@@ -40,3 +42,8 @@ UPDATE rw_email_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ?;
 
 -- name: MarkEmailFailed :exec
 UPDATE rw_email_outbox SET status = 'FAILED', last_error = ? WHERE id = ?;
+
+-- name: DeleteSettledEmails :execrows
+-- The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
+-- PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name.
+DELETE FROM rw_email_outbox WHERE status IN ('SENT', 'FAILED') AND created_at < ? ORDER BY id LIMIT ?;

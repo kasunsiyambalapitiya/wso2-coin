@@ -236,14 +236,16 @@ func decide(ctx context.Context, q *store.Queries, claimID string, version int, 
 //  1. decide it REJECTED (decide: the refusals, the one conditional UPDATE, the REJECTED event by d);
 //  2. give back what it held (releaseHolds): its yearly slot and its hackathon name, as a withdrawal does;
 //  3. queue the claim_rejected email to the claimant (enqueue: nothing while email is off, and an unusable
-//     address is skipped with a warning, so the email can never fail the rejection).
+//     address is skipped, with a warning once the rejection is stored, so the email can never fail it).
 //
 // A claim somebody else decided is ErrAlreadyDecided (with who and how), a withdrawn one ErrClaimWithdrawn, a
 // waiting one at another version ErrStateConflict, an unknown id ErrNotFound; each leaves nothing behind. Two
 // rejections at once: one succeeds. The claim is read back in the same transaction, as an approver sees it.
 func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d Decider, reason string) (*Claim, error) {
 	var out *Claim
+	var skipped string // the problem with the claimant's address, when the email was skipped
 	err := s.inTx(ctx, func(q *store.Queries) error {
+		skipped = "" // a deadlock retry starts again
 		row, err := decide(ctx, q, claimID, version, claims.StatusRejected, d, reason, s.now().UTC())
 		if err != nil {
 			return err
@@ -255,11 +257,13 @@ func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d 
 		if err != nil {
 			return err
 		}
-		return s.enqueue(ctx, q, notifications.TemplateClaimRejected, out.UserEmail, rejectedEmail(out, d), notifications.TemplateClaimRejected+":"+out.ID)
+		skipped, err = s.enqueue(ctx, q, notifications.TemplateClaimRejected, out.UserEmail, rejectedEmail(out, d), notifications.TemplateClaimRejected+":"+out.ID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	logSkipped(ctx, notifications.TemplateClaimRejected, skipped) // only now that the rejection is stored
 	return out, nil
 }
 

@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	// outboxLease is how long a claimed email stays invisible to the next claim.
-	outboxLease = 5 * time.Minute
+	// OutboxLease is how long a claimed email stays invisible to the next claim.
+	OutboxLease = 5 * time.Minute
 
 	// reasonRunes is the length of rw_email_outbox.last_error, in characters.
 	reasonRunes = 256
@@ -59,35 +59,48 @@ const maxAddress = 320
 // enqueue adds one outbox row in the caller's transaction q, so the email exists exactly when the change that
 // causes it was committed. It writes nothing while email is off. The address is trimmed and lower-cased (the
 // column compares byte for byte and refuses a capital). An address that is missing or that the outbox or the mail
-// service cannot take is skipped with a WARN (email_skipped, naming the template and the problem, never the
-// address), so the change that wanted the email can never fail because of its recipient. A dedupe key that is
-// already there is ignored, so a replayed step never queues twice. payload is encoded as JSON; it holds what the
-// template needs and never evidence content (no note, link or file).
-func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) error {
+// service cannot take is skipped, so the change that wanted the email can never fail because of its recipient:
+// enqueue then returns the problem (problemNoRecipient or problemInvalidRecipient) and the caller logs it with
+// logSkipped once its transaction has committed, so a change that is refused later, or a transaction that is
+// retried after a deadlock, logs nothing for an email that never was going to exist. A dedupe key that is
+// already there is ignored, so a replayed step never queues twice, and an empty one is an error. payload is
+// encoded as JSON; it holds what the template needs and never evidence content (no note, link or file).
+func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) (skipped string, err error) {
+	if dedupe == "" {
+		// The unique index on the key would queue the first such email and silently drop every later one. A bug
+		// in the caller, so it is refused even while email is off, where a test would otherwise never see it.
+		return "", fmt.Errorf("enqueue %s: an empty dedupe key", template)
+	}
 	if !s.emailOn.Load() {
-		return nil
+		return "", nil
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
 	if !UsableAddress(to) {
-		problem := problemInvalidRecipient
 		if to == "" {
-			problem = problemNoRecipient
+			return problemNoRecipient, nil
 		}
-		slog.WarnContext(ctx, "email_skipped", "template", template, "problem", problem)
-		return nil
+		return problemInvalidRecipient, nil
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("encode %s payload: %w", template, err)
+		return "", fmt.Errorf("encode %s payload: %w", template, err)
 	}
-	return q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
+	return "", q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
 }
 
-// The problems an enqueue that skips an email logs.
+// The problems an enqueue that skips an email reports.
 const (
 	problemNoRecipient      = "no_recipient"
 	problemInvalidRecipient = "invalid_recipient"
 )
+
+// logSkipped warns that an email was skipped (email_skipped), naming the template and the problem enqueue
+// reported and never the address. It does nothing for "", the answer of an email that was queued.
+func logSkipped(ctx context.Context, template, problem string) {
+	if problem != "" {
+		slog.WarnContext(ctx, "email_skipped", "template", template, "problem", problem)
+	}
+}
 
 // UsableAddress reports whether the outbox takes addr as a recipient, written as it is stored (trimmed and
 // lower-case; the caller does both). It is the one rule for an address: enqueue skips what it refuses, and the
@@ -114,12 +127,20 @@ func UsableAddress(addr string) bool {
 
 // QueueEmail adds one outbox row outside any other change (a job's digest). See enqueue.
 func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) error {
-	return s.enqueue(ctx, s.q, template, to, payload, dedupe)
+	skipped, err := s.enqueue(ctx, s.q, template, to, payload, dedupe)
+	if err != nil {
+		return err
+	}
+	logSkipped(ctx, template, skipped) // no transaction of its own to wait for
+	return nil
 }
 
-// ClaimDueEmails takes up to 20 due rows, oldest first, with FOR UPDATE SKIP LOCKED, and leases them for five
-// minutes in the same transaction, so sending happens outside it and replicas never share a row. The lease counts
-// one attempt and moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again.
+// ClaimDueEmails takes up to 20 due rows, the one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases
+// them for OutboxLease in the same transaction, so sending happens outside it. The lease counts one attempt and
+// moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again. What keeps two
+// replicas from sending the same row is the job lock (one replica runs the outbox job at a time) and, behind it,
+// this lease; the lease holds only while the sender finishes its batch inside it, so the job stops starting sends
+// shortly before it ends.
 func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	var out []OutboxEmail
 	now := s.now().UTC()
@@ -134,7 +155,7 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 			ids = append(ids, r.ID)
 			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts)})
 		}
-		return q.LeaseEmails(ctx, store.LeaseEmailsParams{NextAttemptAt: now.Add(outboxLease), Ids: ids})
+		return q.LeaseEmails(ctx, store.LeaseEmailsParams{NextAttemptAt: now.Add(OutboxLease), Ids: ids})
 	})
 	return out, err
 }
@@ -161,4 +182,12 @@ func reasonColumn(reason string) sql.NullString {
 		reason = string([]rune(reason)[:reasonRunes])
 	}
 	return nullStr(reason)
+}
+
+// DeleteSettledEmails deletes up to limit SENT or FAILED rows created before the cutoff, oldest first, and returns
+// how many it deleted. It is the outbox's retention: a settled row holds an address and a name, and nothing reads
+// it once the email is delivered or given up on. A PENDING row is never deleted.
+func (s *Store) DeleteSettledEmails(ctx context.Context, before time.Time, limit int) (int, error) {
+	n, err := s.q.DeleteSettledEmails(ctx, store.DeleteSettledEmailsParams{CreatedAt: before.UTC(), Limit: int32(limit)}) // #nosec G115 -- the job passes 500
+	return int(n), err
 }

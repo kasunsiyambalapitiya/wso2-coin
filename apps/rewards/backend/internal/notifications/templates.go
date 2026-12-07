@@ -185,9 +185,12 @@ func (c Common) link(path string) string { return strings.TrimRight(c.WebURL, "/
 const (
 	paraStyle  = `margin:0 0 16px;`
 	mutedStyle = `color:#8a8f98; font-size:12px;`
+	// boxStyle is the shaded box the details table and the reason share.
+	boxStyle = `margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;`
 )
 
-// contactLine is the "Something wrong?" line under the button, or nothing when no address is set.
+// contactLine is the "Something wrong?" line under the button, or nothing when no address is set. It mirrors the
+// contact paragraph of the Swag Store's layout, so both apps' emails end alike.
 func contactLine(email string) string {
 	if email == "" {
 		return ""
@@ -231,7 +234,7 @@ func approverReason(d ClaimWaitingEmail) string {
 // detailsTable is a box of label and value rows. A row with no value is left out.
 func detailsTable(rows [][2]string) string {
 	var b strings.Builder
-	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;">`)
+	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">`)
 	for _, row := range rows {
 		if row[1] == "" {
 			continue
@@ -249,19 +252,17 @@ func reasonBox(reason string) string {
 		return ""
 	}
 	text := strings.ReplaceAll(strings.ReplaceAll(reason, "\r\n", "\n"), "\r", "\n")
-	return `<table border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;">` +
+	return `<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">` +
 		`<tr><td style="padding:12px 14px;"><span style="` + mutedStyle + `">Reason</span><br />` +
 		strings.ReplaceAll(escapeHTML(text), "\n", "<br />") + `</td></tr></table>`
 }
 
-// coinsText formats an amount as "<n> coins".
-func coinsText(n int) string { return plural(int64(n), "coin", "coins") }
-
-func plural(n int64, one, many string) string {
+// coinsText formats an amount as "<n> coins" ("1 coin" for one).
+func coinsText(n int) string {
 	if n == 1 {
-		return "1 " + one
+		return "1 coin"
 	}
-	return strconv.FormatInt(n, 10) + " " + many
+	return strconv.Itoa(n) + " coins"
 }
 
 // wso2LogoURL is WSO2's own public asset host. Mail clients strip data: URI

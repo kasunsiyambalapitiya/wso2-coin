@@ -169,7 +169,7 @@ type Claim struct {
 //  3. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
 //     ErrDuplicateRequest;
 //  4. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
-//     address is skipped with a warning, so the email can never fail the send);
+//     address is skipped, with a warning once the claim is stored, so the email can never fail the send);
 //  5. insert the links, attach the uploads and write the SUBMITTED event;
 //  6. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
 //     number of the claim that holds the name.
@@ -183,7 +183,9 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 	}
 	year := int16(n.DateCompleted.Year()) // #nosec G115 -- the date checks keep it between the launch and today
 	var out *Claim
+	var skipped string // the problem with the approver's address, when the email was skipped
 	err := s.inTx(ctx, func(q *store.Queries) error {
+		skipped = "" // a deadlock retry starts again
 		now := s.now().UTC()
 		if err := lockUploads(ctx, q, n.UserEmail, evidenceIDs, now.Add(-orphanTTL)); err != nil {
 			return err
@@ -205,7 +207,7 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		if err := q.SetClaimNo(ctx, store.SetClaimNoParams{ClaimNo: nullStr(claimNo), ID: id}); err != nil {
 			return err
 		}
-		if err := s.enqueue(ctx, q, notifications.TemplateClaimWaiting, n.NotifyTo, waitingEmail(n, claimNo), notifications.TemplateClaimWaiting+":"+id); err != nil {
+		if skipped, err = s.enqueue(ctx, q, notifications.TemplateClaimWaiting, n.NotifyTo, waitingEmail(n, claimNo), notifications.TemplateClaimWaiting+":"+id); err != nil {
 			return err
 		}
 		for i, l := range links {
@@ -236,6 +238,7 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 	if err != nil {
 		return nil, err
 	}
+	logSkipped(ctx, notifications.TemplateClaimWaiting, skipped) // only now that the claim is stored
 	return out, nil
 }
 

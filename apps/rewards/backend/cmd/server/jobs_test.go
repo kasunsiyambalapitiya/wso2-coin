@@ -17,8 +17,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -57,6 +59,9 @@ func (f *jobStub) EmailSent(_ context.Context, id int64) error {
 }
 func (f *jobStub) EmailRetry(context.Context, int64, time.Time, string) error { return nil }
 func (f *jobStub) EmailFailed(context.Context, int64, string) error           { return nil }
+func (f *jobStub) DeleteSettledEmails(context.Context, time.Time, int) (int, error) {
+	return 0, nil
+}
 
 // mailer is a sender that keeps what it was asked to send.
 type mailer struct{ to [][]string }
@@ -64,6 +69,17 @@ type mailer struct{ to [][]string }
 func (m *mailer) SendEmail(_ context.Context, to, _, _, _ []string, _, _ string, _ []notifications.EmailAttachment) error {
 	m.to = append(m.to, to)
 	return nil
+}
+
+// captureLogs keeps what the test logs, so the run's own lines (the outbox logs each email it sends) do not reach
+// the test output.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
 }
 
 func jobNames(list []jobs.Job) []string {
@@ -78,6 +94,7 @@ func jobNames(list []jobs.Job) []string {
 // evidence_cleanup hourly, only when evidence storage is set up, and running with EVIDENCE_ORPHAN_TTL. With
 // neither set up there are no jobs.
 func TestBackgroundJobs(t *testing.T) {
+	logs := captureLogs(t)
 	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour}, PeopleOpsEmail: "people-ops@wso2.com"}
 	stub := &jobStub{}
 	const install = "6ccd780c-baba-1026-9564-5b8c656024db"
@@ -121,6 +138,10 @@ func TestBackgroundJobs(t *testing.T) {
 	}
 	if stub.claimed != 1 || !slices.Equal(stub.sent, []int64{9}) || len(mail.to) != 1 || !slices.Equal(mail.to[0], []string{"lead@wso2.com"}) {
 		t.Fatalf("claimed %d, sent %v, mailed %v; want the one email sent to its recipient", stub.claimed, stub.sent, mail.to)
+	}
+	// The run logged the email by id and template, and nothing of the address.
+	if got := logs.String(); !strings.Contains(got, "msg=outbox_sent id=9 template=claim_waiting") || strings.Contains(got, "@") {
+		t.Fatalf("log = %q, want the sent email by id and template and no address", got)
 	}
 
 	list = backgroundJobs(cfg, deps(emu, nil))

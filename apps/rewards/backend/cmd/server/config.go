@@ -323,11 +323,19 @@ func (e *envReader) optionalAddress(name, value string) string {
 	return addr
 }
 
-// lowerAll lower-cases every item.
-func lowerAll(in []string) []string {
+// addressList checks a comma-separated list of email addresses (EMAIL_DEBUG_RECIPIENTS) and returns them
+// lower-cased, empty items dropped. Each goes through the same rule as the other recipient settings, so a debug
+// address the mail service would refuse stops startup instead of losing every email in a debug run. The error
+// names the variable and the item's position, never the address.
+func (e *envReader) addressList(name, value string) []string {
 	var out []string
-	for _, s := range in {
-		out = append(out, strings.ToLower(s))
+	for i, item := range splitComma(value) {
+		addr, ok := mailAddress(item)
+		if !ok {
+			e.errs = append(e.errs, fmt.Errorf("%s must be comma-separated plain ASCII email addresses, one each; item %d is not", name, i+1))
+			continue
+		}
+		out = append(out, addr)
 	}
 	return out
 }
@@ -420,7 +428,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 		c.WebURL = e.str("REWARDS_WEB_URL")
 	}
 	e.secureURL("REWARDS_WEB_URL", c.WebURL)
-	c.EmailDebug = lowerAll(splitComma(e.str("EMAIL_DEBUG_RECIPIENTS")))
+	c.EmailDebug = e.addressList("EMAIL_DEBUG_RECIPIENTS", e.str("EMAIL_DEBUG_RECIPIENTS"))
 
 	// Decode-only tokens are for local runs: every upstream must be loopback.
 	if !c.Auth.ValidatorEnabled {
@@ -444,13 +452,22 @@ func loadConfig(get func(string) string) (*Config, error) {
 
 // warnMissingRecipients says at startup what the recipient settings leave without a mailbox: People Operations
 // with no address, and each House that has an approver group but no address (its claims then go to the People
-// Operations address, and to nobody when that is unset either). Neither stops startup.
+// Operations address, and to nobody when that is unset too). It says nothing while email is off: nothing is queued
+// then, and newEmail has said so once. Neither stops startup.
 func warnMissingRecipients(cfg *Config) {
+	if cfg.Email.BaseURL == "" {
+		return
+	}
 	if cfg.PeopleOpsEmail == "" {
 		slog.Warn("REWARDS_PEOPLE_OPS_EMAIL is not set: no email reaches People Operations, and emails name no contact")
 	}
 	for _, id := range slices.Sorted(maps.Keys(cfg.Access.HouseGroups)) {
-		if cfg.HouseApproverEmails[id] == "" {
+		if cfg.HouseApproverEmails[id] != "" {
+			continue
+		}
+		if cfg.PeopleOpsEmail == "" {
+			slog.Warn("a House has an approver group but no address in REWARDS_HOUSE_APPROVER_EMAILS, and REWARDS_PEOPLE_OPS_EMAIL is not set either: nobody is emailed about its claims", "houseId", id)
+		} else {
 			slog.Warn("a House has an approver group but no address in REWARDS_HOUSE_APPROVER_EMAILS: its claims go to the People Operations address", "houseId", id)
 		}
 	}

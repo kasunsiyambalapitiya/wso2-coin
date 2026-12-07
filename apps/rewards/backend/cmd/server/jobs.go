@@ -54,8 +54,9 @@ type jobDeps struct {
 }
 
 // backgroundJobs is the job table (backend-spec §9):
-//   - email_outbox, every 15 seconds, sends the queued emails; it exists only when there is a sender, that is,
-//     when email is configured. While it is not, nothing is queued either, so nothing waits for it.
+//   - email_outbox, every 15 seconds, sends the queued emails and deletes the SENT and FAILED rows older than 30
+//     days; it exists only when there is a sender, that is, when email is configured. While it is not, nothing is
+//     queued either, so nothing waits for it.
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
 //

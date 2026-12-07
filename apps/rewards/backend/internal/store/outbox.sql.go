@@ -13,10 +13,29 @@ import (
 	"time"
 )
 
+const deleteSettledEmails = `-- name: DeleteSettledEmails :execrows
+DELETE FROM rw_email_outbox WHERE status IN ('SENT', 'FAILED') AND created_at < ? ORDER BY id LIMIT ?
+`
+
+type DeleteSettledEmailsParams struct {
+	CreatedAt time.Time
+	Limit     int32
+}
+
+// The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
+// PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name.
+func (q *Queries) DeleteSettledEmails(ctx context.Context, arg DeleteSettledEmailsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteSettledEmails, arg.CreatedAt, arg.Limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const dueEmails = `-- name: DueEmails :many
 SELECT id, template, to_email, payload_json, attempts FROM rw_email_outbox
 WHERE status = 'PENDING' AND next_attempt_at <= ?
-ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED
+ORDER BY next_attempt_at, id LIMIT 20 FOR UPDATE SKIP LOCKED
 `
 
 type DueEmailsRow struct {
@@ -27,7 +46,9 @@ type DueEmailsRow struct {
 	Attempts    int32
 }
 
-// At most 20 PENDING rows that are due, oldest first. SKIP LOCKED lets replicas claim side by side without waiting.
+// At most 20 PENDING rows that are due, the one due longest ago first (then by id). That is the order of
+// idx_email_outbox_due (status, next_attempt_at), so the index serves the scan and the sort. SKIP LOCKED lets
+// two claims run side by side without waiting for each other's rows.
 func (q *Queries) DueEmails(ctx context.Context, nextAttemptAt time.Time) ([]DueEmailsRow, error) {
 	rows, err := q.db.QueryContext(ctx, dueEmails, nextAttemptAt)
 	if err != nil {

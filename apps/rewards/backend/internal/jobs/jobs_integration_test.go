@@ -32,6 +32,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
@@ -346,4 +347,84 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	if err != nil || st.Status != "failed" {
 		t.Fatalf("job state = %+v, %v; want failed", st, err)
 	}
+}
+
+// The outbox job on MySQL: it sends what is due and, in the same run under its lock, deletes the SENT and FAILED
+// rows older than 30 days (500 a run). A row that is PENDING stays however old, and so does a settled row of
+// 29 days.
+func TestOutboxJobPrunesOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	s.UseLockPool(testdb.SecondPool(t, db))
+	ctx := context.Background()
+
+	queue := func(key string) int64 {
+		t.Helper()
+		if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, key+"@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+			t.Fatal(err)
+		}
+		var id int64
+		if err := db.QueryRow(`SELECT id FROM rw_email_outbox WHERE dedupe_key = ?`, key).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	day := 24 * time.Hour
+	settle := func(id int64, status string, age time.Duration) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE rw_email_outbox SET status = ?, created_at = ?, next_attempt_at = ? WHERE id = ?`,
+			status, time.Now().UTC().Add(-age), time.Now().UTC().Add(-age), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldSent, oldFailed, recentSent, recentFailed := queue("old-sent"), queue("old-failed"), queue("recent-sent"), queue("recent-failed")
+	oldPending := queue("old-pending")
+	settle(oldSent, "SENT", 31*day)
+	settle(oldFailed, "FAILED", 40*day)
+	settle(recentSent, "SENT", 29*day)
+	settle(recentFailed, "FAILED", 29*day)
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET created_at = ?, next_attempt_at = ? WHERE id = ?`,
+		time.Now().UTC().Add(-60*day), time.Now().UTC().Add(time.Hour), oldPending); err != nil { // old, but not due yet
+		t.Fatal(err)
+	}
+	due := queue("due")
+
+	sender := &sentTo{}
+	job := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "")
+	captureLogs(t)
+	if err := job.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var left []int64
+	rows, err := db.Query(`SELECT id FROM rw_email_outbox ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, id)
+	}
+	if want := []int64{recentSent, recentFailed, oldPending, due}; !slices.Equal(left, want) {
+		t.Fatalf("rows left %v, want %v: the two old settled rows are gone", left, want)
+	}
+	if len(sender.to) != 1 || sender.to[0] != "due@wso2.com" {
+		t.Fatalf("sent to %v, want only the due email", sender.to)
+	}
+	var status string
+	if err := db.QueryRow(`SELECT status FROM rw_email_outbox WHERE id = ?`, due).Scan(&status); err != nil || status != "SENT" {
+		t.Fatalf("the due email is %q, %v; want SENT", status, err)
+	}
+}
+
+// sentTo is a sender that keeps the recipients of what it was asked to send.
+type sentTo struct{ to []string }
+
+func (m *sentTo) SendEmail(_ context.Context, to, _, _, _ []string, _, _ string, _ []notifications.EmailAttachment) error {
+	m.to = append(m.to, to...)
+	return nil
 }

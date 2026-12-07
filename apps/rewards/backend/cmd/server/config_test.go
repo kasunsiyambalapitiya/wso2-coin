@@ -411,32 +411,101 @@ func TestParseHouseEmails(t *testing.T) {
 	}
 }
 
-// Startup says what the recipient settings leave undelivered: People Operations with no address, and a House that
-// has an approver group but no address (its claims then go to People Operations).
+// EMAIL_DEBUG_RECIPIENTS goes through the same address rule as the other recipient settings: a debug address the
+// outbox would skip is refused at startup, naming the variable and the item's position, never the address.
+func TestConfigDebugRecipientsAreChecked(t *testing.T) {
+	for _, bad := range []string{
+		"dev@wso2.com,nobody", "léad@wso2.com", "dev@wso2.com, a b@wso2.com", "dev(x)@wso2.com", `dev\x@wso2.com`,
+		"dev@wso2.com,<qa@wso2.com>", "dev\x01@wso2.com", "dev@wso2.com,@wso2.com",
+	} {
+		for _, emailOn := range []bool{true, false} {
+			env := baseEnv()
+			if emailOn {
+				env = emailEnv()
+			}
+			env["EMAIL_DEBUG_RECIPIENTS"] = bad
+			_, err := loadConfig(envFunc(env))
+			if err == nil || !strings.Contains(err.Error(), "EMAIL_DEBUG_RECIPIENTS") {
+				t.Errorf("%q (email on %v): err = %v, want EMAIL_DEBUG_RECIPIENTS named", bad, emailOn, err)
+				continue
+			}
+			if strings.Contains(err.Error(), "@") || strings.Contains(err.Error(), "wso2.com") {
+				t.Errorf("%q: the error echoes an address: %v", bad, err)
+			}
+		}
+	}
+	env := emailEnv()
+	env["EMAIL_DEBUG_RECIPIENTS"] = " Dev@WSO2.com , ,qa@wso2.com,"
+	if cfg, err := loadConfig(envFunc(env)); err != nil || !reflect.DeepEqual(cfg.EmailDebug, []string{"dev@wso2.com", "qa@wso2.com"}) {
+		t.Errorf("good addresses: %+v, %v", cfg, err)
+	}
+}
+
+// Startup says what the recipient settings leave undelivered, but only when email is on (with it off nothing is
+// queued, and the server says so once): People Operations with no address, and a House that has an approver group
+// but no address, whose claims then go to the People Operations address, or to nobody when that is unset too.
 func TestWarnMissingRecipients(t *testing.T) {
 	var buf bytes.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
+	warnings := func() []string {
+		var out []string
+		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+		buf.Reset()
+		return out
+	}
 
 	cfg := &Config{Access: handler.AccessConfig{HouseGroups: map[int][]string{3: {"g3"}, 4: {"g4"}, 5: {"g5"}}},
 		HouseApproverEmails: map[int]string{4: "griffin@wso2.com"}}
+
+	// Email off: nothing to warn about, however much is missing.
 	warnMissingRecipients(cfg)
-	got := buf.String()
-	if strings.Count(got, "WARN") != 3 || !strings.Contains(got, "REWARDS_PEOPLE_OPS_EMAIL") ||
-		!strings.Contains(got, "houseId=3") || !strings.Contains(got, "houseId=5") || strings.Contains(got, "houseId=4") {
-		t.Errorf("warnings = %q, want one for People Operations and for Houses 3 and 5", got)
-	}
-	if strings.Contains(got, "@") {
-		t.Errorf("a warning holds an address: %q", got)
+	if got := warnings(); len(got) != 0 {
+		t.Errorf("email is off, yet warned: %q", got)
 	}
 
-	buf.Reset()
+	// Email on, People Operations unset: one warning for it and one for each House without an address, and the
+	// Houses' say that nobody is emailed (there is no People Operations address to fall back to).
+	cfg.Email.BaseURL = "https://email.example"
+	warnMissingRecipients(cfg)
+	got := warnings()
+	if len(got) != 3 || !strings.Contains(got[0], "REWARDS_PEOPLE_OPS_EMAIL") {
+		t.Fatalf("warnings = %q, want one for People Operations and one each for Houses 3 and 5", got)
+	}
+	for i, id := range []string{"houseId=3", "houseId=5"} {
+		line := got[i+1]
+		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, id) || !strings.Contains(line, "nobody") ||
+			strings.Contains(line, "go to the People Operations address") {
+			t.Errorf("warning %q: want %s and that nobody is emailed, not that the claims go to People Operations", line, id)
+		}
+	}
+	if strings.Contains(strings.Join(got, "\n"), "houseId=4") || strings.Contains(strings.Join(got, "\n"), "@") {
+		t.Errorf("warnings = %q: House 4 has an address; no warning holds one", got)
+	}
+
+	// Email on, People Operations set: only the Houses, and their claims go to the People Operations address.
 	cfg.PeopleOpsEmail = "people-ops@wso2.com"
+	warnMissingRecipients(cfg)
+	got = warnings()
+	if len(got) != 2 {
+		t.Fatalf("warnings = %q, want one each for Houses 3 and 5", got)
+	}
+	for _, line := range got {
+		if !strings.Contains(line, "go to the People Operations address") || strings.Contains(line, "nobody") || strings.Contains(line, "@") {
+			t.Errorf("warning %q: want that the claims go to the People Operations address, with no address shown", line)
+		}
+	}
+
+	// Everything set: no warning.
 	cfg.HouseApproverEmails = map[int]string{3: "a@wso2.com", 4: "b@wso2.com", 5: "c@wso2.com"}
 	warnMissingRecipients(cfg)
-	if buf.Len() != 0 {
-		t.Errorf("everything set, yet warned: %q", buf.String())
+	if got := warnings(); len(got) != 0 {
+		t.Errorf("everything set, yet warned: %q", got)
 	}
 }
 

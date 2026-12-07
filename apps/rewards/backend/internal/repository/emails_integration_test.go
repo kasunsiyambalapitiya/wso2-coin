@@ -479,6 +479,56 @@ func TestNoMailingListNoEmail(t *testing.T) {
 	})
 }
 
+// The skip warning is logged after the transaction commits, not while it is open: a send refused later in the same
+// transaction (here the hackathon name, its last step) or retried after a deadlock would otherwise log a skip for
+// an email that was never going to exist. A send that goes through logs it exactly once.
+func TestSkippedEmailIsLoggedOnlyWhenTheChangeCommits(t *testing.T) {
+	_, s := openEmailClaims(t)
+	logs := emailLogs(t)
+	svc := emailService(s, nil) // nobody has an address, so every claim_waiting email is skipped
+	sam := &reqctx.User{Email: "sam@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+	hackathon := func() submit.Request {
+		name := "WSO2 Hackathon, 2027"
+		return submit.Request{ClientRequestID: uuid.NewString(), ActivityID: "hackathon-take-part", DateCompleted: "2027-03-02",
+			Note: "Did it.", WalletAddress: "0xAbC1", Links: links, EventName: &name}
+	}
+	if _, _, err := svc.Submit(context.Background(), sam, hackathon()); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "msg=email_skipped"); n != 1 {
+		t.Fatalf("%d skip warnings for a send that went through, want 1: %s", n, logs)
+	}
+
+	logs.Reset()
+	var held repository.ErrEventClaimed
+	if _, _, err := svc.Submit(context.Background(), sam, hackathon()); !errors.As(err, &held) {
+		t.Fatalf("second claim of the same hackathon: %v, want ErrEventClaimed", err)
+	}
+	if strings.Contains(logs.String(), "email_skipped") {
+		t.Errorf("a send that was refused and rolled back logged a skip: %s", logs)
+	}
+
+	// A rejection logs its skip once, when it commits; one refused (a stale version) logs none.
+	logs.Reset()
+	c, err := send(s, newClaim(t, s, "nobody", "external-certification", "2027-03-02"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset() // the send's own skip
+	if _, err := s.RejectClaim(context.Background(), c.ID, c.Version+1, nimal, rejectReason); !errors.Is(err, repository.ErrStateConflict) {
+		t.Fatalf("stale reject: %v", err)
+	}
+	if strings.Contains(logs.String(), "email_skipped") {
+		t.Errorf("a refused rejection logged a skip: %s", logs)
+	}
+	if _, err := reject(s, c, nimal); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "msg=email_skipped template=claim_rejected"); n != 1 {
+		t.Errorf("%d skip warnings for a rejection that went through, want 1: %s", n, logs)
+	}
+}
+
 // assertSkipLog checks the log names the skipped email by template and carries nothing of the address. An address
 // that is empty has nothing to leak; any other must not appear, nor any "@".
 func assertSkipLog(t *testing.T, log, template, address string) {
