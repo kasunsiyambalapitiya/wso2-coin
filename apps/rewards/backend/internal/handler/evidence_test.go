@@ -43,6 +43,9 @@ const maxUpload = 5242880
 // orphanTTL is EVIDENCE_ORPHAN_TTL in the handler tests.
 const orphanTTL = 24 * time.Hour
 
+// installID is this database's install id: every upload's blob lives under claims/{installID}/.
+const installID = "6ccd780c-baba-1026-9564-5b8c656024db"
+
 var (
 	pdfBytes  = append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte{0x11}, 64)...)
 	jpegBytes = append([]byte("\xff\xd8\xff\xe0\x00\x10JFIF\x00"), bytes.Repeat([]byte{0x11}, 64)...)
@@ -203,7 +206,7 @@ type uploadedJSON struct {
 }
 
 func newEvidenceHandler(store *fakeEvidenceStore, blobs *fakeBlobs) *EvidenceHandler {
-	return NewEvidenceHandler(store, blobs, maxUpload, orphanTTL)
+	return NewEvidenceHandler(store, blobs, installID, maxUpload, orphanTTL)
 }
 
 func TestEvidenceUploadStoresTheFile(t *testing.T) {
@@ -219,7 +222,7 @@ func TestEvidenceUploadStoresTheFile(t *testing.T) {
 	if len(rec.Body.String()) > 250 || strings.Contains(rec.Body.String(), "blob") || strings.Contains(rec.Body.String(), "claims/") {
 		t.Fatalf("the response says more than {id, fileName, sizeBytes, contentType}: %s", rec.Body)
 	}
-	wantPath := "claims/2027/03/" + got.ID + ".pdf"
+	wantPath := "claims/" + installID + "/2027/03/" + got.ID + ".pdf"
 	if len(blobs.puts) != 1 || blobs.puts[0].path != wantPath || blobs.puts[0].contentType != "application/pdf" ||
 		blobs.puts[0].fileName != "Q1 receipt.pdf" || !bytes.Equal(blobs.puts[0].body, pdfBytes) {
 		t.Fatalf("blob put = %+v", blobs.puts)
@@ -345,7 +348,7 @@ func TestEvidenceUploadMultipart(t *testing.T) {
 		t.Error("the upload was parsed into a MultipartForm")
 	}
 	// The limit follows the handler's setting.
-	small := uploadRouter(NewEvidenceHandler(store, blobs, 1024, orphanTTL), nil)
+	small := uploadRouter(NewEvidenceHandler(store, blobs, installID, 1024, orphanTTL), nil)
 	body, ct = formBody(t, file(big(1025)))
 	if rec := upload(small, body, ct); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("over a 1 KiB limit = %d", rec.Code)
@@ -683,7 +686,7 @@ func TestEvidenceUploadReadsBodyBeforeRefusing(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/evidence", src)
 		req.Header.Set("Content-Type", tc.contentType)
 		rec := httptest.NewRecorder()
-		uploadRouter(NewEvidenceHandler(tc.store, tc.blobs, limit, orphanTTL), nil).ServeHTTP(rec, req)
+		uploadRouter(NewEvidenceHandler(tc.store, tc.blobs, installID, limit, orphanTTL), nil).ServeHTTP(rec, req)
 		if rec.Code != tc.status || !src.done {
 			t.Errorf("%s = %d (want %d), upload read to the end: %v", tc.name, rec.Code, tc.status, src.done)
 		}

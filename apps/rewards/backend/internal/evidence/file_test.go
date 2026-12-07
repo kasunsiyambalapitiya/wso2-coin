@@ -118,20 +118,45 @@ func TestCleanFileName(t *testing.T) {
 
 func TestBlobPath(t *testing.T) {
 	const id = "0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4d"
+	const install = "6ccd780c-baba-1026-9564-5b8c656024db"                      // MySQL's UUID(): lower-case, with dashes
 	at := time.Date(2027, 3, 31, 22, 0, 0, 0, time.FixedZone("UTC-5", -5*3600)) // 2027-04-01 03:00 UTC
-	if got := BlobPath(id, "pdf", at); got != "claims/2027/04/"+id+".pdf" {
+	if got := BlobPath(install, id, "pdf", at); got != "claims/"+install+"/2027/04/"+id+".pdf" {
 		t.Fatalf("path = %q", got)
 	}
-	if !ValidPath(BlobPath(id, "jpg", at)) || !ValidPath(BlobPath(id, "png", at)) {
+	if got := Prefix(install); got != "claims/"+install+"/" || !strings.HasPrefix(BlobPath(install, id, "pdf", at), got) {
+		t.Fatalf("prefix = %q", got)
+	}
+	if !ValidPath(BlobPath(install, id, "jpg", at)) || !ValidPath(BlobPath(install, id, "png", at)) {
 		t.Fatal("a path BlobPath builds is not valid")
 	}
+	// Another database's install id is still an evidence path (it can be signed); the sweep checks the prefix.
+	if !ValidPath(BlobPath("0192f3c4-0000-7000-8000-000000000001", id, "pdf", at)) {
+		t.Fatal("another install id's path is not valid")
+	}
+	in := "claims/" + install + "/"
 	for _, bad := range []string{
-		"", "claims/2027/03/" + id, "claims/2027/03/" + id + ".gif", "claims/2027/03/" + id + ".pdf?a=b",
-		"claims/2027/3/" + id + ".pdf", "claims/2027/03/../" + id + ".pdf", "products/2027/03/" + id + ".pdf",
-		"claims/2027/03/not-a-uuid.pdf", "/claims/2027/03/" + id + ".pdf", "claims/2027/03/" + id + ".pdf\n",
-		"claims/2027/03/" + strings.ToUpper(id) + ".pdf",
+		"", in + "2027/03/" + id, in + "2027/03/" + id + ".gif", in + "2027/03/" + id + ".pdf?a=b",
+		in + "2027/3/" + id + ".pdf", in + "2027/03/../" + id + ".pdf", "products/" + install + "/2027/03/" + id + ".pdf",
+		in + "2027/03/not-a-uuid.pdf", "/" + in + "2027/03/" + id + ".pdf", in + "2027/03/" + id + ".pdf\n",
+		in + "2027/03/" + strings.ToUpper(id) + ".pdf",
+		"claims/2027/03/" + id + ".pdf", // no install id: the shape before it
+		"claims/" + strings.ToUpper(install) + "/2027/03/" + id + ".pdf",
+		"claims/not-an-install-id/2027/03/" + id + ".pdf",
+		"claims/" + install + "/x/2027/03/" + id + ".pdf",
 	} {
 		if ValidPath(bad) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestValidInstallID(t *testing.T) {
+	if !ValidInstallID("6ccd780c-baba-1026-9564-5b8c656024db") {
+		t.Fatal("a MySQL UUID() was refused")
+	}
+	for _, bad := range []string{"", "6CCD780C-BABA-1026-9564-5B8C656024DB", "6ccd780cbaba102695645b8c656024db",
+		"6ccd780c-baba-1026-9564-5b8c656024db/", "../6ccd780c-baba-1026-9564-5b8c656024d", " 6ccd780c-baba-1026-9564-5b8c656024db"} {
+		if ValidInstallID(bad) {
 			t.Errorf("%q accepted", bad)
 		}
 	}

@@ -49,7 +49,7 @@ func TestBackgroundJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := backgroundJobs(cfg, store, off); len(got) != 0 {
+	if got := backgroundJobs(cfg, store, off, "6ccd780c-baba-1026-9564-5b8c656024db"); len(got) != 0 {
 		t.Fatalf("with storage off there are jobs: %+v", got)
 	}
 
@@ -59,7 +59,7 @@ func TestBackgroundJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	list := backgroundJobs(cfg, store, emu)
+	list := backgroundJobs(cfg, store, emu, "6ccd780c-baba-1026-9564-5b8c656024db")
 	if len(list) != 1 || list[0].Name != "evidence_cleanup" || list[0].Every != time.Hour || list[0].Daily != nil {
 		t.Fatalf("jobs = %+v, want evidence_cleanup every hour", list)
 	}

@@ -371,7 +371,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
         "409":
-          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none: no managerEmail, or one HR has no record of); activity_inactive (the activity was retired)"
+          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired)"
           content:
             application/json:
               schema:

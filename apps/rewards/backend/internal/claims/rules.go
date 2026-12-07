@@ -225,7 +225,8 @@ func eventNameTooLong() *Error {
 
 // CheckOrganizer refuses an organizer on an activity whose approver is not an organizer kind, and an
 // organizer who is the caller. A nil or blank organizerEmail means none was named, which every activity
-// accepts. Emails compare case-insensitively, as the token middleware lower-cases the caller's.
+// accepts, ORGANIZER ones too: with none, People Operations reviews the claim (design §5.5, see
+// catalog.TakesOrganizer). Emails compare case-insensitively, as the token middleware lower-cases the caller's.
 func CheckOrganizer(a catalog.Approver, organizerEmail *string, callerEmail string) error {
 	if organizerEmail == nil {
 		return nil

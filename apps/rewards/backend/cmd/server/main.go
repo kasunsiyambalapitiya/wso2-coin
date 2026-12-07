@@ -23,6 +23,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -82,6 +83,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	repo := repository.New(db)
+	installCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	installID, err := loadInstallID(installCtx, repo)
+	cancel()
+	if err != nil {
+		return err
+	}
 
 	var keyFunc jwt.Keyfunc
 	if cfg.Auth.ValidatorEnabled {
@@ -111,7 +119,6 @@ func run() error {
 	}
 
 	guard := handler.NewAccessGuard(cfg.Access)
-	repo := repository.New(db)
 	sender := submit.New(submit.Deps{
 		Activities: repo, Employees: employees, Directory: directory, Wallets: coinsClient, Claims: repo,
 		OrphanTTL: cfg.Evidence.OrphanTTL,
@@ -126,7 +133,7 @@ func run() error {
 		catalog:   handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
 		users:     handler.NewUsersHandler(employees),
 		wallets:   handler.NewWalletsHandler(coinsClient),
-		evidence:  handler.NewEvidenceHandler(repo, blobs, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
+		evidence:  handler.NewEvidenceHandler(repo, blobs, installID, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
 		employees: handler.NewEmployeesHandler(directory),
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
 	}
@@ -136,7 +143,7 @@ func run() error {
 	blobs.Start(jobsCtx) // fetches and renews the evidence-signing key in the background
 	var runner *jobs.Runner
 	if cfg.JobsEnabled {
-		if jobList := backgroundJobs(cfg, repo, blobs); len(jobList) > 0 {
+		if jobList := backgroundJobs(cfg, repo, blobs, installID); len(jobList) > 0 {
 			// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
 			// which may be as small as one connection.
 			lockDB, err := openDB(ctx, cfg)
@@ -200,6 +207,31 @@ func run() error {
 
 // newEvidenceClient builds the Blob client from the settings: the disabled client when EVIDENCE_ACCOUNT_URL
 // is unset. It calls nothing; Start fetches the first signing key.
+// installSource reads the install id (repository.Store).
+type installSource interface {
+	InstallID(ctx context.Context) (string, error)
+}
+
+// loadInstallID reads this database's install id (rw_install), which the migration makes. Every evidence blob
+// path starts with claims/{installID}/ and the cleanup job deletes only under it, so the server refuses to start
+// without a usable one rather than write or sweep anywhere else.
+func loadInstallID(ctx context.Context, src installSource) (string, error) {
+	id, err := src.InstallID(ctx)
+	if errors.Is(err, repository.ErrNotFound) {
+		// CheckCurrent passed, so 0001 is recorded as applied: the database predates the install id, or the
+		// row was deleted. make migrate will not run 0001 again.
+		return "", errors.New("rw_install has no row: the database was migrated before 0001 made the install id " +
+			"(recreate it before the first deploy), or the row was deleted")
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the install id: %w", err)
+	}
+	if !evidence.ValidInstallID(id) {
+		return "", errors.New("rw_install.install_id is not a lower-case UUID")
+	}
+	return id, nil
+}
+
 func newEvidenceClient(ev EvidenceConfig, timeout time.Duration) (*evidence.Client, error) {
 	if ev.AccountURL == "" {
 		return evidence.Disabled(), nil

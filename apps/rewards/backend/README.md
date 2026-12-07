@@ -29,7 +29,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
-| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of `claims/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`) |
+| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
 | `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it) and `EvidenceCleanup`, the hourly job (see Background jobs) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
@@ -53,6 +53,9 @@ curl http://localhost:8080/health/dependencies
 `OAUTH2_TOKEN_URL=http://127.0.0.1:8081/token` (any client id and secret are accepted),
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` and `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass).
 Without the fakes running, `/users/me` reports `hrAvailable: false`, `/wallets` answers 503 and `GET /employees` answers 503 `hr_unavailable`.
+A local database migrated before `rw_install` was added to `0001` has no install id, so the server refuses to start
+("rw_install has no row") and `make migrate` does not run `0001` again: drop and recreate the database, then
+migrate and seed again.
 
 ### Evidence files with Azurite
 
@@ -206,9 +209,10 @@ the delete can be retried; 500 on a database error). Both share the `evidence` r
 `POST /claims` sends a claim (201 `Claim`; 200 with the first claim for a repeated `clientRequestId`), rate limited
 to 10 a minute. It runs the claim rules first, then HR (status `Active` or `Marked leaver`, the lead for a Lead
 activity, the House for a House activity; HR down is 503 `hr_unavailable`; a Lead activity for an employee with no
-lead, or a lead HR has no record of, is 409 `no_lead`), the organizer directory and the caller's
-own wallets, and stores the claim in one transaction with its yearly-limit slot, links, uploads, `SUBMITTED` event
-and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
+lead, a lead who is the employee, a lead HR has no record of, or a lead who has left is 409 `no_lead`), the organizer
+directory (and HR again for the organizer: one HR no longer lists as `Active` or `Marked leaver` is 400
+`organizer_not_found`), the caller's own wallets, and stores the claim in one transaction with its yearly-limit
+slot, links, uploads, `SUBMITTED` event and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
 year (the current UTC year by default).
 `GET /claims?status=&limit=&offset=` lists the caller's claims, newest first, as `{items, total, counts}`: an item is
 the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says
@@ -237,14 +241,21 @@ One job, `evidence_cleanup`, runs hourly, with its first run two minutes after t
 more often than hourly, so an hourly first tick might never come; that run takes the job's lock too). It exists only
 where evidence storage is set up, and `JOBS_ENABLED=false` turns it off on a replica. A MySQL `GET_LOCK` per job, taken on
 a connection from a small pool of its own, lets one replica run it at a time; `rw_job_state` keeps the last run
-and its status. Each run takes the cutoff `EVIDENCE_ORPHAN_TTL` plus one hour (a send refuses an upload older than
+and its status. MySQL user locks belong to the server, so the lock name carries the database
+(`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`): environments whose databases share one MySQL server never
+block each other's jobs. Each run takes the cutoff `EVIDENCE_ORPHAN_TTL` plus one hour (a send refuses an upload older than
 the TTL, so nothing older can still be attached) and does two things, at most 500 of each:
 
-1. **Unattached uploads** older than the cutoff, oldest first: the blob first, then the row (`WHERE claim_id IS
-   NULL`). A blob that is already gone counts as deleted. A blob that cannot be deleted keeps its row, so the
-   next run finds it again.
-2. **Blobs under `claims/` with no row** (a crash between the upload and its insert leaves one), older than the
-   same cutoff and named like an upload. Any other name is never touched.
+1. **Unattached uploads** older than the cutoff, oldest first: the row first (`WHERE claim_id IS NULL`), then the
+   blob. A blob that is already gone counts as deleted. A blob that cannot be deleted is left with no row, and
+   step 2 deletes it, in this run or the next. A row a claim took in between keeps its blob (see below).
+2. **Blobs under this database's `claims/{installId}/` with no row** (a crash between the upload and its insert
+   leaves one, and so does a failed delete in step 1), older than the same cutoff and named like an upload. Any
+   other name, and anything under another install id, is never touched.
+
+Every upload's blob is `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`. The install id is this database's, made
+once by the migration (`rw_install`, MySQL's `UUID()`); the server reads it at startup and refuses to start
+without it.
 
 The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `rowsFailed`, `rowsAttached`,
 `blobsListed`, `blobsDeleted`, `blobsFailed`). A run with a failed delete ends as failed: a `job_run` line with
@@ -254,17 +265,17 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
 
 - *Every replica has the same `EVIDENCE_ORPHAN_TTL`, and the clocks agree to within the one-hour margin.* Then a
   send can never attach an upload the job has chosen. If a replica's TTL is shorter than another's, the job on
-  the shorter one deletes uploads (25 h to 72 h old, say) that the longer one still accepts; if a claim takes one
-  after its blob was deleted, that claim has lost its file. The job cannot undo that, but it does not hide it: the
-  row delete finds the row attached, so it logs an error naming the upload id, counts it in `rowsAttached`,
-  stops the run (the sweep too) and ends failed. Treat any `rowsAttached` above 0 as an incident: find the
-  mismatched replica. To change the TTL safely, set `JOBS_ENABLED=false` on every replica, roll out the new
-  `EVIDENCE_ORPHAN_TTL` until every replica runs it, then turn the jobs back on. The other way is to accept
-  the window of the rolling deploy.
-- *The container belongs to this database alone.* Step 2 deletes any upload-shaped blob under `claims/` that has
-  no row, so a database that does not match its container (the wrong environment's settings, an empty local
-  database with Entra credentials for a shared container, a point-in-time restore of the database) loses up to 500
-  old files an hour, attached claims' files included. See "Evidence storage" below.
+  the shorter one chooses uploads (25 h to 72 h old, say) that the longer one still accepts. Because the row goes
+  first, and only while unattached, a claim that took one keeps its file: the row delete finds the row attached,
+  and the blob is left alone. The job still says so: it logs a warning naming the upload id, counts it in
+  `rowsAttached`, and the run ends failed. Treat any `rowsAttached` above 0 as a sign of a mismatched replica. To
+  change the TTL cleanly, set `JOBS_ENABLED=false` on every replica, roll out the new `EVIDENCE_ORPHAN_TTL` until
+  every replica runs it, then turn the jobs back on; a rolling deploy without that costs nothing but failed runs.
+- *Each database keeps to its own install id.* Two databases pointed at one container (another environment's
+  settings, a database recreated next to an old container) have different install ids, so neither job lists or
+  deletes the other's files. A point-in-time restore keeps the install id, so after a restore the job deletes the
+  old blobs of uploads the restore lost (up to 500 an hour, claims' files included if their claims were lost
+  too). Blob soft delete is the safety net. See "Evidence storage" below.
 
 ## Deployment and open items
 
@@ -284,7 +295,8 @@ first deploy, and again for each environment:
   changed file that was already applied would not run again and nothing would notice. Every later change is a new
   numbered file.
 - **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
-  has DML only. The service refuses to start unless the newest migration is applied.
+  has DML only. The service refuses to start unless the newest migration is applied and `rw_install` holds the
+  install id (`0001` makes it). The service user needs `SELECT` on `rw_install`.
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
@@ -297,14 +309,15 @@ first deploy, and again for each environment:
   `hrAvailable: true` with a lead and a House for an employee who has both.
 - **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
   Storage Blob Data Contributor on the container (it writes, lists and deletes blobs: the cleanup job does the
-  last two) and Storage Blob Delegator on the account (it signs the read URLs). **One container per database;
-  never share a container between databases or environments**, and never point a restored or empty database at
-  a container that holds another database's files: the cleanup sweep deletes every upload-shaped blob that
-  has no row. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
+  last two) and Storage Blob Delegator on the account (it signs the read URLs). Use one container per
+  environment. Each database writes and sweeps only under its own `claims/{installId}/`, so a container shared by
+  mistake loses nothing, but a restored database keeps its install id and sweeps the blobs of uploads the restore
+  lost. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
   net: a deleted blob can then be undeleted. No lifecycle rule is needed: claims keep their evidence, and the job
   removes what no claim took.
-- **Unknown `managerEmail`.** A Lead activity looks up the claimant's lead by `managerEmail`. No `managerEmail`, or
-  one HR does not know, refuses the claim with 409 `no_lead` (nothing is stored; the employee asks People
-  Operations to add a lead and sends again). HR answers an unknown email with `employee: null` (see the HR entity
+- **Unknown `managerEmail`.** A Lead activity looks up the claimant's lead by `managerEmail`. No `managerEmail`, the
+  claimant's own email, one HR does not know, or a lead whose HR status is not `Active` or `Marked leaver` (a lead
+  who has left) refuses the claim with 409 `no_lead` (nothing is stored; the employee asks People Operations to
+  add a lead and sends again). HR answers an unknown email with `employee: null` (see the HR entity
   fields above), so a stale `managerEmail` gives `no_lead`. An `errors[]` answer is a failure inside HR and gives
   503 `hr_unavailable`; it is never read as "no lead".

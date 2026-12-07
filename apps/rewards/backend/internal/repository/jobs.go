@@ -53,15 +53,23 @@ func (s *Store) SaveJobState(ctx context.Context, job string, st JobState) error
 		LastRunAt: nullTime(st.LastRunAt), LastStatus: nullStr(st.Status)})
 }
 
-// WithJobLock runs fn only if this replica gets GET_LOCK('rewards:job:<name>', 0) on a dedicated connection
-// from the lock pool; otherwise it returns (false, nil). The lock is released when fn returns.
+// WithJobLock runs fn only if this replica gets the job's GET_LOCK(name, 0) on a dedicated connection from the
+// lock pool; otherwise it returns (false, nil). The lock is released when fn returns.
+//
+// A MySQL user lock belongs to the server, not to a database, so the name carries the database:
+// rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:job:<name>. Two environments whose databases
+// share one MySQL server then never block each other's jobs. MySQL allows 64 characters, so name may have 35.
 func (s *Store) WithJobLock(ctx context.Context, name string, fn func(ctx context.Context) error) (bool, error) {
 	conn, err := s.locks.Conn(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer conn.Close()
-	lock := "rewards:job:" + name
+	var lock string
+	if err := conn.QueryRowContext(ctx,
+		"SELECT CONCAT('rewards:', LEFT(SHA2(DATABASE(), 256), 16), ':job:', ?)", name).Scan(&lock); err != nil {
+		return false, err
+	}
 	var got sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", lock).Scan(&got); err != nil {
 		return false, err
@@ -95,9 +103,9 @@ func (s *Store) OrphanUploads(ctx context.Context, cutoff time.Time, limit int) 
 
 // DeleteUpload removes the row of an upload that no claim has taken. The row goes only while it is unattached
 // (a conditional delete). An id that is already gone is fine: nil. A row a claim took meanwhile is left as it is
-// and answers ErrUploadAttached: the cleanup job deletes the blob before the row, so by then the claim's file is
-// gone, and the job must say so. That cannot happen while every replica has the same EVIDENCE_ORPHAN_TTL and the
-// clocks agree to within the cleanup margin, since a send refuses uploads older than the TTL.
+// and answers ErrUploadAttached: the cleanup job deletes the row before the blob, so it then keeps the blob,
+// and the claim its file. That cannot happen while every replica has the same EVIDENCE_ORPHAN_TTL and the clocks
+// agree to within the cleanup margin, since a send refuses uploads older than the TTL, so the job reports it.
 func (s *Store) DeleteUpload(ctx context.Context, id string) error {
 	n, err := s.q.DeleteOrphanUpload(ctx, id)
 	if err != nil || n > 0 {

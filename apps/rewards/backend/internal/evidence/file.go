@@ -76,15 +76,30 @@ func isBidiOverride(r rune) bool {
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }
 
-var pathRe = regexp.MustCompile(`^claims/[0-9]{4}/[0-9]{2}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|jpg|png)$`)
+// uuidRe is a lower-case UUID with dashes: an upload id, and an install id (MySQL's UUID()).
+const uuidRe = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
 
-// BlobPath is where an upload lives: claims/{yyyy}/{mm}/{uploadId}.{ext}, with the month in UTC.
-func BlobPath(uploadID, ext string, now time.Time) string {
+var (
+	pathRe    = regexp.MustCompile(`^claims/` + uuidRe + `/[0-9]{4}/[0-9]{2}/` + uuidRe + `\.(pdf|jpg|png)$`)
+	installRe = regexp.MustCompile(`^` + uuidRe + `$`)
+)
+
+// ValidInstallID reports whether id can be an install id: a lower-case UUID, as the migration's UUID() makes it.
+func ValidInstallID(id string) bool { return installRe.MatchString(id) }
+
+// Prefix is the part of the container that belongs to one database: claims/{installId}/. Every upload of that
+// database lives under it, and the cleanup job's sweep lists and deletes nothing else, so two databases that
+// share a container never touch each other's files.
+func Prefix(installID string) string { return "claims/" + installID + "/" }
+
+// BlobPath is where an upload lives: claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}, with the month in UTC.
+func BlobPath(installID, uploadID, ext string, now time.Time) string {
 	now = now.UTC()
-	return fmt.Sprintf("claims/%04d/%02d/%s.%s", now.Year(), int(now.Month()), uploadID, ext)
+	return fmt.Sprintf("%s%04d/%02d/%s.%s", Prefix(installID), now.Year(), int(now.Month()), uploadID, ext)
 }
 
-// ValidPath reports whether p has the shape BlobPath builds. Nothing else is ever signed.
+// ValidPath reports whether p has the shape BlobPath builds, for any install id. Nothing else is ever signed.
+// The sweep also checks that p is under its own Prefix.
 func ValidPath(p string) bool { return pathRe.MatchString(p) }
 
 // contentDisposition is the header both Put and the read SAS carry: a download, never shown inline. The plain

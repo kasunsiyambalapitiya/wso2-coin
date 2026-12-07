@@ -184,7 +184,9 @@ func (d *Directory) Search(ctx context.Context, q, excludeEmail string, limit in
 	return out, nil
 }
 
-// Find returns the active employee with this work email (any case), or (nil, nil) when there is none.
+// Find returns the active employee with this work email (any case), or (nil, nil) when there is none. It reads
+// the same copy as Search, which can be up to the ttl old (HR_DIRECTORY_TTL), and older while HR is down: someone
+// who left since the last load is still found, and someone who joined since is not found yet.
 func (d *Directory) Find(ctx context.Context, email string) (*Person, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {

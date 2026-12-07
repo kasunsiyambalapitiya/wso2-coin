@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
@@ -35,9 +36,6 @@ const (
 	// than the TTL, so an upload past the TTL can no longer be attached; the margin keeps a replica whose
 	// clock runs behind from taking one the job is about to delete.
 	CleanupMargin = time.Hour
-
-	// evidencePrefix is where every upload's blob lives (evidence.BlobPath).
-	evidencePrefix = "claims/"
 )
 
 // OrphanStore is the upload rows the cleanup reads and deletes (repository.Store). DeleteUpload removes a row
@@ -58,33 +56,34 @@ type Blobs interface {
 // EvidenceCleanup is the hourly job that deletes evidence nobody will use (backend-spec §9). Everything it
 // touches is older than ttl plus CleanupMargin, so no send can still attach it.
 //
-//  1. Unattached uploads, oldest first: the blob first, then the row (only while it is unattached). A blob
-//     that is already gone counts as deleted. A blob that cannot be deleted keeps its row, so the next run
-//     finds it again. A row that a claim took in between is a broken invariant, not a race the job wins: its
-//     blob is already deleted, so that claim has lost its file. The job counts it (rowsAttached), logs it with
-//     the upload id, stops the run (no sweep either) and fails, so it is loud. It needs a replica whose
-//     EVIDENCE_ORPHAN_TTL is shorter than another's, or a clock off by more than the margin.
-//  2. Blobs under claims/ with the shape of an upload that have no row: what a crash between the upload and
-//     its insert leaves behind.
+//  1. Unattached uploads, oldest first: the row first, and only while no claim has taken it, then the blob. A
+//     blob that is already gone counts as deleted. A blob that cannot be deleted is left with no row, and step
+//     2 deletes it, in this run or the next. A row that a claim took in between keeps its blob, so the claim
+//     keeps its file. That still means replicas disagree (a replica whose EVIDENCE_ORPHAN_TTL is shorter than
+//     another's, or a clock off by more than the margin), so the job counts it (rowsAttached), logs a warning
+//     with the upload id, and the run ends failed.
+//  2. Blobs under this database's own claims/{installID}/ with the shape of an upload that have no row: what a
+//     crash between the upload and its insert leaves behind, and the blobs step 1 could not delete. Blobs under
+//     another install id (another database pointed at the same container) are never listed or deleted.
 //
-// Each step handles at most CleanupBatch items. One failed delete does not stop the rest (an attached upload
-// does); the run then returns an error, so the job's saved status is failed. The log line carries counts only.
-func EvidenceCleanup(store OrphanStore, blobs Blobs, ttl time.Duration, now func() time.Time) func(context.Context) error {
+// Each step handles at most CleanupBatch items. One failed delete, or one attached upload, does not stop the
+// rest; the run then returns an error, so the job's saved status is failed. The log line carries counts only.
+func EvidenceCleanup(store OrphanStore, blobs Blobs, installID string, ttl time.Duration, now func() time.Time) func(context.Context) error {
 	return func(ctx context.Context) error {
 		cutoff := now().Add(-(ttl + CleanupMargin))
-		c := &cleanup{ctx: ctx, store: store, blobs: blobs, cutoff: cutoff}
+		c := &cleanup{ctx: ctx, store: store, blobs: blobs, prefix: evidence.Prefix(installID), cutoff: cutoff}
 		rows, err := store.OrphanUploads(ctx, cutoff, CleanupBatch)
 		if err != nil {
 			return err
 		}
 		c.rows = len(rows)
 		for _, u := range rows {
-			if c.halted || c.cancelled() {
+			if c.cancelled() {
 				break
 			}
 			c.deleteRow(u)
 		}
-		if !c.halted && c.ctx.Err() == nil {
+		if c.ctx.Err() == nil {
 			c.sweep()
 		}
 		slog.InfoContext(ctx, "evidence_cleanup", "rows", c.rows, "rowsDeleted", c.rowsDeleted, "rowsFailed", c.rowsFailed,
@@ -98,11 +97,11 @@ type cleanup struct {
 	ctx    context.Context
 	store  OrphanStore
 	blobs  Blobs
+	prefix string // claims/{installID}/: the sweep's whole world
 	cutoff time.Time
 
 	rows, rowsDeleted, rowsFailed     int
-	rowsAttached                      int  // rows a claim took after their blob was deleted
-	halted                            bool // set by an attached row: nothing more is deleted this run
+	rowsAttached                      int // rows a claim took after the job chose them; their blobs are kept
 	listed, blobsDeleted, blobsFailed int
 	first                             error
 }
@@ -122,34 +121,36 @@ func (c *cleanup) cancelled() bool {
 	return false
 }
 
-// deleteRow deletes one upload's blob, then its row. A row that is already gone is as good as deleted.
+// deleteRow deletes one upload's row, only while no claim has taken it, then its blob. A row that is already
+// gone is as good as deleted. A row a claim took keeps its blob. A blob that cannot be deleted is left with no
+// row, for the sweep.
 func (c *cleanup) deleteRow(u repository.Upload) {
+	err := c.store.DeleteUpload(c.ctx, u.ID)
+	switch {
+	case errors.Is(err, repository.ErrUploadAttached):
+		c.rowsAttached++
+		c.fail(err) // the run ends failed: replicas disagree on EVIDENCE_ORPHAN_TTL, or a clock is off
+		slog.WarnContext(c.ctx, "evidence_cleanup: a claim took an upload the job had chosen; its file is kept",
+			"uploadID", u.ID)
+		return
+	case err != nil:
+		c.rowsFailed++
+		c.fail(err)
+		return
+	}
 	if err := c.blobs.Delete(c.ctx, u.BlobPath); err != nil {
 		c.rowsFailed++
 		c.fail(err)
 		return
 	}
-	err := c.store.DeleteUpload(c.ctx, u.ID)
-	switch {
-	case errors.Is(err, repository.ErrUploadAttached):
-		c.rowsAttached++
-		c.halted = true
-		c.fail(err)
-		slog.ErrorContext(c.ctx, "evidence_cleanup: a claim took an upload after its blob was deleted; that claim's file is lost, stopping the run",
-			"uploadID", u.ID)
-	case err != nil:
-		c.rowsFailed++
-		c.fail(err)
-	default:
-		c.rowsDeleted++
-	}
+	c.rowsDeleted++
 }
 
-// sweep deletes old blobs of the upload shape that have no row, at most CleanupBatch of them. It asks the
-// database about the old blobs in batches and reads on until it has its batch or runs out of blobs, so blobs
-// that have rows (every claim's file) never use up the batch.
+// sweep deletes old blobs of the upload shape under its own prefix that have no row, at most CleanupBatch of
+// them. It asks the database about the old blobs in batches and reads on until it has its batch or runs out of
+// blobs, so blobs that have rows (every claim's file) never use up the batch.
 func (c *cleanup) sweep() {
-	stored, err := c.blobs.List(c.ctx, evidencePrefix)
+	stored, err := c.blobs.List(c.ctx, c.prefix)
 	if err != nil {
 		c.fail(err)
 		return
@@ -157,7 +158,7 @@ func (c *cleanup) sweep() {
 	c.listed = len(stored)
 	var old []string
 	for _, b := range stored {
-		if b.Modified.Before(c.cutoff) && evidence.ValidPath(b.Path) {
+		if b.Modified.Before(c.cutoff) && strings.HasPrefix(b.Path, c.prefix) && evidence.ValidPath(b.Path) {
 			old = append(old, b.Path)
 		}
 	}
@@ -193,6 +194,6 @@ func (c *cleanup) err() error {
 	if c.first == nil {
 		return nil
 	}
-	return fmt.Errorf("evidence cleanup: %d rows and %d blobs failed, %d uploads attached to a claim after their blob was deleted: %w",
+	return fmt.Errorf("evidence cleanup: %d rows and %d blobs failed, %d uploads a claim took after the job chose them: %w",
 		c.rowsFailed, c.blobsFailed, c.rowsAttached, c.first)
 }

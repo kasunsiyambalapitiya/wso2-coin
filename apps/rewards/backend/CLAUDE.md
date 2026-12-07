@@ -51,17 +51,22 @@ user assertion in the request context so slog and the clients never import Gin.
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
 - **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`; its first run is 2 minutes after the start,
   `Job.FirstAfter`, because Stage redeploys more often than hourly), runs through the runner: a MySQL `GET_LOCK`
-  per job on its own small pool, one replica at a time. It deletes only what is older than `EVIDENCE_ORPHAN_TTL`
+  per job on its own small pool, one replica at a time. User locks are server-wide, so the lock name carries the
+  database (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the
+  migrate lock `rewards_migrate` stays server-wide. It deletes only what is older than `EVIDENCE_ORPHAN_TTL`
   plus the 1 h margin (`jobs.CleanupMargin`), because a send refuses uploads older than the TTL and so cannot
-  attach them. The blob goes before its row, and the row only `WHERE claim_id IS NULL`; a blob error keeps the
-  row. The sweep touches only `claims/` blobs of an upload's name that have no row. Both steps stop at 500 a run.
-  Its log carries counts only (`evidence_cleanup`). `cmd/server/jobs.go` builds the job only when evidence storage
-  is set up; `JOBS_ENABLED=false` turns it off. A new job goes in `backgroundJobs` and logs failures through
-  `apierror.LogSafe`, as the runner does. `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after
-  the blob was deleted: the job logs it loudly (`rowsAttached`) and stops, never ignores it. The TTL must be the
-  same on every replica (change `EVIDENCE_ORPHAN_TTL` only with `JOBS_ENABLED=false` until all run the new value),
-  and a container belongs to exactly one database: the sweep deletes any upload-shaped blob without a row, so
-  never share one and keep blob soft-delete on (README, "Evidence storage").
+  attach them. The row goes before its blob, and only `WHERE claim_id IS NULL`; a blob error leaves a blob with
+  no row for the sweep. The sweep lists only this database's `claims/{installId}/` and touches only blobs of an
+  upload's name that have no row. Both steps stop at 500 a run. Its log carries counts only (`evidence_cleanup`).
+  `cmd/server/jobs.go` builds the job only when evidence storage is set up; `JOBS_ENABLED=false` turns it off. A
+  new job goes in `backgroundJobs` and logs failures through `apierror.LogSafe`, as the runner does.
+  `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after the job chose it: the job keeps the
+  blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
+  seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
+- **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
+  (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
+  `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`
+  accepts any install id (read URLs sign stored paths), and the sweep also checks its own `evidence.Prefix`.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every
