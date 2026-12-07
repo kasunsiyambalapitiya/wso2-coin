@@ -27,6 +27,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/approvals"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
@@ -173,6 +174,22 @@ func (g *AccessGuard) OrganizedHouses(u *reqctx.User) []int {
 // GroupedHouses is the id of every House that has a group, ascending. A House with none is People Operations'
 // to decide. It is never nil.
 func (g *AccessGuard) GroupedHouses() []int { return slices.Clone(g.houses) }
+
+// Viewer is the person asking as the approvals rules take them: the token's email (the auth middleware has
+// already trimmed and lower-cased it, so it is not normalised again), whether they hold People Operations, the
+// Houses whose group they are in and every House that has a group. Built from the token on every request; no
+// user is nobody, with no address and no roles.
+func (g *AccessGuard) Viewer(u *reqctx.User) approvals.Viewer {
+	v := approvals.Viewer{
+		PeopleOps:     g.Has(u, PermPeopleOps),
+		Houses:        g.OrganizedHouses(u),
+		GroupedHouses: g.GroupedHouses(),
+	}
+	if u != nil {
+		v.Email = u.Email
+	}
+	return v
+}
 
 // Has reports whether u holds perm. It does not check the email domain. A permission it does not know is
 // refused.

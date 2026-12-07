@@ -36,6 +36,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/approvals"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/coins"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
@@ -136,6 +137,7 @@ func run() error {
 		evidence:  handler.NewEvidenceHandler(repo, blobs, installID, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
 		employees: handler.NewEmployeesHandler(directory),
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
+		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo), repo, blobs),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))

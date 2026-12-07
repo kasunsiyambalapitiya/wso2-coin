@@ -57,6 +57,14 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /claims/:claimNo":             handler.PermAuthenticated,
 	"POST /claims/:claimNo/withdrawal": handler.PermAuthenticated,
 	"GET /users/me/limits":             handler.PermAuthenticated,
+
+	// Milestone 2: the approver side. The queue, the decided list and one claim are open to any employee and
+	// answer by the record rule (a lead's or an organizer's queue is not a group); the list of every waiting
+	// claim is People Operations'.
+	"GET /approvals/queue":           handler.PermAuthenticated,
+	"GET /approvals/waiting":         handler.PermPeopleOps,
+	"GET /approvals/decided":         handler.PermAuthenticated,
+	"GET /approvals/claims/:claimNo": handler.PermAuthenticated,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
@@ -300,10 +308,15 @@ func matrixToken(t *testing.T, email string, groups ...string) string {
 	return s
 }
 
-func TestRoutePermissionMatrix(t *testing.T) {
-	auth := middleware.Auth(middleware.AuthConfig{Issuer: "https://issuer.example", Audiences: []string{"rewards"},
+// matrixAuth is the real auth middleware, checking against matrixKey.
+func matrixAuth() gin.HandlerFunc {
+	return middleware.Auth(middleware.AuthConfig{Issuer: "https://issuer.example", Audiences: []string{"rewards"},
 		ClockSkew: 30 * time.Second, ValidatorEnabled: true},
 		func(*jwt.Token) (any, error) { return &matrixKey.PublicKey, nil })
+}
+
+func TestRoutePermissionMatrix(t *testing.T) {
+	auth := matrixAuth()
 	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
 		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}})
 
@@ -360,5 +373,74 @@ func TestRoutePermissionMatrix(t *testing.T) {
 				t.Errorf("%s %s as %s: body %s, want no errorCode", rt.Method, rt.Path, who, rec.Body)
 			}
 		}
+	}
+}
+
+// Every /approvals/ and /admin/ answer carries Cache-Control: no-store: the guard's refusals (401, 403 for a
+// foreign domain or a missing permission), the limiter's 429 and the handler's own answer, which sets no header
+// of its own. A route outside the two prefixes is left alone, so /catalog keeps its own header.
+func TestPrivateRoutesAreNotCached(t *testing.T) {
+	var logs bytes.Buffer // the guard logs every refusal this test provokes
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	// A fully configured guard: its startup warning stays out of the test output.
+	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
+		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}, HouseGroups: map[int][]string{3: {"h3"}}})
+	probe := &rateLimit{"probe", 2}
+	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/admin/probe-limited", handler.PermAuthenticated, probe, nil})
+	for i := range table {
+		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	}
+	withAuth, noAuth := gin.New(), gin.New()
+	withAuth.Use(matrixAuth())
+	mount(withAuth, guard, middleware.NewLimiter(), table)
+	mount(noAuth, guard, middleware.NewLimiter(), table) // no user in the context: the guard's 401
+
+	serve := func(r *gin.Engine, rt routeDef, token string) *httptest.ResponseRecorder {
+		path := regexp.MustCompile(`:[A-Za-z]+`).ReplaceAllString(rt.Path, "RW-0012")
+		req := httptest.NewRequest(rt.Method, path, nil)
+		if token != "" {
+			req.Header.Set("x-jwt-assertion", token)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	holder := matrixToken(t, "all@wso2.com", "po", "cat")    // holds every permission
+	employee := matrixToken(t, "you@wso2.com")               // holds none but PermAuthenticated
+	outsider := matrixToken(t, "x@partner.com", "po", "cat") // refused by the domain, whatever it holds
+	private := 0
+	for i, rt := range table {
+		if !strings.HasPrefix(rt.Path, "/approvals/") && !strings.HasPrefix(rt.Path, "/admin/") {
+			if rec := serve(withAuth, rt, holder); rec.Header().Get("Cache-Control") != "" {
+				t.Errorf("%s %s sets Cache-Control %q; only /approvals/ and /admin/ routes are no-store", rt.Method, rt.Path, rec.Header().Get("Cache-Control"))
+			}
+			continue
+		}
+		private++
+		check := func(who string, rec *httptest.ResponseRecorder, status int) {
+			t.Helper()
+			if rec.Code != status || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s as %s: %d with Cache-Control %q, want %d with no-store", rt.Method, rt.Path, who, rec.Code,
+					rec.Header().Get("Cache-Control"), status)
+			}
+		}
+		check("the handler's answer", serve(withAuth, rt, holder), http.StatusNoContent)
+		check("a foreign domain", serve(withAuth, rt, outsider), http.StatusForbidden)
+		check("no user", serve(noAuth, rt, ""), http.StatusUnauthorized)
+		if rt.Perm != handler.PermAuthenticated {
+			check("a token without the permission", serve(withAuth, rt, employee), http.StatusForbidden)
+		}
+		if rt.Limit != nil { // a user of its own, so the bucket is fresh: the burst is the limit, the next is refused
+			user := matrixToken(t, "limited"+strconv.Itoa(i)+"@wso2.com", "po", "cat")
+			for n := 0; n < rt.Limit.perMinute; n++ {
+				check("within the limit", serve(withAuth, rt, user), http.StatusNoContent)
+			}
+			check("over the limit", serve(withAuth, rt, user), http.StatusTooManyRequests)
+		}
+	}
+	if private < 5 {
+		t.Errorf("only %d private routes were checked; the probe and the four approver routes are the least", private)
 	}
 }

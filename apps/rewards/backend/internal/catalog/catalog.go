@@ -18,6 +18,8 @@
 // a claim's approver is resolved from them. The limit wording arrives with the feature that uses it.
 package catalog
 
+import "regexp"
+
 // Approver says who reviews a claim for an activity (design §5.5). The activity carries one of these six
 // kinds; the kind a sent claim records is the resolved one (backend-spec §8.1).
 type Approver string
@@ -96,3 +98,15 @@ func ResolveApprover(a Approver, lead *Person, house *House, organizer *Person) 
 }
 
 func routable(p *Person) bool { return p != nil && p.Email != "" }
+
+// maxSlugLength is the longest slug: the width of the id columns.
+const maxSlugLength = 64
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// ValidSlug reports whether s is a catalog id: lower-case ASCII letters and digits in runs split by single
+// hyphens, 1 to 64 characters. It is the check for an id that comes from a request, before any database call;
+// it does not say whether the id exists.
+func ValidSlug(s string) bool {
+	return len(s) <= maxSlugLength && slugPattern.MatchString(s)
+}

@@ -18,6 +18,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -110,13 +111,14 @@ type NewClaim struct {
 }
 
 // Claim is a stored claim: the fields of the API's Claim (backend-spec §6.3) and the internal ones a handler
-// needs to decide what to show. ApproverEmail, UserEmail and DecidedByEmail are never returned to a client.
-// Strings are "" for NULL; HouseID and DecidedAt are nil for NULL. Links, Evidence and History are in their
-// stored order.
+// needs to decide what to show. ApproverEmail and DecidedByEmail are never returned to a client, and UserEmail
+// only to an approver, in the claim's approver view. Strings are "" for NULL; HouseID and DecidedAt are nil for
+// NULL. Links, Evidence and History are in their stored order.
 type Claim struct {
 	ID              string
 	ClaimNo         string
 	UserEmail       string
+	UserName        string // the claimant's name: the SUBMITTED event's actor_name, "" when it has none
 	ClientRequestID string
 	Status          string // claims.Status*
 
@@ -238,10 +240,11 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 func (s *Store) WithdrawClaim(ctx context.Context, email, claimNo, actorName string) (*Claim, error) {
 	var out *Claim
 	err := s.inTx(ctx, func(q *store.Queries) error {
-		row, err := q.GetClaimByNo(ctx, store.GetClaimByNoParams{UserEmail: email, ClaimNo: nullStr(claimNo)})
+		found, err := q.GetClaimByNo(ctx, store.GetClaimByNoParams{UserEmail: email, ClaimNo: nullStr(claimNo)})
 		if err != nil {
 			return notFound(err)
 		}
+		row := found.Claim
 		if string(row.Status) != claims.StatusWaiting {
 			return ErrStateConflict
 		}
@@ -365,7 +368,7 @@ func (s *Store) ClaimByRequest(ctx context.Context, email, requestID string) (*C
 	if err != nil {
 		return nil, notFound(err)
 	}
-	return withParts(ctx, s.q, row)
+	return withParts(ctx, s.q, claimFromRow(row.Claim, row.UserName))
 }
 
 // ListClaims returns email's claims, newest first (highest seq), limit of them from offset, with the number of
@@ -398,7 +401,7 @@ func (s *Store) ListClaims(ctx context.Context, email, status string, limit, off
 	}
 	items = make([]Claim, 0, len(list))
 	for _, r := range list {
-		items = append(items, *claimFromRow(r))
+		items = append(items, *claimFromRow(r.Claim, r.UserName))
 	}
 	return items, total, counts, nil
 }
@@ -414,7 +417,7 @@ func (s *Store) ClaimDetail(ctx context.Context, email, claimNo string) (*Claim,
 	if err != nil {
 		return nil, notFound(err)
 	}
-	return withParts(ctx, s.q, row)
+	return withParts(ctx, s.q, claimFromRow(row.Claim, row.UserName))
 }
 
 // readClaim reads the claim id with its links, files and history.
@@ -423,11 +426,11 @@ func readClaim(ctx context.Context, q *store.Queries, id string) (*Claim, error)
 	if err != nil {
 		return nil, notFound(err)
 	}
-	return withParts(ctx, q, row)
+	return withParts(ctx, q, claimFromRow(row.Claim, row.UserName))
 }
 
-func withParts(ctx context.Context, q *store.Queries, row store.Claim) (*Claim, error) {
-	c := claimFromRow(row)
+// withParts fills c with its links, files and history, which are in their own tables.
+func withParts(ctx context.Context, q *store.Queries, c *Claim) (*Claim, error) {
 	var err error
 	if c.Links, err = q.ListClaimLinks(ctx, c.ID); err != nil {
 		return nil, err
@@ -449,9 +452,10 @@ func withParts(ctx context.Context, q *store.Queries, row store.Claim) (*Claim, 
 	return c, nil
 }
 
-func claimFromRow(r store.Claim) *Claim {
+// claimFromRow is the claim of a row and the name its SUBMITTED event holds (NULL for none).
+func claimFromRow(r store.Claim, userName sql.NullString) *Claim {
 	return &Claim{
-		ID: r.ID, ClaimNo: r.ClaimNo.String, UserEmail: r.UserEmail, ClientRequestID: r.ClientRequestID, Status: string(r.Status),
+		ID: r.ID, ClaimNo: r.ClaimNo.String, UserEmail: r.UserEmail, UserName: userName.String, ClientRequestID: r.ClientRequestID, Status: string(r.Status),
 		ActivityID: r.ActivityID, ActivityName: r.ActivityName, CategoryName: r.CategoryName, SubcategoryName: r.SubcategoryName,
 		Coins: int(r.Coins), ApproverKind: catalog.Approver(r.ApproverKind), ApproverEmail: r.ApproverEmail.String,
 		ApproverName: r.ApproverName.String, HouseID: intPtr(r.HouseID), HouseName: r.HouseName.String,

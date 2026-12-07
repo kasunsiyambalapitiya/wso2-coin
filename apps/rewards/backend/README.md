@@ -22,11 +22,12 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal` |
+| `internal/handler` | The access guard, request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`; `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
-| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
+| `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
@@ -190,6 +191,10 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | |
 | `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | |
 | `POST /claims/{claimNo}/withdrawal` | Withdraws a waiting claim; answers the whole `Claim` | 10 a minute, shared with `POST /claims` |
+| `GET /approvals/queue` | The waiting claims routed to the caller, oldest first (`?activityId=&categoryId=&limit=&offset=`), as `{items, total}` | |
+| `GET /approvals/waiting` | Every waiting claim but the caller's, oldest first, same filters; People Operations only (403 without the group) | |
+| `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
+| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 
 ### Details
 
@@ -232,6 +237,22 @@ whole `Claim` as GET does, `Cache-Control: no-store`. One transaction moves it t
 `WAITING` at the version read), gives back its yearly slot if it took one (`counts_toward_limit`), frees its hackathon
 name and adds a `WITHDRAWN` event. A claim that is not waiting is 409 `state_conflict`; of two parallel withdrawals one is
 200 and the other 409. Someone else's or an unknown claim is 404.
+
+The approver side lives under `/approvals`. Every answer of a route whose path starts with `/approvals/` or `/admin/`,
+a 401, 403 or 429 included, carries `Cache-Control: no-store`: `mount` puts `handler.NoStore()` first in the chain of
+such a route, and its handler sets no header of its own (`TestPrivateRoutesAreNotCached`). Nothing about who the caller approves for is remembered between requests: the
+`approvals.Viewer` is built from the token's groups on each call (`AccessGuard.Viewer`), and the queue is a SQL
+filter that mirrors `approvals.RoutedTo` (`TestQueueMatchesRoutingRule` keeps the two equal). A claim is in the
+caller's queue when it is waiting, is not the caller's own, and is sent to them by name (lead or organizer), to a House
+whose group they are in, or, for People Operations, to People Operations or to a House that has no group.
+An item of the three lists is `{claimNo, status, employee: {name, email}, activity, coins, dateCompleted, eventName,
+approver, decision, sentAt, version}`; `approver` is a kind and a name and never an address, and `employee.name` is the
+`actor_name` of the claim's `SUBMITTED` event (`null` when the token gave none). `activityId` and `categoryId` take a
+catalog slug (anything else is 400 before the database is asked); a retired activity or category still filters, because
+its claims still wait. `GET /approvals/claims/{claimNo}` answers who may open it: People Operations (any claim but
+their own), the approver it is routed to, and whoever decided it. The caller's own claim is 403 `own_claim`; a claim
+they may not open and an unknown number are the same 404, never a 403. `canDecide` is true when the claim is waiting
+and the caller may decide it.
 
 ### The local fakes
 

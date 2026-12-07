@@ -32,42 +32,37 @@ VALUES (sqlc.arg(id), sqlc.arg(user_email), sqlc.arg(user_id), sqlc.arg(client_r
 -- Naming updated_at keeps it at the insert time: the claim number is part of sending, not a change.
 UPDATE rw_claims SET claim_no = ?, updated_at = updated_at WHERE id = ?;
 
+-- Every read of a claim fills user_name, the claimant's name, from the claim's SUBMITTED event (NULL when it was
+-- sent with no name): the claim has no column for it. A claim has one SUBMITTED event, written with it.
+
 -- name: GetClaim :one
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE id = ?;
+SELECT sqlc.embed(c), e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.id = ?;
 
 -- name: GetClaimByRequest :one
 -- The caller's claim sent with this clientRequestId: the replay of a send.
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE user_email = ? AND client_request_id = ?;
+SELECT sqlc.embed(c), e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.user_email = ? AND c.client_request_id = ?;
 
 -- name: GetClaimByNo :one
 -- The caller's claim with this number. Someone else's claim and an unknown number are the same no row.
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE user_email = ? AND claim_no = ?;
+SELECT sqlc.embed(c), e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.user_email = ? AND c.claim_no = ?;
 
 -- name: ListClaims :many
 -- The caller's claims, newest first. seq grows with every insert, so it orders the list; it is not in the
 -- (user_email, ...) indexes, but one user's rows are few. A NULL status lists every state.
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE user_email = sqlc.arg(user_email) AND (sqlc.narg(status) IS NULL OR status = sqlc.narg(status))
-ORDER BY seq DESC
+SELECT sqlc.embed(c), e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.user_email = sqlc.arg(user_email) AND (sqlc.narg(status) IS NULL OR c.status = sqlc.narg(status))
+ORDER BY c.seq DESC
 LIMIT ? OFFSET ?;
 
 -- name: CountClaimsByStatus :many

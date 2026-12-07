@@ -95,6 +95,16 @@ func mapUpstreamErrorGeneric(c *gin.Context, err error, fallback string) {
 	writeError(c, http.StatusInternalServerError, fallback)
 }
 
+// NoStore sets Cache-Control: no-store. The route table puts it first in the chain of every /approvals/ and
+// /admin/ route, before the guard and the limiter, so a refusal (401, 403, 429) carries it as well as the
+// handler's answer: these answers hold other people's claims and signed URLs and change as claims are decided.
+func NoStore() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Next()
+	}
+}
+
 // NoRoute is the JSON 404 for unknown paths.
 func NoRoute(c *gin.Context) { writeError(c, http.StatusNotFound, ErrMsgNotFound) }
 
