@@ -65,6 +65,8 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /approvals/waiting":         handler.PermPeopleOps,
 	"GET /approvals/decided":         handler.PermAuthenticated,
 	"GET /approvals/claims/:claimNo": handler.PermAuthenticated,
+	// A decision is the record rule too: the service refuses a claim the caller may not decide with a 404.
+	"POST /approvals/claims/:claimNo/rejection": handler.PermAuthenticated,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
@@ -76,6 +78,9 @@ var expectedLimits = map[string]rateLimit{
 	"DELETE /evidence/:id":             {"evidence", 20},
 	"POST /claims":                     {"claims", 10},
 	"POST /claims/:claimNo/withdrawal": {"claims", 10},
+
+	// Decisions share one bucket with the admin writes (backend-spec §3).
+	"POST /approvals/claims/:claimNo/rejection": {"admin", 60},
 }
 
 func gin2openapi(path string) string {

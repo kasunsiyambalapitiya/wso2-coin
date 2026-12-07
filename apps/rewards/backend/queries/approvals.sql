@@ -105,3 +105,14 @@ SELECT sqlc.embed(c), e.actor_name AS user_name
 FROM rw_claims c
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
 WHERE c.claim_no = ?;
+
+-- name: DecideClaim :execrows
+-- The state change of a decision: one row when the claim was still WAITING at the version the decider read, none
+-- when a parallel decision or withdrawal got there first. The status and decided_at go in one statement, as
+-- ck_claims_decided wants. decided_at and updated_at are two named arguments, because the columns differ in
+-- nullability (one shared name does not compile); the caller gives both the same instant, which also keeps the
+-- update on the store's clock, as WithdrawClaim does. The reason is NULL for an approval.
+UPDATE rw_claims SET status = sqlc.arg(status), decision_reason = sqlc.narg(reason), decided_by_email = sqlc.arg(decided_by_email),
+    decided_by_name = sqlc.narg(decided_by_name), decided_at = sqlc.arg(decided_at), updated_at = sqlc.arg(updated_at),
+    version = version + 1
+WHERE id = sqlc.arg(id) AND status = 'WAITING' AND version = sqlc.arg(version);

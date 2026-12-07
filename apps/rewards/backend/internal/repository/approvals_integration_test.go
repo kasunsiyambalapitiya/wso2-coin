@@ -133,8 +133,8 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 	return f
 }
 
-// decide fakes a decision (Task 4 and 18 write the real ones): the status, the decider and the time in one
-// statement, as ck_claims_decided wants, and the history line.
+// decide fakes a decision at a time of the test's choosing (RejectClaim stamps the store's clock): the status,
+// the decider and the time in one statement, as ck_claims_decided wants, and the history line.
 func (f *approvalFixture) decide(t *testing.T, name, status, byEmail, byName, reason, at string) {
 	t.Helper()
 	var why any

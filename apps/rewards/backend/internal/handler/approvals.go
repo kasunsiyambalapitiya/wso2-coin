@@ -19,6 +19,8 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -31,19 +33,34 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
-// Messages and codes of the approver side (plan call 6). A claim the caller may not see is the ordinary 404.
+// Messages and codes of the approver side (plan call 6). A claim the caller may not see is the ordinary 404. The
+// "already decided" messages name who decided when the token gave a name; they are formats for that name.
 const (
-	ErrMsgOwnClaim          = "You can't decide your own claim."
-	errMsgBadActivityFilter = "activityId must be an activity id."
-	errMsgBadCategoryFilter = "categoryId must be a category id."
+	ErrMsgOwnClaim              = "You can't decide your own claim."
+	ErrMsgAlreadyApprovedBy     = "This claim was already approved by %s."
+	ErrMsgAlreadyRejectedBy     = "This claim was already rejected by %s."
+	ErrMsgAlreadyApproved       = "This claim was already approved."
+	ErrMsgAlreadyRejected       = "This claim was already rejected."
+	ErrMsgClaimWithdrawn        = "The employee withdrew this claim."
+	ErrMsgDecisionStateConflict = "This claim changed since you opened it. Reload it and try again."
+	errMsgBadActivityFilter     = "activityId must be an activity id."
+	errMsgBadCategoryFilter     = "categoryId must be a category id."
+	errMsgBadVersion            = "version is required and must be 1 or more."
 
-	CodeOwnClaim = "own_claim"
+	CodeOwnClaim       = "own_claim"
+	CodeAlreadyDecided = "already_decided"
+	CodeClaimWithdrawn = "claim_withdrawn"
 )
 
-// ApprovalService is the approver detail (approvals.Service). Detail returns approvals.ErrOwnClaim for the
-// viewer's own claim and repository.ErrNotFound for an unknown claim or one the viewer may not view.
+// ApprovalService is the approver detail and the decisions on a claim (approvals.Service). Detail returns
+// approvals.ErrOwnClaim for the viewer's own claim and repository.ErrNotFound for an unknown claim or one the
+// viewer may not view. Reject rejects a claim the viewer saw at version: it returns the claim as it is
+// afterwards, or an *approvals.Error for a reason that is missing or too long, approvals.ErrOwnClaim,
+// repository.ErrNotFound for an unknown claim or one the viewer may not decide, and the store's refusals
+// repository.ErrAlreadyDecided, repository.ErrClaimWithdrawn and repository.ErrStateConflict.
 type ApprovalService interface {
 	Detail(ctx context.Context, v approvals.Viewer, claimNo string) (*repository.Claim, error)
+	Reject(ctx context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int, rawReason string) (*repository.Claim, error)
 }
 
 // ApprovalQueues are the three lists an approver works from (repository.Store). Each answers one page and the
@@ -57,7 +74,8 @@ type ApprovalQueues interface {
 }
 
 // ApprovalsHandler serves the approver side under /approvals: the queue, the list of every waiting claim, the
-// caller's decisions and one claim. The route chain sets Cache-Control (NoStore); these handlers set no header.
+// caller's decisions, one claim and the rejection of one. The route chain sets Cache-Control (NoStore); these
+// handlers set no header.
 type ApprovalsHandler struct {
 	guard  *AccessGuard
 	svc    ApprovalService
@@ -213,13 +231,102 @@ func (h *ApprovalsHandler) Get(c *gin.Context) {
 	case err != nil:
 		writeInternal(c, "approvals: read a claim failed", err)
 	default:
-		writeJSON(c, http.StatusOK, approvalClaimJSON{
-			claimJSON: claimToJSON(claim, u.Email, h.readURL),
-			Employee:  approvalEmployee(claim),
-			Version:   claim.Version,
-			CanDecide: claim.Status == claims.StatusWaiting && approvals.MayDecide(v, approvals.RouteOf(claim)),
-		})
+		writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
 	}
+}
+
+// approvalClaim is claim as its approver u (the viewer v) sees it: the claimant's Claim with its read URLs and
+// "you" on the caller's own history lines, who sent it, its version and whether v can decide it now.
+func (h *ApprovalsHandler) approvalClaim(claim *repository.Claim, u *reqctx.User, v approvals.Viewer) approvalClaimJSON {
+	return approvalClaimJSON{
+		claimJSON: claimToJSON(claim, u.Email, h.readURL),
+		Employee:  approvalEmployee(claim),
+		Version:   claim.Version,
+		CanDecide: claim.Status == claims.StatusWaiting && approvals.MayDecide(v, approvals.RouteOf(claim)),
+	}
+}
+
+// rejectJSON is the POST /approvals/claims/{claimNo}/rejection body. version is the claim's version as the
+// approver opened it; reason is checked (and trimmed) by the service.
+type rejectJSON struct {
+	Version *int   `json:"version"`
+	Reason  string `json:"reason"`
+}
+
+func (b rejectJSON) validate() error {
+	if b.Version == nil || *b.Version < 1 {
+		return errors.New(errMsgBadVersion)
+	}
+	return nil
+}
+
+// Reject answers POST /approvals/claims/{claimNo}/rejection {version, reason}: the approver rejects a waiting
+// claim they may decide, and the answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards
+// (REJECTED, with its decision). A malformed number, a body without a version of 1 or more and an unknown field
+// are 400 before the service is asked; every other refusal is writeDecisionError's. The decider is the caller,
+// named as the token names them. One line is logged for the decision, by claim number and activity.
+func (h *ApprovalsHandler) Reject(c *gin.Context) {
+	claimNo := c.Param("claimNo")
+	if !claims.ParseClaimNo(claimNo) {
+		writeError(c, http.StatusBadRequest, errMsgBadClaimNo)
+		return
+	}
+	var body rejectJSON
+	if !readJSON(c, &body) {
+		return
+	}
+	ctx := c.Request.Context()
+	u := reqctx.UserFrom(ctx)
+	v := h.guard.Viewer(u)
+	claim, err := h.svc.Reject(ctx, v, repository.Decider{Email: u.Email, Name: displayName(u)}, claimNo, *body.Version, body.Reason)
+	if err != nil {
+		writeDecisionError(c, err)
+		return
+	}
+	slog.InfoContext(ctx, "claim_rejected", "claimNo", claim.ClaimNo, "activityId", claim.ActivityID)
+	writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
+}
+
+// writeDecisionError answers a refused decision (a rejection now, an approval later) with its status, errorCode
+// and fixed message: a reason the rule refused is 400 with the rule's own code and message; the caller's own
+// claim is 403 own_claim; a claim they may not decide and an unknown one are the same 404; a claim somebody
+// decided first is 409 already_decided (naming them when the token gave a name), one the employee withdrew 409
+// claim_withdrawn, and one that changed under the approver 409 state_conflict. Anything else is the fixed 500.
+func writeDecisionError(c *gin.Context, err error) {
+	var (
+		rule    *approvals.Error
+		decided repository.ErrAlreadyDecided
+	)
+	switch {
+	case errors.As(err, &rule):
+		writeErrorCode(c, http.StatusBadRequest, rule.Message, rule.Code)
+	case errors.Is(err, approvals.ErrOwnClaim):
+		writeErrorCode(c, http.StatusForbidden, ErrMsgOwnClaim, CodeOwnClaim)
+	case errors.Is(err, repository.ErrNotFound):
+		writeError(c, http.StatusNotFound, ErrMsgNotFound)
+	case errors.As(err, &decided):
+		writeErrorCode(c, http.StatusConflict, alreadyDecidedMessage(decided), CodeAlreadyDecided)
+	case errors.Is(err, repository.ErrClaimWithdrawn):
+		writeErrorCode(c, http.StatusConflict, ErrMsgClaimWithdrawn, CodeClaimWithdrawn)
+	case errors.Is(err, repository.ErrStateConflict):
+		writeErrorCode(c, http.StatusConflict, ErrMsgDecisionStateConflict, CodeStateConflict)
+	default:
+		writeInternal(c, "approvals: decide a claim failed", err)
+	}
+}
+
+// alreadyDecidedMessage says how a claim was decided and, when the token gave the decider a name, by whom.
+func alreadyDecidedMessage(d repository.ErrAlreadyDecided) string {
+	approved := d.Outcome == claims.StatusApproved
+	switch {
+	case approved && d.ByName != "":
+		return fmt.Sprintf(ErrMsgAlreadyApprovedBy, d.ByName)
+	case approved:
+		return ErrMsgAlreadyApproved
+	case d.ByName != "":
+		return fmt.Sprintf(ErrMsgAlreadyRejectedBy, d.ByName)
+	}
+	return ErrMsgAlreadyRejected
 }
 
 // readURL is the 15-minute read URL of an evidence file (nil when evidence storage is off).

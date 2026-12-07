@@ -56,11 +56,13 @@ type app struct {
 
 // Rate limits, one bucket per name and user (backend-spec §3). An upload costs storage and bandwidth, so uploads
 // and their deletes share a small bucket; the organizer search is called as the user types; sending a claim
-// calls HR and transaction-service.
+// calls HR and transaction-service; the decisions on claims and the admin writes share one bucket, as the Swag
+// Store's admin writes do.
 var (
 	limitClaims   = &rateLimit{"claims", 10}
 	limitEvidence = &rateLimit{"evidence", 20}
 	limitSearch   = &rateLimit{"search", 60}
+	limitAdmin    = &rateLimit{"admin", 60}
 )
 
 // routeTable is the whole API except /health and /health/dependencies, which
@@ -90,6 +92,7 @@ func routeTable(a *app) []routeDef {
 		{get, "/approvals/waiting", permPeopleOps, nil, a.approvals.Waiting},
 		{get, "/approvals/decided", permAuthn, nil, a.approvals.Decided},
 		{get, "/approvals/claims/:claimNo", permAuthn, nil, a.approvals.Get},
+		{post, "/approvals/claims/:claimNo/rejection", permAuthn, limitAdmin, a.approvals.Reject},
 	}
 }
 

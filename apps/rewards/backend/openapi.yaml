@@ -621,6 +621,69 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}/rejection:
+    post:
+      summary: "Reject a waiting claim with a reason"
+      description: "Rejects a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}) and the reason, 1 to 500 characters after trimming. One transaction moves the claim to REJECTED (its version goes up by one, and the decision time is set with the status), stores the reason and who decided it, gives back the yearly-limit slot it took (to the year of its dateCompleted, only if it took one, whatever the catalog says now), frees the hackathon name it held so it can be claimed again, and adds a REJECTED event by the caller to its history. Its files and links stay. The decision is final. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome REJECTED and the reason; canDecide is false. Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided. A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer, refusals included, has Cache-Control no-store. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/RejectClaim"
+      responses:
+        "200":
+          description: "Rejected; status is REJECTED, decision holds the reason and who decided, and the history ends with a REJECTED event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits, the body is not JSON, has an unknown or mistyped field, or has no version of 1 or more (no errorCode; the service is not asked); or reason_required (the reason is empty after trimming) or reason_too_long (over 500 characters)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"), whatever roles they hold; or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_decided (somebody approved or rejected it first; the message names them when the token gave a name: \"This claim was already rejected by Nimal Perera.\", else \"This claim was already rejected.\" or \"…approved.\"); claim_withdrawn (\"The employee withdrew this claim.\"); state_conflict (the claim is still waiting but its version is no longer the one sent: \"This claim changed since you opened it. Reload it and try again.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
 components:
   securitySchemes:
     jwtAssertion:
@@ -1310,6 +1373,20 @@ components:
             - "employee"
             - "version"
             - "canDecide"
+    RejectClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 1
+          description: "The claim's version as the caller opened it. A claim still waiting at another version is 409 state_conflict"
+        reason:
+          type: "string"
+          description: "Why the claim is rejected: 1 to 500 characters after trimming. The employee sees it"
+      required:
+        - "version"
+        - "reason"
     DependencyHealth:
       type: "object"
       description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"

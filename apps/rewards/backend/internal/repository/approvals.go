@@ -19,8 +19,11 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
+	"time"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
@@ -141,4 +144,111 @@ func houseIDs(ids []int) []sql.NullInt32 {
 		}
 	}
 	return out
+}
+
+// Decider is who decides a claim: the address and the name the token gives them. Email is the trimmed,
+// lower-case address, as for every stored email; Name is "" when the token names nobody.
+type Decider struct {
+	Email, Name string
+}
+
+// ErrAlreadyDecided refuses a decision on a claim somebody decided first (409 already_decided). Outcome is how
+// it was decided (claims.StatusApproved or claims.StatusRejected) and ByName the decider's name, "" when the
+// token gave none. The name is the approver's to see, so it stays in the field: Error() is fixed text, and a log
+// line made from the error never carries it.
+type ErrAlreadyDecided struct{ Outcome, ByName string }
+
+func (ErrAlreadyDecided) Error() string { return "claim already decided" }
+
+// ErrClaimWithdrawn refuses a decision on a claim its employee withdrew (409 claim_withdrawn).
+var ErrClaimWithdrawn = errors.New("claim was withdrawn")
+
+// decidable is why a claim row cannot be decided at version, or nil when it can: it is waiting and at that
+// version. A decided claim is ErrAlreadyDecided and a withdrawn one ErrClaimWithdrawn, whatever version the
+// decider saw (the first thing they need to know is that it is over); a waiting claim at another version is
+// ErrStateConflict.
+func decidable(row store.Claim, version int) error {
+	switch string(row.Status) {
+	case claims.StatusWaiting:
+		if int(row.Version) != version {
+			return ErrStateConflict
+		}
+		return nil
+	case claims.StatusWithdrawn:
+		return ErrClaimWithdrawn
+	default:
+		return ErrAlreadyDecided{Outcome: string(row.Status), ByName: row.DecidedByName.String}
+	}
+}
+
+// decide moves the waiting claim claimID, which the decider saw at version, to status (claims.StatusApproved or
+// claims.StatusRejected): one UPDATE sets the status, the reason ("" for none), the decider and the decision
+// time (ck_claims_decided), bumps the version and is conditional on the claim still being WAITING at that
+// version; then the APPROVED or REJECTED event by d is written, at the same instant. Every refusal is told apart
+// as decidable does, an unknown claim is ErrNotFound, and a parallel change that wins between the read and the
+// update is read again and refused the same way (a claim that is somehow still waiting is ErrStateConflict).
+// It returns the claim as it was read before the update, for the caller to give back what it held (rejecting)
+// or to pay for it (approving). It runs in the caller's transaction.
+func decide(ctx context.Context, q *store.Queries, claimID string, version int, status string, d Decider, reason string, now time.Time) (store.Claim, error) {
+	found, err := q.GetClaim(ctx, claimID)
+	if err != nil {
+		return store.Claim{}, notFound(err)
+	}
+	row := found.Claim
+	if err := decidable(row, version); err != nil {
+		return store.Claim{}, err
+	}
+	changed, err := q.DecideClaim(ctx, store.DecideClaimParams{
+		Status: store.ClaimStatus(status), Reason: nullStr(reason),
+		DecidedByEmail: nullStr(d.Email), DecidedByName: nullStr(d.Name),
+		DecidedAt: sql.NullTime{Time: now, Valid: true}, UpdatedAt: now,
+		ID: row.ID, Version: row.Version,
+	})
+	if err != nil {
+		return store.Claim{}, err
+	}
+	if changed == 0 { // a parallel decision, withdrawal or change got there first
+		again, err := q.GetClaim(ctx, claimID)
+		if err != nil {
+			return store.Claim{}, notFound(err)
+		}
+		if err := decidable(again.Claim, version); err != nil {
+			return store.Claim{}, err
+		}
+		return store.Claim{}, ErrStateConflict
+	}
+	if err := q.InsertClaimEvent(ctx, store.InsertClaimEventParams{
+		ClaimID: row.ID, Type: store.ClaimEventType(status), ActorEmail: d.Email, ActorName: nullStr(d.Name), At: now,
+	}); err != nil {
+		return store.Claim{}, err
+	}
+	return row, nil
+}
+
+// RejectClaim rejects the waiting claim claimID, which the decider saw at version, with reason (already checked
+// and trimmed) in one transaction, in this order:
+//
+//  1. decide it REJECTED (decide: the refusals, the one conditional UPDATE, the REJECTED event by d);
+//  2. give back what it held (releaseHolds): its yearly slot and its hackathon name, as a withdrawal does.
+//
+// A claim somebody else decided is ErrAlreadyDecided (with who and how), a withdrawn one ErrClaimWithdrawn, a
+// waiting one at another version ErrStateConflict, an unknown id ErrNotFound; each leaves nothing behind. Two
+// rejections at once: one succeeds. The claim is read back in the same transaction, as an approver sees it.
+func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d Decider, reason string) (*Claim, error) {
+	var out *Claim
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		row, err := decide(ctx, q, claimID, version, claims.StatusRejected, d, reason, s.now().UTC())
+		if err != nil {
+			return err
+		}
+		if err := releaseHolds(ctx, q, row); err != nil {
+			return err
+		}
+		out, err = readClaim(ctx, q, row.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

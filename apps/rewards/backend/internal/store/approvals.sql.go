@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"time"
 )
 
 const countDecidedBy = `-- name: CountDecidedBy :one
@@ -111,6 +112,46 @@ func (q *Queries) CountWaitingQueue(ctx context.Context, arg CountWaitingQueuePa
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const decideClaim = `-- name: DecideClaim :execrows
+UPDATE rw_claims SET status = ?, decision_reason = ?, decided_by_email = ?,
+    decided_by_name = ?, decided_at = ?, updated_at = ?,
+    version = version + 1
+WHERE id = ? AND status = 'WAITING' AND version = ?
+`
+
+type DecideClaimParams struct {
+	Status         ClaimStatus
+	Reason         sql.NullString
+	DecidedByEmail sql.NullString
+	DecidedByName  sql.NullString
+	DecidedAt      sql.NullTime
+	UpdatedAt      time.Time
+	ID             string
+	Version        int32
+}
+
+// The state change of a decision: one row when the claim was still WAITING at the version the decider read, none
+// when a parallel decision or withdrawal got there first. The status and decided_at go in one statement, as
+// ck_claims_decided wants. decided_at and updated_at are two named arguments, because the columns differ in
+// nullability (one shared name does not compile); the caller gives both the same instant, which also keeps the
+// update on the store's clock, as WithdrawClaim does. The reason is NULL for an approval.
+func (q *Queries) DecideClaim(ctx context.Context, arg DecideClaimParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, decideClaim,
+		arg.Status,
+		arg.Reason,
+		arg.DecidedByEmail,
+		arg.DecidedByName,
+		arg.DecidedAt,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.Version,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const decidedByList = `-- name: DecidedByList :many
