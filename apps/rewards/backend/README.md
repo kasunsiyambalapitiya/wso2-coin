@@ -19,19 +19,19 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 |---|---|
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
-| `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
+| `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL, email-service (`POST /send-email`, and `GET /sent` for the last 50 emails it was given) and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`; `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) and rejects one (`Reject`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
-| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it) and `EvidenceCleanup`, the hourly job (see Background jobs) |
+| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it), `EvidenceCleanup`, the hourly job, and `Outbox`, the email sender (see Background jobs) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
 ## Developer guide
@@ -125,6 +125,8 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
+| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides, and is the Reply-To and the "Something wrong?" contact of every email. One address, lower-cased; anything else stops startup. Unset: those emails are not sent and no contact is shown |
+| `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). Addresses are lower-cased. A House named twice, or an entry without a House id of 1 or more and an `@` address, stops startup |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host |
 | `DB_PORT` | No | `3306` | MySQL port |
@@ -156,9 +158,15 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
 | `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL. Required with an `http` account URL |
+| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so events in that time never get an email and no backlog goes out when it is switched on. Startup logs that once. It uses the shared OAuth2 app |
+| `EMAIL_SCOPES` | No | none | Scopes asked for the email service; a comma list |
+| `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email |
+| `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list. When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
+| `REWARDS_WEB_URL` | With `EMAIL_BASE_URL` | none | One WSO2's address, the base of the links in emails (`https`; loopback `http` is allowed). A value that is not a secure URL stops startup |
 
-Every base URL must be `https` (loopback `http` is allowed). Startup never calls Azure: a Blob outage or a
-missing role cannot stop the service from starting.
+Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is allowed). With
+`AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` included, must be loopback. Startup never calls
+Azure or the email service: an outage or a missing role cannot stop the service from starting.
 
 ## Authentication
 
@@ -213,7 +221,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | Route | What it does | Limit |
 |---|---|---|
 | `GET /health` | Liveness; skips auth | |
-| `GET /health/dependencies` | `database`, `transactionService`, `hrEntity`, `evidence`; skips auth | |
+| `GET /health/dependencies` | `database`, `transactionService`, `hrEntity`, `evidence`, `email`; skips auth | |
 | `GET /catalog` | The launch date, the claim window and the active activity tree | |
 | `GET /users/me` | The caller, their `canClaim`, lead name and House, and their roles; never fails because of HR | |
 | `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | |
@@ -312,6 +320,9 @@ and `nohouse…` (no House). `nolead…` and the lead themselves (who has no lea
 activity; a House activity for `nohouse…` goes to People Operations. Everyone has two wallets, except `nowallet…`, who
 has none. The directory query behind `GET /employees` lists ten people of every status (`jane.doe`, `john.smith`, `alex.kim`, `priya.shah`,
 `sam.taylor`, the lead, and others), and honours the `Active` filter, so `GET /employees?q=jane` finds someone.
+The email fake (set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL` in `.env`) accepts
+`POST /send-email` and sends nothing: `GET /sent` returns the last 50 emails it was given, oldest first, as
+`{subject, to, html}`.
 
 ## Background jobs
 

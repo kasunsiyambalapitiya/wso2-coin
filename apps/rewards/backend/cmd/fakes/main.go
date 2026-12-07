@@ -15,16 +15,17 @@
 // under the License.
 
 // Command fakes serves local fakes of the upstreams the Rewards backend calls
-// (transaction-service, HR Entity GraphQL and an OAuth2 token endpoint) on one
-// loopback port, so the backend runs without Choreo:
+// (transaction-service, HR Entity GraphQL, email-service and an OAuth2 token
+// endpoint) on one loopback port, so the backend runs without Choreo:
 //
 //	go run ./cmd/fakes
 //
-// Point TRANSACTION_SERVICE_BASE_URL at http://127.0.0.1:8081, HR_ENTITY_BASE_URL
-// at http://127.0.0.1:8081/graphql and OAUTH2_TOKEN_URL at
-// http://127.0.0.1:8081/token. FAKES_ADDR changes the address; it must be a
-// loopback one. All state is in memory and lost on exit. Local use only:
-// nothing here is verified.
+// Point TRANSACTION_SERVICE_BASE_URL and EMAIL_BASE_URL at
+// http://127.0.0.1:8081, HR_ENTITY_BASE_URL at http://127.0.0.1:8081/graphql
+// and OAUTH2_TOKEN_URL at http://127.0.0.1:8081/token. The email fake sends
+// nothing: GET /sent lists the last 50 emails it was given. FAKES_ADDR changes
+// the address; it must be a loopback one. All state is in memory and lost on
+// exit. Local use only: nothing here is verified.
 package main
 
 import (
@@ -99,6 +100,7 @@ func newHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /wallets/me", handleWalletsMe)
 	mux.HandleFunc("POST /graphql", handleGraphQL)
+	newMailbox().register(mux)
 	return mux
 }
 

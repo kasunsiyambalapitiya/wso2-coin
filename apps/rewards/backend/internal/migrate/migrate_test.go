@@ -17,6 +17,8 @@
 package migrate
 
 import (
+	"slices"
+	"strconv"
 	"testing"
 	"testing/fstest"
 
@@ -64,9 +66,29 @@ func TestFilesRejectsBadNames(t *testing.T) {
 	}
 }
 
+// The embedded set holds the first schema file, and Latest is the file with the highest number, whatever is added
+// after 0001: a later migration needs no edit here. The highest number is worked out from the names, not from
+// the order Files returns them in, which is what Latest reads.
 func TestEmbeddedMigrationsListed(t *testing.T) {
+	files, err := Files(migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(files, "0001_rewards_schema.sql") {
+		t.Fatalf("files = %v, want 0001_rewards_schema.sql among them", files)
+	}
+	highest, highestNo := "", -1
+	for _, name := range files {
+		no, err := strconv.Atoi(name[:4]) // Files has checked the NNNN_ prefix
+		if err != nil {
+			t.Fatal(err)
+		}
+		if no > highestNo {
+			highest, highestNo = name, no
+		}
+	}
 	latest, err := Latest(migrations.FS)
-	if err != nil || latest != "0001_rewards_schema.sql" {
-		t.Fatalf("latest = %q, %v", latest, err)
+	if err != nil || latest != highest {
+		t.Fatalf("latest = %q, %v, want the highest-numbered file %q", latest, err, highest)
 	}
 }

@@ -27,3 +27,5 @@ sql:
           rw_claims_approver_kind: ApproverKind
           rw_claims_status: ClaimStatus
           rw_claim_events_type: ClaimEventType
+          rw_email_outbox: EmailOutbox
+          rw_email_outbox_status: EmailStatus

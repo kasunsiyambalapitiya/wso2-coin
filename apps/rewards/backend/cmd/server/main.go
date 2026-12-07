@@ -44,6 +44,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/jobs"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/submit"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
@@ -68,6 +69,7 @@ func run() error {
 	if !cfg.Auth.ValidatorEnabled {
 		slog.Warn("AUTH_TOKEN_VALIDATOR_ENABLED=false: tokens are decoded without a signature check (local only)")
 	}
+	warnMissingRecipients(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -119,6 +121,9 @@ func run() error {
 		return err
 	}
 
+	// Email is optional: without EMAIL_BASE_URL nothing is queued and the outbox job does not run.
+	mailer, emailProbe := newEmail(cfg, repo)
+
 	guard := handler.NewAccessGuard(cfg.Access)
 	sender := submit.New(submit.Deps{
 		Activities: repo, Employees: employees, Directory: directory, Wallets: coinsClient, Claims: repo,
@@ -130,6 +135,7 @@ func run() error {
 			handler.ErrProbe("transactionService", coinsClient.Health),
 			handler.ErrProbe("hrEntity", hrClient.Health),
 			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
+			emailProbe,
 		}),
 		catalog:   handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
 		users:     handler.NewUsersHandler(guard, employees, repo),
@@ -145,7 +151,9 @@ func run() error {
 	blobs.Start(jobsCtx) // fetches and renews the evidence-signing key in the background
 	var runner *jobs.Runner
 	if cfg.JobsEnabled {
-		if jobList := backgroundJobs(cfg, repo, blobs, installID); len(jobList) > 0 {
+		common := notifications.Common{WebURL: cfg.WebURL, ContactEmail: cfg.PeopleOpsEmail}
+		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common}
+		if jobList := backgroundJobs(cfg, deps); len(jobList) > 0 {
 			// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
 			// which may be as small as one connection.
 			lockDB, err := openDB(ctx, cfg)
@@ -158,7 +166,7 @@ func run() error {
 			runner = jobs.NewRunner(repo)
 			runner.Start(jobsCtx, jobList)
 		} else {
-			slog.Info("no background jobs: evidence storage is not configured")
+			slog.Info("no background jobs: neither email nor evidence storage is configured")
 		}
 	} else {
 		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
@@ -205,6 +213,27 @@ func run() error {
 		runner.Stop(shutdownCtx) // within the same deadline
 	}
 	return err
+}
+
+// emailSwitch turns email queueing on (repository.Store).
+type emailSwitch interface{ EnableEmail() }
+
+// newEmail sets up email from the settings. With EMAIL_BASE_URL it turns queueing on in the repository and returns
+// the sender (the debug redirect around the email-service client when EMAIL_DEBUG_RECIPIENTS is set) and a health
+// probe that asks the service. Without it nothing is queued and there is no sender, so the outbox job is not built:
+// the probe says not_configured and startup logs that once. It calls nothing.
+func newEmail(cfg *Config, queue emailSwitch) (notifications.Sender, handler.Probe) {
+	if cfg.Email.BaseURL == "" {
+		slog.Warn("email is not configured: no email is queued")
+		return nil, handler.Probe{Name: "email", Check: func(context.Context) string { return handler.StatusNotConfigured }}
+	}
+	client := notifications.NewEmailClient(notifications.EmailConfig{
+		BaseURL: cfg.Email.BaseURL, TokenURL: cfg.Email.TokenURL, ClientID: cfg.Email.ClientID,
+		ClientSecret: cfg.Email.ClientSecret, Scopes: cfg.Email.Scopes, FromAddress: cfg.EmailFromAddress,
+		Timeout: cfg.UpstreamTimeout,
+	})
+	queue.EnableEmail()
+	return notifications.WithDebugRedirect(client, cfg.EmailDebug), handler.ErrProbe("email", client.Health)
 }
 
 // newEvidenceClient builds the Blob client from the settings: the disabled client when EVIDENCE_ACCOUNT_URL

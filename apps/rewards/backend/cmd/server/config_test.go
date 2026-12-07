@@ -17,6 +17,8 @@
 package main
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,6 +27,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 )
 
 func baseEnv() map[string]string {
@@ -238,6 +242,191 @@ func TestParseHouseGroups(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("parseHouseGroups(%q) = %v, %v; want %v", raw, got, err, want)
 		}
+	}
+}
+
+// emailEnv is baseEnv with email switched on.
+func emailEnv() map[string]string {
+	env := baseEnv()
+	env["EMAIL_BASE_URL"] = "https://email.example"
+	env["EMAIL_FROM_ADDRESS"] = "rewards@wso2.com"
+	env["REWARDS_WEB_URL"] = "https://one.example"
+	return env
+}
+
+// Email is optional and off by default: no base URL, nothing else needed.
+func TestConfigEmailOffByDefault(t *testing.T) {
+	cfg, err := loadConfig(envFunc(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Email.BaseURL != "" || cfg.EmailFromAddress != "" || cfg.WebURL != "" || cfg.PeopleOpsEmail != "" ||
+		len(cfg.EmailDebug) != 0 || len(cfg.HouseApproverEmails) != 0 {
+		t.Fatalf("email defaults: %+v", cfg)
+	}
+}
+
+// With EMAIL_BASE_URL set the sender address and the link base are required, and every problem is named at once.
+func TestConfigEmail(t *testing.T) {
+	cfg, err := loadConfig(envFunc(emailEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Email.BaseURL != "https://email.example" || cfg.EmailFromAddress != "rewards@wso2.com" || cfg.WebURL != "https://one.example" {
+		t.Fatalf("email: %+v", cfg)
+	}
+	if cfg.Email.TokenURL != cfg.OAuth2TokenURL || cfg.Email.ClientID != "cid" || cfg.Email.ClientSecret != "secret" {
+		t.Fatalf("email must use the shared OAuth2 app: %+v", cfg.Email)
+	}
+
+	env := baseEnv()
+	env["EMAIL_BASE_URL"] = "https://email.example"
+	_, err = loadConfig(envFunc(env))
+	if err == nil || !strings.Contains(err.Error(), "EMAIL_FROM_ADDRESS") || !strings.Contains(err.Error(), "REWARDS_WEB_URL") {
+		t.Fatalf("a base URL without a from address or a web URL: err = %v, want both named", err)
+	}
+
+	for name, tc := range map[string]struct{ key, value, want string }{
+		"http web url":          {"REWARDS_WEB_URL", "http://one.example", "REWARDS_WEB_URL"},
+		"web url without host":  {"REWARDS_WEB_URL", "one.example", "REWARDS_WEB_URL"},
+		"web url with password": {"REWARDS_WEB_URL", "https://user:pw@one.example", "REWARDS_WEB_URL"},
+		"http email service":    {"EMAIL_BASE_URL", "http://email.example", "EMAIL_BASE_URL"},
+		"empty from address":    {"EMAIL_FROM_ADDRESS", " ", "EMAIL_FROM_ADDRESS"},
+		"empty web url":         {"REWARDS_WEB_URL", "", "REWARDS_WEB_URL"},
+	} {
+		env := emailEnv()
+		env[tc.key] = tc.value
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to name %s", name, err, tc.want)
+		}
+	}
+
+	// A web URL is checked whenever it is set, and loopback http is fine for a local run.
+	env = baseEnv()
+	env["REWARDS_WEB_URL"] = "http://one.example"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_WEB_URL") {
+		t.Errorf("http web url with email off: err = %v, want it named", err)
+	}
+	env = emailEnv()
+	env["REWARDS_WEB_URL"] = "http://localhost:3000"
+	env["EMAIL_BASE_URL"] = "http://127.0.0.1:8081"
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.WebURL != "http://localhost:3000" {
+		t.Errorf("loopback http: %v, %v", cfg, err)
+	}
+}
+
+// The email service joins the loopback rule of a run with the token validator off.
+func TestConfigEmailAndTheLoopbackRule(t *testing.T) {
+	env := emailEnv()
+	env["AUTH_TOKEN_VALIDATOR_ENABLED"] = "false"
+	env["TRANSACTION_SERVICE_BASE_URL"] = "http://localhost:8081"
+	env["HR_ENTITY_BASE_URL"] = "http://127.0.0.1:8081/graphql"
+	env["OAUTH2_TOKEN_URL"] = "http://localhost:8081/token"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EMAIL_BASE_URL") {
+		t.Fatalf("a remote email service with the validator off: err = %v, want EMAIL_BASE_URL named", err)
+	}
+	env["EMAIL_BASE_URL"] = "http://127.0.0.1:8081"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Fatalf("a loopback email service with the validator off: %v", err)
+	}
+}
+
+// The recipients: addresses are trimmed and lower-cased at load; the mailing list of People Operations and of the
+// Houses is optional (startup warns); a malformed one stops startup without echoing the address.
+func TestConfigEmailRecipients(t *testing.T) {
+	env := emailEnv()
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "  People-Ops@WSO2.com "
+	env["REWARDS_HOUSE_APPROVER_EMAILS"] = "3:Phoenix@wso2.com, 4:griffin@WSO2.com"
+	env["EMAIL_DEBUG_RECIPIENTS"] = "Dev@wso2.com, ,qa@wso2.com"
+	cfg, err := loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PeopleOpsEmail != "people-ops@wso2.com" {
+		t.Errorf("people ops = %q", cfg.PeopleOpsEmail)
+	}
+	if want := map[int]string{3: "phoenix@wso2.com", 4: "griffin@wso2.com"}; !reflect.DeepEqual(cfg.HouseApproverEmails, want) {
+		t.Errorf("house emails = %v, want %v", cfg.HouseApproverEmails, want)
+	}
+	if want := []string{"dev@wso2.com", "qa@wso2.com"}; !reflect.DeepEqual(cfg.EmailDebug, want) {
+		t.Errorf("debug recipients = %q, want %q", cfg.EmailDebug, want)
+	}
+
+	for _, bad := range []string{"people-ops", "@wso2.com", "people-ops@", "a@b@wso2.com", "people ops@wso2.com", "a@wso2.com,b@wso2.com"} {
+		env := emailEnv()
+		env["REWARDS_PEOPLE_OPS_EMAIL"] = bad
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_PEOPLE_OPS_EMAIL") || strings.Contains(err.Error(), bad) {
+			t.Errorf("%q: err = %v, want REWARDS_PEOPLE_OPS_EMAIL named and the value not echoed", bad, err)
+		}
+	}
+	for _, bad := range []string{"3:phoenix@wso2.com,3:x@wso2.com", "3:nope"} {
+		env := emailEnv()
+		env["REWARDS_HOUSE_APPROVER_EMAILS"] = bad
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_EMAILS") {
+			t.Errorf("%q: err = %v, want REWARDS_HOUSE_APPROVER_EMAILS named", bad, err)
+		}
+	}
+}
+
+func TestParseHouseEmails(t *testing.T) {
+	good := map[string]map[int]string{
+		"":                                  {},
+		" , ":                               {},
+		"3:Phoenix@wso2.com":                {3: "phoenix@wso2.com"},
+		" 3 : phoenix@wso2.com , 12:b@c.d,": {3: "phoenix@wso2.com", 12: "b@c.d"},
+		"03:a@b.c":                          {3: "a@b.c"},
+	}
+	for raw, want := range good {
+		got, err := parseHouseEmails(raw)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("parseHouseEmails(%q) = %v, %v; want %v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{
+		"3:phoenix@wso2.com,3:x@wso2.com", // one address per House
+		"3:a@b.c,3:a@b.c",                 // a House named twice is an error even when the address is the same
+		"3:nope", "3", "3:", ":a@b.c", "x:a@b.c", "0:a@b.c", "-1:a@b.c", "+3:a@b.c", "3.5:a@b.c", "99999999999999999999:a@b.c",
+		"3:a@b.c,4",
+		"3:" + strings.Repeat("a", 320) + "@wso2.com", // longer than the outbox column
+	} {
+		got, err := parseHouseEmails(raw)
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_EMAILS") {
+			t.Errorf("parseHouseEmails(%.40q) = %v, %v; want an error naming the variable", raw, got, err)
+		}
+		if err != nil && strings.Contains(raw, "@") && strings.Contains(err.Error(), "@") {
+			t.Errorf("parseHouseEmails(%.40q) echoed an address: %v", raw, err)
+		}
+	}
+}
+
+// Startup says what the recipient settings leave undelivered: People Operations with no address, and a House that
+// has an approver group but no address (its claims then go to People Operations).
+func TestWarnMissingRecipients(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	cfg := &Config{Access: handler.AccessConfig{HouseGroups: map[int][]string{3: {"g3"}, 4: {"g4"}, 5: {"g5"}}},
+		HouseApproverEmails: map[int]string{4: "griffin@wso2.com"}}
+	warnMissingRecipients(cfg)
+	got := buf.String()
+	if strings.Count(got, "WARN") != 3 || !strings.Contains(got, "REWARDS_PEOPLE_OPS_EMAIL") ||
+		!strings.Contains(got, "houseId=3") || !strings.Contains(got, "houseId=5") || strings.Contains(got, "houseId=4") {
+		t.Errorf("warnings = %q, want one for People Operations and for Houses 3 and 5", got)
+	}
+	if strings.Contains(got, "@") {
+		t.Errorf("a warning holds an address: %q", got)
+	}
+
+	buf.Reset()
+	cfg.PeopleOpsEmail = "people-ops@wso2.com"
+	cfg.HouseApproverEmails = map[int]string{3: "a@wso2.com", 4: "b@wso2.com", 5: "c@wso2.com"}
+	warnMissingRecipients(cfg)
+	if buf.Len() != 0 {
+		t.Errorf("everything set, yet warned: %q", buf.String())
 	}
 }
 

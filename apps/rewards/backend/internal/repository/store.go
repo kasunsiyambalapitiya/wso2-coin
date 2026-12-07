@@ -24,6 +24,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -52,6 +53,9 @@ type Store struct {
 	locks *sql.DB // job locks; db until UseLockPool
 	q     *store.Queries
 	now   func() time.Time
+
+	// emailOn is whether enqueue writes outbox rows (EnableEmail). It starts off.
+	emailOn atomic.Bool
 }
 
 // New wraps db.

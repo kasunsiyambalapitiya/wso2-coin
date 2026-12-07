@@ -1,0 +1,123 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
+)
+
+const (
+	// outboxLease is how long a claimed email stays invisible to the next claim.
+	outboxLease = 5 * time.Minute
+
+	// reasonRunes is the length of rw_email_outbox.last_error, in characters.
+	reasonRunes = 256
+)
+
+// OutboxEmail is one queued email, as the sender job gets it. Attempts is how many were made before this claim
+// (the claim itself counts one more in the row).
+type OutboxEmail struct {
+	ID       int64
+	Template string
+	To       string
+	Payload  []byte
+	Attempts int
+}
+
+// EnableEmail turns email queueing on. A new Store has it off: until this is called (the server does it when
+// EMAIL_BASE_URL is set) enqueue writes nothing, so no backlog builds up while nothing sends (plan's call 21).
+// Call it before the store is shared, as the server does at startup.
+func (s *Store) EnableEmail() { s.emailOn.Store(true) }
+
+// enqueue adds one outbox row in the caller's transaction q, so the email exists exactly when the change that
+// causes it was committed. It writes nothing while email is off, and nothing for an empty address. The address is
+// trimmed and lower-cased (the column compares byte for byte and refuses a capital). A dedupe key that is already
+// there is ignored, so a replayed step never queues twice. payload is encoded as JSON; it holds what the template
+// needs and never evidence content (no note, link or file).
+func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) error {
+	if !s.emailOn.Load() {
+		return nil
+	}
+	to = strings.ToLower(strings.TrimSpace(to))
+	if to == "" {
+		return nil
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode %s payload: %w", template, err)
+	}
+	return q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
+}
+
+// QueueEmail adds one outbox row outside any other change (a job's digest). See enqueue.
+func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) error {
+	return s.enqueue(ctx, s.q, template, to, payload, dedupe)
+}
+
+// ClaimDueEmails takes up to 20 due rows, oldest first, with FOR UPDATE SKIP LOCKED, and leases them for five
+// minutes in the same transaction, so sending happens outside it and replicas never share a row. The lease counts
+// one attempt and moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again.
+func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
+	var out []OutboxEmail
+	now := s.now().UTC()
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		out = nil // a deadlock retry starts the claim again
+		rows, err := q.DueEmails(ctx, now)
+		if err != nil || len(rows) == 0 {
+			return err
+		}
+		ids := make([]int64, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts)})
+		}
+		return q.LeaseEmails(ctx, store.LeaseEmailsParams{NextAttemptAt: now.Add(outboxLease), Ids: ids})
+	})
+	return out, err
+}
+
+// EmailSent marks a row sent.
+func (s *Store) EmailSent(ctx context.Context, id int64) error { return s.q.MarkEmailSent(ctx, id) }
+
+// EmailRetry schedules the next attempt after a failure. The lease already counted the attempt. reason is what
+// the sender may keep (a status or an error number, never a response body).
+func (s *Store) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
+	return s.q.MarkEmailRetry(ctx, store.MarkEmailRetryParams{NextAttemptAt: next.UTC(), LastError: reasonColumn(reason), ID: id})
+}
+
+// EmailFailed gives up on a row: it is never claimed again.
+func (s *Store) EmailFailed(ctx context.Context, id int64, reason string) error {
+	return s.q.MarkEmailFailed(ctx, store.MarkEmailFailedParams{LastError: reasonColumn(reason), ID: id})
+}
+
+// reasonColumn fits a failure reason to last_error: bytes that are not UTF-8 are dropped, which a strict utf8mb4
+// column refuses, and the text is cut to the column's 256 characters.
+func reasonColumn(reason string) sql.NullString {
+	reason = strings.ToValidUTF8(reason, "")
+	if utf8.RuneCountInString(reason) > reasonRunes {
+		reason = string([]rune(reason)[:reasonRunes])
+	}
+	return nullStr(reason)
+}

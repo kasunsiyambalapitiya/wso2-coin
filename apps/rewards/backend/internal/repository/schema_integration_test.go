@@ -149,6 +149,8 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 			VALUES ('you@wso2.com', 'hackathon', 'key', 2027, 'c-1')`,
 		`INSERT INTO rw_evidence_files (id, owner_email, blob_path, file_name, content_type, size_bytes)
 			VALUES ('e-1', 'you@wso2.com', 'blob/e-1', 'f.pdf', 'application/pdf', 10)`,
+		`INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key)
+			VALUES ('claim_waiting', 'you@wso2.com', '{}', 'claim_waiting:c-1')`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -173,9 +175,9 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	// Eight at milestone 1; a lower bound keeps a query that matches nothing from passing.
-	if len(cols) < 8 {
-		t.Fatalf("found %d email columns, want at least 8", len(cols))
+	// Eight at milestone 1, and the outbox's to_email; a lower bound keeps a query that matches nothing from passing.
+	if len(cols) < 9 {
+		t.Fatalf("found %d email columns, want at least 9", len(cols))
 	}
 
 	for _, c := range cols {
