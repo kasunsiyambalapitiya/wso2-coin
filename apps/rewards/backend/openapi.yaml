@@ -49,6 +49,40 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /users/me/limits:
+    get:
+      summary: "The caller's yearly limits"
+      description: "Every active activity with a yearly limit, in shelf order, with how many of its slots the caller's waiting and approved claims hold in the year (the calendar year of the date completed). An activity nothing was sent for has used 0. Rejected and withdrawn claims do not count."
+      parameters:
+        - name: "year"
+          in: "query"
+          required: false
+          description: "A year from 2000 to 2100. Defaults to the current year in UTC"
+          schema:
+            type: "integer"
+            minimum: 2000
+            maximum: 2100
+      responses:
+        "200":
+          description: "OK; an empty array when no active activity has a limit"
+          content:
+            application/json:
+              schema:
+                type: "array"
+                items:
+                  "$ref": "#/components/schemas/Limit"
+        "400":
+          description: "year is not a whole number from 2000 to 2100 (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
   /catalog:
     get:
       summary: "Claim rules and the activity catalog"
@@ -101,6 +135,349 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
+  /employees:
+    get:
+      summary: "Organizer search over the active employees in HR"
+      description: "Finds the person to name as organizer on a claim. q is matched, in any case, against the start of a first name, a last name, a full name (first and last) or an email; q must be at least 3 characters after trimming, counted as characters. Returns at most 10 people sorted by name, never the caller, with lower-case emails. The directory is the list of active employees, loaded from HR once per HR_DIRECTORY_TTL (default 24 h) and shared by every request; an older copy is served while HR is down. Only when HR is down and no copy has been loaded yet is the answer 503. Rate limited to 60 requests a minute per user."
+      parameters:
+        - name: "q"
+          in: "query"
+          required: true
+          description: "At least 3 characters after trimming"
+          schema:
+            type: "string"
+            minLength: 3
+      responses:
+        "200":
+          description: "At most 10 matches; an empty array when nobody matches"
+          content:
+            application/json:
+              schema:
+                type: "array"
+                maxItems: 10
+                items:
+                  "$ref": "#/components/schemas/Employee"
+        "400":
+          description: "q is missing or shorter than 3 characters (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "HR failed and there is no copy of the directory to search (errorCode hr_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+  /evidence:
+    post:
+      summary: "Upload one evidence file"
+      description: "multipart/form-data with exactly one part named file; any other part, a second file or an empty file is 400. The type is decided from the file's bytes (PDF, JPEG or PNG): the part's own Content-Type and file name are not trusted. The whole upload is read before any refusal. At most 5 MiB (EVIDENCE_MAX_UPLOAD_BYTES), and at most 10 uploads that no claim has taken yet and that can still be sent (an upload older than EVIDENCE_ORPHAN_TTL, 24 hours by default, no longer counts). The file is private: it is read back only through a 15-minute signed URL on GET /claims/{claimNo} and in the withdrawal response. The upload belongs to no claim until POST /claims names its id in evidenceIds; one that is never sent is deleted once it is older than EVIDENCE_ORPHAN_TTL (24 hours by default) plus one hour. Rate limited to 20 requests a minute together with DELETE /evidence/{id}."
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: "object"
+              required: ["file"]
+              properties:
+                file:
+                  type: "string"
+                  format: "binary"
+            encoding:
+              file:
+                contentType: "application/pdf, image/jpeg, image/png"
+      responses:
+        "201":
+          description: "Stored"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EvidenceUpload"
+        "400":
+          description: "Malformed multipart, no file, more than one file, another field, or an empty file"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "The caller already holds 10 uploads that no claim has taken and that are not older than EVIDENCE_ORPHAN_TTL (errorCode upload_limit)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The file is over EVIDENCE_MAX_UPLOAD_BYTES (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "415":
+          description: "Not multipart/form-data, or a file that is not PDF, JPEG or PNG judged from its bytes (errorCode unsupported_file)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "Storage is not set up (errorCode evidence_not_configured) or Blob refused the file (errorCode evidence_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+  /evidence/{id}:
+    delete:
+      summary: "Delete one of the caller's own uploads that no claim has taken"
+      description: "Removes the file and its row. Someone else's upload, one already sent with a claim and an unknown id are all the same 404. If the file cannot be removed from storage the upload stays and the answer is 503, so the call can be repeated."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        "204":
+          description: "Deleted"
+        "400":
+          description: "id is not a UUID"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "Storage is not set up (errorCode evidence_not_configured) or Blob refused the delete (errorCode evidence_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+  /claims:
+    get:
+      summary: "List the caller's claims"
+      description: "The caller's claims, newest first, a page at a time. An item is the Claim without note, evidence, links and history (GET /claims/{claimNo} has those). total is the number of claims in the list before paging (with status, the claims in that state); counts is how many claims the caller has in each of the four states, always all four, whatever status says. Not cached (Cache-Control no-store)."
+      parameters:
+        - name: "status"
+          in: "query"
+          required: false
+          description: "Only the claims in this state; upper or lower case. Absent or empty lists every state"
+          schema:
+            type: "string"
+            enum:
+              - "WAITING"
+              - "APPROVED"
+              - "REJECTED"
+              - "WITHDRAWN"
+        - name: "limit"
+          in: "query"
+          required: false
+          description: "Page size, 1 to 100. Defaults to 50"
+          schema:
+            type: "integer"
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: "offset"
+          in: "query"
+          required: false
+          description: "Claims to skip, 0 or more. Defaults to 0"
+          schema:
+            type: "integer"
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: "OK; items is an empty array when there is nothing to list"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ClaimList"
+        "400":
+          description: "status is not one of the four states, or limit or offset is out of range (no errorCode, the message names the field)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+    post:
+      summary: "Send a claim"
+      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CreateClaim"
+      responses:
+        "200":
+          description: "A claim with this clientRequestId already exists: that claim"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Claim"
+        "201":
+          description: "Sent"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Claim"
+        "400":
+          description: "Bad JSON, an unknown or mistyped field, a clientRequestId or evidenceIds entry that is not a UUID, an evidenceIds entry named twice, a malformed dateCompleted, no walletAddress or an unknown activityId (no errorCode, the message names the field); or a rule: date_before_launch, date_in_future, date_outside_window, note_required, note_too_long, evidence_required, too_many_files, too_many_links, invalid_link, activity_not_claimable, organizer_not_allowed, organizer_is_self, organizer_not_found, event_name_required, event_name_not_allowed, event_name_too_long, evidence_not_usable (an upload that is not the caller's, already sent, or older than EVIDENCE_ORPHAN_TTL, 24 hours by default)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "not_wso2; not_active_employee (the HR status is not Active or Marked leaver, or HR has no record); wallet_not_owned (walletAddress is not one of the caller's own wallets)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "409":
+          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "HR or its directory failed (errorCode hr_unavailable; the claim is not sent), or transaction-service failed (errorCode coins_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+  /claims/{claimNo}:
+    get:
+      summary: "One of the caller's claims, with its evidence and history"
+      description: "The whole Claim: note, links, history, and every uploaded file with a read URL that works for 15 minutes and downloads the file under its own name. A file's url is null when evidence storage is off or holds no signing key. Someone else's claim and an unknown number are the same 404. Not cached (Cache-Control no-store): the URLs are signed and the status changes."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits, as POST /claims returned it"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Claim"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /claims/{claimNo}/withdrawal:
+    post:
+      summary: "Withdraw a waiting claim"
+      description: "Withdraws the caller's claim while it is WAITING, in one transaction: the claim becomes WITHDRAWN (its version goes up by one), the yearly-limit slot it took is given back to the year of its dateCompleted (only if it took one, whatever the catalog says now), the hackathon name it held is freed so it can be claimed again, and a WITHDRAWN event by the caller is added to its history. Its files and links stay. No body. The answer is the whole Claim, as GET /claims/{claimNo} returns it (read URLs included), so a page can replace what it holds. Two withdrawals of one claim at once: one is 200, the other 409. Someone else's claim and an unknown number are the same 404. Not cached (Cache-Control no-store). Rate limited to 10 requests a minute per user, together with POST /claims."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits, as POST /claims returned it"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "Withdrawn; status is WITHDRAWN and the history ends with a WITHDRAWN event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Claim"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "state_conflict: the claim is no longer WAITING (approved, rejected or withdrawn already, or changed by a parallel request)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
 components:
   securitySchemes:
     jwtAssertion:
@@ -300,9 +677,323 @@ components:
         - "walletAddress"
         - "balance"
         - "defaultWallet"
+    Employee:
+      type: "object"
+      description: "One active employee as the organizer search shows them. No other HR field is returned"
+      properties:
+        email:
+          type: "string"
+          description: "Work email, lower-case"
+        firstName:
+          type: "string"
+        lastName:
+          type: "string"
+      required:
+        - "email"
+        - "firstName"
+        - "lastName"
+    Limit:
+      type: "object"
+      properties:
+        activityId:
+          type: "string"
+        maxPerYear:
+          type: "integer"
+        used:
+          type: "integer"
+          description: "Waiting and approved claims in the year"
+      required:
+        - "activityId"
+        - "maxPerYear"
+        - "used"
+    CreateClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        clientRequestId:
+          type: "string"
+          format: "uuid"
+          description: "Made by the form once and sent again on a retry: a repeated id returns the first claim"
+        activityId:
+          type: "string"
+        dateCompleted:
+          type: "string"
+          format: "date"
+        note:
+          type: "string"
+          description: "1 to 500 characters after trimming"
+        walletAddress:
+          type: "string"
+          description: "One of the caller's own wallets (GET /wallets)"
+        evidenceIds:
+          type: "array"
+          maxItems: 3
+          items:
+            type: "string"
+            format: "uuid"
+          description: "Ids from POST /evidence: the caller's own uploads not yet sent with a claim"
+        links:
+          type: "array"
+          maxItems: 3
+          items:
+            type: "string"
+            maxLength: 2048
+          description: "https links. At least one file or link is required"
+        organizerEmail:
+          type: "string"
+          nullable: true
+          description: "Only for ORGANIZER and ORGANIZER_OR_PEOPLE_OPS activities: an active employee from GET /employees, not the caller"
+        eventName:
+          type: "string"
+          nullable: true
+          description: "Required for hackathon activities (3 to 120 characters), absent or null for the rest"
+      required:
+        - "clientRequestId"
+        - "activityId"
+        - "dateCompleted"
+        - "note"
+        - "walletAddress"
+    ClaimActivity:
+      type: "object"
+      description: "The activity as it was when the claim was sent"
+      properties:
+        id:
+          type: "string"
+        name:
+          type: "string"
+        category:
+          type: "string"
+        subcategory:
+          type: "string"
+      required:
+        - "id"
+        - "name"
+        - "category"
+        - "subcategory"
+    ClaimApprover:
+      type: "object"
+      description: "Who reviews the claim, resolved when it was sent. Never an email"
+      properties:
+        kind:
+          type: "string"
+          enum:
+            - "LEAD"
+            - "ORGANIZER"
+            - "PEOPLE_OPS"
+            - "HOUSE_OR_PEOPLE_OPS"
+        name:
+          type: "string"
+          nullable: true
+          description: "The lead's or organizer's name; null for the other kinds"
+        house:
+          type: "string"
+          nullable: true
+          description: "The House name for HOUSE_OR_PEOPLE_OPS; null otherwise, or when HR has no name for the House"
+      required:
+        - "kind"
+        - "name"
+        - "house"
+    ClaimDecision:
+      type: "object"
+      properties:
+        outcome:
+          type: "string"
+          enum:
+            - "APPROVED"
+            - "REJECTED"
+        reason:
+          type: "string"
+          nullable: true
+          description: "Set when rejected"
+        byName:
+          type: "string"
+          nullable: true
+        at:
+          type: "string"
+          format: "date-time"
+      required:
+        - "outcome"
+        - "reason"
+        - "byName"
+        - "at"
+    ClaimEvidence:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        fileName:
+          type: "string"
+        sizeBytes:
+          type: "integer"
+          format: "int64"
+        contentType:
+          type: "string"
+        url:
+          type: "string"
+          nullable: true
+          description: "A 15-minute read URL, given by GET /claims/{claimNo} and the withdrawal response; null in POST /claims and in lists, and null everywhere when evidence storage is off or holds no signing key"
+      required:
+        - "id"
+        - "fileName"
+        - "sizeBytes"
+        - "contentType"
+        - "url"
+    ClaimEvent:
+      type: "object"
+      properties:
+        type:
+          type: "string"
+          enum:
+            - "SUBMITTED"
+            - "WITHDRAWN"
+            - "APPROVED"
+            - "REJECTED"
+        at:
+          type: "string"
+          format: "date-time"
+        by:
+          type: "string"
+          description: "\"you\" for the caller, else the person's name"
+      required:
+        - "type"
+        - "at"
+        - "by"
+    ClaimSummary:
+      type: "object"
+      description: "A claim as a list shows it: the Claim without note, evidence, links and history"
+      properties:
+        claimNo:
+          type: "string"
+          pattern: "^RW-[0-9]{4,}$"
+        status:
+          type: "string"
+          enum:
+            - "WAITING"
+            - "APPROVED"
+            - "REJECTED"
+            - "WITHDRAWN"
+        activity:
+          "$ref": "#/components/schemas/ClaimActivity"
+        coins:
+          type: "integer"
+          description: "Fixed when the claim was sent"
+        dateCompleted:
+          type: "string"
+          format: "date"
+        walletAddress:
+          type: "string"
+        approver:
+          "$ref": "#/components/schemas/ClaimApprover"
+        eventName:
+          type: "string"
+          nullable: true
+          description: "The hackathon name as typed; null for other activities"
+        # The ClaimDecision schema inline, as for Me.house: OpenAPI 3.0 applies nullable only beside an explicit
+        # type, and an allOf member would still reject null.
+        decision:
+          type: "object"
+          nullable: true
+          properties:
+            outcome:
+              type: "string"
+              enum:
+                - "APPROVED"
+                - "REJECTED"
+            reason:
+              type: "string"
+              nullable: true
+              description: "Set when rejected"
+            byName:
+              type: "string"
+              nullable: true
+            at:
+              type: "string"
+              format: "date-time"
+          required:
+            - "outcome"
+            - "reason"
+            - "byName"
+            - "at"
+        createdAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+      required:
+        - "claimNo"
+        - "status"
+        - "activity"
+        - "coins"
+        - "dateCompleted"
+        - "walletAddress"
+        - "approver"
+        - "eventName"
+        - "decision"
+        - "createdAt"
+        - "updatedAt"
+    Claim:
+      description: "A claim with its note, evidence, links and history"
+      allOf:
+        - "$ref": "#/components/schemas/ClaimSummary"
+        - type: "object"
+          properties:
+            note:
+              type: "string"
+            evidence:
+              type: "array"
+              items:
+                "$ref": "#/components/schemas/ClaimEvidence"
+            links:
+              type: "array"
+              items:
+                type: "string"
+            history:
+              type: "array"
+              items:
+                "$ref": "#/components/schemas/ClaimEvent"
+          required:
+            - "note"
+            - "evidence"
+            - "links"
+            - "history"
+    ClaimCounts:
+      type: "object"
+      description: "How many claims the caller has in each state, all four always present"
+      properties:
+        WAITING:
+          type: "integer"
+        APPROVED:
+          type: "integer"
+        REJECTED:
+          type: "integer"
+        WITHDRAWN:
+          type: "integer"
+      required:
+        - "WAITING"
+        - "APPROVED"
+        - "REJECTED"
+        - "WITHDRAWN"
+    ClaimList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/ClaimSummary"
+        total:
+          type: "integer"
+          description: "Claims in the list before paging: with a status filter, the claims in that state"
+        counts:
+          "$ref": "#/components/schemas/ClaimCounts"
+      required:
+        - "items"
+        - "total"
+        - "counts"
     DependencyHealth:
       type: "object"
-      description: "One entry per dependency: ok, error or not_configured"
+      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"
       properties:
         database:
           type: "string"
@@ -310,3 +1001,30 @@ components:
           type: "string"
         hrEntity:
           type: "string"
+        evidence:
+          type: "string"
+          description: "ok, not_configured, or key_unavailable when read URLs cannot be signed (no delegation key)"
+    EvidenceUpload:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+          description: "Send this in evidenceIds on POST /claims"
+        fileName:
+          type: "string"
+          description: "The name shown back to the user: base name, no control characters, at most 120 characters. Text only"
+        sizeBytes:
+          type: "integer"
+          format: "int64"
+        contentType:
+          type: "string"
+          enum:
+            - "application/pdf"
+            - "image/jpeg"
+            - "image/png"
+      required:
+        - "id"
+        - "fileName"
+        - "sizeBytes"
+        - "contentType"

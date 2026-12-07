@@ -1,0 +1,472 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"time"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
+)
+
+// The refusals of the send transaction (backend-spec §8.1 step 8). Each leaves nothing behind: no claim, no
+// quota slot, no attached upload.
+var (
+	// ErrLimitReached: the activity's yearly limit is used for the year of the date completed (409 limit_reached).
+	ErrLimitReached = errors.New("yearly limit reached")
+	// ErrEvidenceNotUsable: an upload is not the caller's, is already attached, or is older than the orphan TTL
+	// (400 evidence_not_usable).
+	ErrEvidenceNotUsable = errors.New("evidence not usable")
+	// ErrActivityInactive: the activity was retired (409 activity_inactive).
+	ErrActivityInactive = errors.New("activity inactive")
+	// ErrDuplicateRequest: the caller already has a claim with this clientRequestId, which a parallel send of the
+	// same request committed first. The caller reads that claim (ClaimByRequest) and replays it.
+	ErrDuplicateRequest = errors.New("a claim with this request id exists")
+)
+
+// ErrStateConflict refuses a withdrawal of a claim that is not WAITING: decided or withdrawn already, or changed
+// by someone else between the read and the update (409 state_conflict).
+var ErrStateConflict = errors.New("claim is not waiting")
+
+// ErrEventClaimed refuses a second waiting or approved claim for one hackathon name in a year (design §5.9; 409
+// event_already_claimed). ClaimNo is the claim that holds the name. The message is shown to the employee.
+type ErrEventClaimed struct{ ClaimNo string }
+
+func (e ErrEventClaimed) Error() string {
+	return fmt.Sprintf("You already claimed this hackathon in %s.", e.ClaimNo)
+}
+
+// The index names a duplicate-entry error is told apart by (the MySQL message ends "for key 'table.index'").
+const (
+	keyClaimRequest = "uq_claims_request"
+	keyPrimary      = "PRIMARY"
+)
+
+// Event types of a claim's history (rw_claim_events.type).
+const (
+	EventSubmitted = "SUBMITTED"
+	EventWithdrawn = "WITHDRAWN"
+	EventApproved  = "APPROVED"
+	EventRejected  = "REJECTED"
+)
+
+// Event is one line of a claim's history. ActorEmail is for deciding who "you" is; it is never returned.
+type Event struct {
+	Type       string
+	ActorEmail string
+	ActorName  string // "" when NULL
+	At         time.Time
+}
+
+// NewClaim is a claim the send-claim service has checked, with the snapshot it is stored with (design D6):
+// the activity's names and coins, and the resolved approver. MaxPerYear and EventGroup are the activity's limit
+// and hackathon group at send time; they decide the quota and the name-key steps. EventName and EventKey are
+// set exactly when EventGroup is. Emails are trimmed and lower-cased; the dates are civil dates as midnight UTC.
+type NewClaim struct {
+	UserEmail       string
+	UserID          string
+	UserName        string // the claimant's display name, on the SUBMITTED event; "" for none
+	ClientRequestID string
+
+	ActivityID      string
+	ActivityName    string
+	CategoryName    string
+	SubcategoryName string
+	Coins           int
+	MaxPerYear      *int // nil: no yearly limit
+
+	// Approver is stored as it is: kind, email and name, and the House exactly for HOUSE_OR_PEOPLE_OPS, so the
+	// schema's ck_claims_house holds.
+	Approver catalog.Resolved
+
+	EventGroup string // "" unless the activity has one (hackathon)
+	EventName  string // as typed, trimmed
+	EventKey   string // claims.EventKey(EventName)
+
+	DateCompleted  time.Time
+	Note           string
+	WalletAddress  string
+	OrganizerEmail string // "" when none was named
+}
+
+// Claim is a stored claim: the fields of the API's Claim (backend-spec §6.3) and the internal ones a handler
+// needs to decide what to show. ApproverEmail and UserEmail are never returned to a client. Strings are "" for
+// NULL; HouseID and DecidedAt are nil for NULL. Links, Evidence and History are in their stored order.
+type Claim struct {
+	ID              string
+	ClaimNo         string
+	UserEmail       string
+	ClientRequestID string
+	Status          string // claims.Status*
+
+	ActivityID      string
+	ActivityName    string
+	CategoryName    string
+	SubcategoryName string
+	Coins           int
+
+	ApproverKind  catalog.Approver // LEAD, ORGANIZER, PEOPLE_OPS or HOUSE_OR_PEOPLE_OPS
+	ApproverEmail string
+	ApproverName  string
+	HouseID       *int
+	HouseName     string
+
+	EventName         string
+	DateCompleted     time.Time
+	Note              string
+	WalletAddress     string
+	CountsTowardLimit bool
+
+	DecisionReason string
+	DecidedByName  string
+	DecidedAt      *time.Time
+
+	Version   int
+	CreatedAt time.Time
+	UpdatedAt time.Time
+
+	Links    []string
+	Evidence []Upload
+	History  []Event
+}
+
+// InsertClaim stores a checked claim in one transaction (backend-spec §8.1 step 8), in this order:
+//
+//  1. lock the uploads named in evidenceIDs; each must be the caller's, unattached and younger than orphanTTL,
+//     else ErrEvidenceNotUsable;
+//  2. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
+//  3. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
+//     ErrDuplicateRequest;
+//  4. insert the links, attach the uploads and write the SUBMITTED event;
+//  5. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
+//     number of the claim that holds the name.
+//
+// Any refusal rolls everything back, so the uploads stay usable for a corrected send. The claim is read back in
+// the same transaction, with its links, files and history.
+func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
+	if (n.EventGroup == "") != (n.EventKey == "") {
+		return nil, errors.New("repository: a claim has an event key exactly when its activity has an event group")
+	}
+	year := int16(n.DateCompleted.Year()) // #nosec G115 -- the date checks keep it between the launch and today
+	var out *Claim
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		now := s.now().UTC()
+		if err := lockUploads(ctx, q, n.UserEmail, evidenceIDs, now.Add(-orphanTTL)); err != nil {
+			return err
+		}
+		if n.MaxPerYear != nil {
+			if err := takeSlot(ctx, q, n.UserEmail, n.ActivityID, year, *n.MaxPerYear); err != nil {
+				return err
+			}
+		}
+		id := newID()
+		seq, err := q.InsertClaim(ctx, insertParams(id, n, now))
+		if duplicateKey(err) == keyClaimRequest {
+			return ErrDuplicateRequest
+		}
+		if err != nil {
+			return err
+		}
+		if err := q.SetClaimNo(ctx, store.SetClaimNoParams{ClaimNo: nullStr(claims.FormatClaimNo(uint64(seq))), ID: id}); err != nil { // #nosec G115 -- an AUTO_INCREMENT value is positive
+			return err
+		}
+		for i, l := range links {
+			if err := q.InsertClaimLink(ctx, store.InsertClaimLinkParams{ClaimID: id, Url: l, SortOrder: int32(i)}); err != nil { // #nosec G115 -- at most 3 links
+				return err
+			}
+		}
+		if len(evidenceIDs) > 0 {
+			if err := q.AttachEvidence(ctx, store.AttachEvidenceParams{
+				ClaimID: nullStr(id), AttachedAt: nullTime(&now), Ids: evidenceIDs,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := q.InsertClaimEvent(ctx, store.InsertClaimEventParams{
+			ClaimID: id, Type: store.ClaimEventType(EventSubmitted), ActorEmail: n.UserEmail, ActorName: nullStr(n.UserName), At: now,
+		}); err != nil {
+			return err
+		}
+		if n.EventGroup != "" {
+			if err := claimEventKey(ctx, q, n, year, id); err != nil {
+				return err
+			}
+		}
+		out, err = readClaim(ctx, q, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// WithdrawClaim withdraws email's claim claimNo (backend-spec §8.2) in one transaction, in this order:
+//
+//  1. read the claim; someone else's and an unknown number are ErrNotFound, one that is not WAITING is
+//     ErrStateConflict;
+//  2. move it to WITHDRAWN, bumping its version, only while it is still WAITING at the version read: a parallel
+//     withdrawal or decision that got there first leaves no row and is ErrStateConflict too;
+//  3. when the claim took a yearly slot (counts_toward_limit, not what the catalog says now), give it back to
+//     the year of its date completed;
+//  4. when it holds a hackathon name, free the name;
+//  5. write the WITHDRAWN event by email, named actorName ("" for none).
+//
+// Evidence and links stay with the claim. The claim is read back in the same transaction.
+func (s *Store) WithdrawClaim(ctx context.Context, email, claimNo, actorName string) (*Claim, error) {
+	var out *Claim
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		row, err := q.GetClaimByNo(ctx, store.GetClaimByNoParams{UserEmail: email, ClaimNo: nullStr(claimNo)})
+		if err != nil {
+			return notFound(err)
+		}
+		if string(row.Status) != claims.StatusWaiting {
+			return ErrStateConflict
+		}
+		now := s.now().UTC()
+		changed, err := q.WithdrawClaim(ctx, store.WithdrawClaimParams{ID: row.ID, Version: row.Version, UpdatedAt: now})
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return ErrStateConflict
+		}
+		if row.CountsTowardLimit {
+			released, err := q.ReleaseQuotaSlot(ctx, store.ReleaseQuotaSlotParams{
+				UserEmail: row.UserEmail, ActivityID: row.ActivityID, Year: int16(row.DateCompleted.Year()), // #nosec G115 -- the year the send stored it under
+			})
+			if err != nil {
+				return err
+			}
+			if released == 0 { // the count was already 0: withdraw anyway, and leave a trace of the drift
+				slog.WarnContext(ctx, "quota_release_skipped", "claimNo", row.ClaimNo.String, "activityId", row.ActivityID)
+			}
+		}
+		if row.EventKey.Valid {
+			if err := q.DeleteEventKeyByClaim(ctx, row.ID); err != nil {
+				return err
+			}
+		}
+		if err := q.InsertClaimEvent(ctx, store.InsertClaimEventParams{
+			ClaimID: row.ID, Type: store.ClaimEventType(EventWithdrawn), ActorEmail: email, ActorName: nullStr(actorName), At: now,
+		}); err != nil {
+			return err
+		}
+		out, err = readClaim(ctx, q, row.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// lockUploads locks the caller's uploads among ids and refuses the send unless every id is one of them, not yet
+// attached, and created after cutoff.
+func lockUploads(ctx context.Context, q *store.Queries, owner string, ids []string, cutoff time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := q.LockEvidenceForClaim(ctx, store.LockEvidenceForClaimParams{OwnerEmail: owner, Ids: ids})
+	if err != nil {
+		return err
+	}
+	if len(rows) != len(ids) { // someone else's, unknown, or the same id twice
+		return ErrEvidenceNotUsable
+	}
+	for _, r := range rows {
+		if r.ClaimID.Valid || !r.CreatedAt.After(cutoff) {
+			return ErrEvidenceNotUsable
+		}
+	}
+	return nil
+}
+
+// takeSlot takes one of max slots for (email, activity, year). The upsert makes sure the row exists and locks
+// it; the conditional update is what refuses the slot past the limit.
+func takeSlot(ctx context.Context, q *store.Queries, email, activityID string, year int16, max int) error {
+	if err := q.EnsureQuota(ctx, store.EnsureQuotaParams{UserEmail: email, ActivityID: activityID, Year: year}); err != nil {
+		return err
+	}
+	taken, err := q.TakeQuotaSlot(ctx, store.TakeQuotaSlotParams{
+		UserEmail: email, ActivityID: activityID, Year: year, MaxPerYear: int8(max), // #nosec G115 -- max_per_year is a TINYINT
+	})
+	if err != nil {
+		return err
+	}
+	if taken == 0 {
+		return ErrLimitReached
+	}
+	return nil
+}
+
+// claimEventKey inserts the claim's hackathon name key. When the name is taken it reads the holder's number
+// while this transaction still holds the lock the failed insert took on that key, so the holder cannot be
+// withdrawn in between.
+func claimEventKey(ctx context.Context, q *store.Queries, n NewClaim, year int16, claimID string) error {
+	err := q.InsertEventKey(ctx, store.InsertEventKeyParams{
+		UserEmail: n.UserEmail, EventGroup: n.EventGroup, EventKey: n.EventKey, Year: year, ClaimID: claimID,
+	})
+	if duplicateKey(err) != keyPrimary {
+		return err
+	}
+	holder, herr := q.GetEventKeyHolder(ctx, store.GetEventKeyHolderParams{
+		UserEmail: n.UserEmail, EventGroup: n.EventGroup, EventKey: n.EventKey, Year: year,
+	})
+	if herr != nil {
+		return fmt.Errorf("read the claim that holds a hackathon name: %w", herr)
+	}
+	return ErrEventClaimed{ClaimNo: holder.String}
+}
+
+func insertParams(id string, n NewClaim, now time.Time) store.InsertClaimParams {
+	p := store.InsertClaimParams{
+		ID: id, UserEmail: n.UserEmail, UserID: n.UserID, ClientRequestID: n.ClientRequestID,
+		ActivityID: n.ActivityID, ActivityName: n.ActivityName, CategoryName: n.CategoryName, SubcategoryName: n.SubcategoryName,
+		Coins:         int32(n.Coins), // #nosec G115 -- catalog coins are checked by SyncCatalog
+		ApproverKind:  store.ApproverKind(n.Approver.Kind),
+		ApproverEmail: nullStr(n.Approver.Email), ApproverName: nullStr(n.Approver.Name),
+		EventName: nullStr(n.EventName), EventKey: nullStr(n.EventKey),
+		DateCompleted: n.DateCompleted, Note: n.Note, WalletAddress: n.WalletAddress,
+		CountsTowardLimit: n.MaxPerYear != nil, OrganizerEmail: nullStr(n.OrganizerEmail), CreatedAt: now,
+	}
+	if h := n.Approver.House; h != nil {
+		p.HouseID = nullInt(&h.ID)
+		p.HouseName = nullStr(h.Name)
+	}
+	return p
+}
+
+// ClaimByRequest returns email's claim sent with requestID, with its links, files and history, or ErrNotFound.
+func (s *Store) ClaimByRequest(ctx context.Context, email, requestID string) (*Claim, error) {
+	row, err := s.q.GetClaimByRequest(ctx, store.GetClaimByRequestParams{UserEmail: email, ClientRequestID: requestID})
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return withParts(ctx, s.q, row)
+}
+
+// ListClaims returns email's claims, newest first (highest seq), limit of them from offset, with the number of
+// claims email has in each state. status is "" for every state or one of claims.Status*; it narrows items and
+// total, not counts. counts always has all four states; total is the size of the list before paging, so it is
+// counts[status] (or the sum of all four) as read here. An item has no links, files or history: they are
+// ClaimDetail's.
+func (s *Store) ListClaims(ctx context.Context, email, status string, limit, offset int) (items []Claim, total int, counts map[string]int, err error) {
+	rows, err := s.q.CountClaimsByStatus(ctx, email)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	counts = map[string]int{claims.StatusWaiting: 0, claims.StatusApproved: 0, claims.StatusRejected: 0, claims.StatusWithdrawn: 0}
+	for _, r := range rows {
+		counts[string(r.Status)] = int(r.N)
+	}
+	if status == "" {
+		for _, n := range counts {
+			total += n
+		}
+	} else {
+		total = counts[status]
+	}
+	list, err := s.q.ListClaims(ctx, store.ListClaimsParams{
+		UserEmail: email, Status: store.NullClaimStatus{ClaimStatus: store.ClaimStatus(status), Valid: status != ""},
+		Limit: capInt32(limit), Offset: capInt32(offset),
+	})
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	items = make([]Claim, 0, len(list))
+	for _, r := range list {
+		items = append(items, *claimFromRow(r))
+	}
+	return items, total, counts, nil
+}
+
+// capInt32 is n for the LIMIT and OFFSET of a query, held to what an INT holds: an offset past it is past the
+// last row anyway, and it must not wrap to a small one.
+func capInt32(n int) int32 { return int32(min(n, math.MaxInt32)) } // #nosec G115 -- held to MaxInt32 here
+
+// ClaimDetail returns email's claim claimNo with its links, files and history, or ErrNotFound. Someone else's
+// claim and an unknown number are the same ErrNotFound.
+func (s *Store) ClaimDetail(ctx context.Context, email, claimNo string) (*Claim, error) {
+	row, err := s.q.GetClaimByNo(ctx, store.GetClaimByNoParams{UserEmail: email, ClaimNo: nullStr(claimNo)})
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return withParts(ctx, s.q, row)
+}
+
+// readClaim reads the claim id with its links, files and history.
+func readClaim(ctx context.Context, q *store.Queries, id string) (*Claim, error) {
+	row, err := q.GetClaim(ctx, id)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return withParts(ctx, q, row)
+}
+
+func withParts(ctx context.Context, q *store.Queries, row store.Claim) (*Claim, error) {
+	c := claimFromRow(row)
+	var err error
+	if c.Links, err = q.ListClaimLinks(ctx, c.ID); err != nil {
+		return nil, err
+	}
+	files, err := q.ListClaimEvidence(ctx, nullStr(c.ID))
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		c.Evidence = append(c.Evidence, uploadFromRow(f))
+	}
+	events, err := q.ListClaimEvents(ctx, c.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range events {
+		c.History = append(c.History, Event{Type: string(e.Type), ActorEmail: e.ActorEmail, ActorName: e.ActorName.String, At: e.At})
+	}
+	return c, nil
+}
+
+func claimFromRow(r store.Claim) *Claim {
+	return &Claim{
+		ID: r.ID, ClaimNo: r.ClaimNo.String, UserEmail: r.UserEmail, ClientRequestID: r.ClientRequestID, Status: string(r.Status),
+		ActivityID: r.ActivityID, ActivityName: r.ActivityName, CategoryName: r.CategoryName, SubcategoryName: r.SubcategoryName,
+		Coins: int(r.Coins), ApproverKind: catalog.Approver(r.ApproverKind), ApproverEmail: r.ApproverEmail.String,
+		ApproverName: r.ApproverName.String, HouseID: intPtr(r.HouseID), HouseName: r.HouseName.String,
+		EventName: r.EventName.String, DateCompleted: r.DateCompleted, Note: r.Note, WalletAddress: r.WalletAddress,
+		CountsTowardLimit: r.CountsTowardLimit, DecisionReason: r.DecisionReason.String, DecidedByName: r.DecidedByName.String,
+		DecidedAt: timePtr(r.DecidedAt), Version: int(r.Version), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+}
+
+func uploadFromRow(r store.EvidenceFile) Upload {
+	u := Upload{
+		ID: r.ID, OwnerEmail: r.OwnerEmail, BlobPath: r.BlobPath, FileName: r.FileName,
+		ContentType: r.ContentType, SizeBytes: r.SizeBytes, CreatedAt: r.CreatedAt,
+	}
+	if r.ClaimID.Valid {
+		claimID := r.ClaimID.String
+		u.ClaimID = &claimID
+	}
+	return u
+}

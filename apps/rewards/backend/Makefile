@@ -15,7 +15,7 @@ test: vet
 # whose user may create and drop databases, e.g. root:pw@tcp(127.0.0.1:3306)/
 test-integration:
 	@test -n "$$REWARDS_TEST_DATABASE_URL" || (echo "set REWARDS_TEST_DATABASE_URL"; exit 1)
-	go test -race -count=1 ./internal/migrate/... ./internal/repository/... ./cmd/seed/...
+	go test -race -count=1 ./internal/migrate/... ./internal/repository/... ./internal/jobs/... ./cmd/seed/...
 
 build: test
 	go build -o $(BINARY) ./cmd/server

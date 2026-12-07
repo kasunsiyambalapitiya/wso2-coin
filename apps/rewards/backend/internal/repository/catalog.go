@@ -144,11 +144,6 @@ type CatalogSeed struct {
 	Activities    []SeedActivity
 }
 
-var validApprovers = map[catalog.Approver]bool{
-	catalog.ApproverLead: true, catalog.ApproverPeopleOps: true, catalog.ApproverHouseOrPeopleOps: true,
-	catalog.ApproverOrganizer: true, catalog.ApproverOrganizerOrPeopleOps: true, catalog.ApproverAutomatic: true,
-}
-
 // check refuses a seed that is empty, repeats a slug, points at a parent it does not list, or holds a value
 // the schema would refuse, with a message that names the slug.
 func (cs CatalogSeed) check() error {
@@ -184,7 +179,7 @@ func (cs CatalogSeed) check() error {
 			return fmt.Errorf("activity %q: coins %d out of range", a.ID, a.Coins)
 		case a.MaxPerYear != nil && (*a.MaxPerYear < 1 || *a.MaxPerYear > math.MaxInt8):
 			return fmt.Errorf("activity %q: max per year %d out of range", a.ID, *a.MaxPerYear)
-		case !validApprovers[a.Approver]:
+		case !a.Approver.Valid():
 			return fmt.Errorf("activity %q: unknown approver %q", a.ID, a.Approver)
 		}
 		acts[a.ID] = true

@@ -14,8 +14,8 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Rewards schema, milestone 1: the activity catalog, claims with their evidence, yearly quotas and the
--- job state (backend-spec §7). Every table carries the rw_ prefix (database team rule); constraint and
+-- Rewards schema, milestone 1: the activity catalog, claims with their evidence, yearly quotas, the job
+-- state and the install id (backend-spec §7). Every table carries the rw_ prefix (database team rule); constraint and
 -- index names leave it out: uq_ unique, idx_ plain, fk_ foreign key, ck_ check. Constraint names are unique
 -- per schema in MySQL, so each names its table.
 -- Slugs (catalog ids) are ASCII and compared byte for byte; claim, upload and request ids are CHAR(36) ascii
@@ -233,3 +233,18 @@ CREATE TABLE IF NOT EXISTS rw_job_state (
     last_status VARCHAR(20)  NULL,
     PRIMARY KEY (job)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- One row: this database's install id, made once by MySQL's UUID() (lower-case, with dashes). Every evidence
+-- blob of this database lives under claims/{install_id}/, and the cleanup job lists and deletes nothing else, so
+-- two databases pointed at one container never delete each other's files. A replay keeps the row (and the id);
+-- the server refuses to start without it. A restored database keeps its id; a recreated one gets a new id and
+-- leaves the old one's files alone.
+CREATE TABLE IF NOT EXISTS rw_install (
+    id         TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    install_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (id),
+    CONSTRAINT ck_install_single CHECK (id = 1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+INSERT INTO rw_install (id, install_id) VALUES (1, UUID()) ON DUPLICATE KEY UPDATE id = id;

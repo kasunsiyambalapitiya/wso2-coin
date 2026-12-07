@@ -22,6 +22,7 @@ sql:
           rw_claim_event_key: ClaimEventKey
           rw_evidence_file: EvidenceFile
           rw_job_state: JobState
+          rw_install: Install
           rw_activities_approver: ActivityApprover
           rw_claims_approver_kind: ApproverKind
           rw_claims_status: ClaimStatus

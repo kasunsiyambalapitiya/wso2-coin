@@ -1,0 +1,137 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package repository
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+)
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+var deadlock = &mysql.MySQLError{Number: errDeadlock, Message: "Deadlock found when trying to get lock"}
+
+// A transaction that keeps deadlocking is tried 1 + txRetries times. Only the tries that are followed by
+// another one are logged as retried: the last failure is returned, not announced as a retry.
+func TestRetryTxLogsOnlyRealRetries(t *testing.T) {
+	logs := captureLogs(t)
+	calls := 0
+	err := retryTx(context.Background(), func() error { calls++; return deadlock })
+	if !errors.Is(err, deadlock) {
+		t.Fatalf("err = %v, want the deadlock", err)
+	}
+	if calls != txRetries+1 {
+		t.Fatalf("%d tries, want %d", calls, txRetries+1)
+	}
+	if n := strings.Count(logs.String(), "transaction retried"); n != txRetries {
+		t.Fatalf("%d retry log lines, want %d:\n%s", n, txRetries, logs)
+	}
+}
+
+func TestRetryTxStopsOnSuccessOrOtherErrors(t *testing.T) {
+	logs := captureLogs(t)
+	other := errors.New("not a deadlock")
+	for name, tc := range map[string]struct {
+		answers []error
+		want    error
+		calls   int
+	}{
+		"first try works":       {[]error{nil}, nil, 1},
+		"other error":           {[]error{other}, other, 1},
+		"deadlock, then works":  {[]error{deadlock, nil}, nil, 2},
+		"lock wait, then other": {[]error{&mysql.MySQLError{Number: errLockWait}, other}, other, 2},
+	} {
+		logs.Reset()
+		calls := 0
+		err := retryTx(context.Background(), func() error { err := tc.answers[calls]; calls++; return err })
+		if !errors.Is(err, tc.want) || calls != tc.calls {
+			t.Errorf("%s: err %v after %d tries, want %v after %d", name, err, calls, tc.want, tc.calls)
+		}
+		if n := strings.Count(logs.String(), "transaction retried"); n != tc.calls-1 {
+			t.Errorf("%s: %d retry log lines, want %d", name, n, tc.calls-1)
+		}
+	}
+}
+
+// The wait between tries ends when the request does: a client that went away does not keep a connection
+// sleeping, and the caller gets the context's error.
+func TestRetryTxWaitEndsWithTheContext(t *testing.T) {
+	captureLogs(t)
+	prev := txBackoff
+	txBackoff = time.Hour
+	t.Cleanup(func() { txBackoff = prev })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	done := make(chan error, 1)
+	go func() {
+		done <- retryTx(ctx, func() error { calls++; return deadlock })
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if calls != 1 {
+			t.Fatalf("%d tries, want 1", calls)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the backoff ignored the cancelled context")
+	}
+}
+
+// The claim flow tells its two duplicate keys apart by the index name at the end of the MySQL message (MySQL 8
+// writes "table.index"; older servers the index alone). The quoted entry comes first and is the user's data,
+// so a value that looks like a key name cannot fool it.
+func TestDuplicateKey(t *testing.T) {
+	dup := func(msg string) error { return &mysql.MySQLError{Number: errDuplicateEntry, Message: msg} }
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"request":          {dup("Duplicate entry 'you@wso2.com-6f1c0e5e' for key 'rw_claims.uq_claims_request'"), "uq_claims_request"},
+		"event key":        {dup("Duplicate entry 'you@wso2.com-hackathon-code fest-2027' for key 'rw_claim_event_keys.PRIMARY'"), "PRIMARY"},
+		"no table":         {dup("Duplicate entry 'x' for key 'uq_claims_request'"), "uq_claims_request"},
+		"wrapped":          {fmt.Errorf("insert: %w", dup("Duplicate entry 'x' for key 'rw_claims.uq_claims_request'")), "uq_claims_request"},
+		"look-alike value": {dup("Duplicate entry 'for key 'rw_claim_event_keys.PRIMARY'' for key 'rw_claims.uq_claims_request'"), "uq_claims_request"},
+		"no key named":     {dup("Duplicate entry 'x'"), ""},
+		"deadlock":         {deadlock, ""},
+		"other error":      {errors.New("for key 'PRIMARY'"), ""},
+		"nil":              {nil, ""},
+	} {
+		if got := duplicateKey(tc.err); got != tc.want {
+			t.Errorf("%s: duplicateKey = %q, want %q", name, got, tc.want)
+		}
+	}
+}

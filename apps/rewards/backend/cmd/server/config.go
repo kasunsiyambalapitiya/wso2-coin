@@ -242,7 +242,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 		WriteTimeout:       e.duration("REST_WRITE_TIMEOUT", 60*time.Second),
 		UpstreamTimeout:    e.duration("UPSTREAM_TIMEOUT", 25*time.Second),
 		CORSAllowedOrigins: splitComma(e.str("CORS_ALLOWED_ORIGINS")),
-		JobsEnabled:        !strings.EqualFold(e.str("JOBS_ENABLED"), "false"),
+		JobsEnabled:        e.boolOn("JOBS_ENABLED"),
 		JWKSEndpoint:       e.must("AUTH_JWKS_ENDPOINT"),
 	}
 	e.secureURL("AUTH_JWKS_ENDPOINT", c.JWKSEndpoint)

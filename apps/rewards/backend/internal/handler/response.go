@@ -45,6 +45,7 @@ const (
 const (
 	CodeNotWSO2          = "not_wso2"
 	CodeCoinsUnavailable = "coins_unavailable"
+	CodeHRUnavailable    = "hr_unavailable"
 )
 
 type errorBody struct {

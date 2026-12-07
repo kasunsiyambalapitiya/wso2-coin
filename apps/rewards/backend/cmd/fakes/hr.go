@@ -17,14 +17,17 @@
 package main
 
 import (
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 )
 
 // The default employee has this lead, in House 3 (Phoenix). The lead is an employee too, so a second
 // lookup resolves; the lead has no lead of their own. An email whose local part starts with
 // noLeadPrefix has no managerEmail, and one starting with noHousePrefix has no House: the gaps the
-// backend must survive.
+// backend must survive. A Lead activity for a user with no lead is refused (409 no_lead); a missing House
+// goes to People Operations.
 const (
 	fakeLeadEmail = "lead.manager@wso2.com"
 	noLeadPrefix  = "nolead"
@@ -32,6 +35,15 @@ const (
 	fakeHouseID   = 3
 	fakeHouse     = "Phoenix"
 )
+
+// fakeRoster is who the directory query lists, in order: a handful of people with every status, so the
+// Active filter has something to leave out. Emails follow the rules of fakeEmployee, so a lookup of any
+// of them agrees with the list.
+var fakeRoster = []string{
+	"jane.doe@wso2.com", "john.smith@wso2.com", "alex.kim@wso2.com", "priya.shah@wso2.com",
+	"sam.taylor@wso2.com", fakeLeadEmail, "nolead.pat@wso2.com", "nohouse.sam@wso2.com",
+	"leaver.bob@wso2.com", "left.alice@wso2.com",
+}
 
 type employee struct {
 	WorkEmail      string  `json:"workEmail"`
@@ -43,25 +55,77 @@ type employee struct {
 	House          *string `json:"house"`
 }
 
-// handleGraphQL is the HR Entity GraphQL fake. It does not parse GraphQL:
-// a query naming __typename is the health check, anything else is the
-// employee lookup by variables.email.
+// handleGraphQL is the HR Entity GraphQL fake. It does not parse GraphQL: a
+// query naming __typename is the health check, one calling employees( is the
+// paged directory list, anything else is the employee lookup by
+// variables.email. The variables are strict, so a client that sends one the
+// fake does not know fails locally.
 func handleGraphQL(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Query     string `json:"query"`
 		Variables struct {
-			Email string `json:"email"`
+			Email  string `json:"email"`
+			Filter *struct {
+				EmployeeStatus []string `json:"employeeStatus"`
+			} `json:"filter"`
+			Limit  *int `json:"limit"`
+			Offset *int `json:"offset"`
 		} `json:"variables"`
 	}
 	if err := readJSON(r, 1<<20, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []map[string]string{{"message": "invalid request body"}}})
 		return
 	}
-	if strings.Contains(req.Query, "__typename") {
+	switch {
+	case strings.Contains(req.Query, "__typename"):
 		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]string{"__typename": "Query"}})
-		return
+	case strings.Contains(req.Query, "employees("):
+		var statuses []string
+		if req.Variables.Filter != nil {
+			statuses = req.Variables.Filter.EmployeeStatus
+		}
+		page, err := fakeDirectory(statuses, req.Variables.Limit, req.Variables.Offset)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"data": nil, "errors": []map[string]string{{"message": err.Error()}}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string][]*employee{"employees": page}})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]*employee{"employee": fakeEmployee(req.Variables.Email)}})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]*employee{"employee": fakeEmployee(req.Variables.Email)}})
+}
+
+// fakeDirectory is one page of the roster. statuses, when set, keeps only people with one of these
+// employee statuses; offset and limit (absent means from the start, to the end) cut the filtered list. A
+// page past the end is empty, never null: the end the client looks for.
+func fakeDirectory(statuses []string, limit, offset *int) ([]*employee, error) {
+	from, count := 0, len(fakeRoster)
+	if offset != nil {
+		from = *offset
+	}
+	if limit != nil {
+		count = *limit
+	}
+	if from < 0 || count < 0 {
+		return nil, errors.New("limit and offset must not be negative")
+	}
+	page := []*employee{}
+	skipped := 0
+	for _, email := range fakeRoster {
+		e := fakeEmployee(email)
+		if len(statuses) > 0 && !slices.ContainsFunc(statuses, func(s string) bool { return strings.EqualFold(s, e.EmployeeStatus) }) {
+			continue
+		}
+		if skipped < from {
+			skipped++
+			continue
+		}
+		if len(page) == count {
+			break
+		}
+		page = append(page, e)
+	}
+	return page, nil
 }
 
 // fakeEmployee returns an employee for any @wso2.com email, nil otherwise.

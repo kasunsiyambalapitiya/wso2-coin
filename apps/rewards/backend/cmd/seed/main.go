@@ -17,12 +17,14 @@
 // Command seed loads the activity catalog of design §4 (make seed). It is idempotent: it upserts every
 // category, sub-category and activity by slug, so a second run changes nothing and a changed name or coin
 // value is picked up. It never deletes: a slug that is no longer listed is set inactive, so claims sent
-// earlier still point at it. Run it after make migrate, with the same database settings.
+// earlier still point at it. Run it after make migrate, with the same database settings. With a local Azurite
+// (EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY) it also creates the evidence container.
 package main
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -31,6 +33,8 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/dbconn"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -139,7 +143,10 @@ func run() error {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	return seed(ctx, repository.New(db))
+	if err := seed(ctx, repository.New(db)); err != nil {
+		return err
+	}
+	return evidenceContainer(ctx, os.Getenv)
 }
 
 // seed writes the catalog and prints what it holds.
@@ -148,5 +155,30 @@ func seed(ctx context.Context, s *repository.Store) error {
 		return err
 	}
 	fmt.Printf("catalog: %d categories, %d sub-categories, %d activities\n", len(categories), len(subcategories), len(activities))
+	return nil
+}
+
+// evidenceContainer creates the evidence container in the local emulator. It runs only with
+// EVIDENCE_ACCOUNT_KEY, which the server accepts only on loopback; in Azure, ops create the container.
+func evidenceContainer(ctx context.Context, getenv func(string) string) error {
+	accountURL, key := getenv("EVIDENCE_ACCOUNT_URL"), getenv("EVIDENCE_ACCOUNT_KEY")
+	if accountURL == "" || key == "" {
+		return nil
+	}
+	if !httpsec.IsLoopbackURL(accountURL) {
+		return errors.New("EVIDENCE_ACCOUNT_KEY is only for the local emulator on a loopback EVIDENCE_ACCOUNT_URL")
+	}
+	name := getenv("EVIDENCE_CONTAINER")
+	if name == "" {
+		name = "rewards-evidence"
+	}
+	c, err := evidence.New(evidence.Config{AccountURL: accountURL, Container: name, AccountKey: key})
+	if err != nil {
+		return err
+	}
+	if err := c.EnsureContainer(ctx); err != nil {
+		return err
+	}
+	fmt.Println("evidence container", name)
 	return nil
 }

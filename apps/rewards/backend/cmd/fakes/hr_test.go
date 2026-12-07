@@ -17,8 +17,12 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
 )
 
 type employeeJSON struct {
@@ -110,5 +114,131 @@ func TestHRHealthQuery(t *testing.T) {
 	status, body := call(t, srv, http.MethodPost, "/graphql", map[string]any{"query": "query { __typename }"}, "")
 	if status != http.StatusOK || string(body) != `{"data":{"__typename":"Query"}}`+"\n" {
 		t.Errorf("= %d %q", status, body)
+	}
+}
+
+// directoryQuery is the paged query the backend's hr client sends for the organizer search.
+const directoryQuery = `query employees($filter: EmployeeFilter, $limit: Int, $offset: Int) {
+  employees(filter: $filter, limit: $limit, offset: $offset) { workEmail firstName lastName } }`
+
+// listEmployees sends the directory query with these variables and returns the page.
+func listEmployees(t *testing.T, vars map[string]any) []employeeJSON {
+	t.Helper()
+	srv := newTestServer(t)
+	status, body := call(t, srv, http.MethodPost, "/graphql", map[string]any{"query": directoryQuery, "variables": vars}, "")
+	if status != http.StatusOK {
+		t.Fatalf("graphql = %d %s", status, body)
+	}
+	out := decode[struct {
+		Data struct {
+			Employees []employeeJSON `json:"employees"`
+		} `json:"data"`
+		Errors []map[string]any `json:"errors"`
+	}](t, body)
+	if len(out.Errors) > 0 || out.Data.Employees == nil {
+		t.Fatalf("answer = %s", body)
+	}
+	return out.Data.Employees
+}
+
+var activeOnly = map[string]any{"employeeStatus": []string{"Active"}}
+
+// The directory query answers a handful of people. With the Active filter every one is Active, the fake lead
+// is among them, and the Left and Marked leaver people are not.
+func TestHRDirectoryActiveOnly(t *testing.T) {
+	all := listEmployees(t, map[string]any{"limit": 500, "offset": 0})
+	active := listEmployees(t, map[string]any{"filter": activeOnly, "limit": 500, "offset": 0})
+	if len(active) < 5 || len(active) >= len(all) {
+		t.Fatalf("%d active of %d", len(active), len(all))
+	}
+	var lead bool
+	for _, e := range active {
+		if e.EmployeeStatus != "Active" || e.WorkEmail == "" || e.FirstName == "" {
+			t.Errorf("listed %+v with the Active filter", e)
+		}
+		lead = lead || e.WorkEmail == fakeLeadEmail
+	}
+	if !lead {
+		t.Errorf("the fake lead %s is not listed", fakeLeadEmail)
+	}
+	statuses := map[string]bool{}
+	for _, e := range all {
+		statuses[e.EmployeeStatus] = true
+	}
+	if !statuses["Marked leaver"] || !statuses["Left"] {
+		t.Errorf("an unfiltered list has %v, want people of every status", statuses)
+	}
+}
+
+// Each person in the list is the same person a lookup returns.
+func TestHRDirectoryAgreesWithLookup(t *testing.T) {
+	for _, e := range listEmployees(t, map[string]any{"limit": 500, "offset": 0}) {
+		got := lookup(t, e.WorkEmail)
+		if got == nil || got.FirstName != e.FirstName || got.LastName != e.LastName || got.EmployeeStatus != e.EmployeeStatus {
+			t.Errorf("%s: list %+v, lookup %+v", e.WorkEmail, e, got)
+		}
+	}
+}
+
+// limit and offset page the filtered list, and a page past the end is empty: the end the client looks for.
+func TestHRDirectoryPaging(t *testing.T) {
+	all := listEmployees(t, map[string]any{"filter": activeOnly, "limit": 500, "offset": 0})
+	var paged []employeeJSON
+	for offset := 0; ; offset += 2 {
+		page := listEmployees(t, map[string]any{"filter": activeOnly, "limit": 2, "offset": offset})
+		if len(page) > 2 {
+			t.Fatalf("a page of %d for limit 2", len(page))
+		}
+		if len(page) == 0 {
+			break
+		}
+		paged = append(paged, page...)
+	}
+	if len(paged) != len(all) {
+		t.Fatalf("paged %d people, all %d", len(paged), len(all))
+	}
+	for i := range all {
+		if paged[i].WorkEmail != all[i].WorkEmail {
+			t.Errorf("person %d = %s, want %s", i, paged[i].WorkEmail, all[i].WorkEmail)
+		}
+	}
+	if past := listEmployees(t, map[string]any{"filter": activeOnly, "limit": 500, "offset": 10000}); len(past) != 0 {
+		t.Errorf("a page past the end holds %+v", past)
+	}
+}
+
+// The fake refuses a filter it does not understand, so a client that drifts fails locally.
+func TestHRDirectoryRefusesUnknownFilter(t *testing.T) {
+	srv := newTestServer(t)
+	status, _ := call(t, srv, http.MethodPost, "/graphql", map[string]any{"query": directoryQuery,
+		"variables": map[string]any{"filter": map[string]any{"house": "Phoenix"}, "limit": 5, "offset": 0}}, "")
+	if status != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", status)
+	}
+}
+
+// The backend's own client and directory work against the fake: what the local run searches.
+func TestHRDirectoryServesTheBackendClient(t *testing.T) {
+	srv := newTestServer(t)
+	c := hr.NewClient(hr.Config{BaseURL: srv.URL + "/graphql", TokenURL: srv.URL + "/token", ClientID: "id", ClientSecret: "secret"})
+	d := hr.NewDirectory(c, time.Hour)
+
+	got, err := d.Search(context.Background(), "jane", "", 10)
+	if err != nil || len(got) != 1 || got[0].Email != "jane.doe@wso2.com" || got[0].FirstName != "Jane" || got[0].LastName != "Doe" {
+		t.Fatalf("jane = %+v, %v", got, err)
+	}
+	if got, err := d.Search(context.Background(), "lead", "", 10); err != nil || len(got) != 1 || got[0].Email != fakeLeadEmail {
+		t.Fatalf("the lead = %+v, %v", got, err)
+	}
+	for _, q := range []string{"leaver", "left.alice"} {
+		if got, err := d.Search(context.Background(), q, "", 10); err != nil || len(got) != 0 {
+			t.Errorf("%q found %+v, %v: a person who is not Active is in the directory", q, got, err)
+		}
+	}
+	if p, err := d.Find(context.Background(), "JANE.DOE@wso2.com"); err != nil || p == nil {
+		t.Errorf("Find = %+v, %v", p, err)
+	}
+	if p, err := d.Find(context.Background(), "someone.else@wso2.com"); err != nil || p != nil {
+		t.Errorf("Find of a stranger = %+v, %v", p, err)
 	}
 }

@@ -45,9 +45,28 @@ func init() { gin.SetMode(gin.TestMode) }
 // without a row here, or with another permission, fails the test. Each
 // feature adds its rows.
 var expectedPerms = map[string]handler.Permission{
-	"GET /catalog":  handler.PermAuthenticated,
-	"GET /users/me": handler.PermAuthenticated,
-	"GET /wallets":  handler.PermAuthenticated,
+	"GET /catalog":                     handler.PermAuthenticated,
+	"GET /users/me":                    handler.PermAuthenticated,
+	"GET /wallets":                     handler.PermAuthenticated,
+	"GET /employees":                   handler.PermAuthenticated,
+	"POST /evidence":                   handler.PermAuthenticated,
+	"DELETE /evidence/:id":             handler.PermAuthenticated,
+	"POST /claims":                     handler.PermAuthenticated,
+	"GET /claims":                      handler.PermAuthenticated,
+	"GET /claims/:claimNo":             handler.PermAuthenticated,
+	"POST /claims/:claimNo/withdrawal": handler.PermAuthenticated,
+	"GET /users/me/limits":             handler.PermAuthenticated,
+}
+
+// expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
+// per minute one user gets. A route absent from the map has no limit. A route added to the table with a limit
+// (or a limit changed) without a row here fails the test, so each feature adds its rows.
+var expectedLimits = map[string]rateLimit{
+	"GET /employees":                   {"search", 60},
+	"POST /evidence":                   {"evidence", 20},
+	"DELETE /evidence/:id":             {"evidence", 20},
+	"POST /claims":                     {"claims", 10},
+	"POST /claims/:claimNo/withdrawal": {"claims", 10},
 }
 
 func gin2openapi(path string) string {
@@ -72,6 +91,41 @@ func TestRoutePermissionsMatchSpec(t *testing.T) {
 		if _, ok := got[key]; !ok {
 			t.Errorf("spec route %s is not registered", key)
 		}
+	}
+}
+
+func TestRouteRateLimitsMatchSpec(t *testing.T) {
+	limited := map[string]bool{}
+	for _, r := range routeTable(&app{}) {
+		key := r.Method + " " + r.Path
+		want, ok := expectedLimits[key]
+		switch {
+		case r.Limit == nil && ok:
+			t.Errorf("route %s has no limit, the spec says %s %d/min", key, want.name, want.perMinute)
+		case r.Limit != nil && !ok:
+			t.Errorf("route %s is limited (%s %d/min) but has no row in expectedLimits", key, r.Limit.name, r.Limit.perMinute)
+		case r.Limit != nil && *r.Limit != want:
+			t.Errorf("route %s is limited to %s %d/min, the spec says %s %d/min", key, r.Limit.name, r.Limit.perMinute, want.name, want.perMinute)
+		}
+		if r.Limit != nil {
+			limited[key] = true
+		}
+	}
+	for key := range expectedLimits {
+		if !limited[key] {
+			t.Errorf("limited route %s is not registered with a limit", key)
+		}
+	}
+	// A bucket is one limit: two routes sharing a name must share its size too.
+	size := map[string]int{}
+	for _, r := range routeTable(&app{}) {
+		if r.Limit == nil {
+			continue
+		}
+		if n, ok := size[r.Limit.name]; ok && n != r.Limit.perMinute {
+			t.Errorf("bucket %q is %d/min on one route and %d/min on another", r.Limit.name, n, r.Limit.perMinute)
+		}
+		size[r.Limit.name] = r.Limit.perMinute
 	}
 }
 

@@ -6,7 +6,8 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 
 - [ ] No secret, token, `.env` or real email/name in the diff, tests or docs. Use placeholders.
 - [ ] No PII (email, name, note, link, file name, balance) in a log line.
-- [ ] An upstream error is logged only through `apierror.LogSafe(err)`, never as the raw `err` (its body can echo an email).
+- [ ] An upstream or database error is logged only through `apierror.LogSafe(err)`, never as the raw `err` (an upstream
+      body or a MySQL duplicate-entry message can echo an email).
 - [ ] No upstream or driver error body returned to a caller.
 - [ ] Every SQL value is a parameter.
 - [ ] A new route has a `Perm*`, a row in `expectedPerms`, an `openapi.yaml` operation with `403`, and no Gin
@@ -14,12 +15,22 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] New behaviour has a test that failed first.
 - [ ] Config stays flat, single-line env vars.
 - [ ] `go vet`, `gosec -fmt=text ./...` and `govulncheck ./...` are clean. Bump the `go` patch for a stdlib CVE.
-- [ ] `make test-integration` passed on MySQL 8.4 if `repository` or `migrations` changed.
+- [ ] `make test-integration` passed on MySQL 8.4 if `repository`, `jobs` or `migrations` changed.
 - [ ] `CLAUDE.md` updated for a new convention or gotcha.
 
 ## Rewards
 
-- [ ] No response carries an approver's email.
+- [ ] A limit change goes through the conditional quota update (`UPDATE … used < max`, and the guarded
+      `used > 0` release), never a count.
+- [ ] Withdraw and reject (milestone 2) decrement the quota only when `counts_toward_limit` is set on the claim,
+      never by looking at the live catalog.
+- [ ] No handler returns an approver's email.
+- [ ] Every claim state change writes its event in the same transaction as the change.
+- [ ] No log line holds a note, link or file name (a blob is named by its upload id, never its path).
 - [ ] Another user's claim or upload answers 404, not 403.
 - [ ] Notes and event names are counted in characters, not bytes.
 - [ ] A malformed path id answers 400 before any database call.
+- [ ] An evidence container serves exactly one database (the cleanup sweep deletes upload-shaped blobs without a
+      row), and `EVIDENCE_ORPHAN_TTL` is the same on every replica.
+- [ ] A background job takes the job lock, logs a failure through `apierror.LogSafe`, and deletes nothing a
+      request can still use (the cleanup's cutoff is the orphan TTL plus the margin; blob before row).

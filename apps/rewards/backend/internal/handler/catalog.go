@@ -82,11 +82,6 @@ type activityJSON struct {
 	Hint           *string `json:"hint"`
 }
 
-// takesOrganizer is true for the two approver kinds that let the employee name an organizer.
-func takesOrganizer(a catalog.Approver) bool {
-	return a == catalog.ApproverOrganizer || a == catalog.ApproverOrganizerOrPeopleOps
-}
-
 // nullable turns the repository's "empty means NULL" strings into JSON null.
 func nullable(s string) *string {
 	if s == "" {
@@ -114,7 +109,7 @@ func (h *CatalogHandler) Get(c *gin.Context) {
 			for _, a := range sub.Activities {
 				sj.Activities = append(sj.Activities, activityJSON{
 					ID: a.ID, Name: a.Name, Coins: a.Coins, MaxPerYear: a.MaxPerYear, Approver: string(a.Approver),
-					TakesOrganizer: takesOrganizer(a.Approver), EventGroup: nullable(a.EventGroup), Automatic: a.Automatic,
+					TakesOrganizer: catalog.TakesOrganizer(a.Approver), EventGroup: nullable(a.EventGroup), Automatic: a.Automatic,
 					LimitText: nullable(a.LimitText), Hint: nullable(a.Hint),
 				})
 			}
