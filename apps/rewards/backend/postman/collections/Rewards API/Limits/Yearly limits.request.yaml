@@ -15,8 +15,13 @@ scripts:
         pm.expect(l.used).to.be.a('number').within(0, l.maxPerYear);
       });
     });
+    pm.test('The seeded activities with a yearly limit are listed', () => {
+      // house-role, onboarding-buddy and fire-marshal are the only seeded activities with a maxPerYear.
+      pm.expect(limits.map((l) => l.activityId)).to.include.members(['house-role', 'onboarding-buddy', 'fire-marshal']);
+    });
     pm.test('Activities without a yearly limit are not listed', () => {
-      pm.expect(limits.map((l) => l.activityId)).to.not.include.members(['external-certification', 'hackathon-take-part']);
+      // One check each: not.include.members passes as soon as one of the ids is missing.
+      ['external-certification', 'hackathon-take-part'].forEach((id) => pm.expect(limits.map((l) => l.activityId), id).to.not.include(id));
     });
   language: text/javascript
 order: 1000

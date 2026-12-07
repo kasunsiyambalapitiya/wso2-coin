@@ -19,15 +19,19 @@ body:
 scripts:
 - type: beforeRequest
   code: |-
-    const launch = new Date(pm.environment.get('launchDate') + 'T00:00:00Z');
+    const launchDate = pm.collectionVariables.get('launchDate');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(launchDate || '')) {
+      throw new Error('launchDate is empty or not a date (' + launchDate + '): run Catalog > Get catalog first');
+    }
+    const launch = new Date(launchDate + 'T00:00:00Z');
     launch.setUTCDate(launch.getUTCDate() - 1);
-    pm.environment.set('dateBeforeLaunch', launch.toISOString().slice(0, 10));
+    pm.collectionVariables.set('dateBeforeLaunch', launch.toISOString().slice(0, 10));
   language: text/javascript
 - type: afterResponse
   code: |-
     pm.test('Status is 400', () => pm.response.to.have.status(400));
     pm.test('errorCode is date_before_launch', () => pm.expect(pm.response.json().errorCode).to.equal('date_before_launch'));
 
-    pm.test('Message names the launch date', () => pm.expect(pm.response.json().message).to.include(pm.environment.get('launchDate')));
+    pm.test('Message names the launch date', () => pm.expect(pm.response.json().message).to.include(pm.collectionVariables.get('launchDate')));
   language: text/javascript
 order: 10000

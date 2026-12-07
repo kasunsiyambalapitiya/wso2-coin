@@ -5,26 +5,66 @@ description: 'WSO2 Rewards backend: the activity catalog, coin claims with evide
   The contract is openapi.yaml next to this folder. Errors are {message, errorCode}: message is always there, errorCode only on errors a client can act on (snake_case). Branch on errorCode only.
 
 
-  Auth: every request except Health sends x-jwt-assertion. Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName and userLastName. Through the Choreo gateway, the client sends its access token and the gateway adds x-jwt-assertion.
+  Auth: every request except Health sends x-jwt-assertion, so the collection is for a local service or one reached directly, not through the Choreo gateway (there the client sends a bearer access token and the gateway adds x-jwt-assertion; this collection sends no bearer token). Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName and userLastName. To call a service that checks signatures (reached directly), set jwtAssertion to a real x-jwt-assertion and mintLocalToken to false.
 
 
-  The folders are in end-to-end order, so a full run works on a freshly seeded database: read the catalog and wallets, upload a file, send a claim (and replay it), list, read and withdraw it, then the rule refusals and the yearly limits. Responses fill the environment variables the next requests use (see the Rewards local environment). Evidence uploads need Azurite (see the README).
+  The folders are in end-to-end order, so a full run works on a freshly seeded database: read the catalog and wallets, upload a file, send a claim (and replay it), list, read and withdraw it, then the rule refusals and the yearly limits. Responses fill the collection variables the next requests use (see Variables on the collection); the Rewards local environment holds only the inputs: baseUrl, the token settings and the user claims. Evidence uploads need Azurite (see the README).
 
 
   Rate limits: sending and withdrawing a claim share 10 a minute per user and one full run uses 9, so wait about a minute before running it again.'
+variables:
+- key: launchDate
+  value: ''
+  description: Set by Catalog › Get catalog (REWARDS_LAUNCH_DATE)
+- key: walletAddress
+  value: ''
+  description: Set by Wallets › List wallets (default wallet)
+- key: evidenceId
+  value: ''
+  description: Set by Evidence › Upload evidence; Send claim names it in evidenceIds
+- key: throwawayEvidenceId
+  value: ''
+  description: Set by Evidence › Upload throwaway evidence (deleted by Delete throwaway evidence)
+- key: clientRequestId
+  value: ''
+  description: Set by Claims › Send claim (a new UUID per run); Replay claim sends the same one
+- key: dateCompleted
+  value: ''
+  description: Set by Claims › Send claim (today, UTC)
+- key: claimNo
+  value: ''
+  description: Set by Claims › Send claim (RW-nnnn)
+- key: dateBeforeLaunch
+  value: ''
+  description: Set by Claims › Send claim dated before launch (launchDate minus one day)
+- key: hackathonName
+  value: ''
+  description: Set by Claims › Send hackathon claim (new on every run)
+- key: hackathonClaimNo
+  value: ''
+  description: Set by Claims › Send hackathon claim (withdrawn again at the end)
 scripts:
 - type: http:beforeRequest
   code: |-
     // Local runs only: with AUTH_TOKEN_VALIDATOR_ENABLED=false the service decodes the
     // token without checking its signature. When jwtAssertion is empty and
     // mintLocalToken is "true", build an unsigned token from userEmail, userId,
-    // userFirstName and userLastName. Against Choreo, leave mintLocalToken "false"
-    // and set jwtAssertion.
+    // userFirstName and userLastName, and only when baseUrl is localhost, 127.0.0.1 or [::1].
+    // To send a real token (a service reached directly, not through the Choreo gateway, which
+    // needs a bearer access token), set jwtAssertion and leave mintLocalToken "false".
     const CryptoJS = require('crypto-js');
     const b64url = (obj) => CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(obj)))
       .replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
     const given = pm.variables.get('jwtAssertion');
     if (!given && pm.variables.get('mintLocalToken') === 'true') {
+      // Mint only for a loopback baseUrl, so a forged token never goes to Stage or Choreo.
+      const baseUrl = pm.variables.replaceIn('{{baseUrl}}');
+      const authority = (baseUrl.match(/^https?:\/\/([^\/?#]*)/i) || [])[1] || '';
+      const hostname = authority.replace(/^.*@/, '').replace(/:\d+$/, '').toLowerCase();
+      if (!['localhost', '127.0.0.1', '[::1]'].includes(hostname)) {
+        throw new Error('mintLocalToken is "true" but baseUrl (' + baseUrl + ') is not localhost, 127.0.0.1 or [::1]: '
+          + 'point baseUrl at a local service, or set mintLocalToken to "false" and jwtAssertion');
+      }
       const now = Math.floor(Date.now() / 1000);
       const claims = {
         sub: pm.variables.get('userId'),

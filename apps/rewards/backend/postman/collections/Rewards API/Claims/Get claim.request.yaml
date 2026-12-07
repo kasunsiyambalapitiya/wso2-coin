@@ -12,7 +12,7 @@ scripts:
     pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
     const claim = pm.response.json();
     pm.test('It is the claim sent, still WAITING', () => {
-      pm.expect(claim.claimNo).to.equal(pm.environment.get('claimNo'));
+      pm.expect(claim.claimNo).to.equal(pm.collectionVariables.get('claimNo'));
       pm.expect(claim.status).to.equal('WAITING');
       pm.expect(claim.note).to.be.a('string').and.not.be.empty;
       pm.expect(claim.links).to.have.lengthOf(1);
@@ -20,7 +20,7 @@ scripts:
     pm.test('The file is listed with a read URL or null', () => {
       pm.expect(claim.evidence).to.have.lengthOf(1);
       const file = claim.evidence[0];
-      pm.expect(file.id).to.equal(pm.environment.get('evidenceId'));
+      pm.expect(file.id).to.equal(pm.collectionVariables.get('evidenceId'));
       pm.expect(file.fileName).to.equal('evidence-sample.pdf');
       pm.expect(file.contentType).to.equal('application/pdf');
       pm.expect(file.sizeBytes).to.be.a('number').above(0);

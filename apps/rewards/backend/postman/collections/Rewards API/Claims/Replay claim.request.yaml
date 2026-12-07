@@ -23,7 +23,7 @@ scripts:
     pm.test('Status is 200', () => pm.response.to.have.status(200));
     pm.test('It is the first claim', () => {
       const claim = pm.response.json();
-      pm.expect(claim.claimNo).to.equal(pm.environment.get('claimNo'));
+      pm.expect(claim.claimNo).to.equal(pm.collectionVariables.get('claimNo'));
       pm.expect(claim.status).to.equal('WAITING');
       pm.expect(claim.history).to.have.lengthOf(1);
     });

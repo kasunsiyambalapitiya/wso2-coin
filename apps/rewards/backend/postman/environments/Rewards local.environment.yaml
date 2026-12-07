@@ -9,17 +9,17 @@ values:
   value: ''
   enabled: true
   type: secret
-  description: A real x-jwt-assertion. Leave empty locally to use the minted token
+  description: A real x-jwt-assertion, for a service reached directly (not through the Choreo gateway). Leave empty locally to use the minted token
 - key: mintLocalToken
   value: 'true'
   enabled: true
   type: default
-  description: true = build an unsigned token (the service must run with AUTH_TOKEN_VALIDATOR_ENABLED=false)
+  description: true = build an unsigned token, only when baseUrl is localhost, 127.0.0.1 or [::1] (the service must run with AUTH_TOKEN_VALIDATOR_ENABLED=false)
 - key: userEmail
   value: you@wso2.com
   enabled: true
   type: default
-  description: email claim. With the fakes, any @wso2.com address is an active employee; leaver.* is a marked leaver, left.* has left, nowallet.* has no wallet, nolead.* has no lead (a Lead activity gets 409 no_lead)
+  description: email claim. With the fakes, any @wso2.com address is an active employee; leaver.* is a marked leaver, left.* has left, nowallet.* has no wallet, nolead.* has no lead (a Lead activity gets 409 no_lead), nohouse.* has no House (a House activity goes to People Operations)
 - key: userId
   value: 00000000-0000-4000-8000-000000000001
   enabled: true
@@ -35,53 +35,3 @@ values:
   enabled: true
   type: default
   description: family_name claim
-- key: launchDate
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Catalog › Get catalog (REWARDS_LAUNCH_DATE)
-- key: walletAddress
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Wallets › List wallets (default wallet)
-- key: evidenceId
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Evidence › Upload evidence; Send claim names it in evidenceIds
-- key: throwawayEvidenceId
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Evidence › Upload throwaway evidence (deleted by Delete throwaway evidence)
-- key: clientRequestId
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Claims › Send claim (a new UUID per run); Replay claim sends the same one
-- key: dateCompleted
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Claims › Send claim (today, UTC)
-- key: claimNo
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Claims › Send claim (RW-nnnn)
-- key: dateBeforeLaunch
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Claims › Send claim dated before launch (launchDate minus one day)
-- key: hackathonName
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Claims › Send hackathon claim (new on every run)
-- key: hackathonClaimNo
-  value: ''
-  enabled: true
-  type: default
-  description: Set by Claims › Send hackathon claim (withdrawn again at the end)

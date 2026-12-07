@@ -31,6 +31,6 @@ scripts:
       const groups = ['hackathon-take-part', 'hackathon-win'].map((id) => (activities.find((x) => x.id === id) || {}).eventGroup);
       pm.expect(groups).to.eql(['hackathon', 'hackathon']);
     });
-    pm.environment.set('launchDate', catalog.launchDate);
+    pm.collectionVariables.set('launchDate', catalog.launchDate);
   language: text/javascript
 order: 1000

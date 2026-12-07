@@ -20,7 +20,7 @@ scripts:
         pm.expect(upload.sizeBytes).to.be.a('number').above(0);
         pm.expect(upload.contentType).to.equal('application/pdf');
       });
-      pm.environment.set('evidenceId', upload.id);
+      pm.collectionVariables.set('evidenceId', upload.id);
     }
   language: text/javascript
 order: 1000

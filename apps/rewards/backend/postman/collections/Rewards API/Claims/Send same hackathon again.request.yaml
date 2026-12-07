@@ -23,6 +23,6 @@ scripts:
     pm.test('Status is 409', () => pm.response.to.have.status(409));
     pm.test('errorCode is event_already_claimed', () => pm.expect(pm.response.json().errorCode).to.equal('event_already_claimed'));
 
-    pm.test('Message names the first claim', () => pm.expect(pm.response.json().message).to.include(pm.environment.get('hackathonClaimNo')));
+    pm.test('Message names the first claim', () => pm.expect(pm.response.json().message).to.include(pm.collectionVariables.get('hackathonClaimNo')));
   language: text/javascript
 order: 13000

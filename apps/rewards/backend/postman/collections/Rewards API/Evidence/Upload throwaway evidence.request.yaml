@@ -14,8 +14,8 @@ scripts:
     pm.test('Status is 201', () => pm.response.to.have.status(201));
     if (pm.response.code === 201) {
       const upload = pm.response.json();
-      pm.test('Is a new upload', () => pm.expect(upload.id).to.not.equal(pm.environment.get('evidenceId')));
-      pm.environment.set('throwawayEvidenceId', upload.id);
+      pm.test('Is a new upload', () => pm.expect(upload.id).to.not.equal(pm.collectionVariables.get('evidenceId')));
+      pm.collectionVariables.set('throwawayEvidenceId', upload.id);
     }
   language: text/javascript
 order: 2000

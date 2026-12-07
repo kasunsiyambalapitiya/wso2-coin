@@ -12,7 +12,7 @@ scripts:
     pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
     const claim = pm.response.json();
     pm.test('Claim is WITHDRAWN', () => {
-      pm.expect(claim.claimNo).to.equal(pm.environment.get('claimNo'));
+      pm.expect(claim.claimNo).to.equal(pm.collectionVariables.get('claimNo'));
       pm.expect(claim.status).to.equal('WITHDRAWN');
     });
     pm.test('History ends with a WITHDRAWN event by you', () => {

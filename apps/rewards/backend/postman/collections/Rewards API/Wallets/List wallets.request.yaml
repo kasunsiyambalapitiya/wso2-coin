@@ -20,6 +20,6 @@ scripts:
       });
     });
     const value = ((wallets.find((w) => w.defaultWallet) || wallets[0]) || {}).walletAddress;
-    if (value) { pm.environment.set('walletAddress', value); }
+    if (value) { pm.collectionVariables.set('walletAddress', value); }
   language: text/javascript
 order: 1000

@@ -21,5 +21,14 @@ scripts:
       const me = (pm.variables.get('userEmail') || '').toLowerCase();
       pm.expect(people.map((p) => p.email)).to.not.include(me);
     });
+    // Every check above holds for an empty list, so name the one person the fakes return for q=jane.
+    if (pm.variables.get('mintLocalToken') === 'true' && (pm.variables.get('userEmail') || '').toLowerCase() !== 'jane.doe@wso2.com') {
+      pm.test('The fakes list jane.doe for q=jane', () => {
+        const jane = people.find((p) => p.email === 'jane.doe@wso2.com');
+        pm.expect(jane, 'jane.doe in the list').to.be.an('object');
+        pm.expect(jane.firstName).to.equal('Jane');
+        pm.expect(jane.lastName).to.equal('Doe');
+      });
+    }
   language: text/javascript
 order: 1000

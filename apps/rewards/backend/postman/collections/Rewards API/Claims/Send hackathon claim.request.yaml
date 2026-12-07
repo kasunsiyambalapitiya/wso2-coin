@@ -20,19 +20,19 @@ body:
 scripts:
 - type: beforeRequest
   code: |-
-    pm.environment.set('hackathonName', 'Postman Hackathon ' + pm.variables.replaceIn('{{$guid}}').slice(0, 8));
-    pm.environment.set('dateCompleted', new Date().toISOString().slice(0, 10));
+    pm.collectionVariables.set('hackathonName', 'Postman Hackathon ' + pm.variables.replaceIn('{{$guid}}').slice(0, 8));
+    pm.collectionVariables.set('dateCompleted', new Date().toISOString().slice(0, 10));
   language: text/javascript
 - type: afterResponse
   code: |-
     pm.test('Status is 201', () => pm.response.to.have.status(201));
     if (pm.response.code === 201) {
       const claim = pm.response.json();
-      pm.environment.set('hackathonClaimNo', claim.claimNo);
+      pm.collectionVariables.set('hackathonClaimNo', claim.claimNo);
       pm.test('Claim is WAITING for the hackathon, named as typed', () => {
         pm.expect(claim.status).to.equal('WAITING');
         pm.expect(claim.activity.id).to.equal('hackathon-take-part');
-        pm.expect(claim.eventName).to.equal(pm.environment.get('hackathonName'));
+        pm.expect(claim.eventName).to.equal(pm.collectionVariables.get('hackathonName'));
       });
       pm.test('Approver is People Operations', () => pm.expect(claim.approver.kind).to.equal('PEOPLE_OPS'));
     }

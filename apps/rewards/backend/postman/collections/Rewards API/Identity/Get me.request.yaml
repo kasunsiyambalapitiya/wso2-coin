@@ -12,7 +12,9 @@ scripts:
         .forEach((key) => pm.expect(me, key).to.have.property(key));
       pm.expect(me.hrAvailable).to.be.a('boolean');
     });
-    if (pm.variables.get('mintLocalToken') === 'true') {
+    // Only when the collection minted the token. The environment's own jwtAssertion is the one the user
+    // supplied: pm.variables would also return the minted token, which the script sets for the run.
+    if (pm.variables.get('mintLocalToken') === 'true' && !pm.environment.get('jwtAssertion')) {
       pm.test('Email and names come from the token', () => {
         pm.expect(me.email).to.equal(pm.variables.get('userEmail').toLowerCase());
         pm.expect(me.firstName).to.equal(pm.variables.get('userFirstName'));
