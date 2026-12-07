@@ -251,8 +251,10 @@ func TestEmailColumnsAreBinary(t *testing.T) {
 
 // The collation name is not the behaviour: against real columns, a trailing space and a different case are each a
 // different value. A temporary copy of rw_claim_event_keys (its user_email and event_key columns and primary
-// key, no foreign key) on one pinned connection takes the probe rows; under PAD SPACE or a case-insensitive
-// collation the second insert of a pair would collide with the first on the primary key.
+// key and CHECKs, no foreign key) on one pinned connection takes the probe rows; under PAD SPACE or a
+// case-insensitive collation the second insert of a pair would collide with the first on the primary key. An email
+// can only be stored lower-cased (ck_claim_event_keys_user_email_lower), so its case is probed by a lookup instead:
+// a capitalised address must match none of the lower-case rows.
 func TestEmailAndEventKeyDistinguishTrailingSpaceAndCase(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.Open(t)
@@ -275,7 +277,6 @@ func TestEmailAndEventKeyDistinguishTrailingSpaceAndCase(t *testing.T) {
 	}
 	insert("a@x.com", "event one")
 	insert("a@x.com ", "event one") // trailing space in the email
-	insert("A@x.com", "event one")  // different case in the email
 	insert("a@x.com", "event one ") // trailing space in the event key
 	insert("a@x.com", "Event one")  // different case in the event key
 
@@ -287,15 +288,16 @@ func TestEmailAndEventKeyDistinguishTrailingSpaceAndCase(t *testing.T) {
 		}
 		return n
 	}
-	// Each lookup finds only the row stored with exactly that value: three rows hold a@x.com (the first, fourth and fifth), one holds each variant.
+	// Each lookup finds only the rows stored with exactly that value: three rows hold a@x.com (the first, third and
+	// fourth), one holds each variant, and none holds A@x.com.
 	for _, tc := range []struct {
 		column, value string
 		want          int
 	}{
 		{"user_email", "a@x.com", 3},
 		{"user_email", "a@x.com ", 1},
-		{"user_email", "A@x.com", 1},
-		{"event_key", "event one", 3},
+		{"user_email", "A@x.com", 0},
+		{"event_key", "event one", 2},
 		{"event_key", "event one ", 1},
 		{"event_key", "Event one", 1},
 	} {

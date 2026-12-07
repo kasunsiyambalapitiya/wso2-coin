@@ -1,0 +1,222 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package repository_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
+)
+
+// errCheckViolated is MySQL's ER_CHECK_CONSTRAINT_VIOLATED.
+const errCheckViolated = 3819
+
+// A Lead or Organizer claim must name who decides it, and an Organizer claim the organizer the employee named:
+// either one missing would leave the claim in nobody's queue. Other kinds need neither.
+func TestClaimsNameTheirApprover(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	if err := repository.New(db).SyncCatalog(ctx, schemaSeed); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id, kind            string
+		approver, organizer any
+		refusedBy           string // "" = accepted
+	}{
+		{"c-lead", "LEAD", "lead@wso2.com", nil, ""},
+		{"c-lead-nobody", "LEAD", nil, nil, "ck_claims_approver_named"},
+		{"c-organizer", "ORGANIZER", "org@wso2.com", "org@wso2.com", ""},
+		{"c-organizer-no-approver", "ORGANIZER", nil, "org@wso2.com", "ck_claims_approver_named"},
+		{"c-organizer-not-named", "ORGANIZER", "org@wso2.com", nil, "ck_claims_organizer_named"},
+		{"c-people-ops", "PEOPLE_OPS", nil, nil, ""},
+		{"c-fallback", "PEOPLE_OPS", nil, "org@wso2.com", ""}, // an organizer named, but People Operations decides
+	} {
+		_, err := db.Exec(`INSERT INTO rw_claims (id, user_email, user_id, client_request_id, activity_id, activity_name,
+			category_name, subcategory_name, coins, approver_kind, approver_email, organizer_email, date_completed, note,
+			wallet_address, status)
+			VALUES (?, 'you@wso2.com', 'u-1', ?, 'act', 'Act', 'Cat', 'Sub', 5, ?, ?, ?, '2027-03-02', 'n', '0xabc', 'WAITING')`,
+			tc.id, tc.id, tc.kind, tc.approver, tc.organizer)
+		switch {
+		case tc.refusedBy == "" && err != nil:
+			t.Errorf("%s: refused: %v", tc.id, err)
+		case tc.refusedBy != "" && (err == nil || !strings.Contains(err.Error(), tc.refusedBy)):
+			t.Errorf("%s: %v, want a violation of %s", tc.id, err, tc.refusedBy)
+		}
+	}
+}
+
+// A claim has a decision time exactly when it is decided: APPROVED and REJECTED carry decided_at, WAITING and
+// WITHDRAWN do not. Each state is tried with and without it; a mismatch is refused with MySQL error 3819.
+func TestDecidedClaimsHaveDecisionTime(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	if err := repository.New(db).SyncCatalog(ctx, schemaSeed); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status    string
+		decidedAt any
+		refused   bool
+	}{
+		{"WAITING", nil, false},
+		{"WAITING", "2027-03-03 10:00:00", true},
+		{"WITHDRAWN", nil, false},
+		{"WITHDRAWN", "2027-03-03 10:00:00", true},
+		{"APPROVED", "2027-03-03 10:00:00", false},
+		{"APPROVED", nil, true},
+		{"REJECTED", "2027-03-03 10:00:00", false},
+		{"REJECTED", nil, true},
+	} {
+		label := tc.status + " without decided_at"
+		if tc.decidedAt != nil {
+			label = tc.status + " with decided_at"
+		}
+		id := strings.ToLower(strings.ReplaceAll(label, " ", "-"))
+		_, err := db.Exec(`INSERT INTO rw_claims (id, user_email, user_id, client_request_id, activity_id, activity_name,
+			category_name, subcategory_name, coins, approver_kind, date_completed, note, wallet_address, status, decided_at)
+			VALUES (?, 'you@wso2.com', 'u-1', ?, 'act', 'Act', 'Cat', 'Sub', 5, 'PEOPLE_OPS', '2027-03-02', 'n', '0xabc', ?, ?)`,
+			id, id, tc.status, tc.decidedAt)
+		var me *mysql.MySQLError
+		switch {
+		case !tc.refused && err != nil:
+			t.Errorf("%s: refused: %v", label, err)
+		case tc.refused && (!errors.As(err, &me) || me.Number != errCheckViolated || !strings.Contains(me.Message, "'ck_claims_decided'")):
+			t.Errorf("%s: %v, want error %d for ck_claims_decided", label, err, errCheckViolated)
+		}
+	}
+
+	// The same rule holds for a state change: a decision that leaves decided_at NULL, and a withdrawal that
+	// sets it, are both refused; a decision that sets it is accepted.
+	for _, tc := range []struct {
+		name    string
+		update  string
+		refused bool
+	}{
+		{"decide without a time", `UPDATE rw_claims SET status = 'APPROVED' WHERE id = 'waiting-without-decided_at'`, true},
+		{"withdraw with a time", `UPDATE rw_claims SET status = 'WITHDRAWN', decided_at = UTC_TIMESTAMP(6) WHERE id = 'waiting-without-decided_at'`, true},
+		{"decide with a time", `UPDATE rw_claims SET status = 'APPROVED', decided_at = UTC_TIMESTAMP(6) WHERE id = 'waiting-without-decided_at'`, false},
+	} {
+		_, err := db.Exec(tc.update)
+		var me *mysql.MySQLError
+		switch {
+		case !tc.refused && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.refused && (!errors.As(err, &me) || me.Number != errCheckViolated || !strings.Contains(me.Message, "'ck_claims_decided'")):
+			t.Errorf("%s: %v, want error %d for ck_claims_decided", tc.name, err, errCheckViolated)
+		}
+	}
+}
+
+// Every stored email is lower-cased: the columns compare byte for byte and the signed-in email is lower-cased, so a
+// capital would hide the row from its owner or approver. The columns come from information_schema (every *_email),
+// so a column a later migration adds is held to the same rule and to the constraint name ck_<table>_<column>_lower.
+// Each table gets one valid row; each column is then set to a capitalised address, which must be refused, and to a
+// lower-case one, which must not.
+func TestStoredEmailsAreLowerCase(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	if err := repository.New(db).SyncCatalog(ctx, schemaSeed); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertClaim(db, "c-1", "you@wso2.com", "c-1", "n"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO rw_claim_events (claim_id, type, actor_email) VALUES ('c-1', 'SUBMITTED', 'you@wso2.com')`,
+		`INSERT INTO rw_claim_quota (user_email, activity_id, year, used) VALUES ('you@wso2.com', 'act', 2027, 1)`,
+		`INSERT INTO rw_claim_event_keys (user_email, event_group, event_key, year, claim_id)
+			VALUES ('you@wso2.com', 'hackathon', 'key', 2027, 'c-1')`,
+		`INSERT INTO rw_evidence_files (id, owner_email, blob_path, file_name, content_type, size_bytes)
+			VALUES ('e-1', 'you@wso2.com', 'blob/e-1', 'f.pdf', 'application/pdf', 10)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	rows, err := db.Query(`SELECT table_name, column_name FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND column_name LIKE '%\_email' ORDER BY table_name, column_name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type column struct{ table, name string }
+	var cols []column
+	for rows.Next() {
+		var c column
+		if err := rows.Scan(&c.table, &c.name); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	// Eight at milestone 1; a lower bound keeps a query that matches nothing from passing.
+	if len(cols) < 8 {
+		t.Fatalf("found %d email columns, want at least 8", len(cols))
+	}
+
+	for _, c := range cols {
+		// The names come from information_schema, not from input.
+		if n := scalar[int](t, db, "SELECT COUNT(*) FROM `"+c.table+"`"); n == 0 {
+			t.Errorf("%s has no row to test %s on; add one above", c.table, c.name)
+			continue
+		}
+		want := "ck_" + strings.TrimPrefix(c.table, "rw_") + "_" + c.name + "_lower"
+		_, err := db.Exec("UPDATE `" + c.table + "` SET `" + c.name + "` = 'You@wso2.com'")
+		var me *mysql.MySQLError
+		if !errors.As(err, &me) || me.Number != errCheckViolated || !strings.Contains(me.Message, "'"+want+"'") {
+			t.Errorf("%s.%s = 'You@wso2.com': %v, want a violation of %s", c.table, c.name, err, want)
+		}
+		if _, err := db.Exec("UPDATE `" + c.table + "` SET `" + c.name + "` = 'you@wso2.com'"); err != nil {
+			t.Errorf("%s.%s = 'you@wso2.com' was refused: %v", c.table, c.name, err)
+		}
+	}
+}
+
+// The milestone 2 approver queues read waiting claims by approver, by status and kind, and an approver's own
+// decisions; each has an index from the start, so no queue scans rw_claims.
+func TestApproverQueueIndexes(t *testing.T) {
+	db := testdb.Open(t)
+	for index, want := range map[string]string{
+		"idx_claims_approver_status_created":  "approver_email,status,created_at",
+		"idx_claims_organizer_status_created": "organizer_email,status,created_at",
+		"idx_claims_status_kind_created":      "status,approver_kind,created_at",
+		"idx_claims_decided_by_decided":       "decided_by_email,decided_at",
+	} {
+		var cols *string
+		if err := db.QueryRow(`SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
+			WHERE table_schema = DATABASE() AND table_name = 'rw_claims' AND index_name = ? AND non_unique = 1`, index).Scan(&cols); err != nil {
+			t.Fatal(err)
+		}
+		if cols == nil || *cols != want {
+			got := "<missing>"
+			if cols != nil {
+				got = *cols
+			}
+			t.Errorf("index %s covers %s, want %s", index, got, want)
+		}
+	}
+}

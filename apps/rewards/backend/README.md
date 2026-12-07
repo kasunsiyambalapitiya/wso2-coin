@@ -153,6 +153,14 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 Every base URL must be `https` (loopback `http` is allowed). Startup never calls Azure: a Blob outage or a
 missing role cannot stop the service from starting.
 
+## Authentication
+
+Accounts come only from the company directory (there is no self sign-up), so the `email` in the gateway's
+`x-jwt-assertion` is authoritative. A token whose `email_verified` claim is false (JSON `false`, or the string
+`"false"` in any case) is refused with 401, and the log says only `email not verified`. A token without the claim
+is accepted, because the gateway may leave it out. Any other value (`null`, `true`, a number, an object) counts as
+not false. The same 401 message is used for every refusal, and no log line holds an email.
+
 ## API surface
 
 `openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete,
@@ -271,11 +279,22 @@ first deploy, and again for each environment:
   can claim.
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
+- **Migrations before the first deploy.** Nothing is deployed yet, so `0001` is still edited in place. Once it has
+  run in any environment it is never edited again: `rw_applied_migrations` records file names, not contents, so a
+  changed file that was already applied would not run again and nothing would notice. Every later change is a new
+  numbered file.
 - **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
   has DML only. The service refuses to start unless the newest migration is applied.
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
+- **HR entity fields (checked against the HR entity source, 2026-12-07).** `employee(email: String!)` returns an
+  `Employee` or null, and `workEmail`, `firstName`, `lastName`, `employeeStatus`, `managerEmail`, `houseId` (an
+  `Int`) and `house` are all fields of it (the House comes from a join on HR's `house` table). An email HR has no
+  record of answers `employee: null`, not `errors[]`, so `GetEmployee` returns no employee and no error; `errors[]`
+  comes only from a failure inside HR, which Rewards treats as HR being down. The local fakes accept any query, so
+  only a call to the real service proves the fields: after the first deploy, check that `/users/me` shows
+  `hrAvailable: true` with a lead and a House for an employee who has both.
 - **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
   Storage Blob Data Contributor on the container (it writes, lists and deletes blobs: the cleanup job does the
   last two) and Storage Blob Delegator on the account (it signs the read URLs). **One container per database;

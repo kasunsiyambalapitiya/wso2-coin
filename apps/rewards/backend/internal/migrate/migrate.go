@@ -96,6 +96,10 @@ const lockWait = 300
 // (multiStatements=true). It is safe to re-run, and concurrent runs wait for
 // each other on a named lock.
 //
+// A file is recorded by its name only, not its contents, so a file that was
+// already applied is never edited: the edit would not run and nothing would
+// report it. Every change after a file's first deploy is a new numbered file.
+//
 // MySQL commits each DDL statement on its own, so a run stopped inside a file
 // leaves part of it applied and the file unrecorded. Every file must therefore
 // be safe to replay (CREATE TABLE IF NOT EXISTS, and so on): the next run

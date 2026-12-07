@@ -18,6 +18,10 @@ user assertion in the request context so slog and the clients never import Gin.
 
 ## Rules that are easy to break
 
+- **Auth.** Accounts come only from the company directory, so the token's `email` is authoritative. A token whose
+  `email_verified` is false is refused (401, logged as `email not verified`); a token without the claim is
+  accepted, because the gateway may leave it out. The claim's type never fails the parse (`emailVerified`).
+  Rewards-only: the Swag Store's copy of the middleware has no such check.
 - **One permission.** `handler.PermAuthenticated` (any valid token from an allowed email domain) is the only
   permission in milestone 1. Every route names one; an unknown permission is refused.
 - **Another user's row** answers 404, never 403.
@@ -79,3 +83,11 @@ user assertion in the request context so slog and the clients never import Gin.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
   halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
+- `0001` is still edited in place until the first deploy. After that an applied migration is never edited:
+  `rw_applied_migrations` records file names only, so an edited file would not run again and nobody would notice.
+  Every later change is a new numbered file.
+- `rw_claims.decided_at` is set exactly when the status is APPROVED or REJECTED (`ck_claims_decided`). A decision
+  sets the status and `decided_at` in one statement; a withdrawal leaves it NULL. A test that fakes a decision
+  sets `decided_at = UTC_TIMESTAMP(6)` too.
+- Every `*_email` column stores lower case only (a `ck_<table>_<column>_lower` CHECK). A new email column needs
+  one too; `TestStoredEmailsAreLowerCase` fails without it.
