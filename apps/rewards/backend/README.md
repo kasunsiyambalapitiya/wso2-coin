@@ -303,10 +303,8 @@ first deploy, and again for each environment:
   has no row. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
   net: a deleted blob can then be undeleted. No lifecycle rule is needed: claims keep their evidence, and the job
   removes what no claim took.
-- **HR answer for an unknown `managerEmail` (check on Stage).** A Lead activity looks up the claimant's lead by
-  `managerEmail`. No `managerEmail`, or one HR answers with `employee: null`, refuses the claim with 409 `no_lead`
-  (nothing is stored; the employee asks People Operations to add a lead and sends again). HR may answer an email it
-  does not know with `errors[]` instead of `employee: null`. If it does, every Lead claim for an employee whose
-  `managerEmail` HR cannot find returns 503 `hr_unavailable`, not `no_lead`. Check with a real lead lookup on Stage
-  (an employee with a stale `managerEmail`, or a made-up address). The code stays fail-closed on purpose: an
-  `errors[]` answer is never read as "no lead".
+- **Unknown `managerEmail`.** A Lead activity looks up the claimant's lead by `managerEmail`. No `managerEmail`, or
+  one HR does not know, refuses the claim with 409 `no_lead` (nothing is stored; the employee asks People
+  Operations to add a lead and sends again). HR answers an unknown email with `employee: null` (see the HR entity
+  fields above), so a stale `managerEmail` gives `no_lead`. An `errors[]` answer is a failure inside HR and gives
+  503 `hr_unavailable`; it is never read as "no lead".

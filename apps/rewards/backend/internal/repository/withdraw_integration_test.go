@@ -231,10 +231,10 @@ func TestWithdrawRefusals(t *testing.T) {
 	approved := sendAs(t, s, "you@wso2.com", "onboarding-buddy", "2027-03-02")
 	rejected := sendAs(t, s, "you@wso2.com", "onboarding-buddy", "2027-04-02")
 	done := sendAs(t, s, "you@wso2.com", "hackathon-take-part", "2027-03-02")
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', version = version + 1 WHERE id IN (?, ?)`, approved.ID, done.ID); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_at = UTC_TIMESTAMP(6), version = version + 1 WHERE id IN (?, ?)`, approved.ID, done.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'REJECTED', version = version + 1 WHERE id = ?`, rejected.ID); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'REJECTED', decided_at = UTC_TIMESTAMP(6), version = version + 1 WHERE id = ?`, rejected.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := withdraw(s, "you@wso2.com", done.ClaimNo); !errors.Is(err, repository.ErrStateConflict) {
@@ -461,7 +461,7 @@ func TestQuotaMatchesClaims(t *testing.T) {
 			}
 		case op < 7 && len(mine[email]) > 0: // approve a claim: it keeps its slot and its name
 			c := mine[email][rng.Intn(len(mine[email]))]
-			if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', version = version + 1 WHERE id = ? AND status = 'WAITING'`, c.ID); err != nil {
+			if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_at = UTC_TIMESTAMP(6), version = version + 1 WHERE id = ? AND status = 'WAITING'`, c.ID); err != nil {
 				t.Fatal(err)
 			}
 		case len(mine[email]) > 0: // withdraw one, whatever its state
