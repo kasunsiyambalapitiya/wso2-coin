@@ -52,7 +52,8 @@ type OutboxEmail struct {
 // Call it before the store is shared, as the server does at startup.
 func (s *Store) EnableEmail() { s.emailOn.Store(true) }
 
-// maxAddress is the width of rw_email_outbox.to_email, in characters (all of them ASCII, see recipientProblem).
+// maxAddress is the width of rw_email_outbox.to_email, in characters. Every usable address is ASCII, so it is also
+// the most bytes one holds.
 const maxAddress = 320
 
 // enqueue adds one outbox row in the caller's transaction q, so the email exists exactly when the change that
@@ -67,7 +68,11 @@ func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to stri
 		return nil
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
-	if problem := recipientProblem(to); problem != "" {
+	if !UsableAddress(to) {
+		problem := problemInvalidRecipient
+		if to == "" {
+			problem = problemNoRecipient
+		}
 		slog.WarnContext(ctx, "email_skipped", "template", template, "problem", problem)
 		return nil
 	}
@@ -78,32 +83,33 @@ func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to stri
 	return q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
 }
 
-// The problems recipientProblem names, as logged.
+// The problems an enqueue that skips an email logs.
 const (
 	problemNoRecipient      = "no_recipient"
 	problemInvalidRecipient = "invalid_recipient"
 )
 
-// recipientProblem says why an address (already trimmed and lower-cased) cannot be queued, or "" when it can.
-// It is one address: an @ with something on both sides and none other, no list, bracket, quote or colon
-// characters, and nothing but printable ASCII. ASCII keeps the row insertable whatever the server's idea of
-// lower case is (ck_email_outbox_to_email_lower compares to MySQL's LOWER, which Go's ToLower matches for ASCII
-// only), and the mail service does not carry other bytes reliably. At most maxAddress characters, the column's
-// width, because a longer one is a failed insert (data too long) and would fail the claim's own transaction.
-func recipientProblem(to string) string {
-	if to == "" {
-		return problemNoRecipient
+// UsableAddress reports whether the outbox takes addr as a recipient, written as it is stored (trimmed and
+// lower-case; the caller does both). It is the one rule for an address: enqueue skips what it refuses, and the
+// server's settings (REWARDS_PEOPLE_OPS_EMAIL, REWARDS_HOUSE_APPROVER_EMAILS) refuse it at startup, so a
+// configured mailbox is never skipped on every event. It is one address: an @ with something on both sides and
+// none other, no list, bracket, quote or colon characters, and nothing but printable ASCII. ASCII keeps the row
+// insertable whatever the server's idea of lower case is (ck_email_outbox_to_email_lower compares to MySQL's
+// LOWER, which Go's ToLower matches for ASCII only), and the mail service does not carry other bytes reliably.
+// At most maxAddress characters, the column's width, because a longer one is a failed insert (data too long) and
+// would fail the claim's own transaction.
+func UsableAddress(addr string) bool {
+	at := strings.IndexByte(addr, '@')
+	if at <= 0 || at >= len(addr)-1 || strings.Count(addr, "@") != 1 || len(addr) > maxAddress {
+		return false
 	}
-	at := strings.IndexByte(to, '@')
-	ok := at > 0 && at < len(to)-1 && strings.Count(to, "@") == 1 && len(to) <= maxAddress
-	for i := 0; ok && i < len(to); i++ {
-		c := to[i]
-		ok = c > ' ' && c < 0x7f && !strings.ContainsRune(`,;:<>"()[]\`, rune(c))
+	for i := 0; i < len(addr); i++ {
+		c := addr[i]
+		if c <= ' ' || c >= 0x7f || strings.ContainsRune(`,;:<>"()[]\`, rune(c)) {
+			return false
+		}
 	}
-	if !ok {
-		return problemInvalidRecipient
-	}
-	return ""
+	return true
 }
 
 // QueueEmail adds one outbox row outside any other change (a job's digest). See enqueue.

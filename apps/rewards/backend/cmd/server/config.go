@@ -36,6 +36,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 // upstreamConfig is one upstream service: its base URL and the OAuth2
@@ -278,25 +279,19 @@ func parseHouseGroups(raw string) (map[int][]string, error) {
 	return out, nil
 }
 
-// maxAddress is the length of rw_email_outbox.to_email.
-const maxAddress = 320
-
-// mailAddress trims and lower-cases an email address and reports whether it looks like one: a single @ with
-// something on both sides, no space, list or bracket characters, and short enough for the outbox column. Mail goes
-// out in lower case only (the stored column compares byte for byte and refuses a capital).
+// mailAddress trims and lower-cases an email address and reports whether the outbox takes it
+// (repository.UsableAddress, the rule enqueue skips by): a setting it accepts is never skipped on every event.
+// Mail goes out in lower case only (the stored column compares byte for byte and refuses a capital).
 func mailAddress(raw string) (string, bool) {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	at := strings.IndexByte(s, '@')
-	ok := at > 0 && at < len(s)-1 && strings.Count(s, "@") == 1 && len(s) <= maxAddress &&
-		!strings.ContainsAny(s, " \t\r\n,;:<>\"")
-	return s, ok
+	return s, repository.UsableAddress(s)
 }
 
 // parseHouseEmails reads REWARDS_HOUSE_APPROVER_EMAILS: comma-separated houseId:address pairs, one address per
 // House (a House named twice is an error, even with the same address), the House id a whole number of at least 1
-// and the address holding an @. Addresses are lower-cased. Empty items are skipped, and an unset variable is an
-// empty map. An error names the variable and the pair's position or the House, never the address: it is logged
-// at startup.
+// and an address the outbox takes (repository.UsableAddress). Addresses are lower-cased. Empty items are skipped,
+// and an unset variable is an empty map. An error names the variable and the pair's position or the House, never
+// the address: it is logged at startup.
 func parseHouseEmails(raw string) (map[int]string, error) {
 	const name = "REWARDS_HOUSE_APPROVER_EMAILS"
 	out := map[int]string{}
@@ -305,7 +300,7 @@ func parseHouseEmails(raw string) (map[int]string, error) {
 		id, idOK := houseID(strings.TrimSpace(idText))
 		addr, addrOK := mailAddress(addrText)
 		if !found || !idOK || !addrOK {
-			return nil, fmt.Errorf("%s must be comma-separated houseId:address pairs, each with a House id of 1 or more and an email address; pair %d is not", name, i+1)
+			return nil, fmt.Errorf("%s must be comma-separated houseId:address pairs, each with a House id of 1 or more and one plain ASCII email address; pair %d is not", name, i+1)
 		}
 		if _, taken := out[id]; taken {
 			return nil, fmt.Errorf("%s gives House %d more than one address", name, id)
@@ -323,7 +318,7 @@ func (e *envReader) optionalAddress(name, value string) string {
 	}
 	addr, ok := mailAddress(value)
 	if !ok {
-		e.errs = append(e.errs, fmt.Errorf("%s must be one email address", name))
+		e.errs = append(e.errs, fmt.Errorf("%s must be one plain ASCII email address, with no space, list, bracket or quote characters", name))
 	}
 	return addr
 }

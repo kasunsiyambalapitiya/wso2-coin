@@ -29,6 +29,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 func baseEnv() map[string]string {
@@ -352,7 +353,13 @@ func TestConfigEmailRecipients(t *testing.T) {
 		t.Errorf("debug recipients = %q, want %q", cfg.EmailDebug, want)
 	}
 
-	for _, bad := range []string{"people-ops", "@wso2.com", "people-ops@", "a@b@wso2.com", "people ops@wso2.com", "a@wso2.com,b@wso2.com"} {
+	// An address the outbox would skip on every event stops startup too: non-ASCII, parentheses, brackets, a
+	// backslash and control characters (the outbox's rule is repository.UsableAddress, the same one).
+	for _, bad := range []string{
+		"people-ops", "@wso2.com", "people-ops@", "a@b@wso2.com", "people ops@wso2.com", "a@wso2.com,b@wso2.com",
+		"péople-ops@wso2.com", "people(ops)@wso2.com", "people[ops]@wso2.com", `people\ops@wso2.com`,
+		"people-ops\x01@wso2.com", "people-ops\x7f@wso2.com", "people-ops\x00@wso2.com",
+	} {
 		env := emailEnv()
 		env["REWARDS_PEOPLE_OPS_EMAIL"] = bad
 		_, err := loadConfig(envFunc(env))
@@ -385,6 +392,9 @@ func TestParseHouseEmails(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
+		// An address the outbox would skip on every event is refused at startup.
+		"3:léad@wso2.com", "3:house(3)@wso2.com", "3:house[3]@wso2.com", `3:house\3@wso2.com`,
+		"3:house\x01@wso2.com", "3:house\x7f@wso2.com",
 		"3:phoenix@wso2.com,3:x@wso2.com", // one address per House
 		"3:a@b.c,3:a@b.c",                 // a House named twice is an error even when the address is the same
 		"3:nope", "3", "3:", ":a@b.c", "x:a@b.c", "0:a@b.c", "-1:a@b.c", "+3:a@b.c", "3.5:a@b.c", "99999999999999999999:a@b.c",
@@ -602,5 +612,25 @@ func TestEvidenceConfigChecks(t *testing.T) {
 	}
 	if cfg.Evidence.MaxUploadBytes != 1048576 || cfg.Evidence.OrphanTTL != 2*time.Hour {
 		t.Fatalf("limits = %+v", cfg.Evidence)
+	}
+}
+
+// The address rule of the settings is the outbox's own (repository.UsableAddress): startup accepts an address
+// exactly when the outbox would queue mail to it, so a configured mailbox is never skipped on every event.
+func TestMailAddressIsTheOutboxsRule(t *testing.T) {
+	for _, raw := range []string{
+		"lead@wso2.com", "  People-Ops@WSO2.com ", "o'brien+tag@wso2.com", "a@b",
+		"", "   ", "nobody", "@wso2.com", "lead@", "a@b@c", "a@b.c,d@e.f", "le ad@wso2.com", "lead\t@wso2.com", "mailto:a@b.c",
+		"<a@b.c>", `"a"@b.c`, "léad@wso2.com", "É@wso2.com", "a(b)@c.d", "a[b]@c.d", `a\b@c.d`, "a\x00b@c.d", "a\x01b@c.d", "a\x7f@c.d",
+		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 252) + ".co", // 320
+		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 253) + ".co", // 321
+	} {
+		got, ok := mailAddress(raw)
+		if want := repository.UsableAddress(strings.ToLower(strings.TrimSpace(raw))); ok != want {
+			t.Errorf("mailAddress(%.40q) ok = %v, but the outbox's rule says %v", raw, ok, want)
+		}
+		if got != strings.ToLower(strings.TrimSpace(raw)) {
+			t.Errorf("mailAddress(%.40q) = %q, want it trimmed and lower-cased", raw, got)
+		}
 	}
 }
