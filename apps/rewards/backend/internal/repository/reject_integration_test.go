@@ -348,9 +348,60 @@ func TestTwoRejects(t *testing.T) {
 	}
 }
 
+// A rejection and a withdrawal of one claim, one after the other, in each order: whichever comes second is
+// refused (a rejection with ErrClaimWithdrawn, a withdrawal with ErrStateConflict), and the slot and the name
+// go back once. TestRejectRacesWithdraw runs the two at the same moment, where which order happens is up to
+// the scheduler (under -race the withdrawal wins most rounds), so each order is pinned here.
+func TestRejectAndWithdrawInEitherOrder(t *testing.T) {
+	db, s := openClaims(t)
+	for name, tc := range map[string]struct {
+		email       string
+		rejectFirst bool
+	}{
+		"reject, then withdraw": {"reject-first@wso2.com", true},
+		"withdraw, then reject": {"withdraw-first@wso2.com", false},
+	} {
+		slot := sendAs(t, s, tc.email, "fire-marshal", "2027-03-02")
+		named, err := send(s, newClaim(t, s, tc.email, "hackathon-take-part", "2027-03-02"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []*repository.Claim{slot, named} {
+			if tc.rejectFirst {
+				if got, err := reject(s, target, nimal); err != nil || got.Status != claims.StatusRejected {
+					t.Fatalf("%s: the rejection = %+v, %v; want REJECTED", name, got, err)
+				}
+				if got, err := withdraw(s, tc.email, target.ClaimNo); !errors.Is(err, repository.ErrStateConflict) || got != nil {
+					t.Fatalf("%s: the withdrawal = %+v, %v; want ErrStateConflict", name, got, err)
+				}
+			} else {
+				if got, err := withdraw(s, tc.email, target.ClaimNo); err != nil || got.Status != claims.StatusWithdrawn {
+					t.Fatalf("%s: the withdrawal = %+v, %v; want WITHDRAWN", name, got, err)
+				}
+				if got, err := reject(s, target, nimal); !errors.Is(err, repository.ErrClaimWithdrawn) || got != nil {
+					t.Fatalf("%s: the rejection = %+v, %v; want ErrClaimWithdrawn", name, got, err)
+				}
+			}
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claim_events WHERE claim_id = ? AND type IN ('REJECTED', 'WITHDRAWN')`, target.ID); n != 1 {
+				t.Errorf("%s: %d closing events on %s, want 1", name, n, target.ClaimNo)
+			}
+		}
+		if n := used(t, db, tc.email, "fire-marshal", 2027); n != 0 {
+			t.Errorf("%s: used = %d, want 0: the slot goes back once", name, n)
+		}
+		if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_claim_event_keys WHERE user_email = ?`, tc.email); n != 0 {
+			t.Errorf("%s: %d name keys left", name, n)
+		}
+	}
+	if d := quotaDrift(t, db); len(d) != 0 {
+		t.Fatalf("drift: %v", d)
+	}
+}
+
 // A rejection and a withdrawal of one claim at the same moment, round after round: exactly one wins. The
 // rejection that loses is ErrClaimWithdrawn, the withdrawal that loses is ErrStateConflict, and either way
-// the slot and the name go back once.
+// the slot and the name go back once. Both orders usually happen, but not by design, so the count is only
+// logged; TestRejectAndWithdrawInEitherOrder pins each order.
 func TestRejectRacesWithdraw(t *testing.T) {
 	db, s := openClaims(t)
 	rejectedFirst, withdrawnFirst := 0, 0

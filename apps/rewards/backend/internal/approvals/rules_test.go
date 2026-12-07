@@ -31,7 +31,9 @@ func intp(n int) *int { return &n }
 const claimant = "sam@wso2.com"
 
 // The routes a claim can carry, by name. House 3 has a group; House 9 has none, so People Operations decides it.
-var routeNames = []string{"LEAD", "ORGANIZER", "HOUSE 3", "HOUSE 9", "PEOPLE_OPS"}
+// The last two cannot be read (a House claim with no House id, a kind this code does not know): they fail
+// closed, so no viewer's queue holds them.
+var routeNames = []string{"LEAD", "ORGANIZER", "HOUSE 3", "HOUSE 9", "PEOPLE_OPS", "HOUSE NO ID", "UNKNOWN KIND"}
 
 var routes = map[string]Route{
 	"LEAD":       {ClaimantEmail: claimant, Kind: catalog.ApproverLead, ApproverEmail: "lead@wso2.com"},
@@ -39,6 +41,9 @@ var routes = map[string]Route{
 	"HOUSE 3":    {ClaimantEmail: claimant, Kind: catalog.ApproverHouseOrPeopleOps, HouseID: intp(3)},
 	"HOUSE 9":    {ClaimantEmail: claimant, Kind: catalog.ApproverHouseOrPeopleOps, HouseID: intp(9)},
 	"PEOPLE_OPS": {ClaimantEmail: claimant, Kind: catalog.ApproverPeopleOps},
+
+	"HOUSE NO ID":  {ClaimantEmail: claimant, Kind: catalog.ApproverHouseOrPeopleOps},
+	"UNKNOWN KIND": {ClaimantEmail: claimant, Kind: catalog.Approver("NEW_KIND"), ApproverEmail: "lead@wso2.com", HouseID: intp(3)},
 }
 
 // The queue each viewer works from: the routes RoutedTo is true for. The claimant holds every role and still

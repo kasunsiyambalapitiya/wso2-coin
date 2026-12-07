@@ -128,15 +128,16 @@ func newRouter(d routerDeps) *gin.Engine {
 	return r
 }
 
-// isPrivatePath is a route that answers other people's claims or the portal's admin work: every answer of it,
-// refusals included, is Cache-Control: no-store.
+// isPrivatePath is a route that answers other people's claims or the portal's admin work: every answer of its
+// chain, the guard's and the limiter's refusals included, is Cache-Control: no-store. The auth middleware's 401
+// and Gin's 404 and 405 are answered before the chain and carry none.
 func isPrivatePath(path string) bool {
 	return strings.HasPrefix(path, "/approvals/") || strings.HasPrefix(path, "/admin/")
 }
 
 // mount registers each route behind its permission guard and rate limit. A private route gets handler.NoStore
-// first, before the guard and the limiter, so a 401, a 403 and a 429 carry the header as the handler's answer
-// does; its handler sets none of its own.
+// first, before the guard and the limiter, so the guard's 401 and 403 and the limiter's 429 carry the header as
+// the handler's answer does; its handler sets none of its own.
 func mount(r gin.IRoutes, guard *handler.AccessGuard, limiter *middleware.Limiter, table []routeDef) {
 	for _, rt := range table {
 		var chain []gin.HandlerFunc

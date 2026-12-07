@@ -143,13 +143,24 @@ func TestRouteRateLimitsMatchSpec(t *testing.T) {
 	}
 }
 
+// quietGuard is a guard whose three role settings are all set, so NewAccessGuard logs no startup warning
+// into a test's output. po and cat are the groups matrixToken tokens carry for People Operations and Catalog
+// Manager; no route needs a House organizer yet.
+func quietGuard() *handler.AccessGuard {
+	return handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
+		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}, HouseGroups: map[int][]string{3: {"h3"}}})
+}
+
 func TestRoutesBuild(t *testing.T) {
+	prev := slog.Default() // the request logger's lines stay out of the test output
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	defer slog.SetDefault(prev)
 	defer func() {
 		if v := recover(); v != nil {
 			t.Fatalf("route table panics in Gin: %v", v)
 		}
 	}()
-	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: quietGuard(),
 		limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
 	for _, path := range []string{"/health", "/health/dependencies"} {
 		rec := httptest.NewRecorder()
@@ -175,7 +186,7 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 		"panics":  {func(*gin.Context) { panic("auth broke") }, http.StatusInternalServerError},
 	} {
 		buf.Reset()
-		r := newRouter(routerDeps{auth: tc.auth, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+		r := newRouter(routerDeps{auth: tc.auth, guard: quietGuard(),
 			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
 		rec := httptest.NewRecorder()
 		func() {
@@ -322,8 +333,7 @@ func matrixAuth() gin.HandlerFunc {
 
 func TestRoutePermissionMatrix(t *testing.T) {
 	auth := matrixAuth()
-	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
-		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}})
+	guard := quietGuard()
 
 	// Every handler is replaced with a stub: this test is about the guard. The probe rows keep the matrix
 	// meaningful for the permissions no route uses yet.
@@ -389,9 +399,7 @@ func TestPrivateRoutesAreNotCached(t *testing.T) {
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(prev)
-	// A fully configured guard: its startup warning stays out of the test output.
-	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
-		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}, HouseGroups: map[int][]string{3: {"h3"}}})
+	guard := quietGuard()
 	probe := &rateLimit{"probe", 2}
 	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/admin/probe-limited", handler.PermAuthenticated, probe, nil})
 	for i := range table {

@@ -32,10 +32,9 @@ VALUES (sqlc.arg(id), sqlc.arg(user_email), sqlc.arg(user_id), sqlc.arg(client_r
 -- Naming updated_at keeps it at the insert time: the claim number is part of sending, not a change.
 UPDATE rw_claims SET claim_no = ?, updated_at = updated_at WHERE id = ?;
 
+-- name: GetClaim :one
 -- Every read of a claim fills user_name, the claimant's name, from the claim's SUBMITTED event (NULL when it was
 -- sent with no name): the claim has no column for it. A claim has one SUBMITTED event, written with it.
-
--- name: GetClaim :one
 SELECT sqlc.embed(c), e.actor_name AS user_name
 FROM rw_claims c
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'

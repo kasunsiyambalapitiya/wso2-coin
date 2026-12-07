@@ -422,6 +422,39 @@ func TestWaitingQueue(t *testing.T) {
 	f.wantQueue(t, "house-role", items, total, "house3", "house9", "house3Own")
 }
 
+// The queue, list and detail reads join each claim to its SUBMITTED event for the claimant's name, so a claim with
+// two would be listed twice. A send writes exactly one, and neither a withdrawal nor a rejection adds another.
+func TestEveryClaimHasOneSubmittedEvent(t *testing.T) {
+	f := newApprovalFixture(t)
+	lead := f.claims["lead"]
+	if _, err := f.s.RejectClaim(context.Background(), lead.ID, lead.Version, repository.Decider{Email: "lead@wso2.com", Name: "Nimal Perera"}, "Not job-related."); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.db.Query(`SELECT c.id, COUNT(e.id) FROM rw_claims c
+		LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED' GROUP BY c.id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var id string
+		var submitted int
+		if err := rows.Scan(&id, &submitted); err != nil {
+			t.Fatal(err)
+		}
+		if seen++; submitted != 1 {
+			t.Errorf("claim %s has %d SUBMITTED events, want 1", id, submitted)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if seen != len(fixtureNames) {
+		t.Errorf("checked %d claims, want the fixture's %d", seen, len(fixtureNames))
+	}
+}
+
 // A person's decisions, the newest decision first, of any outcome, with the total before paging. Nobody else's
 // decisions, and no waiting or withdrawn claim, are in it.
 func TestDecidedBy(t *testing.T) {
@@ -454,11 +487,14 @@ func TestDecidedBy(t *testing.T) {
 			t.Errorf("%s: %v total %d, %v; want %v total %d", name, claimNos(items), total, err, f.nos(tc.want...), tc.total)
 		}
 	}
-	items, _, _ := f.s.DecidedBy(ctx, "lead@wso2.com", 50, 0)
-	top := items[1] // rejected
-	if top.Status != claims.StatusRejected || top.DecisionReason != "Not job-related." || top.DecidedByName != "Nimal Perera" ||
-		top.DecidedByEmail != "lead@wso2.com" || top.DecidedAt == nil || top.UserName != "Sam Fernando" || top.Version != 2 {
-		t.Errorf("a decided item = %+v", top)
+	items, _, err := f.s.DecidedBy(ctx, "lead@wso2.com", 50, 0)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("DecidedBy(lead) = %d items, %v; want 3, nil", len(items), err)
+	}
+	rejected := items[1]
+	if rejected.Status != claims.StatusRejected || rejected.DecisionReason != "Not job-related." || rejected.DecidedByName != "Nimal Perera" ||
+		rejected.DecidedByEmail != "lead@wso2.com" || rejected.DecidedAt == nil || rejected.UserName != "Sam Fernando" || rejected.Version != 2 {
+		t.Errorf("a decided item = %+v", rejected)
 	}
 }
 

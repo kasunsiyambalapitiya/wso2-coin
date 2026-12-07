@@ -187,8 +187,11 @@ func decidable(row store.Claim, version int) error {
 // version; then the APPROVED or REJECTED event by d is written, at the same instant. Every refusal is told apart
 // as decidable does, an unknown claim is ErrNotFound, and a parallel change that wins between the read and the
 // update is read again and refused the same way (a claim that is somehow still waiting is ErrStateConflict).
-// It returns the claim as it was read before the update, for the caller to give back what it held (rejecting)
-// or to pay for it (approving). It runs in the caller's transaction.
+// The re-read sees the winner's row only because inTx pins READ COMMITTED, where every plain read takes a fresh
+// snapshot; under REPEATABLE READ it would return the snapshot of the first read, still WAITING, and every lost
+// race would answer ErrStateConflict instead of who won. It returns the claim as it was read before the update,
+// for the caller to give back what it held (rejecting) or to pay for it (approving). It runs in the caller's
+// transaction.
 func decide(ctx context.Context, q *store.Queries, claimID string, version int, status string, d Decider, reason string, now time.Time) (store.Claim, error) {
 	found, err := q.GetClaim(ctx, claimID)
 	if err != nil {

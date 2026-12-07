@@ -55,7 +55,6 @@ func (q *Queries) DeleteEventKeyByClaim(ctx context.Context, claimID string) err
 }
 
 const getClaim = `-- name: GetClaim :one
-
 SELECT c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
 FROM rw_claims c
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'

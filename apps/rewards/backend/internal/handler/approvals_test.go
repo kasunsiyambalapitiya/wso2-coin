@@ -102,7 +102,7 @@ func (f *fakeQueues) DecidedBy(_ context.Context, email string, limit, offset in
 func (f *fakeQueues) calls() int { return len(f.routed) + len(f.waiting) + len(f.decided) }
 
 var (
-	// lead is the lead the fixture claim names. It holds no group.
+	// leadUser is the lead the fixture claim names. It holds no group.
 	leadUser = &reqctx.User{Email: "lead@wso2.com", UserID: "u-2", FirstName: "Nimal", LastName: "Perera"}
 	// peopleOpsHouse is People Operations and the organizer of House 3 (testAccess).
 	peopleOpsHouse = &reqctx.User{Email: "po@wso2.com", UserID: "u-3", Groups: []string{"po-a", "house-phoenix-organizers"}}
@@ -129,7 +129,7 @@ func approvalsHandler(svc ApprovalService, queues ApprovalQueues, urls ReadSigne
 	return NewApprovalsHandler(NewAccessGuard(testAccess()), svc, queues, urls)
 }
 
-// get serves path (with its query) through h's route for it, as user.
+// getAs serves path (with its query) through h's route for it, as user.
 func (h *ApprovalsHandler) getAs(user *reqctx.User, route, path string) *httptest.ResponseRecorder {
 	handlers := map[string]gin.HandlerFunc{
 		"/approvals/queue": h.Queue, "/approvals/waiting": h.Waiting, "/approvals/decided": h.Decided,
