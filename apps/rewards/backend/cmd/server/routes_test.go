@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -265,16 +266,34 @@ func TestOpenAPINullablePropertiesCarryAType(t *testing.T) {
 	}
 }
 
+// /users/me carries the caller's roles and the two approver facts, all required; the two lists are never null.
+func TestOpenAPIMeCarriesRoles(t *testing.T) {
+	me := loadOpenAPI(t).Components.Schemas["Me"]
+	for prop, typ := range map[string]string{"roles": "array", "organizedHouseIds": "array", "namedApprover": "boolean"} {
+		ps, ok := me.Properties[prop]
+		if !ok || ps.Type != typ || ps.Nullable {
+			t.Errorf("Me.%s = %+v, want a non-nullable %s", prop, ps, typ)
+		}
+		if !slices.Contains(me.Required, prop) {
+			t.Errorf("Me.%s is not required", prop)
+		}
+	}
+}
+
 // --- permission matrix through the real auth middleware and guard ---
 
 var matrixKey, _ = rsa.GenerateKey(rand.Reader, 2048)
 
-func matrixToken(t *testing.T, email string) string {
+func matrixToken(t *testing.T, email string, groups ...string) string {
 	t.Helper()
-	s, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"iss": "https://issuer.example", "aud": "rewards", "exp": time.Now().Add(time.Hour).Unix(),
 		"email": email, "userid": "u-" + email,
-	}).SignedString(matrixKey)
+	}
+	if len(groups) > 0 {
+		claims["groups"] = groups
+	}
+	s, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(matrixKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,11 +304,15 @@ func TestRoutePermissionMatrix(t *testing.T) {
 	auth := middleware.Auth(middleware.AuthConfig{Issuer: "https://issuer.example", Audiences: []string{"rewards"},
 		ClockSkew: 30 * time.Second, ValidatorEnabled: true},
 		func(*jwt.Token) (any, error) { return &matrixKey.PublicKey, nil })
-	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"}})
+	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
+		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}})
 
-	// Every handler is replaced with a stub: this test is about the guard. The
-	// probe row keeps the matrix meaningful while the table is still empty.
-	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil})
+	// Every handler is replaced with a stub: this test is about the guard. The probe rows keep the matrix
+	// meaningful for the permissions no route uses yet.
+	table := append(routeTable(&app{}),
+		routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil},
+		routeDef{http.MethodGet, "/probe-people-ops", handler.PermPeopleOps, nil, nil},
+		routeDef{http.MethodGet, "/probe-manage-catalog", handler.PermManageCatalog, nil, nil})
 	for i := range table {
 		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusTeapot) }
 	}
@@ -298,14 +321,18 @@ func TestRoutePermissionMatrix(t *testing.T) {
 	mount(r, guard, middleware.NewLimiter(), table)
 
 	tokens := map[string]string{
-		"none":     "",
-		"outsider": matrixToken(t, "x@partner.com"),
-		"employee": matrixToken(t, "you@wso2.com"),
+		"none":      "",
+		"outsider":  matrixToken(t, "x@partner.com", "po", "cat"),
+		"employee":  matrixToken(t, "you@wso2.com"),
+		"peopleOps": matrixToken(t, "po@wso2.com", "po"),
+		"catalog":   matrixToken(t, "cat@wso2.com", "cat"),
 	}
-	want := map[string]int{
-		"none":     http.StatusUnauthorized,
-		"outsider": http.StatusForbidden,
-		"employee": http.StatusTeapot,
+	// What each WSO2 token holds. The expected status of every row follows from its Perm: 418 (the stub) when
+	// the token holds it, else 403 with no errorCode. A route added to the table later is covered the same way.
+	holds := map[string][]handler.Permission{
+		"employee":  {handler.PermAuthenticated},
+		"peopleOps": {handler.PermAuthenticated, handler.PermPeopleOps},
+		"catalog":   {handler.PermAuthenticated, handler.PermManageCatalog},
 	}
 	for _, rt := range table {
 		path := regexp.MustCompile(`:[A-Za-z]+`).ReplaceAllString(rt.Path, "0192f3a4-5b6c-7d8e-9f01-23456789abcd")
@@ -316,11 +343,21 @@ func TestRoutePermissionMatrix(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, req)
-			if rec.Code != want[who] {
-				t.Errorf("%s %s as %s: %d, want %d", rt.Method, rt.Path, who, rec.Code, want[who])
+			want := http.StatusForbidden
+			switch {
+			case who == "none":
+				want = http.StatusUnauthorized
+			case slices.Contains(holds[who], rt.Perm):
+				want = http.StatusTeapot
 			}
-			if who == "outsider" && !strings.Contains(rec.Body.String(), `"errorCode":"not_wso2"`) {
+			if rec.Code != want {
+				t.Errorf("%s %s (%v) as %s: %d, want %d", rt.Method, rt.Path, rt.Perm, who, rec.Code, want)
+			}
+			switch {
+			case who == "outsider" && !strings.Contains(rec.Body.String(), `"errorCode":"not_wso2"`):
 				t.Errorf("%s %s as outsider: body %s, want not_wso2", rt.Method, rt.Path, rec.Body)
+			case who != "outsider" && want == http.StatusForbidden && strings.Contains(rec.Body.String(), "errorCode"):
+				t.Errorf("%s %s as %s: body %s, want no errorCode", rt.Method, rt.Path, who, rec.Body)
 			}
 		}
 	}

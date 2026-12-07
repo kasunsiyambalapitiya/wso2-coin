@@ -121,6 +121,9 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
 | `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream is loopback |
 | `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Comma list; other domains get 403 `not_wso2` |
+| `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
+| `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
+| `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host |
 | `DB_PORT` | No | `3306` | MySQL port |
@@ -177,7 +180,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /health` | Liveness; skips auth | |
 | `GET /health/dependencies` | `database`, `transactionService`, `hrEntity`, `evidence`; skips auth | |
 | `GET /catalog` | The launch date, the claim window and the active activity tree | |
-| `GET /users/me` | The caller, their `canClaim`, lead name and House; never fails because of HR | |
+| `GET /users/me` | The caller, their `canClaim`, lead name and House, and their roles; never fails because of HR | |
 | `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | |
 | `GET /wallets` | The caller's own wallets, default first | |
 | `GET /employees` | Organizer search over active employees (`?q=`, at least 3 characters) | 60 a minute |
@@ -192,9 +195,13 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 
 `GET /catalog` returns the launch date, the claim window and the active activity tree
 (`Cache-Control: private, max-age=300`); it never calls HR or the wallet service.
-`GET /users/me` returns `{email, firstName, lastName, hrAvailable, employeeStatus, canClaim, leadName, house}`; it
-never fails because of HR (`hrAvailable: false` and four nulls when the caller's own lookup fails) and never returns
-the lead's email. `GET /wallets` proxies the caller's own wallets, default first, `Cache-Control: no-store`; 503
+`GET /users/me` returns `{email, firstName, lastName, hrAvailable, employeeStatus, canClaim, leadName, house, roles,
+organizedHouseIds, namedApprover}`; it never fails because of HR (`hrAvailable: false` and four nulls when the
+caller's own lookup fails) and never returns the lead's email. `roles` (in the order `people_ops`, `catalog_manager`,
+`house_organizer`) and `organizedHouseIds` come from the token's groups and are empty arrays for a plain employee;
+`namedApprover` is true when any claim names the caller as its lead or organizer (false when the database cannot be
+read). All three are filled when HR is down, and are a convenience: every approver and admin endpoint checks the
+token again. `GET /wallets` proxies the caller's own wallets, default first, `Cache-Control: no-store`; 503
 `coins_unavailable` when transaction-service fails.
 `GET /employees?q=` is the organizer search: `q` of at least 3 characters (else 400), at most 10 active employees
 `[{email, firstName, lastName}]` whose first name, last name, full name or email starts with `q`, sorted by name, the

@@ -34,44 +34,161 @@ import (
 type Permission int
 
 const (
-	// PermAuthenticated is any valid token from an allowed email domain. It is
-	// the only permission in milestone 1.
+	// PermAuthenticated is any valid token from an allowed email domain.
 	PermAuthenticated Permission = iota + 1
+	// PermPeopleOps is People Operations: a token group of AUTH_PEOPLE_OPS_GROUPS.
+	PermPeopleOps
+	// PermManageCatalog is Catalog Manager: a token group of AUTH_CATALOG_MANAGER_GROUPS.
+	PermManageCatalog
 )
 
 func (p Permission) String() string {
-	if p == PermAuthenticated {
+	switch p {
+	case PermAuthenticated:
 		return "authenticated"
+	case PermPeopleOps:
+		return "people_ops"
+	case PermManageCatalog:
+		return "manage_catalog"
 	}
 	return "unknown"
 }
 
-// AccessConfig is what the guard needs from the environment.
+// Portal role names, as GET /users/me reports them.
+const (
+	RolePeopleOps      = "people_ops"
+	RoleCatalogManager = "catalog_manager"
+	RoleHouseOrganizer = "house_organizer"
+)
+
+// AccessConfig maps token groups to roles. An empty group list means nobody holds that role, and a House with
+// no group has no House organizer.
 type AccessConfig struct {
-	AllowedDomains []string // AUTH_ALLOWED_EMAIL_DOMAINS
+	AllowedDomains       []string         // AUTH_ALLOWED_EMAIL_DOMAINS
+	PeopleOpsGroups      []string         // AUTH_PEOPLE_OPS_GROUPS
+	CatalogManagerGroups []string         // AUTH_CATALOG_MANAGER_GROUPS
+	HouseGroups          map[int][]string // REWARDS_HOUSE_APPROVER_GROUPS: House id to the groups of its organizers
 }
 
-// AccessGuard decides what a user may do. It is the single source for route checks.
+// AccessGuard decides what a user may do. It is the single source for both route checks and the roles
+// GET /users/me reports. Group membership comes only from the token, matched exactly; nothing is cached.
 type AccessGuard struct {
-	domains []string
+	domains         []string
+	peopleOpsGroups []string
+	catalogGroups   []string
+	houseGroups     map[int][]string // every entry has at least one group
+	houses          []int            // the keys of houseGroups, ascending
 }
 
-// NewAccessGuard builds the guard. Domains are compared in lower case.
+// NewAccessGuard builds the guard and warns, once, about each unset role variable. Domains are compared in
+// lower case.
 func NewAccessGuard(cfg AccessConfig) *AccessGuard {
-	domains := make([]string, 0, len(cfg.AllowedDomains))
-	for _, d := range cfg.AllowedDomains {
-		domains = append(domains, strings.ToLower(d))
+	g := &AccessGuard{
+		peopleOpsGroups: nonEmpty(cfg.PeopleOpsGroups),
+		catalogGroups:   nonEmpty(cfg.CatalogManagerGroups),
+		houseGroups:     map[int][]string{},
+		houses:          []int{},
 	}
-	return &AccessGuard{domains: domains}
+	for id, groups := range cfg.HouseGroups {
+		if groups = nonEmpty(groups); len(groups) > 0 {
+			g.houseGroups[id] = groups
+			g.houses = append(g.houses, id)
+		}
+	}
+	slices.Sort(g.houses)
+
+	var unset []string
+	if len(g.peopleOpsGroups) == 0 {
+		unset = append(unset, "AUTH_PEOPLE_OPS_GROUPS")
+	}
+	if len(g.catalogGroups) == 0 {
+		unset = append(unset, "AUTH_CATALOG_MANAGER_GROUPS")
+	}
+	if len(g.houses) == 0 {
+		unset = append(unset, "REWARDS_HOUSE_APPROVER_GROUPS")
+	}
+	if len(unset) > 0 {
+		slog.Warn("access: role group variables unset; nobody holds these roles", "vars", strings.Join(unset, ","))
+	}
+
+	g.domains = make([]string, 0, len(cfg.AllowedDomains))
+	for _, d := range cfg.AllowedDomains {
+		g.domains = append(g.domains, strings.ToLower(d))
+	}
+	return g
 }
 
-// Has reports whether u holds perm. It does not check the email domain. A
-// permission it does not know is refused.
+// nonEmpty is a copy of in without its empty strings.
+func nonEmpty(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func hasGroup(user, granted []string) bool {
+	for _, g := range user {
+		if g != "" && slices.Contains(granted, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// Roles returns the user's roles in a fixed order: people_ops, catalog_manager, house_organizer. It is never nil.
+func (g *AccessGuard) Roles(u *reqctx.User) []string {
+	roles := []string{}
+	if u == nil {
+		return roles
+	}
+	if hasGroup(u.Groups, g.peopleOpsGroups) {
+		roles = append(roles, RolePeopleOps)
+	}
+	if hasGroup(u.Groups, g.catalogGroups) {
+		roles = append(roles, RoleCatalogManager)
+	}
+	if len(g.OrganizedHouses(u)) > 0 {
+		roles = append(roles, RoleHouseOrganizer)
+	}
+	return roles
+}
+
+// OrganizedHouses is the ids of the Houses whose group the user is in, ascending. It is never nil.
+func (g *AccessGuard) OrganizedHouses(u *reqctx.User) []int {
+	out := []int{}
+	if u == nil {
+		return out
+	}
+	for _, id := range g.houses {
+		if hasGroup(u.Groups, g.houseGroups[id]) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// GroupedHouses is the id of every House that has a group, ascending. A House with none is People Operations'
+// to decide. It is never nil.
+func (g *AccessGuard) GroupedHouses() []int { return slices.Clone(g.houses) }
+
+// Has reports whether u holds perm. It does not check the email domain. A permission it does not know is
+// refused.
 func (g *AccessGuard) Has(u *reqctx.User, perm Permission) bool {
 	if u == nil {
 		return false
 	}
-	return perm == PermAuthenticated
+	switch perm {
+	case PermAuthenticated:
+		return true
+	case PermPeopleOps:
+		return hasGroup(u.Groups, g.peopleOpsGroups)
+	case PermManageCatalog:
+		return hasGroup(u.Groups, g.catalogGroups)
+	}
+	return false
 }
 
 func (g *AccessGuard) allowedDomain(email string) bool {
@@ -83,7 +200,7 @@ func (g *AccessGuard) allowedDomain(email string) bool {
 }
 
 // Require returns the route's guard: 401 with no user, 403 not_wso2 outside the
-// allowed domains, 403 when the user does not hold perm.
+// allowed domains, 403 when no token group grants perm.
 func (g *AccessGuard) Require(perm Permission) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := reqctx.UserFrom(c.Request.Context())
@@ -98,7 +215,7 @@ func (g *AccessGuard) Require(perm Permission) gin.HandlerFunc {
 			return
 		}
 		if !g.Has(u, perm) {
-			slog.WarnContext(c.Request.Context(), "access denied: the user does not hold this permission",
+			slog.WarnContext(c.Request.Context(), "access denied: token carries no group granting this permission",
 				"permission", perm.String(), "method", c.Request.Method, "path", c.Request.URL.Path)
 			abortError(c, http.StatusForbidden, ErrMsgForbidden, "")
 			return

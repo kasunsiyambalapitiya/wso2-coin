@@ -19,6 +19,7 @@ package handler
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,8 +28,22 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
+// testAccess is a fully configured guard: two People Operations groups, one catalog group and two Houses,
+// House 3 with two groups.
 func testAccess() AccessConfig {
-	return AccessConfig{AllowedDomains: []string{"wso2.com"}}
+	return AccessConfig{
+		AllowedDomains:       []string{"wso2.com"},
+		PeopleOpsGroups:      []string{"po-a", "po-b"},
+		CatalogManagerGroups: []string{"cat"},
+		HouseGroups: map[int][]string{
+			3: {"house-phoenix-organizers", "phoenix-captains"},
+			4: {"house-griffin-organizers"},
+		},
+	}
+}
+
+func inGroups(groups ...string) *reqctx.User {
+	return &reqctx.User{Email: "you@wso2.com", UserID: "u-1", Groups: groups}
 }
 
 func guardedRouter(g *AccessGuard, perm Permission, user *reqctx.User) *gin.Engine {
@@ -63,6 +78,15 @@ func TestAccessGuard(t *testing.T) {
 		{"outside domain", PermAuthenticated, outsider, 403},
 		{"unknown permission", Permission(0), employee, 403},
 		{"unknown permission, higher", Permission(99), employee, 403},
+		{"people ops, employee", PermPeopleOps, employee, 403},
+		{"people ops, its group", PermPeopleOps, inGroups("po-b"), 204},
+		{"people ops, catalog group", PermPeopleOps, inGroups("cat"), 403},
+		{"people ops, house group", PermPeopleOps, inGroups("house-phoenix-organizers"), 403},
+		{"people ops, outside domain", PermPeopleOps, &reqctx.User{Email: "x@partner.com", UserID: "u-2", Groups: []string{"po-a"}}, 403},
+		{"catalog, employee", PermManageCatalog, employee, 403},
+		{"catalog, its group", PermManageCatalog, inGroups("cat"), 204},
+		{"catalog, people ops group", PermManageCatalog, inGroups("po-a"), 403},
+		{"catalog, house group", PermManageCatalog, inGroups("house-griffin-organizers"), 403},
 	}
 	for _, tc := range cases {
 		rec := call(guardedRouter(g, tc.perm, tc.user))
@@ -99,9 +123,156 @@ func TestEmailDomainMatch(t *testing.T) {
 }
 
 func TestNoAllowedDomainsRefusesEveryone(t *testing.T) {
+	captureLogs(t)
 	g := NewAccessGuard(AccessConfig{})
 	rec := call(guardedRouter(g, PermAuthenticated, &reqctx.User{Email: "you@wso2.com", UserID: "u"}))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+}
+
+func TestGuardRoles(t *testing.T) {
+	g := NewAccessGuard(testAccess())
+	cases := []struct {
+		name   string
+		user   *reqctx.User
+		roles  []string
+		houses []int
+	}{
+		{"people ops", inGroups("po-a"), []string{RolePeopleOps}, []int{}},
+		{"catalog and a House", inGroups("cat", "house-phoenix-organizers"), []string{RoleCatalogManager, RoleHouseOrganizer}, []int{3}},
+		{"all three, fixed order", inGroups("house-griffin-organizers", "cat", "po-b"),
+			[]string{RolePeopleOps, RoleCatalogManager, RoleHouseOrganizer}, []int{4}},
+		{"two Houses, ascending", inGroups("house-griffin-organizers", "phoenix-captains"), []string{RoleHouseOrganizer}, []int{3, 4}},
+		{"the group match is exact", inGroups("PO-A"), []string{}, []int{}},
+		{"no match for a prefix or a padded name", inGroups("po", "cat ", "house-phoenix"), []string{}, []int{}},
+		{"an empty group matches nothing", inGroups(""), []string{}, []int{}},
+		{"no groups", inGroups(), []string{}, []int{}},
+		{"nil groups", employee, []string{}, []int{}},
+		{"no user", nil, []string{}, []int{}},
+	}
+	for _, tc := range cases {
+		if got := g.Roles(tc.user); !reflect.DeepEqual(got, tc.roles) {
+			t.Errorf("%s: roles = %#v, want %#v", tc.name, got, tc.roles)
+		}
+		if got := g.OrganizedHouses(tc.user); !reflect.DeepEqual(got, tc.houses) {
+			t.Errorf("%s: organized houses = %#v, want %#v", tc.name, got, tc.houses)
+		}
+	}
+	if got := g.GroupedHouses(); !reflect.DeepEqual(got, []int{3, 4}) {
+		t.Errorf("grouped houses = %#v, want [3 4]", got)
+	}
+}
+
+// Nothing configured: nobody holds a role, no House has a group, and the lists are empty rather than nil.
+func TestGuardWithNoGroups(t *testing.T) {
+	captureLogs(t)
+	g := NewAccessGuard(AccessConfig{AllowedDomains: []string{"wso2.com"}})
+	u := inGroups("po-a", "cat", "house-phoenix-organizers", "")
+	if roles := g.Roles(u); !reflect.DeepEqual(roles, []string{}) {
+		t.Errorf("roles = %#v", roles)
+	}
+	if houses := g.OrganizedHouses(u); !reflect.DeepEqual(houses, []int{}) {
+		t.Errorf("organized houses = %#v", houses)
+	}
+	if houses := g.GroupedHouses(); !reflect.DeepEqual(houses, []int{}) {
+		t.Errorf("grouped houses = %#v", houses)
+	}
+	for _, p := range []Permission{PermPeopleOps, PermManageCatalog} {
+		if g.Has(u, p) {
+			t.Errorf("%v granted with no group configured", p)
+		}
+	}
+}
+
+// A blank group in the config grants nothing (an empty token group never matches), and a House left with no
+// group is not a grouped House.
+func TestGuardIgnoresBlankGroups(t *testing.T) {
+	captureLogs(t)
+	g := NewAccessGuard(AccessConfig{
+		AllowedDomains:       []string{"wso2.com"},
+		PeopleOpsGroups:      []string{""},
+		CatalogManagerGroups: []string{"", "cat"},
+		HouseGroups:          map[int][]string{3: {""}, 4: {"", "griffin"}, 5: nil},
+	})
+	if g.Has(inGroups(""), PermPeopleOps) {
+		t.Error("an empty token group matched an empty configured group")
+	}
+	if got := g.GroupedHouses(); !reflect.DeepEqual(got, []int{4}) {
+		t.Errorf("grouped houses = %#v, want [4]", got)
+	}
+	if got := g.OrganizedHouses(inGroups("")); !reflect.DeepEqual(got, []int{}) {
+		t.Errorf("organized houses = %#v", got)
+	}
+	if got := g.Roles(inGroups("cat", "griffin")); !reflect.DeepEqual(got, []string{RoleCatalogManager, RoleHouseOrganizer}) {
+		t.Errorf("roles = %#v", got)
+	}
+}
+
+// The guard keeps its own copy of the House groups: a later change to the caller's map does not reach it.
+func TestGuardCopiesHouseGroups(t *testing.T) {
+	cfg := testAccess()
+	g := NewAccessGuard(cfg)
+	cfg.HouseGroups[3][0] = "changed"
+	cfg.HouseGroups[9] = []string{"new"}
+	if got := g.OrganizedHouses(inGroups("house-phoenix-organizers")); !reflect.DeepEqual(got, []int{3}) {
+		t.Errorf("organized houses = %#v, want [3]", got)
+	}
+	if got := g.GroupedHouses(); !reflect.DeepEqual(got, []int{3, 4}) {
+		t.Errorf("grouped houses = %#v, want [3 4]", got)
+	}
+}
+
+func warnLines(logs string) []string {
+	var out []string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "level=WARN") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// An unset group variable means nobody holds that role, so startup says so, once, naming each.
+func TestGuardWarnsUnsetGroups(t *testing.T) {
+	logs := captureLogs(t)
+	NewAccessGuard(AccessConfig{AllowedDomains: []string{"wso2.com"}})
+	warns := warnLines(logs.String())
+	if len(warns) != 1 {
+		t.Fatalf("%d warnings, want 1: %s", len(warns), logs)
+	}
+	for _, v := range []string{"AUTH_PEOPLE_OPS_GROUPS", "AUTH_CATALOG_MANAGER_GROUPS", "REWARDS_HOUSE_APPROVER_GROUPS"} {
+		if !strings.Contains(warns[0], v) {
+			t.Errorf("the warning does not name %s: %s", v, warns[0])
+		}
+	}
+
+	logs.Reset()
+	NewAccessGuard(testAccess())
+	if out := logs.String(); out != "" {
+		t.Errorf("a fully configured guard logged: %s", out)
+	}
+
+	logs.Reset()
+	cfg := testAccess()
+	cfg.CatalogManagerGroups = nil
+	NewAccessGuard(cfg)
+	warns = warnLines(logs.String())
+	if len(warns) != 1 || !strings.Contains(warns[0], "AUTH_CATALOG_MANAGER_GROUPS") ||
+		strings.Contains(warns[0], "AUTH_PEOPLE_OPS_GROUPS") || strings.Contains(warns[0], "REWARDS_HOUSE_APPROVER_GROUPS") {
+		t.Errorf("want one warning naming only AUTH_CATALOG_MANAGER_GROUPS: %s", logs)
+	}
+}
+
+func TestPermissionNames(t *testing.T) {
+	for p, want := range map[Permission]string{
+		PermAuthenticated: "authenticated", PermPeopleOps: "people_ops", PermManageCatalog: "manage_catalog", Permission(0): "unknown",
+	} {
+		if p.String() != want {
+			t.Errorf("Permission(%d) = %q, want %q", int(p), p.String(), want)
+		}
+	}
+	if RolePeopleOps != "people_ops" || RoleCatalogManager != "catalog_manager" || RoleHouseOrganizer != "house_organizer" {
+		t.Error("a role name changed; the front end reads these")
 	}
 }

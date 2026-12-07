@@ -131,7 +131,7 @@ func run() error {
 			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
 		}),
 		catalog:   handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
-		users:     handler.NewUsersHandler(employees),
+		users:     handler.NewUsersHandler(guard, employees, repo),
 		wallets:   handler.NewWalletsHandler(coinsClient),
 		evidence:  handler.NewEvidenceHandler(repo, blobs, installID, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
 		employees: handler.NewEmployeesHandler(directory),

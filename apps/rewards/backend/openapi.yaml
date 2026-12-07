@@ -34,8 +34,8 @@ paths:
                 "$ref": "#/components/schemas/DependencyHealth"
   /users/me:
     get:
-      summary: "The signed-in user and what HR says about them"
-      description: "Used for the claim form's approver line only. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null."
+      summary: "The signed-in user, their roles and what HR says about them"
+      description: "Used for the claim form's approver line and the portal menu. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null. roles, organizedHouseIds and namedApprover do not depend on HR: roles and organizedHouseIds come from the token's groups, namedApprover from the claims table, and all three are filled when HR is down."
       responses:
         "200":
           description: "OK"
@@ -654,6 +654,23 @@ components:
           required:
             - "id"
             - "name"
+        roles:
+          type: "array"
+          description: "The caller's roles, from the token's groups, in this order when held: people_ops, catalog_manager, house_organizer. Empty for a plain employee, never null. Filled whether or not HR answers. A convenience for the menu: every approver and admin endpoint checks the token again"
+          items:
+            type: "string"
+            enum:
+              - "people_ops"
+              - "catalog_manager"
+              - "house_organizer"
+        organizedHouseIds:
+          type: "array"
+          description: "The ids of the Houses whose organizer group the caller is in, ascending. Empty when none, never null. Filled whether or not HR answers"
+          items:
+            type: "integer"
+        namedApprover:
+          type: "boolean"
+          description: "True when any claim names the caller as its lead or its organizer, which makes them an approver without holding any group. False when the claims table could not be read. Filled whether or not HR answers"
       required:
         - "email"
         - "firstName"
@@ -663,6 +680,9 @@ components:
         - "canClaim"
         - "leadName"
         - "house"
+        - "roles"
+        - "organizedHouseIds"
+        - "namedApprover"
     Wallet:
       type: "object"
       properties:
