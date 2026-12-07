@@ -95,7 +95,9 @@ without saving. Contributor already allows the deletes.
 `postman/collections/Swag Store API` is a Postman v3 collection that covers every route (53 requests).
 Use it with the `Swag Store local` environment in `postman/environments`. With `mintLocalToken=true` and
 an empty `jwtAssertion`, the collection builds an unsigned token from `userEmail`, `userId` and
-`userGroups`, so it works only against a store started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`.
+`userGroups`, so it works only against a store started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints
+that token only when `baseUrl` is `localhost`, `127.0.0.1` or `[::1]`: any other `baseUrl` stops the request before
+it is sent, so a forged token never reaches Stage or Choreo.
 The folders are in end-to-end order: the Catalog Manager creates, publishes and stocks a product, the
 shopper buys it, and Fulfilment Ops hands it over. Responses fill the ids the next requests need, so a
 full run passes on a freshly seeded database (with the fakes) and can be repeated.
