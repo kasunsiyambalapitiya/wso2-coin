@@ -40,3 +40,9 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       row), and `EVIDENCE_ORPHAN_TTL` is the same on every replica.
 - [ ] A background job takes the job lock, logs a failure through `apierror.LogSafe`, and deletes nothing a
       request can still use (the cleanup's cutoff is the orphan TTL plus the margin; blob before row).
+- [ ] An email row is queued through `s.enqueue` in the transaction of the change that causes it, with a dedupe key,
+      and nothing is queued while email is off.
+- [ ] No evidence content in an email or its payload (no note, link, file or wallet), and no address, subject or
+      body in a log line: the outbox job logs the id and the template.
+- [ ] Every new email column has its lower-case CHECK (`ck_<table>_<column>_lower`) and a row in
+      `TestStoredEmailsAreLowerCase`.
