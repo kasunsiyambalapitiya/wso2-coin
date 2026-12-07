@@ -110,8 +110,9 @@ type NewClaim struct {
 }
 
 // Claim is a stored claim: the fields of the API's Claim (backend-spec §6.3) and the internal ones a handler
-// needs to decide what to show. ApproverEmail and UserEmail are never returned to a client. Strings are "" for
-// NULL; HouseID and DecidedAt are nil for NULL. Links, Evidence and History are in their stored order.
+// needs to decide what to show. ApproverEmail, UserEmail and DecidedByEmail are never returned to a client.
+// Strings are "" for NULL; HouseID and DecidedAt are nil for NULL. Links, Evidence and History are in their
+// stored order.
 type Claim struct {
 	ID              string
 	ClaimNo         string
@@ -139,6 +140,7 @@ type Claim struct {
 
 	DecisionReason string
 	DecidedByName  string
+	DecidedByEmail string // "" for NULL; decides who may still see a decided claim, never returned to a client
 	DecidedAt      *time.Time
 
 	Version   int
@@ -455,7 +457,7 @@ func claimFromRow(r store.Claim) *Claim {
 		ApproverName: r.ApproverName.String, HouseID: intPtr(r.HouseID), HouseName: r.HouseName.String,
 		EventName: r.EventName.String, DateCompleted: r.DateCompleted, Note: r.Note, WalletAddress: r.WalletAddress,
 		CountsTowardLimit: r.CountsTowardLimit, DecisionReason: r.DecisionReason.String, DecidedByName: r.DecidedByName.String,
-		DecidedAt: timePtr(r.DecidedAt), Version: int(r.Version), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		DecidedByEmail: r.DecidedByEmail.String, DecidedAt: timePtr(r.DecidedAt), Version: int(r.Version), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
 }
 

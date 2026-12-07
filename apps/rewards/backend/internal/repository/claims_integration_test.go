@@ -689,7 +689,7 @@ func TestListClaims(t *testing.T) {
 		mine = append(mine, sendAs(t, s, "you@wso2.com", "external-certification", date))
 		sendAs(t, s, "other@wso2.com", "external-certification", date) // interleaved: seq alone does not make a page
 	}
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_at = NOW(6) WHERE id IN (?, ?)`, mine[0].ID, mine[1].ID); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_by_email = 'kamal@wso2.com', decided_at = NOW(6) WHERE id IN (?, ?)`, mine[0].ID, mine[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE rw_claims SET status = 'REJECTED', decision_reason = 'Not job-related.', decided_at = UTC_TIMESTAMP(6) WHERE id = ?`, mine[2].ID); err != nil {
@@ -714,13 +714,13 @@ func TestListClaims(t *testing.T) {
 	if top.ID != mine[4].ID || top.UserEmail != "you@wso2.com" || top.Status != "WAITING" || top.Coins != 10 || top.ActivityID != "external-certification" ||
 		top.ActivityName != "External certification passed (job-related)" || top.CategoryName != "Learning" || top.SubcategoryName != "Certifications" ||
 		top.ApproverKind != catalog.ApproverLead || top.ApproverName != "Nimal Perera" || top.WalletAddress != "0xAbC1" || top.Note != "Did it. 🎉" ||
-		!top.DateCompleted.Equal(mine[4].DateCompleted) || top.CreatedAt.IsZero() || top.DecidedAt != nil {
+		!top.DateCompleted.Equal(mine[4].DateCompleted) || top.CreatedAt.IsZero() || top.DecidedAt != nil || top.DecidedByEmail != "" {
 		t.Fatalf("top item = %+v", top)
 	}
 	if top.Links != nil || top.Evidence != nil || top.History != nil {
 		t.Fatalf("a list item read its parts: %+v", top)
 	}
-	if decided := items[3]; decided.Status != "APPROVED" || decided.DecidedByName != "Kamal Dias" || decided.DecidedAt == nil {
+	if decided := items[3]; decided.Status != "APPROVED" || decided.DecidedByName != "Kamal Dias" || decided.DecidedByEmail != "kamal@wso2.com" || decided.DecidedAt == nil {
 		t.Fatalf("decided item = %+v", decided)
 	}
 	if rejected := items[2]; rejected.Status != "REJECTED" || rejected.DecisionReason != "Not job-related." {
