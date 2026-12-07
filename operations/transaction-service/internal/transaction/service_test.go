@@ -92,12 +92,24 @@ func (r *fakeRepo) SearchTransactions(_ context.Context, f SearchFilters) ([]Txn
 }
 
 func (r *fakeRepo) TransactionByReference(_ context.Context, reference string) (*TxnRow, error) {
-	t, ok := r.byRef[reference]
-	if !ok {
-		return nil, nil
+	if t, ok := r.byRef[reference]; ok {
+		cp := *t
+		return &cp, nil
 	}
-	cp := *t
-	return &cp, nil
+	// A transaction inserted earlier through settle is readable by its reference too,
+	// as it would be from the real table.
+	for _, ins := range r.txns {
+		if ins.Reference == reference {
+			return &TxnRow{
+				Reference:   sql.NullString{String: ins.Reference, Valid: true},
+				FromAddress: ins.FromAddress,
+				ToAddress:   ins.ToAddress,
+				Amount:      ins.Amount,
+				CreatedOn:   time.Now().UTC(),
+			}, nil
+		}
+	}
+	return nil, nil
 }
 
 func (r *fakeRepo) Tx(_ context.Context, fn func(Queries) error) error {
@@ -211,14 +223,17 @@ func TestTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Transfer: %v", err)
 	}
-	if res.FromAddress != "0xmaster" || res.ToAddress != "0xuser" {
-		t.Errorf("transfer endpoints = %s -> %s, want 0xmaster -> 0xuser", res.FromAddress, res.ToAddress)
+	if res.Response.FromAddress != "0xmaster" || res.Response.ToAddress != "0xuser" {
+		t.Errorf("transfer endpoints = %s -> %s, want 0xmaster -> 0xuser", res.Response.FromAddress, res.Response.ToAddress)
 	}
-	if res.Amount != "12.000000000" {
-		t.Errorf("amount = %q, want 12.000000000", res.Amount)
+	if res.Response.Amount != "12.000000000" {
+		t.Errorf("amount = %q, want 12.000000000", res.Response.Amount)
 	}
-	if !strings.HasPrefix(res.Reference, "0x") || len(res.Reference) != 66 {
-		t.Errorf("reference = %q, want 0x + 64 hex", res.Reference)
+	if res.Idempotent {
+		t.Error("first Transfer should not be an idempotent replay")
+	}
+	if !strings.HasPrefix(res.Response.Reference, "0x") || len(res.Response.Reference) != 66 {
+		t.Errorf("reference = %q, want 0x + 64 hex", res.Response.Reference)
 	}
 	if got := balanceOf(t, enc, repo, "0xmaster"); got != "88.000000000" {
 		t.Errorf("sender balance = %q, want 88.000000000", got)
@@ -226,7 +241,7 @@ func TestTransfer(t *testing.T) {
 	if got := balanceOf(t, enc, repo, "0xuser"); got != "17.000000000" {
 		t.Errorf("recipient balance = %q, want 17.000000000", got)
 	}
-	if len(repo.txns) != 1 || repo.txns[0].Reference != res.Reference {
+	if len(repo.txns) != 1 || repo.txns[0].Reference != res.Response.Reference {
 		t.Error("transfer transaction not recorded with the returned reference")
 	}
 }
@@ -263,6 +278,245 @@ func TestTransferErrors(t *testing.T) {
 				t.Errorf("recorded %d transactions on failure, want 0", len(repo.txns))
 			}
 		})
+	}
+}
+
+// newTransferFixture is newFixture plus a second recipient and a reference store.
+func newTransferFixture(t *testing.T) (*crypto.Encryptor, *fakeRepo, *Service) {
+	t.Helper()
+	enc, repo, svc := newFixture(t)
+	repo.byRef = map[string]*TxnRow{}
+	seedWallet(t, enc, repo, "0xother", "0")
+	return enc, repo, svc
+}
+
+func transferReq(to, amount, reference string) model.TransferRequest {
+	return model.TransferRequest{ToAddress: to, Amount: amount, Reference: reference}
+}
+
+func TestTransferWithoutReferenceIsNotIdempotent(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+
+	first, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "10", ""))
+	if err != nil {
+		t.Fatalf("first Transfer: %v", err)
+	}
+	second, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "10", ""))
+	if err != nil {
+		t.Fatalf("second Transfer: %v", err)
+	}
+	if first.Response.Reference == second.Response.Reference {
+		t.Errorf("two reference-less transfers share reference %q, want distinct generated ones", first.Response.Reference)
+	}
+	if first.Idempotent || second.Idempotent {
+		t.Error("a reference-less transfer must never be an idempotent replay")
+	}
+	if len(repo.txns) != 2 {
+		t.Errorf("recorded %d transactions, want 2", len(repo.txns))
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "80.000000000" {
+		t.Errorf("sender balance = %q, want 80.000000000", got)
+	}
+}
+
+func TestTransferWithReference(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+
+	res, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", "rewards:claim:42"))
+	if err != nil {
+		t.Fatalf("Transfer: %v", err)
+	}
+	if res.Idempotent {
+		t.Error("first Transfer with a reference should not be an idempotent replay")
+	}
+	want := model.TransferResponse{
+		Reference:   "rewards:claim:42",
+		FromAddress: "0xmaster",
+		ToAddress:   "0xuser",
+		Amount:      "12.000000000",
+	}
+	if res.Response != want {
+		t.Errorf("response = %+v, want %+v", res.Response, want)
+	}
+	if len(repo.txns) != 1 || repo.txns[0].Reference != "rewards:claim:42" {
+		t.Fatalf("transaction not recorded under the caller reference: %+v", repo.txns)
+	}
+	if repo.txns[0].Source != "" {
+		t.Errorf("source = %q, want empty for a transfer", repo.txns[0].Source)
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "88.000000000" {
+		t.Errorf("sender balance = %q, want 88.000000000", got)
+	}
+	if got := balanceOf(t, enc, repo, "0xuser"); got != "17.000000000" {
+		t.Errorf("recipient balance = %q, want 17.000000000", got)
+	}
+}
+
+func TestTransferReferenceReplay(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+	req := transferReq("0xuser", "12", "rewards:claim:42")
+
+	first, err := svc.Transfer(context.Background(), "client-1", req)
+	if err != nil {
+		t.Fatalf("first Transfer: %v", err)
+	}
+	second, err := svc.Transfer(context.Background(), "client-1", req)
+	if err != nil {
+		t.Fatalf("second Transfer: %v", err)
+	}
+	if !second.Idempotent {
+		t.Error("repeating a reference with the same details should be an idempotent replay")
+	}
+	if second.Response != first.Response {
+		t.Errorf("replay response = %+v, want the original %+v", second.Response, first.Response)
+	}
+	if len(repo.txns) != 1 {
+		t.Errorf("recorded %d transactions, want 1", len(repo.txns))
+	}
+	// The coins must move once, not twice.
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "88.000000000" {
+		t.Errorf("sender balance = %q, want 88.000000000", got)
+	}
+	if got := balanceOf(t, enc, repo, "0xuser"); got != "17.000000000" {
+		t.Errorf("recipient balance = %q, want 17.000000000", got)
+	}
+}
+
+func TestTransferReferenceReplayOfSeededTransaction(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+	seedExistingTxn(t, enc, repo, "rewards:claim:42", "0xmaster", "0xuser", "12")
+
+	res, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", "rewards:claim:42"))
+	if err != nil {
+		t.Fatalf("Transfer: %v", err)
+	}
+	if !res.Idempotent {
+		t.Error("replay of an already-recorded reference should be idempotent")
+	}
+	if len(repo.txns) != 0 {
+		t.Errorf("replay inserted %d new transactions, want 0", len(repo.txns))
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "100.000000000" {
+		t.Errorf("sender balance moved on replay: %q", got)
+	}
+}
+
+func TestTransferReferenceConflict(t *testing.T) {
+	tests := []struct {
+		name string
+		req  model.TransferRequest
+	}{
+		{"different amount", transferReq("0xuser", "13", "rewards:claim:42")},
+		{"different recipient", transferReq("0xother", "12", "rewards:claim:42")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc, repo, svc := newTransferFixture(t)
+			if _, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", "rewards:claim:42")); err != nil {
+				t.Fatalf("first Transfer: %v", err)
+			}
+
+			_, err := svc.Transfer(context.Background(), "client-1", tt.req)
+			if !errors.Is(err, ErrReferenceConflict) {
+				t.Fatalf("Transfer error = %v, want ErrReferenceConflict", err)
+			}
+			if len(repo.txns) != 1 {
+				t.Errorf("recorded %d transactions, want 1", len(repo.txns))
+			}
+			// Only the first transfer's movement is applied.
+			if got := balanceOf(t, enc, repo, "0xmaster"); got != "88.000000000" {
+				t.Errorf("sender balance = %q, want 88.000000000", got)
+			}
+			if got := balanceOf(t, enc, repo, "0xother"); got != "0.000000000" {
+				t.Errorf("other recipient balance = %q, want 0.000000000", got)
+			}
+		})
+	}
+}
+
+func TestTransferReferenceConflictAcrossClients(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+	seedWallet(t, enc, repo, "0xmaster2", "100")
+	repo.masters["client-2"] = "0xmaster2"
+	if _, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", "shared-ref")); err != nil {
+		t.Fatalf("first Transfer: %v", err)
+	}
+
+	_, err := svc.Transfer(context.Background(), "client-2", transferReq("0xuser", "12", "shared-ref"))
+	if !errors.Is(err, ErrReferenceConflict) {
+		t.Fatalf("Transfer error = %v, want ErrReferenceConflict (reference owned by another client's wallet)", err)
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster2"); got != "100.000000000" {
+		t.Errorf("second client's balance moved: %q", got)
+	}
+}
+
+func TestTransferInvalidReference(t *testing.T) {
+	tests := []struct {
+		name      string
+		reference string
+	}{
+		{"bad characters", "bad ref!"},
+		{"too long", "a" + strings.Repeat("b", 66)},
+		{"leading separator", "-claim"},
+		{"whitespace only is not absent", " "},
+		{"surrounding whitespace is not trimmed", " rewards:claim:42 "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc, repo, svc := newTransferFixture(t)
+
+			_, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", tt.reference))
+			if !errors.Is(err, ErrInvalidReference) {
+				t.Fatalf("Transfer error = %v, want ErrInvalidReference", err)
+			}
+			if len(repo.txns) != 0 {
+				t.Errorf("recorded %d transactions, want 0", len(repo.txns))
+			}
+			if got := balanceOf(t, enc, repo, "0xmaster"); got != "100.000000000" {
+				t.Errorf("sender balance changed: %q", got)
+			}
+		})
+	}
+}
+
+// A retry that arrives after the original succeeded must be answered as a replay
+// even when the master wallet can no longer cover the amount.
+func TestTransferReferenceReplayAfterBalanceDropped(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+	req := transferReq("0xuser", "60", "rewards:claim:42")
+	first, err := svc.Transfer(context.Background(), "client-1", req)
+	if err != nil {
+		t.Fatalf("first Transfer: %v", err)
+	}
+	if _, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "30", "")); err != nil {
+		t.Fatalf("draining Transfer: %v", err)
+	}
+
+	res, err := svc.Transfer(context.Background(), "client-1", req)
+	if err != nil {
+		t.Fatalf("retry Transfer error = %v, want an idempotent replay", err)
+	}
+	if !res.Idempotent || res.Response != first.Response {
+		t.Errorf("retry = %+v, want an idempotent replay of %+v", res, first.Response)
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "10.000000000" {
+		t.Errorf("sender balance = %q, want 10.000000000", got)
+	}
+}
+
+func TestTransferNewReferenceInsufficientFunds(t *testing.T) {
+	enc, repo, svc := newTransferFixture(t)
+
+	_, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "1000", "rewards:claim:43"))
+	if !errors.Is(err, ErrInsufficientFunds) {
+		t.Fatalf("Transfer error = %v, want ErrInsufficientFunds", err)
+	}
+	if len(repo.txns) != 0 {
+		t.Errorf("recorded %d transactions, want 0", len(repo.txns))
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "100.000000000" {
+		t.Errorf("sender balance changed: %q", got)
 	}
 }
 

@@ -39,12 +39,15 @@ type UserWallet struct {
 }
 
 // TransferRequest is the body of a transfer from the caller's master wallet.
+// Reference is optional: when set it is the caller's idempotency key for the
+// transfer, and when empty or absent the service generates one.
 type TransferRequest struct {
 	ToAddress string `json:"toAddress"`
 	Amount    string `json:"amount"`
+	Reference string `json:"reference"`
 }
 
-// TransferResponse is returned after a successful transfer.
+// TransferResponse is returned after a transfer is recorded (or replayed idempotently).
 type TransferResponse struct {
 	Reference   string `json:"reference"`
 	FromAddress string `json:"fromAddress"`
