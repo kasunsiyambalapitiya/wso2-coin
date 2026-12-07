@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 )
 
 var testCommon = Common{WebURL: "https://one.example/", ContactEmail: "peopleops@wso2.com"}
@@ -150,6 +152,41 @@ func TestRenderClaimWaitingSaysWhyTheApproverGotIt(t *testing.T) {
 		ApproverKind: "SOMETHING_NEW", HouseName: "Phoenix"})
 	r := mustRender(t, TemplateClaimWaiting, string(payload))
 	assertOmits(t, r.HTML, "You are getting this", "House claim", "Phoenix", "decides this claim")
+}
+
+// The claim records its approver kind with the catalog's constants, and the sender writes that value into the
+// payload. Each kind a claim can record must give its "why you got this" line: a kind renamed in the catalog
+// would otherwise drop the line without a failing test. Every activity kind resolves to one of these four.
+func TestRenderClaimWaitingSaysWhyForEveryRecordedKind(t *testing.T) {
+	why := map[catalog.Approver]string{
+		catalog.ApproverLead:             "you are the employee&#39;s lead",
+		catalog.ApproverOrganizer:        "named you as the organizer",
+		catalog.ApproverHouseOrPeopleOps: "It is a House claim (Phoenix).",
+		catalog.ApproverPeopleOps:        "People Operations decides this claim.",
+	}
+	render := func(kind catalog.Approver) string {
+		payload, _ := json.Marshal(ClaimWaitingEmail{ClaimNo: "RW-0012", EmployeeName: "Sam", ActivityName: "Talk",
+			ApproverKind: string(kind), HouseName: "Phoenix"})
+		return mustRender(t, TemplateClaimWaiting, string(payload)).HTML
+	}
+	for kind, want := range why {
+		if html := render(kind); !strings.Contains(html, want) {
+			t.Errorf("%s: html does not contain %q", kind, want)
+		}
+	}
+
+	lead := &catalog.Person{Email: "lead@wso2.com", Name: "Nimal Perera"}
+	organizer := &catalog.Person{Email: "org@wso2.com", Name: "Org Anizer"}
+	house := &catalog.House{ID: 3, Name: "Phoenix"}
+	for _, activityKind := range []catalog.Approver{
+		catalog.ApproverLead, catalog.ApproverPeopleOps, catalog.ApproverHouseOrPeopleOps,
+		catalog.ApproverOrganizer, catalog.ApproverOrganizerOrPeopleOps, catalog.ApproverAutomatic,
+	} {
+		recorded := catalog.ResolveApprover(activityKind, lead, house, organizer).Kind
+		if _, ok := why[recorded]; !ok {
+			t.Errorf("an activity of kind %s records %s, which has no why line here", activityKind, recorded)
+		}
+	}
 }
 
 func TestRenderClaimWaitingFillsMissingParts(t *testing.T) {

@@ -137,6 +137,7 @@ func TestOutboxClaimAndLease(t *testing.T) {
 		t.Errorf("stored address = %q, want to@wso2.com", to)
 	}
 	rows := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`)
+	logs := emailLogs(t)
 	for _, blank := range []string{"", "   "} {
 		if err := s.QueueEmail(ctx, "claim_waiting", blank, map[string]string{}, "claim_waiting:none"); err != nil {
 			t.Fatal(err)
@@ -144,6 +145,9 @@ func TestOutboxClaimAndLease(t *testing.T) {
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != rows {
 		t.Errorf("an empty address wrote %d rows", n-rows)
+	}
+	if n := strings.Count(logs.String(), "msg=email_skipped template=claim_waiting problem=no_recipient"); n != 2 {
+		t.Errorf("%d skip warnings for two empty addresses, want 2: %s", n, logs.String())
 	}
 }
 

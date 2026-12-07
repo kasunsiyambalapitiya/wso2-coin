@@ -113,14 +113,22 @@ type Claims interface {
 	InsertClaim(ctx context.Context, c repository.NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*repository.Claim, error)
 }
 
+// Recipients says which address the email about a new claim goes to, from the approver the claim recorded
+// ("" for none). approvals.Recipients is the real one.
+type Recipients interface {
+	For(catalog.Resolved) string
+}
+
 // Deps is what the service reads and writes through. OrphanTTL is EVIDENCE_ORPHAN_TTL: an upload older than this
-// can no longer be sent.
+// can no longer be sent. A nil Recipients means nobody is notified: the claim carries no NotifyTo and is sent as
+// usual, which keeps every Deps that leaves it out working.
 type Deps struct {
 	Activities Activities
 	Employees  Employees
 	Directory  Directory
 	Wallets    Wallets
 	Claims     Claims
+	Recipients Recipients
 	OrphanTTL  time.Duration
 }
 
@@ -205,6 +213,9 @@ func (s *Service) Submit(ctx context.Context, user *reqctx.User, req Request) (c
 	}
 	if c.organizerEmail != nil {
 		n.OrganizerEmail = *c.organizerEmail
+	}
+	if s.deps.Recipients != nil {
+		n.NotifyTo = s.deps.Recipients.For(approver)
 	}
 	stored, err := s.deps.Claims.InsertClaim(ctx, n, c.evidenceIDs, req.Links, s.deps.OrphanTTL)
 	if err != nil {

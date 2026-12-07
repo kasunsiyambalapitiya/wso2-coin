@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -51,17 +52,23 @@ type OutboxEmail struct {
 // Call it before the store is shared, as the server does at startup.
 func (s *Store) EnableEmail() { s.emailOn.Store(true) }
 
+// maxAddress is the width of rw_email_outbox.to_email, in characters (all of them ASCII, see recipientProblem).
+const maxAddress = 320
+
 // enqueue adds one outbox row in the caller's transaction q, so the email exists exactly when the change that
-// causes it was committed. It writes nothing while email is off, and nothing for an empty address. The address is
-// trimmed and lower-cased (the column compares byte for byte and refuses a capital). A dedupe key that is already
-// there is ignored, so a replayed step never queues twice. payload is encoded as JSON; it holds what the template
-// needs and never evidence content (no note, link or file).
+// causes it was committed. It writes nothing while email is off. The address is trimmed and lower-cased (the
+// column compares byte for byte and refuses a capital). An address that is missing or that the outbox or the mail
+// service cannot take is skipped with a WARN (email_skipped, naming the template and the problem, never the
+// address), so the change that wanted the email can never fail because of its recipient. A dedupe key that is
+// already there is ignored, so a replayed step never queues twice. payload is encoded as JSON; it holds what the
+// template needs and never evidence content (no note, link or file).
 func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) error {
 	if !s.emailOn.Load() {
 		return nil
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
-	if to == "" {
+	if problem := recipientProblem(to); problem != "" {
+		slog.WarnContext(ctx, "email_skipped", "template", template, "problem", problem)
 		return nil
 	}
 	b, err := json.Marshal(payload)
@@ -69,6 +76,34 @@ func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to stri
 		return fmt.Errorf("encode %s payload: %w", template, err)
 	}
 	return q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
+}
+
+// The problems recipientProblem names, as logged.
+const (
+	problemNoRecipient      = "no_recipient"
+	problemInvalidRecipient = "invalid_recipient"
+)
+
+// recipientProblem says why an address (already trimmed and lower-cased) cannot be queued, or "" when it can.
+// It is one address: an @ with something on both sides and none other, no list, bracket, quote or colon
+// characters, and nothing but printable ASCII. ASCII keeps the row insertable whatever the server's idea of
+// lower case is (ck_email_outbox_to_email_lower compares to MySQL's LOWER, which Go's ToLower matches for ASCII
+// only), and the mail service does not carry other bytes reliably. At most maxAddress characters, the column's
+// width, because a longer one is a failed insert (data too long) and would fail the claim's own transaction.
+func recipientProblem(to string) string {
+	if to == "" {
+		return problemNoRecipient
+	}
+	at := strings.IndexByte(to, '@')
+	ok := at > 0 && at < len(to)-1 && strings.Count(to, "@") == 1 && len(to) <= maxAddress
+	for i := 0; ok && i < len(to); i++ {
+		c := to[i]
+		ok = c > ' ' && c < 0x7f && !strings.ContainsRune(`,;:<>"()[]\`, rune(c))
+	}
+	if !ok {
+		return problemInvalidRecipient
+	}
+	return ""
 }
 
 // QueueEmail adds one outbox row outside any other change (a job's digest). See enqueue.

@@ -127,7 +127,7 @@ func run() error {
 	guard := handler.NewAccessGuard(cfg.Access)
 	sender := submit.New(submit.Deps{
 		Activities: repo, Employees: employees, Directory: directory, Wallets: coinsClient, Claims: repo,
-		OrphanTTL: cfg.Evidence.OrphanTTL,
+		Recipients: newRecipients(cfg, guard), OrphanTTL: cfg.Evidence.OrphanTTL,
 	}, cfg.LaunchDate, cfg.ClaimWindowDays, time.Now)
 	a := &app{
 		health: handler.NewHealthHandler([]handler.Probe{
@@ -213,6 +213,17 @@ func run() error {
 		runner.Stop(shutdownCtx) // within the same deadline
 	}
 	return err
+}
+
+// newRecipients is where the email about a new claim goes: the lead or the organizer by name, a House's address
+// when the House has an approver group (the guard's list, so the email and the approver queue agree on who decides
+// a House's claims), and the People Operations address otherwise.
+func newRecipients(cfg *Config, guard *handler.AccessGuard) approvals.Recipients {
+	grouped := map[int]bool{}
+	for _, id := range guard.GroupedHouses() {
+		grouped[id] = true
+	}
+	return approvals.Recipients{PeopleOps: cfg.PeopleOpsEmail, HouseEmails: cfg.HouseApproverEmails, GroupedHouses: grouped}
 }
 
 // emailSwitch turns email queueing on (repository.Store).

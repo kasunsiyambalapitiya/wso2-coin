@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 )
 
@@ -103,5 +104,39 @@ func TestNewEmailOn(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "not configured") {
 		t.Errorf("email is set up, yet startup said it is not: %s", logs.String())
+	}
+}
+
+// The mailboxes a new claim's email goes to come from the settings: People Operations' address, each House's
+// address, and the Houses that have an approver group (the guard's, so the queue and the email agree on who
+// decides a House's claims). An address given for a House with no group is not used, and a House whose group
+// list is empty has no group.
+func TestNewRecipients(t *testing.T) {
+	cfg := &Config{
+		PeopleOpsEmail:      "people-ops@wso2.com",
+		HouseApproverEmails: map[int]string{3: "house-3@wso2.com", 4: "house-4@wso2.com", 9: "house-9@wso2.com"},
+		Access: handler.AccessConfig{
+			PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"},
+			HouseGroups: map[int][]string{3: {"h3"}, 4: {}, 5: {"h5"}}, // 4 has an address but an empty group list; 5 has no address
+		},
+	}
+	r := newRecipients(cfg, handler.NewAccessGuard(cfg.Access))
+	house := func(id int) catalog.Resolved {
+		return catalog.Resolved{Kind: catalog.ApproverHouseOrPeopleOps, House: &catalog.House{ID: id}}
+	}
+	for name, tc := range map[string]struct {
+		in   catalog.Resolved
+		want string
+	}{
+		"lead":                         {catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com"}, "lead@wso2.com"},
+		"people ops":                   {catalog.Resolved{Kind: catalog.ApproverPeopleOps}, "people-ops@wso2.com"},
+		"House with a group":           {house(3), "house-3@wso2.com"},
+		"House with an empty group":    {house(4), "people-ops@wso2.com"},
+		"House with a group, no email": {house(5), "people-ops@wso2.com"},
+		"House with an email only":     {house(9), "people-ops@wso2.com"},
+	} {
+		if got := r.For(tc.in); got != tc.want {
+			t.Errorf("%s: For = %q, want %q", name, got, tc.want)
+		}
 	}
 }
