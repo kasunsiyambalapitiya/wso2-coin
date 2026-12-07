@@ -621,7 +621,7 @@ func TestLimitsEndpointCounts(t *testing.T) {
 	if _, err := send(s, newClaim(t, s, "other@wso2.com", "fire-marshal", "2027-02-01")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED' WHERE user_email = 'you@wso2.com' AND date_completed = '2027-02-01'`); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_at = UTC_TIMESTAMP(6) WHERE user_email = 'you@wso2.com' AND date_completed = '2027-02-01'`); err != nil {
 		t.Fatal(err)
 	}
 	limits := func(email string, year int) []repository.Limit {
@@ -692,14 +692,14 @@ func TestListClaims(t *testing.T) {
 	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_at = NOW(6) WHERE id IN (?, ?)`, mine[0].ID, mine[1].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'REJECTED', decision_reason = 'Not job-related.' WHERE id = ?`, mine[2].ID); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'REJECTED', decision_reason = 'Not job-related.', decided_at = UTC_TIMESTAMP(6) WHERE id = ?`, mine[2].ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE rw_claims SET status = 'WITHDRAWN' WHERE id = ?`, mine[3].ID); err != nil {
 		t.Fatal(err)
 	}
 	// The mid-test update of an "other" claim must not leak into the caller's counts.
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED' WHERE user_email = 'other@wso2.com'`); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_at = UTC_TIMESTAMP(6) WHERE user_email = 'other@wso2.com'`); err != nil {
 		t.Fatal(err)
 	}
 	allNos := []string{mine[4].ClaimNo, mine[3].ClaimNo, mine[2].ClaimNo, mine[1].ClaimNo, mine[0].ClaimNo}
