@@ -184,6 +184,41 @@ func TestFakeTransferIdempotent(t *testing.T) {
 	}
 }
 
+// transaction-service looks up a used reference after the reference and amount checks and before the
+// self-transfer and recipient ones, so a used reference sent to the master wallet or to an unknown wallet is a
+// conflict (409), not the 400 a new reference gets. The amount is still checked first.
+func TestFakeUsedReferenceIsResolvedBeforeTheRecipientChecks(t *testing.T) {
+	srv := newTestServer(t)
+	master, _ := masterBalance(t, srv)
+	status, created := transfer(t, srv, testRecipient, "10", testRefA)
+	if status != http.StatusCreated {
+		t.Fatalf("transfer = %d %s", status, created)
+	}
+	for _, to := range []string{master, strings.ToUpper(master), "0x0000000000000000000000000000000000000000", "0x0000abcdef", ""} {
+		status, body := transfer(t, srv, to, "10", testRefA)
+		wantRefused(t, status, body, http.StatusConflict, "The resource already exists.")
+	}
+	status, body := transfer(t, srv, master, "0", testRefA)
+	wantRefused(t, status, body, http.StatusBadRequest, "Invalid transfer amount.")
+
+	// The same checks on a reference nobody used are still the 400s.
+	status, body = transfer(t, srv, master, "10", testRefB)
+	wantRefused(t, status, body, http.StatusBadRequest, "Cannot transfer to the same wallet.")
+	status, body = transfer(t, srv, "0x0000abcdef", "10", testRefB)
+	wantRefused(t, status, body, http.StatusBadRequest, "Recipient wallet not found.")
+
+	if _, balance := masterBalance(t, srv); balance != "4990" {
+		t.Fatalf("balance = %q, want 4990 (nothing moved)", balance)
+	}
+	if status, body := call(t, srv, http.MethodGet, "/transactions/"+testRefA, nil, ""); status != http.StatusOK ||
+		decode[transferJSON](t, body).ToAddress != testRecipient {
+		t.Fatalf("the recorded transfer changed: %d %s", status, body)
+	}
+	if status, _ := call(t, srv, http.MethodGet, "/transactions/"+testRefB, nil, ""); status != http.StatusNotFound {
+		t.Fatalf("a refused transfer was recorded: lookup = %d", status)
+	}
+}
+
 func TestFakeTransferReplayOutlivesTheBalance(t *testing.T) {
 	srv := newTestServer(t)
 	if status, body := transfer(t, srv, testRecipient, "5000", testRefA); status != http.StatusCreated {

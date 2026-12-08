@@ -178,10 +178,12 @@ func (tr *treasury) handleSetBalance(w http.ResponseWriter, r *http.Request) {
 	tr.writeBalance(w)
 }
 
-// handleTransfer is POST /wallets/master/transfer. The checks and their order are transaction-service's:
-// reference, amount, a transfer to the master wallet itself, the recipient, then the reference's earlier use
-// (a replay is answered even if the balance has since dropped), then the balance. Without a reference one
-// is generated and the transfer is not idempotent.
+// handleTransfer is POST /wallets/master/transfer. The checks and their order are transaction-service's
+// (wso2-coin #56): the reference's pattern, the amount, then a reference already used (the same recipient and
+// amount replay it, anything else is a conflict, even a recipient that would be refused as a new transfer),
+// then, for a new reference only, the master wallet itself and the recipient, and last the balance. A replay
+// is answered even if the balance has since dropped. Without a reference one is generated and the transfer is
+// not idempotent.
 func (tr *treasury) handleTransfer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ToAddress string `json:"toAddress"`
@@ -201,6 +203,17 @@ func (tr *treasury) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusBadRequest, "Invalid transfer amount.")
 		return
 	}
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if prev, used := tr.byRef[req.Reference]; used { // an omitted reference is never a key
+		if !strings.EqualFold(prev.toAddress, req.ToAddress) || prev.amount.Cmp(amount) != 0 {
+			writeMessage(w, http.StatusConflict, "The resource already exists.")
+			return
+		}
+		writeJSON(w, http.StatusOK, prev.transfer())
+		return
+	}
 	if strings.EqualFold(req.ToAddress, masterWallet) {
 		writeMessage(w, http.StatusBadRequest, "Cannot transfer to the same wallet.")
 		return
@@ -217,17 +230,6 @@ func (tr *treasury) handleTransfer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reference = "0x" + hex.EncodeToString(raw)
-	}
-
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	if prev, ok := tr.byRef[reference]; ok {
-		if !strings.EqualFold(prev.toAddress, req.ToAddress) || prev.amount.Cmp(amount) != 0 {
-			writeMessage(w, http.StatusConflict, "The resource already exists.")
-			return
-		}
-		writeJSON(w, http.StatusOK, prev.transfer())
-		return
 	}
 	if tr.balance.Cmp(amount) < 0 {
 		writeMessage(w, http.StatusBadRequest, "Insufficient funds.")
