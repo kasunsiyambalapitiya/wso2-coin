@@ -16,7 +16,7 @@
 
 -- Rewards schema, milestone 2: the payout. An approval writes one payment row, in the transaction that approves the
 -- claim, so a claim is approved exactly when its payment exists (the claim_id primary key makes it at most one). The
--- coins are sent afterwards, from the treasury, and the row records how that went. This file only adds a table
+-- coins are sent afterwards, by the retry job, from the treasury, and the row records how that went. This file only adds a table
 -- (CREATE TABLE IF NOT EXISTS, so a run stopped halfway can be replayed in full); 0001 to 0003 are never edited.
 -- claim_id is the claim's id with the claim's collation (ascii_bin): MySQL refuses a foreign key between columns of
 -- different collations (error 3780). reference is what transaction-service is given as the transfer's caller
@@ -28,11 +28,12 @@
 -- from_address is the treasury wallet the coins left, known once the transfer is found.
 -- status is PENDING until the first attempt ends, then PAID or FAILED; a FAILED row is tried again when
 -- next_attempt_at comes (NULL means no retry is planned). attempts counts attempts that ended. next_attempt_at is only
--- the back-off, when the row is next due for the retry job. leased_until is only the lease a sender holds on the row
--- while it works (the approval's own attempt, the retry job, a retry by hand): while it is in the future the job's
--- claim skips the row and a retry by hand is refused (409 payment_in_progress), whatever the status; an outcome sets it
--- back to NULL, and a sender that died leaves it to lapse. An inserted row has both set, to the end of the approval's
--- lease, so an approval whose attempt died before it recorded anything is still picked up by the job.
+-- the back-off, when the row is next due for the retry job. leased_until is only the lease the retry job holds on the
+-- row while it pays (the job's claim sets it): while it is in the future the job's claim skips the row and a retry by
+-- hand is refused (409 payment_in_progress), whatever the status; an outcome sets it back to NULL, and a job that died
+-- leaves it to lapse. An inserted row is due at once (next_attempt_at is the approval's instant) and has no lease: the
+-- approval pays nothing, the retry job does. A retry by hand makes the row due now (next_attempt_at) and changes
+-- nothing else.
 -- failure_code is a short code from the code (never the service's answer, which can echo an address) and is set
 -- exactly while the row is FAILED (ck_payments_failed); paid_at exactly when it is PAID (ck_payments_paid).
 -- failed_since is when the current run of failures began: it is kept across failures and cleared by PAID, and the

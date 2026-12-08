@@ -243,17 +243,16 @@ func decide(ctx context.Context, q *store.Queries, claimID string, version int, 
 //
 //  1. decide it APPROVED (decide: the refusals, the one conditional UPDATE, the APPROVED event by d);
 //  2. insert its payment, PENDING, for the claim's coins to the claim's wallet, under reference (the transfer's
-//     caller reference, "rewards:claim:" and the claim id; the table refuses any other), leased for lease and due when
-//     the lease ends: the approval's own attempt holds the row for that long, so the retry job and a retry by hand
-//     leave it alone, and an attempt that dies before it records anything is picked up by the job afterwards.
+//     caller reference, "rewards:claim:" and the claim id; the table refuses any other), due at the approval's
+//     instant and held by nobody (next_attempt_at is that instant, leased_until NULL): nothing is paid here, the
+//     retry job takes the row at its next run.
 //
 // An approved claim keeps what it holds, its yearly slot and its hackathon name (it is a count of waiting and
 // approved claims), so releaseHolds is not called. The claim is approved exactly when its payment exists: the
 // refusals are RejectClaim's (ErrAlreadyDecided with who and how, ErrClaimWithdrawn, ErrStateConflict, ErrNotFound),
 // each leaves nothing behind, and two approvals or an approval and a rejection at once leave one winner and at most
-// one payment. The claim is read back in the same transaction, as an approver sees it, with the payment (also the
-// second result), which the caller pays after the commit.
-func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d Decider, reference string, lease time.Duration) (*Claim, *Payment, error) {
+// one payment. The claim is read back in the same transaction, as an approver sees it, with its payment (Payment).
+func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d Decider, reference string) (*Claim, error) {
 	var out *Claim
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		now := s.now().UTC()
@@ -261,10 +260,9 @@ func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d
 		if err != nil {
 			return err
 		}
-		leaseEnd := now.Add(lease)
 		if err := q.InsertPayment(ctx, store.InsertPaymentParams{
 			ClaimID: row.ID, Reference: reference, Amount: row.Coins, ToAddress: row.WalletAddress,
-			NextAttemptAt: nullTime(&leaseEnd), LeasedUntil: nullTime(&leaseEnd), CreatedAt: now,
+			NextAttemptAt: nullTime(&now), CreatedAt: now,
 		}); err != nil {
 			return err
 		}
@@ -272,9 +270,9 @@ func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d
 		return err
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return out, out.Payment, nil
+	return out, nil
 }
 
 // RejectClaim rejects the waiting claim claimID, which the decider saw at version, with reason (already checked

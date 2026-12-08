@@ -533,10 +533,11 @@ func failedClaim(t *testing.T, s *repository.Store, db *sql.DB, code string, sin
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, p, err := s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@wso2.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID, time.Minute)
+	approved, err := s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@wso2.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	p := approved.Payment
 	if code == "" {
 		return p
 	}

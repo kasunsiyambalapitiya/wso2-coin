@@ -59,8 +59,8 @@ const (
 // afterwards, or an *approvals.Error for a reason that is missing or too long, approvals.ErrOwnClaim,
 // repository.ErrNotFound for an unknown claim or one the viewer may not decide, and the store's refusals
 // repository.ErrAlreadyDecided, repository.ErrClaimWithdrawn and repository.ErrStateConflict. Approve approves
-// one the same way, without a reason, and pays it: it returns the claim as it is afterwards, with its payment, and
-// the same refusals; a payment that does not go through is not one (the approval stands).
+// one the same way, without a reason: it returns the claim as it is afterwards, with its payment, PENDING (the retry
+// job pays it after the answer), and the same refusals.
 type ApprovalService interface {
 	Detail(ctx context.Context, v approvals.Viewer, claimNo string) (*repository.Claim, error)
 	Reject(ctx context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int, rawReason string) (*repository.Claim, error)
@@ -305,13 +305,12 @@ func (b approveJSON) validate() error {
 }
 
 // Approve answers POST /approvals/claims/{claimNo}/approval {version}: the approver approves a waiting claim they
-// may decide, the coins are paid from the treasury at once, and the answer is the claim as GET
-// /approvals/claims/{claimNo} returns it afterwards (APPROVED, with its decision and its payment, PENDING or
-// PAID). A payment that did not go through at once is no refusal: the approval stands and the payment is
-// retried, so the answer is 200 whatever the payout did. A malformed number, a body without a version of 1 or
-// more and an unknown field (a reason has no place here) are 400 before the service is asked; every other
-// refusal is writeDecisionError's. The decider is the caller, named as the token names them. The service logs
-// the approval, by claim number and activity.
+// may decide, and the answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards (APPROVED, with
+// its decision and its payment, which is PENDING: the retry job pays it within a minute, so the request does not
+// wait for transaction-service and the answer is 200 whatever the payout later does). A malformed number, a body
+// without a version of 1 or more and an unknown field (a reason has no place here) are 400 before the service is
+// asked; every other refusal is writeDecisionError's. The decider is the caller, named as the token names them. The
+// service logs the approval, by claim number and activity.
 func (h *ApprovalsHandler) Approve(c *gin.Context) {
 	claimNo := c.Param("claimNo")
 	if !claims.ParseClaimNo(claimNo) {

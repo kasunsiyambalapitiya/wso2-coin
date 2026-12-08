@@ -174,9 +174,9 @@ func (q *Queries) FailedPaymentsSince(ctx context.Context, failedSince sql.NullT
 const insertPayment = `-- name: InsertPayment :exec
 
 
-INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, leased_until, created_at, updated_at)
+INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, created_at, updated_at)
 VALUES (?, ?, ?, ?, 'PENDING',
-    ?, ?, ?, ?)
+    ?, ?, ?)
 `
 
 type InsertPaymentParams struct {
@@ -185,7 +185,6 @@ type InsertPaymentParams struct {
 	Amount        int32
 	ToAddress     string
 	NextAttemptAt sql.NullTime
-	LeasedUntil   sql.NullTime
 	CreatedAt     time.Time
 }
 
@@ -204,13 +203,12 @@ type InsertPaymentParams struct {
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Payments (migration 0004): the row an approval writes, the sender's lease and outcomes, and the reads. Every read of
+// Payments (migration 0004): the row an approval writes, the retry job's lease and outcomes, and the reads. Every read of
 // a payment is joined to its claim (the claimant, the activity, who approved and when) and to the claim's SUBMITTED
 // event (the claimant's name), as the claim reads are, so one row type shapes them all.
-// Written in the approval's transaction. leased_until is the lease the approval's own attempt holds, so the retry job
-// and a retry by hand leave the row alone while that attempt runs. next_attempt_at stays set (the end of that lease), so
-// an approval whose attempt died before it recorded anything is due for the job once the lease has lapsed: a row with
-// no next_attempt_at is never due.
+// Written in the approval's transaction. The payment is due at once (next_attempt_at is the approval's instant) and held
+// by nobody (leased_until stays NULL): the request pays nothing, the retry job takes the row at its next run and
+// leases it then. A row with no next_attempt_at is never due.
 func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) error {
 	_, err := q.db.ExecContext(ctx, insertPayment,
 		arg.ClaimID,
@@ -218,7 +216,6 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) er
 		arg.Amount,
 		arg.ToAddress,
 		arg.NextAttemptAt,
-		arg.LeasedUntil,
 		arg.CreatedAt,
 		arg.CreatedAt,
 	)
@@ -234,8 +231,8 @@ type LeasePaymentsParams struct {
 	ClaimIds    []string
 }
 
-// Gives a sender the claimed rows until leased_until: the job's claim and a retry by hand skip them until then. It
-// changes no other column (the back-off stays as it was) and does not count an attempt: the outcome does.
+// Gives a sender the claimed rows until leased_until: the job's claim skips them, and a retry by hand is refused, until
+// then. It changes no other column (the back-off stays as it was) and does not count an attempt: the outcome does.
 func (q *Queries) LeasePayments(ctx context.Context, arg LeasePaymentsParams) error {
 	query := leasePayments
 	var queryParams []interface{}
@@ -454,7 +451,7 @@ type LockPaymentByClaimNoRow struct {
 	LeasedUntil sql.NullTime
 }
 
-// The payment of the claim with this number, locked, for a manual retry, with the lease on it (leased_until), which
+// The payment of the claim with this number, locked, for a retry by hand, with the lease on it (leased_until), which
 // says whether a sender holds it. The subquery locks nothing: only the payment's row is.
 func (q *Queries) LockPaymentByClaimNo(ctx context.Context, claimNo sql.NullString) (LockPaymentByClaimNoRow, error) {
 	row := q.db.QueryRowContext(ctx, lockPaymentByClaimNo, claimNo)
@@ -620,4 +617,24 @@ func (q *Queries) PaymentsByClaims(ctx context.Context, claimIds []string) ([]Pa
 		return nil, err
 	}
 	return items, nil
+}
+
+const queuePayment = `-- name: QueuePayment :exec
+UPDATE rw_payments SET next_attempt_at = ?, updated_at = ?
+WHERE claim_id = ?
+`
+
+type QueuePaymentParams struct {
+	NextAttemptAt sql.NullTime
+	UpdatedAt     time.Time
+	ClaimID       string
+}
+
+// Makes a payment due now, for a retry by hand: its next attempt (the back-off) is brought to the given instant, whatever
+// it was, so the retry job takes it at its next run. It changes no other column: the status, the failure code, the
+// attempts and the lease stay as they were, and it pays nothing. updated_at and next_attempt_at are two named arguments
+// for the reason MarkPaymentPaid gives; the caller gives both the same instant.
+func (q *Queries) QueuePayment(ctx context.Context, arg QueuePaymentParams) error {
+	_, err := q.db.ExecContext(ctx, queuePayment, arg.NextAttemptAt, arg.UpdatedAt, arg.ClaimID)
+	return err
 }

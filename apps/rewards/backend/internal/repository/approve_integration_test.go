@@ -28,31 +28,28 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
-// payLease is how long an approval holds its own payment attempt in these tests.
-const payLease = time.Minute
-
 // reference is the transfer reference of c, as the payout gives it.
 func reference(c *repository.Claim) string { return "rewards:claim:" + c.ID }
 
 // approve approves c at the version it was read at, as d.
-func approve(s *repository.Store, c *repository.Claim, d repository.Decider) (*repository.Claim, *repository.Payment, error) {
-	return s.ApproveClaim(context.Background(), c.ID, c.Version, d, reference(c), payLease)
+func approve(s *repository.Store, c *repository.Claim, d repository.Decider) (*repository.Claim, error) {
+	return s.ApproveClaim(context.Background(), c.ID, c.Version, d, reference(c))
 }
 
-// mustApprove is approve for a claim that must be approvable.
+// mustApprove is approve for a claim that must be approvable. It returns the approved claim and its payment.
 func mustApprove(t *testing.T, s *repository.Store, c *repository.Claim, d repository.Decider) (*repository.Claim, *repository.Payment) {
 	t.Helper()
-	got, pay, err := approve(s, c, d)
+	got, err := approve(s, c, d)
 	if err != nil {
 		t.Fatalf("approve %s: %v", c.ClaimNo, err)
 	}
-	return got, pay
+	return got, got.Payment
 }
 
 func ptr[T any](v T) *T { return &v }
 
 // An approval sets the status, the decider and the decision time in one statement, bumps the version, adds one
-// APPROVED event and writes the PENDING payment, all at one instant. The claim keeps the quota slot and the
+// APPROVED event and writes the PENDING payment, due at once and held by nobody, all at one instant. The claim keeps the quota slot and the
 // hackathon name it holds: only a claim that leaves WAITING without being approved gives them back.
 func TestApproveWritesPayment(t *testing.T) {
 	db, s := openClaims(t)
@@ -85,14 +82,11 @@ func TestApproveWritesPayment(t *testing.T) {
 
 		want := repository.Payment{
 			ClaimID: c.ID, ClaimNo: c.ClaimNo, Reference: "rewards:claim:" + c.ID, ToAddress: "0xAbC1", Amount: c.Coins,
-			Status: repository.PaymentPending, NextAttemptAt: ptr(now.Add(payLease)), LeasedUntil: ptr(now.Add(payLease)), CreatedAt: now,
+			Status: repository.PaymentPending, NextAttemptAt: ptr(now), CreatedAt: now,
 			UserEmail: claimant, UserName: "Sam Fernando", ActivityName: c.ActivityName, ApprovedByName: "Nimal Perera", ApprovedAt: now,
 		}
 		if pay == nil || !reflect.DeepEqual(*pay, want) {
 			t.Fatalf("payment = %+v\nwant      %+v", pay, want)
-		}
-		if got.Payment == nil || !reflect.DeepEqual(*got.Payment, want) {
-			t.Errorf("the claim's payment = %+v, want the one returned", got.Payment)
 		}
 		if read, err := s.ClaimForApproval(ctx, c.ClaimNo); err != nil || !reflect.DeepEqual(read, got) {
 			t.Errorf("a read after the approval differs: %+v, %v", read, err)
@@ -176,16 +170,16 @@ func TestApproveRefusals(t *testing.T) {
 		"waiting, version past INT": {waiting.ID, 1<<32 + 1, repository.ErrStateConflict},
 		"unknown":                   {"0192f3c4-0000-7000-8000-00000000dead", 1, repository.ErrNotFound},
 	} {
-		c, pay, err := s.ApproveClaim(ctx, tc.id, tc.version, kamal, "rewards:claim:"+tc.id, payLease)
-		if c != nil || pay != nil || !errors.Is(err, tc.want) {
-			t.Errorf("%s: %+v, %+v, %v; want %v", name, c, pay, err, tc.want)
+		c, err := s.ApproveClaim(ctx, tc.id, tc.version, kamal, "rewards:claim:"+tc.id)
+		if c != nil || !errors.Is(err, tc.want) {
+			t.Errorf("%s: %+v, %v; want %v", name, c, err, tc.want)
 		}
 	}
 	if after := snapshot(); after != before {
 		t.Fatalf("refusals changed the data:\nbefore %s\nafter  %s", before, after)
 	}
 	// The one waiting claim is still approvable at its own version.
-	if _, _, err := approve(s, waiting, kamal); err != nil {
+	if _, err := approve(s, waiting, kamal); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -206,8 +200,8 @@ func TestApproveAndRejectInEitherOrder(t *testing.T) {
 	if _, err := reject(s, rejectedFirst, kamal); err != nil {
 		t.Fatal(err)
 	}
-	if got, pay, err := approve(s, rejectedFirst, nimal); !errors.As(err, &decided) || got != nil || pay != nil || decided.Outcome != claims.StatusRejected || decided.ByName != "Kamal Silva" {
-		t.Fatalf("the approval after the rejection = %+v, %+v, %v; want ErrAlreadyDecided{REJECTED, Kamal Silva}", got, pay, err)
+	if got, err := approve(s, rejectedFirst, nimal); !errors.As(err, &decided) || got != nil || decided.Outcome != claims.StatusRejected || decided.ByName != "Kamal Silva" {
+		t.Fatalf("the approval after the rejection = %+v, %v; want ErrAlreadyDecided{REJECTED, Kamal Silva}", got, err)
 	}
 
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_payments WHERE claim_id = ?`, approvedFirst.ID); n != 1 {
@@ -235,8 +229,7 @@ func TestApproveRacesReject(t *testing.T) {
 		c := sendAs(t, s, email, "fire-marshal", "2027-03-02")
 		out, errs := parallel(4, func(i int) (*repository.Claim, error) {
 			if i%2 == 0 {
-				got, _, err := approve(s, c, nimal)
-				return got, err
+				return approve(s, c, nimal)
 			}
 			return reject(s, c, kamal)
 		})
@@ -288,8 +281,7 @@ func TestTwoApproves(t *testing.T) {
 	c := sendAs(t, s, claimant, "external-certification", "2027-03-02")
 	deciders := []repository.Decider{nimal, kamal}
 	out, errs := parallel(8, func(i int) (*repository.Claim, error) {
-		got, _, err := approve(s, c, deciders[i%2])
-		return got, err
+		return approve(s, c, deciders[i%2])
 	})
 	winner, ok := "", 0
 	for i, err := range errs {
@@ -403,5 +395,31 @@ func TestEveryReadCarriesPayment(t *testing.T) {
 		if c, err := read(); err != nil || c.Payment != nil {
 			t.Errorf("%s = payment %+v, %v; want none", name, c, err)
 		}
+	}
+}
+
+// An approved claim's payment is due at once: next_attempt_at is the approval's instant and nobody holds it
+// (leased_until is NULL), because the request does not pay it, the retry job does. DuePayments hands it over
+// at that instant, and only once.
+func TestApprovedPaymentIsDueAtOnce(t *testing.T) {
+	db, s := openClaims(t)
+	ctx := context.Background()
+	c := sendAs(t, s, claimant, "external-certification", "2027-03-02")
+	now := time.Date(2027, 3, 5, 9, 30, 15, 123456000, time.UTC)
+	s.SetClock(func() time.Time { return now })
+
+	_, pay := mustApprove(t, s, c, nimal)
+	if pay.Status != repository.PaymentPending || pay.NextAttemptAt == nil || !pay.NextAttemptAt.Equal(now) || pay.LeasedUntil != nil {
+		t.Fatalf("payment = %+v, want PENDING, due at %v and not leased", pay, now)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_payments WHERE claim_id = ? AND leased_until IS NULL AND next_attempt_at = ?`, c.ID, now); n != 1 {
+		t.Fatalf("the stored row is not due at %v with no lease", now)
+	}
+	due, err := s.DuePayments(ctx, now, 10, time.Minute)
+	if err != nil || len(due) != 1 || due[0].ClaimID != c.ID || due[0].Attempts != 0 {
+		t.Fatalf("due at the approval's instant = %+v, %v; want the approved claim's payment, no attempt made", due, err)
+	}
+	if again, err := s.DuePayments(ctx, now, 10, time.Minute); err != nil || len(again) != 0 {
+		t.Fatalf("due again = %+v, %v; want none (the first claim leased it)", again, err)
 	}
 }

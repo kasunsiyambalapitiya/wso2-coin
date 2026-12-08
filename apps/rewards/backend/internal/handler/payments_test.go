@@ -37,7 +37,7 @@ import (
 
 var poUser = &reqctx.User{Email: "po@wso2.com", UserID: "u-po", FirstName: "People", LastName: "Ops"}
 
-// fakePayments is the payments store: one answer for ListPayments, and what it was asked.
+// fakePayments is the payments store: one answer for ListPayments and one for QueuePayment, and what each was asked.
 type fakePayments struct {
 	items  []repository.Payment
 	total  int
@@ -45,6 +45,12 @@ type fakePayments struct {
 	err    error
 
 	asked []paymentsAsk
+
+	queued   *repository.Payment
+	queueErr error
+
+	queuedNos []string
+	queueCtx  context.Context
 }
 
 type paymentsAsk struct {
@@ -57,19 +63,10 @@ func (f *fakePayments) ListPayments(_ context.Context, status string, limit, off
 	return f.items, f.total, f.counts, f.err
 }
 
-// fakeRetrier is the retry: one answer, and what it was asked, with the context it was given.
-type fakeRetrier struct {
-	pay *repository.Payment
-	err error
-
-	claimNos []string
-	ctx      context.Context
-}
-
-func (f *fakeRetrier) Retry(ctx context.Context, claimNo string) (*repository.Payment, error) {
-	f.claimNos = append(f.claimNos, claimNo)
-	f.ctx = ctx
-	return f.pay, f.err
+func (f *fakePayments) QueuePayment(ctx context.Context, claimNo string) (*repository.Payment, error) {
+	f.queuedNos = append(f.queuedNos, claimNo)
+	f.queueCtx = ctx
+	return f.queued, f.queueErr
 }
 
 // fakeTreasuryReader is the master wallet: one answer.
@@ -104,18 +101,17 @@ const treasuryPin = "0xAbC0000000000000000000000000000000000001"
 type paymentsRig struct {
 	h        *PaymentsHandler
 	payments *fakePayments
-	retrier  *fakeRetrier
 	reader   *fakeTreasuryReader
 	pin      *fakePin
 }
 
 func newPaymentsRig(lowBalance int) *paymentsRig {
 	r := &paymentsRig{
-		payments: &fakePayments{}, retrier: &fakeRetrier{},
-		reader: &fakeTreasuryReader{balance: &coins.MasterBalance{WalletAddress: treasuryPin, Balance: "5000.000000000"}},
-		pin:    &fakePin{pin: treasuryPin, state: payout.TreasuryOK},
+		payments: &fakePayments{},
+		reader:   &fakeTreasuryReader{balance: &coins.MasterBalance{WalletAddress: treasuryPin, Balance: "5000.000000000"}},
+		pin:      &fakePin{pin: treasuryPin, state: payout.TreasuryOK},
 	}
-	r.h = NewPaymentsHandler(r.payments, r.retrier, r.reader, r.pin, lowBalance)
+	r.h = NewPaymentsHandler(r.payments, r.reader, r.pin, lowBalance)
 	return r
 }
 
@@ -270,45 +266,51 @@ func TestPaymentsListStoreFailure(t *testing.T) {
 	}
 }
 
-// A retry answers 200 with the payment as the attempt left it, FAILED included (the attempt is the answer, not a
-// refusal), for the claim number in the path, on a context that outlives the request.
+// A retry answers 200 with the payment as it now stands, queued for the retry job: its status and failure code are
+// what they were (FAILED stays FAILED, with its code) and the next attempt is about now. Nothing is paid in the request.
+// The claim number in the path is what the store is asked to queue, on the request's own context (the caller is in
+// it), and a repeat is the same 200.
 func TestPaymentRetry(t *testing.T) {
 	logs := captureLogs(t)
 	r := newPaymentsRig(0)
-	again := failedPayment()
-	again.Attempts, again.FailureCode = 3, "service_unavailable"
-	r.retrier.pay = &again
+	queued := failedPayment()
+	queued.Attempts, queued.FailureCode = 3, "service_unavailable"
+	now := time.Date(2027, 3, 5, 9, 45, 0, 0, time.UTC)
+	queued.NextAttemptAt = &now
+	r.payments.queued = &queued
 
-	rec := r.retry("RW-0012")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("retry = %d %s", rec.Code, rec.Body)
+	for range 2 { // a repeat before the job runs answers the same way
+		rec := r.retry("RW-0012")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("retry = %d %s", rec.Code, rec.Body)
+		}
+		got := decode[map[string]any](t, rec)
+		if got["claimNo"] != "RW-0012" || got["status"] != "FAILED" || got["failureCode"] != "service_unavailable" || got["attempts"] != float64(3) ||
+			got["nextAttemptAt"] != "2027-03-05T09:45:00Z" || got["paidAt"] != nil {
+			t.Errorf("retry body = %v", got)
+		}
 	}
-	got := decode[map[string]any](t, rec)
-	if got["claimNo"] != "RW-0012" || got["status"] != "FAILED" || got["failureCode"] != "service_unavailable" || got["attempts"] != float64(3) {
-		t.Errorf("retry body = %v", got)
+	if len(r.payments.queuedNos) != 2 || r.payments.queuedNos[0] != "RW-0012" || r.payments.queuedNos[1] != "RW-0012" {
+		t.Errorf("queued %v, want RW-0012 twice", r.payments.queuedNos)
 	}
-	if len(r.retrier.claimNos) != 1 || r.retrier.claimNos[0] != "RW-0012" {
-		t.Errorf("retried %v, want RW-0012", r.retrier.claimNos)
-	}
-	// The transfer must not be cut short by a browser that goes away: the context carries the request's values and
-	// no cancellation.
-	if r.retrier.ctx.Done() != nil || reqctx.UserFrom(r.retrier.ctx) != poUser {
-		t.Errorf("the retry's context is cancellable or lost the caller")
+	if reqctx.UserFrom(r.payments.queueCtx) != poUser {
+		t.Errorf("the queue's context lost the caller")
 	}
 
-	// A paid one.
-	paid := paidPayment()
-	r.retrier.pay = &paid
-	rec = r.retry("RW-0013")
-	if got := decode[map[string]any](t, rec); rec.Code != 200 || got["status"] != "PAID" || got["paidAt"] != "2027-03-04T09:30:02Z" || got["failureCode"] != nil {
-		t.Errorf("paid retry = %d %v", rec.Code, got)
+	// A payment that is PENDING (an approved claim the job has not reached yet) is queued the same way.
+	pending := failedPayment()
+	pending.ClaimNo, pending.Status, pending.FailureCode, pending.Attempts, pending.FailedSince = "RW-0013", repository.PaymentPending, "", 0, nil
+	r.payments.queued = &pending
+	rec := r.retry("RW-0013")
+	if got := decode[map[string]any](t, rec); rec.Code != 200 || got["status"] != "PENDING" || got["failureCode"] != nil || got["attempts"] != float64(0) {
+		t.Errorf("pending retry = %d %v", rec.Code, got)
 	}
 
 	// One line per retry, by claim number and status; no wallet, name or address.
 	out := logs.String()
-	if !strings.Contains(out, "msg=payment_retry") || !strings.Contains(out, "claimNo=RW-0012") || !strings.Contains(out, "status=FAILED") ||
-		!strings.Contains(out, "claimNo=RW-0013") || !strings.Contains(out, "status=PAID") {
-		t.Errorf("log = %s, want a payment_retry line per retry with the claim number and status", out)
+	if strings.Count(out, "msg=payment_retry_queued") != 3 || !strings.Contains(out, "claimNo=RW-0012") || !strings.Contains(out, "status=FAILED") ||
+		!strings.Contains(out, "claimNo=RW-0013") || !strings.Contains(out, "status=PENDING") {
+		t.Errorf("log = %s, want a payment_retry_queued line per retry with the claim number and status", out)
 	}
 	for _, private := range []string{"0xAbC", "wso2.com", "Sam", "Fernando"} {
 		if strings.Contains(out, private) {
@@ -327,32 +329,32 @@ func TestPaymentRetryMapping(t *testing.T) {
 		msg    string
 	}{
 		"not found":             {repository.ErrNotFound, 404, "", ErrMsgNotFound},
-		"not found, wrapped":    {fmt.Errorf("lease: %w", repository.ErrNotFound), 404, "", ErrMsgNotFound},
+		"not found, wrapped":    {fmt.Errorf("queue: %w", repository.ErrNotFound), 404, "", ErrMsgNotFound},
 		"already paid":          {repository.ErrAlreadyPaid, 409, "already_paid", "This payment was already paid."},
-		"already paid, wrapped": {fmt.Errorf("lease: %w", repository.ErrAlreadyPaid), 409, "already_paid", "This payment was already paid."},
+		"already paid, wrapped": {fmt.Errorf("queue: %w", repository.ErrAlreadyPaid), 409, "already_paid", "This payment was already paid."},
 		"in progress":           {repository.ErrPaymentInProgress, 409, "payment_in_progress", "This payment is being sent. Try again in a minute."},
-		"in progress, wrapped":  {fmt.Errorf("lease: %w", repository.ErrPaymentInProgress), 409, "payment_in_progress", "This payment is being sent. Try again in a minute."},
-		"database":              {fmt.Errorf("update: %w", dup), 500, "", ErrMsgInternal},
+		"in progress, wrapped":  {fmt.Errorf("queue: %w", repository.ErrPaymentInProgress), 409, "payment_in_progress", "This payment is being sent. Try again in a minute."},
+		"database":              {fmt.Errorf("queue: %w", dup), 500, "", ErrMsgInternal},
 	} {
 		r := newPaymentsRig(0)
-		r.retrier.err = tc.err
+		r.payments.queueErr = tc.err
 		rec := r.retry("RW-0012")
 		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
 	}
-	if out := logs.String(); strings.Contains(out, "sam@wso2.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "msg=payment_retry") {
-		t.Errorf("the log should hold the error number, no address and no payment_retry line: %s", out)
+	if out := logs.String(); strings.Contains(out, "sam@wso2.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "msg=payment_retry_queued") {
+		t.Errorf("the log should hold the error number, no address and no payment_retry_queued line: %s", out)
 	}
 }
 
-// The number is RW- and four digits or more, as everywhere: anything else is 400 before the retry is asked.
+// The number is RW- and four digits or more, as everywhere: anything else is 400 before the store is asked.
 func TestPaymentRetryRefusesABadClaimNo(t *testing.T) {
 	for _, no := range []string{"RW-1", "rw-0012", "0012", "RW-00x2", "RW-0012%20"} {
 		r := newPaymentsRig(0)
 		rec := r.retry(no)
-		if got := decode[errorBody](t, rec); rec.Code != 400 || got.Message != errMsgBadClaimNo || got.ErrorCode != "" || len(r.retrier.claimNos) != 0 {
-			t.Errorf("%q: %d %s, asked %v", no, rec.Code, rec.Body, r.retrier.claimNos)
+		if got := decode[errorBody](t, rec); rec.Code != 400 || got.Message != errMsgBadClaimNo || got.ErrorCode != "" || len(r.payments.queuedNos) != 0 {
+			t.Errorf("%q: %d %s, asked %v", no, rec.Code, rec.Body, r.payments.queuedNos)
 		}
 	}
 }

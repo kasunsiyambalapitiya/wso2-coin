@@ -19,9 +19,7 @@ package approvals
 import (
 	"context"
 	"log/slog"
-	"time"
 
-	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
@@ -35,27 +33,20 @@ type Store interface {
 	// already checked, and returns it as it is afterwards. It refuses with repository.ErrAlreadyDecided,
 	// repository.ErrClaimWithdrawn, repository.ErrStateConflict or repository.ErrNotFound.
 	RejectClaim(ctx context.Context, claimID string, version int, d repository.Decider, reason string) (*repository.Claim, error)
-	// ApproveClaim approves the waiting claim claimID, which the decider saw at version, and writes its payment, due in
-	// lease, under reference, in one transaction. It returns the claim as it is afterwards and the payment it wrote,
-	// and refuses as RejectClaim does.
-	ApproveClaim(ctx context.Context, claimID string, version int, d repository.Decider, reference string, lease time.Duration) (*repository.Claim, *repository.Payment, error)
+	// ApproveClaim approves the waiting claim claimID, which the decider saw at version, and writes its payment, PENDING,
+	// due at once and under reference, in one transaction. It returns the claim as it is afterwards, with its payment
+	// (Payment), and refuses as RejectClaim does.
+	ApproveClaim(ctx context.Context, claimID string, version int, d repository.Decider, reference string) (*repository.Claim, error)
 }
 
-// Payer makes one attempt to pay a payment and records how it ended (payout.Service). The attempt that does not pay
-// is not an error: the payment comes back FAILED. An error is a failure to record the outcome.
-type Payer interface {
-	Pay(ctx context.Context, p repository.Payment) (*repository.Payment, error)
-}
-
-// Service is the approver side: it applies the rules of this package to a stored claim and a viewer, and pays what
-// it approves.
+// Service is the approver side: it applies the rules of this package to a stored claim and a viewer. It pays nothing:
+// an approval writes the payment, and the retry job pays it (payout.Service.RunDue).
 type Service struct {
 	store Store
-	payer Payer
 }
 
-// NewService builds the service over store, which payer pays an approved claim through.
-func NewService(store Store, payer Payer) *Service { return &Service{store: store, payer: payer} }
+// NewService builds the service over store.
+func NewService(store Store) *Service { return &Service{store: store} }
 
 // Detail returns the claim claimNo for the viewer's approver detail. The viewer's own claim is ErrOwnClaim,
 // whatever roles they hold (M8); a claim they may not view is repository.ErrNotFound, as an unknown number is,
@@ -107,34 +98,24 @@ func (s *Service) Reject(ctx context.Context, v Viewer, d repository.Decider, cl
 	return s.store.RejectClaim(ctx, c.ID, version, d, reason)
 }
 
-// Approve approves the waiting claim claimNo for the viewer, who saw it at version, and pays it. The claim must be one
-// the viewer may decide (decidable: ErrOwnClaim, repository.ErrNotFound), and the store approves it and writes its
-// payment (ApproveClaim, under payout.Reference and payout.Lease), so the version, a decision somebody else made and
-// a withdrawal are the store's refusals, passed on as they are, with nothing paid.
+// Approve approves the waiting claim claimNo for the viewer, who saw it at version. The claim must be one the viewer may
+// decide (decidable: ErrOwnClaim, repository.ErrNotFound), and the store approves it and writes its payment
+// (ApproveClaim, under payout.Reference), so the version, a decision somebody else made and a withdrawal are the
+// store's refusals, passed on as they are, with nothing written.
 //
-// Once the approval is stored the payer makes the first attempt, at once and on a context that outlives the request:
-// a client that goes away must not stop a payout that has begun. What the payer does not settle is not the approver's
-// concern: an error is logged (by its status or error number, never its text) and the approval stands, as the
-// payment comes due again for the retry job unless it waits for a person (wallet_not_found, reference_conflict and
-// rejected do) (M4). The claim is returned as the store left it, with the payment as the payer
-// left it (PAID, FAILED) or, when that was not recorded, as it was written (PENDING). One line records the
+// Nothing is paid in the request: the payment is written PENDING, due at once, and the retry job pays it within the
+// minute (M4: the approval stands whatever the payout does, and a slow transaction-service no longer holds the
+// approver's request). The claim is returned as the store left it, with that PENDING payment. One line records the
 // approval, by claim number and activity.
 func (s *Service) Approve(ctx context.Context, v Viewer, d repository.Decider, claimNo string, version int) (*repository.Claim, error) {
 	c, err := s.decidable(ctx, v, claimNo)
 	if err != nil {
 		return nil, err
 	}
-	approved, payment, err := s.store.ApproveClaim(ctx, c.ID, version, d, payout.Reference(c.ID), payout.Lease)
+	approved, err := s.store.ApproveClaim(ctx, c.ID, version, d, payout.Reference(c.ID))
 	if err != nil {
 		return nil, err
 	}
 	slog.InfoContext(ctx, "claim_approved", "claimNo", approved.ClaimNo, "activityId", approved.ActivityID)
-	paid, err := s.payer.Pay(context.WithoutCancel(ctx), *payment)
-	if err != nil {
-		slog.ErrorContext(ctx, "approvals: the first payment attempt was not recorded; the payment comes due again",
-			"claimNo", approved.ClaimNo, "err", apierror.LogSafe(err))
-		return approved, nil
-	}
-	approved.Payment = paid
 	return approved, nil
 }

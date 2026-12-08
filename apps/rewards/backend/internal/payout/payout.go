@@ -36,11 +36,11 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
-// Lease is how long a sender holds a payment: DuePayments and LeasePaymentByClaimNo set leased_until this far out, so
-// another replica, the retry job or a retry by hand leaves the row alone while it is being paid. It is longer than one
-// attempt, whose slowest parts are the treasury check, the lookup, the transfer and the mark, each bounded to well
-// under a minute, so an attempt that starts under a fresh lease ends inside it (RunDue leases one payment at a time
-// for that reason).
+// Lease is how long the retry job holds a payment: DuePayments sets leased_until this far out, so another replica, the
+// next run of the job or a retry by hand (which only queues, and is refused while the lease runs) leaves the row alone
+// while it is being paid. It is longer than one attempt, whose slowest parts are the treasury check, the lookup, the
+// transfer and the mark, each bounded to well under a minute, so an attempt that starts under a fresh lease ends inside
+// it (RunDue leases one payment at a time for that reason).
 const Lease = 2 * time.Minute
 
 // settleTimeout bounds the write that records an outcome. That write runs on a context of its own: once coins have
@@ -142,7 +142,6 @@ type Store interface {
 	MarkPaid(ctx context.Context, claimID, fromAddress string) (*repository.Payment, error)
 	MarkFailed(ctx context.Context, claimID, code string, next *time.Time) (*repository.Payment, error)
 	DuePayments(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]repository.Payment, error)
-	LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease time.Duration) (*repository.Payment, error)
 }
 
 // Coins is the part of coins.Client the payout uses.
@@ -173,7 +172,7 @@ func New(store Store, coins Coins, guard Guard, now func() time.Time) *Service {
 
 // Pay makes one attempt to pay p and records how it ended. A payment that does not go through is not an error: it is
 // returned FAILED, with the code and the next attempt. The error is a store failure, which leaves the row as it was
-// under its lease, so it comes due again. The caller holds the lease on p.
+// under its lease, so it comes due again. The caller holds the lease on p (RunDue, for the retry job).
 //
 // The attempt is: nothing at all unless p's reference is its claim's (payout_bad_reference; FAILED rejected, which waits
 // for a person): an empty reference would make transaction-service invent its own, so the transfer would no longer be
@@ -275,8 +274,8 @@ func logResult(ctx context.Context, p repository.Payment, result, code string, c
 // RunDue pays up to limit payments that are due, one after another, and returns how many it settled (paid or failed).
 // It takes one payment at a time (DuePayments with a limit of 1), pays it, and only then takes the next, so every
 // attempt starts under a lease of its own and ends inside it, however long the attempts before it took: when
-// transaction-service hangs, a payment is never left waiting for its turn with its lease running out, where a retry by
-// hand could take it while the job is about to send it. The run stops when nothing is due, after limit payments, or
+// transaction-service hangs, a payment is never left waiting for its turn with its lease running out, where another
+// run could take it while this one is about to send it. The run stops when nothing is due, after limit payments, or
 // when ctx is done. A payment that failed waits out its back-off (a minute at least), and one whose outcome could not
 // be recorded is logged and skipped and stays leased, so it comes due after the lease; the first such error is
 // returned after the rest were tried. A cancelled ctx stops the run before the next payment, and its error is
@@ -314,16 +313,4 @@ func (s *Service) RunDue(ctx context.Context, limit int) (int, error) {
 		settled++
 	}
 	return settled, unrecorded()
-}
-
-// Retry pays the payment of claim claimNo now, for a retry made by hand. The repository takes its lease and refuses an
-// unknown claim (repository.ErrNotFound), a payment that was paid (repository.ErrAlreadyPaid) and one that is being
-// sent, PENDING or FAILED (repository.ErrPaymentInProgress); the attempt is the same as the job's, so it looks the
-// reference up first when the payment has been tried before.
-func (s *Service) Retry(ctx context.Context, claimNo string) (*repository.Payment, error) {
-	p, err := s.store.LeasePaymentByClaimNo(ctx, claimNo, Lease)
-	if err != nil {
-		return nil, err
-	}
-	return s.Pay(ctx, *p)
 }

@@ -20,14 +20,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
@@ -36,7 +33,8 @@ import (
 )
 
 // fakeStore answers ClaimForApproval with one claim, or err, RejectClaim with rejected, or rejectErr, and
-// ApproveClaim with approved and its payment, or approveErr. It records the numbers asked and every decision.
+// ApproveClaim with approved (which carries its payment), or approveErr. It records the numbers asked and every
+// decision.
 type fakeStore struct {
 	claim *repository.Claim
 	err   error
@@ -47,10 +45,8 @@ type fakeStore struct {
 	rejects   []rejectCall
 
 	approved   *repository.Claim
-	payment    *repository.Payment
 	approveErr error
 	approves   []approveCall
-	events     *[]string // when set, the store and the payer note what they did in it, in order
 }
 
 type approveCall struct {
@@ -58,7 +54,6 @@ type approveCall struct {
 	version   int
 	d         repository.Decider
 	reference string
-	lease     time.Duration
 }
 
 type rejectCall struct {
@@ -78,12 +73,9 @@ func (f *fakeStore) RejectClaim(_ context.Context, claimID string, version int, 
 	return f.rejected, f.rejectErr
 }
 
-func (f *fakeStore) ApproveClaim(_ context.Context, claimID string, version int, d repository.Decider, reference string, lease time.Duration) (*repository.Claim, *repository.Payment, error) {
-	f.approves = append(f.approves, approveCall{claimID, version, d, reference, lease})
-	if f.events != nil {
-		*f.events = append(*f.events, "approve")
-	}
-	return f.approved, f.payment, f.approveErr
+func (f *fakeStore) ApproveClaim(_ context.Context, claimID string, version int, d repository.Decider, reference string) (*repository.Claim, error) {
+	f.approves = append(f.approves, approveCall{claimID, version, d, reference})
+	return f.approved, f.approveErr
 }
 
 func waitingClaim(kind catalog.Approver, approverEmail string, house *int) *repository.Claim {
@@ -120,7 +112,7 @@ func TestDetailRules(t *testing.T) {
 		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
 	} {
 		st := &fakeStore{claim: tc.claim}
-		got, err := NewService(st, nil).Detail(context.Background(), tc.v, "RW-0012")
+		got, err := NewService(st).Detail(context.Background(), tc.v, "RW-0012")
 		if tc.err == nil {
 			if err != nil || got != tc.claim {
 				t.Errorf("%s: Detail = %+v, %v; want the claim", tc.name, got, err)
@@ -138,11 +130,11 @@ func TestDetailRules(t *testing.T) {
 // back for the handler to log, with no claim.
 func TestDetailStoreErrors(t *testing.T) {
 	v := Viewer{Email: "po@wso2.com", PeopleOps: true}
-	if c, err := NewService(&fakeStore{err: repository.ErrNotFound}, nil).Detail(context.Background(), v, "RW-0999"); !errors.Is(err, repository.ErrNotFound) || c != nil {
+	if c, err := NewService(&fakeStore{err: repository.ErrNotFound}).Detail(context.Background(), v, "RW-0999"); !errors.Is(err, repository.ErrNotFound) || c != nil {
 		t.Errorf("unknown claim: %+v, %v; want ErrNotFound", c, err)
 	}
 	boom := errors.New("connection refused")
-	if c, err := NewService(&fakeStore{err: boom}, nil).Detail(context.Background(), v, "RW-0012"); !errors.Is(err, boom) || c != nil {
+	if c, err := NewService(&fakeStore{err: boom}).Detail(context.Background(), v, "RW-0012"); !errors.Is(err, boom) || c != nil {
 		t.Errorf("store failure: %+v, %v; want %v", c, err, boom)
 	}
 }
@@ -161,7 +153,7 @@ func TestRejectRules(t *testing.T) {
 		{"too long", strings.Repeat("ශ", MaxReasonLength+1), CodeReasonTooLong},
 	} {
 		st := &fakeStore{claim: waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil)}
-		c, err := NewService(st, nil).Reject(context.Background(), v, nimal, "RW-0012", 1, tc.reason)
+		c, err := NewService(st).Reject(context.Background(), v, nimal, "RW-0012", 1, tc.reason)
 		var rule *Error
 		if !errors.As(err, &rule) || rule.Code != tc.code || c != nil {
 			t.Errorf("%s: Reject = %+v, %v; want a *Error %s", tc.name, c, err, tc.code)
@@ -181,7 +173,7 @@ func TestRejectHandsOverToTheStore(t *testing.T) {
 	done := &repository.Claim{ClaimNo: "RW-0012", Status: claims.StatusRejected}
 
 	st := &fakeStore{claim: claim, rejected: done}
-	got, err := NewService(st, nil).Reject(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 7, "  Not job-related. \n")
+	got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 7, "  Not job-related. \n")
 	if err != nil || got != done {
 		t.Fatalf("Reject = %+v, %v; want the store's claim", got, err)
 	}
@@ -195,7 +187,7 @@ func TestRejectHandsOverToTheStore(t *testing.T) {
 		repository.ErrStateConflict, repository.ErrNotFound, errors.New("connection refused"),
 	} {
 		st := &fakeStore{claim: claim, rejectErr: refusal}
-		if got, err := NewService(st, nil).Reject(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 1, "No."); !errors.Is(err, refusal) || got != nil {
+		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 1, "No."); !errors.Is(err, refusal) || got != nil {
 			t.Errorf("a store refusal %v: Reject = %+v, %v", refusal, got, err)
 		}
 	}
@@ -228,7 +220,7 @@ func TestRejectOwnClaim(t *testing.T) {
 		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
 	} {
 		st := &fakeStore{claim: tc.claim, rejected: &repository.Claim{}}
-		got, err := NewService(st, nil).Reject(context.Background(), tc.v, nimal, "RW-0012", 1, "Not job-related.")
+		got, err := NewService(st).Reject(context.Background(), tc.v, nimal, "RW-0012", 1, "Not job-related.")
 		if tc.err == nil {
 			if err != nil || got == nil || len(st.rejects) != 1 {
 				t.Errorf("%s: Reject = %+v, %v with %d rejections; want one", tc.name, got, err, len(st.rejects))
@@ -244,31 +236,11 @@ func TestRejectOwnClaim(t *testing.T) {
 	boom := errors.New("connection refused")
 	for _, e := range []error{repository.ErrNotFound, boom} {
 		st := &fakeStore{err: e}
-		if got, err := NewService(st, nil).Reject(context.Background(), Viewer{Email: "po@wso2.com", PeopleOps: true}, nimal, "RW-0999", 1, "No."); !errors.Is(err, e) || got != nil || len(st.rejects) != 0 {
+		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "po@wso2.com", PeopleOps: true}, nimal, "RW-0999", 1, "No."); !errors.Is(err, e) || got != nil || len(st.rejects) != 0 {
 			t.Errorf("reading the claim failed with %v: Reject = %+v, %v, %d rejections", e, got, err, len(st.rejects))
 		}
 	}
 }
-
-// fakePayer answers Pay with paid, or payErr. It records every payment it was handed and the context it got.
-type fakePayer struct {
-	paid   *repository.Payment
-	payErr error
-	got    []repository.Payment
-	ctxs   []context.Context
-	events *[]string
-}
-
-func (f *fakePayer) Pay(ctx context.Context, p repository.Payment) (*repository.Payment, error) {
-	f.got = append(f.got, p)
-	f.ctxs = append(f.ctxs, ctx)
-	if f.events != nil {
-		*f.events = append(*f.events, "pay")
-	}
-	return f.paid, f.payErr
-}
-
-type ctxKey struct{}
 
 // captureLogs sends the default logger to a buffer for the test.
 func captureLogs(t *testing.T) *bytes.Buffer {
@@ -281,84 +253,52 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 }
 
 // approvedFixture is what the store returns for the lead's approval of the claim of waitingClaim: APPROVED at
-// version 2 with its payment, PENDING for now.
-func approvedFixture() (claim *repository.Claim, payment *repository.Payment) {
+// version 2 with the payment the approval wrote, PENDING and due at once.
+func approvedFixture() *repository.Claim {
 	at := time.Date(2027, 3, 4, 9, 30, 0, 0, time.UTC)
-	payment = &repository.Payment{
+	payment := &repository.Payment{
 		ClaimID: "0192f3c4-0000-7000-8000-000000000001", ClaimNo: "RW-0012", Reference: payout.Reference("0192f3c4-0000-7000-8000-000000000001"),
-		ToAddress: "0xAbC1", Amount: 10, Status: repository.PaymentPending, CreatedAt: at,
+		ToAddress: "0xAbC1", Amount: 10, Status: repository.PaymentPending, NextAttemptAt: &at, CreatedAt: at,
 	}
-	claim = &repository.Claim{
+	return &repository.Claim{
 		ID: payment.ClaimID, ClaimNo: "RW-0012", UserEmail: claimant, Status: claims.StatusApproved, ActivityID: "external-certification",
 		Coins: 10, Version: 2, DecidedAt: &at, DecidedByName: "Nimal Perera", DecidedByEmail: "lead@wso2.com", Payment: payment,
 	}
-	return claim, payment
 }
 
-// An approval by someone who may decide the claim hands the store the claim's id, the version the approver saw,
-// the decider, the claim's payout reference and the lease. After the store call, and only then, the payer is
-// handed the payment the store wrote, on a context that outlives the request (a client that goes away must not
-// stop a payout that has begun), and the claim is returned with the payment as the payer left it. Payer
-// failures are logged and never change the answer: the approval stands (M4). One line records the approval, by
-// claim number and activity: no name, address or wallet.
-func TestApproveThenPay(t *testing.T) {
+// An approval by someone who may decide the claim hands the store the claim's id, the version the approver saw, the
+// decider and the claim's payout reference, once, and returns the claim as the store left it: APPROVED, with the
+// payment the store wrote, PENDING and not paid. The service has no payer (NewService takes the store alone): the
+// retry job pays the payment, so the request answers at once and no payout error can reach it. One line records the
+// approval, by claim number and activity: no name, address or wallet.
+func TestApproveStoresThePaymentAndPaysNothing(t *testing.T) {
 	logs := captureLogs(t)
 	claim := waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil)
 	claim.ID = "0192f3c4-0000-7000-8000-000000000001"
-	approved, payment := approvedFixture()
-	at := time.Date(2027, 3, 4, 9, 30, 1, 0, time.UTC)
-	settled := *payment
-	settled.Status, settled.PaidAt, settled.FromAddress, settled.Attempts = repository.PaymentPaid, &at, "0xTreasury", 1
+	approved := approvedFixture()
+	st := &fakeStore{claim: claim, approved: approved}
 
-	var events []string
-	st := &fakeStore{claim: claim, approved: approved, payment: payment, events: &events}
-	pay := &fakePayer{paid: &settled, events: &events}
-
-	// A request context that is cancelled before the payer runs, and that carries a value.
-	reqCtx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "kept"))
-	cancel()
-	got, err := NewService(st, pay).Approve(reqCtx, Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 1)
+	got, err := NewService(st).Approve(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 1)
 	if err != nil || got != approved {
 		t.Fatalf("Approve = %+v, %v; want the store's claim", got, err)
 	}
-	wantCalls := []approveCall{{claim.ID, 1, nimal, "rewards:claim:" + claim.ID, payout.Lease}}
+	wantCalls := []approveCall{{claim.ID, 1, nimal, "rewards:claim:" + claim.ID}}
 	if !reflect.DeepEqual(st.approves, wantCalls) || !reflect.DeepEqual(st.asked, []string{"RW-0012"}) {
 		t.Errorf("store asked %v and approved %+v, want %+v", st.asked, st.approves, wantCalls)
 	}
-	if !reflect.DeepEqual(events, []string{"approve", "pay"}) || len(pay.got) != 1 || !reflect.DeepEqual(pay.got[0], *payment) {
-		t.Errorf("events %v, payer handed %+v; want approve then one Pay of the new payment %+v", events, pay.got, *payment)
-	}
-	if ctx := pay.ctxs[0]; ctx.Err() != nil || ctx.Value(ctxKey{}) != "kept" {
-		t.Errorf("the payer's context: err %v, value %v; want live, with the request's values", ctx.Err(), ctx.Value(ctxKey{}))
-	}
-	if got.Payment == nil || got.Payment.Status != repository.PaymentPaid || got.Payment.PaidAt == nil {
-		t.Errorf("the claim's payment after paying = %+v, want PAID", got.Payment)
+	if p := got.Payment; p == nil || p.Status != repository.PaymentPending || p.PaidAt != nil || p.Attempts != 0 {
+		t.Errorf("the claim's payment = %+v, want PENDING, not paid, no attempt made", p)
 	}
 	if out := logs.String(); !strings.Contains(out, "claim_approved") || !strings.Contains(out, "RW-0012") || !strings.Contains(out, "external-certification") ||
 		strings.Contains(out, "wso2.com") || strings.Contains(out, "Nimal") || strings.Contains(out, "0x") {
 		t.Errorf("log = %s", out)
 	}
-
-	// A payer that fails after the approval committed: the claim comes back, as the store left it, PENDING.
-	logs.Reset()
-	approved, payment = approvedFixture()
-	boom := fmt.Errorf("mark paid: %w", &mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock; 'lead@wso2.com'"})
-	st = &fakeStore{claim: claim, approved: approved, payment: payment}
-	pay = &fakePayer{payErr: boom}
-	got, err = NewService(st, pay).Approve(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 1)
-	if err != nil || got != approved || got.Payment == nil || got.Payment.Status != repository.PaymentPending || len(pay.got) != 1 {
-		t.Fatalf("a payer error: Approve = %+v, %v with %d payments; want the claim with its PENDING payment and no error", got, err, len(pay.got))
-	}
-	if out := logs.String(); !strings.Contains(out, "claim_approved") || !strings.Contains(out, "mysql error 1213") ||
-		strings.Contains(out, "wso2.com") || strings.Contains(out, "Deadlock") {
-		t.Errorf("the log should say the payment was not recorded by error number, with no address: %s", out)
-	}
 }
 
 // Who may approve is who may reject (decidable): the caller's own claim is ErrOwnClaim, whatever their roles;
-// a claim they may not decide, one they may only view, and an unknown number are ErrNotFound; neither the store
-// nor the payer is asked to do anything. The store's own refusals (a decision somebody else made, a withdrawal,
-// a stale version, a failure) come back as they are, with no payment attempted.
+// a claim they may not decide, one they may only view, and an unknown number are ErrNotFound; the store is not
+// asked to do anything. The store's own refusals (a decision somebody else made, a withdrawal, a stale version, a
+// failure) come back as they are.
 func TestApproveRules(t *testing.T) {
 	grouped := []int{3}
 	decided := waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3))
@@ -382,27 +322,25 @@ func TestApproveRules(t *testing.T) {
 		{"another house's organizer", Viewer{Email: "h4@wso2.com", Houses: []int{4}, GroupedHouses: []int{3, 4}}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), repository.ErrNotFound},
 		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
 	} {
-		approved, payment := approvedFixture()
-		st := &fakeStore{claim: tc.claim, approved: approved, payment: payment}
-		pay := &fakePayer{paid: payment}
-		got, err := NewService(st, pay).Approve(context.Background(), tc.v, nimal, "RW-0012", 1)
+		st := &fakeStore{claim: tc.claim, approved: approvedFixture()}
+		got, err := NewService(st).Approve(context.Background(), tc.v, nimal, "RW-0012", 1)
 		if tc.err == nil {
-			if err != nil || got == nil || len(st.approves) != 1 || len(pay.got) != 1 {
-				t.Errorf("%s: Approve = %+v, %v with %d approvals and %d payments; want one of each", tc.name, got, err, len(st.approves), len(pay.got))
+			if err != nil || got == nil || len(st.approves) != 1 {
+				t.Errorf("%s: Approve = %+v, %v with %d approvals; want one", tc.name, got, err, len(st.approves))
 			}
 			continue
 		}
-		if !errors.Is(err, tc.err) || got != nil || len(st.approves) != 0 || len(pay.got) != 0 {
-			t.Errorf("%s: Approve = %+v, %v with %d approvals and %d payments; want %v and none", tc.name, got, err, len(st.approves), len(pay.got), tc.err)
+		if !errors.Is(err, tc.err) || got != nil || len(st.approves) != 0 {
+			t.Errorf("%s: Approve = %+v, %v with %d approvals; want %v and none", tc.name, got, err, len(st.approves), tc.err)
 		}
 	}
 
 	// An unknown number and a failure of the read come back as they are.
 	boom := errors.New("connection refused")
 	for _, e := range []error{repository.ErrNotFound, boom} {
-		st, pay := &fakeStore{err: e}, &fakePayer{}
-		if got, err := NewService(st, pay).Approve(context.Background(), Viewer{Email: "po@wso2.com", PeopleOps: true}, nimal, "RW-0999", 1); !errors.Is(err, e) || got != nil || len(st.approves) != 0 || len(pay.got) != 0 {
-			t.Errorf("reading the claim failed with %v: Approve = %+v, %v, %d approvals, %d payments", e, got, err, len(st.approves), len(pay.got))
+		st := &fakeStore{err: e}
+		if got, err := NewService(st).Approve(context.Background(), Viewer{Email: "po@wso2.com", PeopleOps: true}, nimal, "RW-0999", 1); !errors.Is(err, e) || got != nil || len(st.approves) != 0 {
+			t.Errorf("reading the claim failed with %v: Approve = %+v, %v, %d approvals", e, got, err, len(st.approves))
 		}
 	}
 
@@ -412,9 +350,9 @@ func TestApproveRules(t *testing.T) {
 		repository.ErrAlreadyDecided{Outcome: "APPROVED", ByName: "Kamal Silva"}, repository.ErrAlreadyDecided{Outcome: "REJECTED"},
 		repository.ErrClaimWithdrawn, repository.ErrStateConflict, repository.ErrNotFound, boom,
 	} {
-		st, pay := &fakeStore{claim: claim, approveErr: refusal}, &fakePayer{}
-		if got, err := NewService(st, pay).Approve(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 9); !errors.Is(err, refusal) || got != nil || len(st.approves) != 1 || st.approves[0].version != 9 || len(pay.got) != 0 {
-			t.Errorf("a store refusal %v: Approve = %+v, %v, %d payments", refusal, got, err, len(pay.got))
+		st := &fakeStore{claim: claim, approveErr: refusal}
+		if got, err := NewService(st).Approve(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 9); !errors.Is(err, refusal) || got != nil || len(st.approves) != 1 || st.approves[0].version != 9 {
+			t.Errorf("a store refusal %v: Approve = %+v, %v", refusal, got, err)
 		}
 	}
 }

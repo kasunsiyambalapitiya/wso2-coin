@@ -44,17 +44,15 @@ const (
 	CodePaymentInProgress = "payment_in_progress"
 )
 
-// PaymentStore lists the payments (repository.Store): limit of them from offset, in the status asked ("" for the open
-// ones, PENDING and FAILED), the size of the list before paging, and how many payments there are in each status.
+// PaymentStore lists the payments and queues one for the retry job (repository.Store). ListPayments returns limit of
+// them from offset, in the status asked ("" for the open ones, PENDING and FAILED), the size of the list before
+// paging, and how many payments there are in each status. QueuePayment makes the payment of a claim due now, for a
+// retry by hand, and returns it as it then reads, or repository.ErrNotFound for an unknown claim or one with no
+// payment, repository.ErrAlreadyPaid for one that was paid and repository.ErrPaymentInProgress for one the job is
+// sending.
 type PaymentStore interface {
 	ListPayments(ctx context.Context, status string, limit, offset int) ([]repository.Payment, int, map[string]int, error)
-}
-
-// PaymentRetrier makes one attempt to pay the payment of a claim by hand (payout.Service). It returns the payment as
-// the attempt left it, PAID or FAILED, or repository.ErrNotFound for an unknown claim or one with no payment,
-// repository.ErrAlreadyPaid for one that was paid and repository.ErrPaymentInProgress for one that is being sent.
-type PaymentRetrier interface {
-	Retry(ctx context.Context, claimNo string) (*repository.Payment, error)
+	QueuePayment(ctx context.Context, claimNo string) (*repository.Payment, error)
 }
 
 // TreasuryReader reads the treasury wallet's balance (coins.Client).
@@ -71,11 +69,10 @@ type TreasuryPin interface {
 	IsPin(addr string) bool
 }
 
-// PaymentsHandler serves the People Operations payments under /admin: the list, a retry by hand and the treasury. The
-// route chain sets Cache-Control (NoStore); these handlers set no header.
+// PaymentsHandler serves the People Operations payments under /admin: the list, a retry by hand (which queues the payment
+// for the retry job) and the treasury. The route chain sets Cache-Control (NoStore); these handlers set no header.
 type PaymentsHandler struct {
 	payments   PaymentStore
-	retrier    PaymentRetrier
 	treasury   TreasuryReader
 	pin        TreasuryPin
 	lowBalance int
@@ -83,8 +80,8 @@ type PaymentsHandler struct {
 
 // NewPaymentsHandler builds the handler. lowBalance is REWARDS_TREASURY_LOW_BALANCE: the whole number of coins under
 // which the treasury is called low (0 never does).
-func NewPaymentsHandler(payments PaymentStore, retrier PaymentRetrier, treasury TreasuryReader, pin TreasuryPin, lowBalance int) *PaymentsHandler {
-	return &PaymentsHandler{payments: payments, retrier: retrier, treasury: treasury, pin: pin, lowBalance: lowBalance}
+func NewPaymentsHandler(payments PaymentStore, treasury TreasuryReader, pin TreasuryPin, lowBalance int) *PaymentsHandler {
+	return &PaymentsHandler{payments: payments, treasury: treasury, pin: pin, lowBalance: lowBalance}
 }
 
 // adminPaymentJSON is a payment as People Operations sees it. The claimant is an address and the name the token gave
@@ -168,20 +165,21 @@ func (h *PaymentsHandler) List(c *gin.Context) {
 	writeJSON(c, http.StatusOK, out)
 }
 
-// Retry answers POST /admin/payments/{claimNo}/retry: one attempt to pay the claim's payment now, and the answer is
-// the payment as the attempt left it, 200 whether it was paid or failed again (the attempt is the answer, as an
-// approval's is). A malformed number is 400 before the payout is asked; an unknown number, or a claim with no payment,
-// is 404; a payment that was paid is 409 already_paid, and one being sent 409 payment_in_progress. The attempt runs
-// on a context that outlives the request, as an approval's does: a browser that goes away must not cut a transfer
-// short. One line is logged for each attempt, by claim number and the status it left (payout logs the rest).
+// Retry answers POST /admin/payments/{claimNo}/retry: it queues the claim's payment for the retry job, which pays it
+// within a minute, and the answer is the payment as it now stands (200; a FAILED payment stays FAILED with its code,
+// and its next attempt is about now). Nothing is paid in the request, so it answers at once whatever
+// transaction-service is doing, and a repeat before the job runs is the same 200. A malformed number is 400 before the
+// store is asked; an unknown number, or a claim with no payment, is 404; a payment that was paid is 409 already_paid, and
+// one the job is sending 409 payment_in_progress. One line is logged for each queued retry, by claim number and the
+// status it holds.
 func (h *PaymentsHandler) Retry(c *gin.Context) {
 	claimNo := c.Param("claimNo")
 	if !claims.ParseClaimNo(claimNo) {
 		writeError(c, http.StatusBadRequest, errMsgBadClaimNo)
 		return
 	}
-	ctx := context.WithoutCancel(c.Request.Context())
-	p, err := h.retrier.Retry(ctx, claimNo)
+	ctx := c.Request.Context()
+	p, err := h.payments.QueuePayment(ctx, claimNo)
 	switch {
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(c, http.StatusNotFound, ErrMsgNotFound)
@@ -192,7 +190,7 @@ func (h *PaymentsHandler) Retry(c *gin.Context) {
 	case err != nil:
 		writeInternal(c, "payments: retry failed", err)
 	default:
-		slog.InfoContext(ctx, "payment_retry", "claimNo", p.ClaimNo, "status", p.Status)
+		slog.InfoContext(ctx, "payment_retry_queued", "claimNo", p.ClaimNo, "status", p.Status)
 		writeJSON(c, http.StatusOK, adminPayment(p))
 	}
 }

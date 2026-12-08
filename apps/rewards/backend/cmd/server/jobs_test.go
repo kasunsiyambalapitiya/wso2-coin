@@ -77,9 +77,6 @@ func (p *payStub) DuePayments(_ context.Context, _ time.Time, limit int, lease t
 	p.asked, p.lease = append(p.asked, limit), lease
 	return nil, nil
 }
-func (p *payStub) LeasePaymentByClaimNo(context.Context, string, time.Duration) (*repository.Payment, error) {
-	return nil, nil
-}
 
 func (f *jobStub) OrphanUploads(_ context.Context, cutoff time.Time, _ int) ([]repository.Upload, error) {
 	f.cutoff = cutoff
@@ -243,8 +240,9 @@ func TestBackgroundJobs(t *testing.T) {
 		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention, evidence_cleanup and the payment jobs", got)
 	}
 
-	// payment_retry runs every minute, its first run a minute after the start, and pays at most 10 due payments a run,
-	// leasing one at a time under the payout's lease (each attempt has the whole lease to itself).
+	// payment_retry runs every 30 seconds, its first run 30 seconds after the start (an approval and a retry by hand
+	// only make a payment due: this job pays it, so it has to come round well within a minute), and pays at most 10
+	// due payments a run, leasing one at a time under the payout's lease (each attempt has the whole lease to itself).
 	job := func(name string) jobs.Job {
 		i := slices.IndexFunc(both, func(j jobs.Job) bool { return j.Name == name })
 		if i < 0 {
@@ -253,8 +251,8 @@ func TestBackgroundJobs(t *testing.T) {
 		return both[i]
 	}
 	retry, digest := job("payment_retry"), job("payments_failed_digest")
-	if retry.Every != time.Minute || retry.FirstAfter != time.Minute || retry.Daily != nil {
-		t.Fatalf("payment_retry = %+v, want every minute with its first run a minute after the start", retry)
+	if retry.Every != 30*time.Second || retry.FirstAfter != 30*time.Second || retry.Daily != nil {
+		t.Fatalf("payment_retry = %+v, want every 30 seconds with its first run 30 seconds after the start", retry)
 	}
 	if cursor, err := retry.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
 		t.Fatalf("payment_retry Run = %q, %v", cursor, err)

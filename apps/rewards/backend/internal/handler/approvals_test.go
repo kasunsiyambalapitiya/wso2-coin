@@ -674,8 +674,8 @@ func TestRejectBodyRefusals(t *testing.T) {
 	}
 }
 
-// approvedItem is the claim of decidedItem as the store returns it straight after lead@wso2.com approved it and
-// the payout ran: APPROVED at version 2, with the decision, the APPROVED line in its history and its payment.
+// approvedItem is the claim of decidedItem as the store returns it straight after lead@wso2.com approved it:
+// APPROVED at version 2, with the decision, the APPROVED line in its history and its payment, which nothing has paid.
 func approvedItem(payment *repository.Payment) *repository.Claim {
 	c := decidedItem()
 	c.ClaimNo, c.Status, c.DecisionReason, c.Payment = "RW-0012", claims.StatusApproved, "", payment
@@ -692,9 +692,9 @@ func (h *ApprovalsHandler) approveAs(user *reqctx.User, claimNo, body string) *h
 const approveBody = `{"version": 1}`
 
 // An approval answers the claim as the approver sees it afterwards: APPROVED, with its decision (outcome, who,
-// when, no reason), its new version, canDecide false, the history line "you" for the decider and its payment.
-// The payment is PENDING while the coins are on the way, FAILED included, and PAID with its time once they
-// arrived. The service is handed the viewer the token makes, the decider (the token's address and name), the
+// when, no reason), its new version, canDecide false, the history line "you" for the decider and its payment,
+// which is always PENDING with no paid time: the retry job pays it after the answer, so the request never waits for
+// the coins. The service is handed the viewer the token makes, the decider (the token's address and name), the
 // claim number and the version as sent.
 func TestApproveSucceeds(t *testing.T) {
 	type answer struct {
@@ -717,15 +717,12 @@ func TestApproveSucceeds(t *testing.T) {
 			By   string `json:"by"`
 		} `json:"history"`
 	}
-	paidAt := time.Date(2027, 3, 4, 9, 30, 2, 0, time.UTC)
 	for name, tc := range map[string]struct {
 		payment *repository.Payment
 		status  string
 		paidAt  *string
 	}{
-		"pending":              {&repository.Payment{Status: repository.PaymentPending}, "PENDING", nil},
-		"failed shows pending": {&repository.Payment{Status: repository.PaymentFailed, FailureCode: "insufficient_funds"}, "PENDING", nil},
-		"paid":                 {&repository.Payment{Status: repository.PaymentPaid, PaidAt: &paidAt}, "PAID", strPtr("2027-03-04T09:30:02Z")},
+		"pending, as the approval wrote it": {&repository.Payment{Status: repository.PaymentPending}, "PENDING", nil},
 	} {
 		svc := &fakeApprovalService{approved: approvedItem(tc.payment)}
 		rec := approvalsHandler(svc, &fakeQueues{}, &fakeSigner{}).approveAs(leadUser, "RW-0012", approveBody)
@@ -746,7 +743,11 @@ func TestApproveSucceeds(t *testing.T) {
 		if len(got.History) != 2 || got.History[1].Type != "APPROVED" || got.History[1].By != "you" {
 			t.Errorf("%s: history = %+v", name, got.History)
 		}
-		// The payment says nothing about the wallets, the reference, the attempts or why one failed.
+		// The payment is its status and paid time and nothing else: a fresh one is PENDING with a null time.
+		if raw := rec.Body.String(); !strings.Contains(raw, `"payment":{"status":"PENDING","paidAt":null}`) {
+			t.Errorf("%s: the answer's payment is not PENDING with no paid time: %s", name, raw)
+		}
+		// It says nothing about the wallets, the reference, the attempts or why one failed.
 		if raw := rec.Body.String(); strings.Contains(raw, "insufficient") || strings.Contains(raw, "failureCode") || strings.Contains(raw, "reference") ||
 			strings.Contains(raw, "lead@wso2.com") || strings.Contains(raw, "po@wso2.com") {
 			t.Errorf("%s: more than the payment's state is in the answer: %s", name, raw)

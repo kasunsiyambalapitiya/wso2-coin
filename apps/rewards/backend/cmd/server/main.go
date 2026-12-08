@@ -153,9 +153,9 @@ func run() error {
 		evidence:  handler.NewEvidenceHandler(repo, blobs, installID, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
 		employees: handler.NewEmployeesHandler(directory),
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
-		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo, payer), repo, blobs),
+		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo), repo, blobs),
 		admin:     handler.NewAdminCatalogHandler(repo),
-		payments:  handler.NewPaymentsHandler(repo, payer, coinsClient, treasury, cfg.TreasuryLowBalance),
+		payments:  handler.NewPaymentsHandler(repo, coinsClient, treasury, cfg.TreasuryLowBalance),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))

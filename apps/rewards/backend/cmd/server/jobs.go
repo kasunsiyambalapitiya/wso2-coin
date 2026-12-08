@@ -37,10 +37,16 @@ func simple(f func(ctx context.Context) error) func(context.Context, repository.
 // few minutes after the start still takes the job's lock, so replicas starting together do not all run it.
 const firstCleanup = 2 * time.Minute
 
+// paymentInterval is how often payment_retry runs, and how long after the start it first does. It pays every payment an
+// approval or a retry by hand made due, so it is what the approver and People Operations wait on: a due payment is
+// picked up well within a minute.
+const paymentInterval = 30 * time.Second
+
 // paymentBatch is the most due payments one run of payment_retry pays. RunDue leases them one at a time, each for
 // payout.Lease (2 minutes) and only when its turn comes, so the size of the batch does not decide whether a payment is
 // paid under a lease that has ended; it only bounds how long one run lasts when transaction-service is slow (an attempt
-// can take close to a minute). The job runs every minute and payouts are low volume.
+// can take close to a minute). The job runs every 30 seconds, never twice at once (its lock), and payouts are low
+// volume.
 const paymentBatch = 10
 
 // jobStore is what the jobs read and write: the evidence cleanup's rows, the email outbox, to send from and to
@@ -54,7 +60,8 @@ type jobStore interface {
 
 // jobDeps is what the jobs need: Repo the database, Blobs the evidence container, InstallID the database's install
 // id (the cleanup deletes only under its prefix), Sender the email service (nil when email is not configured),
-// Common what the emails need besides their payload and Payer the payout service the retry job runs.
+// Common what the emails need besides their payload and Payer the payout service the retry job runs (the only place a
+// payment is paid).
 type jobDeps struct {
 	Repo      jobStore
 	Blobs     *evidence.Client
@@ -72,9 +79,11 @@ type jobDeps struct {
 //     turned off still hold an address and a name, and the 30 days are a promise about them. It takes its own lock.
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
-//   - payment_retry, every minute with its first run a minute after the start, pays the payments that are due (PENDING
-//     or FAILED with their next attempt come and no lease running), at most paymentBatch a run, one at a time. It
-//     exists whenever jobs are on: a payment recorded by an approval has to be paid whether or not email is set up.
+//   - payment_retry, every 30 seconds with its first run 30 seconds after the start, pays the payments that are due
+//     (PENDING or FAILED with their next attempt come and no lease running), at most paymentBatch a run, one at a time.
+//     An approval writes its payment due at once and a retry by hand only makes one due now, so this job is what pays
+//     them, within the minute. It exists whenever jobs are on: a payment recorded by an approval has to be paid whether
+//     or not email is set up.
 //   - payments_failed_digest, daily at 03:00 UTC, queues one email to REWARDS_PEOPLE_OPS_EMAIL about the payments
 //     that have been failing for a day (nothing without the address; nothing is queued while email is off).
 //
@@ -92,7 +101,7 @@ func backgroundJobs(cfg *Config, d jobDeps) []jobs.Job {
 		list = append(list, jobs.Job{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(cleanup)})
 	}
 	list = append(list,
-		jobs.Job{Name: "payment_retry", Every: time.Minute, FirstAfter: time.Minute, Run: simple(func(ctx context.Context) error {
+		jobs.Job{Name: "payment_retry", Every: paymentInterval, FirstAfter: paymentInterval, Run: simple(func(ctx context.Context) error {
 			_, err := d.Payer.RunDue(ctx, paymentBatch)
 			return err
 		})},

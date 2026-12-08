@@ -68,11 +68,6 @@ type fakeStore struct {
 	dueCalls  []dueCall
 	dueCalled bool
 	events    []string // "due" for each DuePayments call and "paid:<claim>" or "failed:<claim>" for each mark, in order
-
-	leased     *repository.Payment
-	leaseErr   error
-	leaseNo    string
-	leaseLease time.Duration
 }
 
 func newFakeStore(ps ...repository.Payment) *fakeStore {
@@ -123,11 +118,6 @@ func (s *fakeStore) DuePayments(_ context.Context, now time.Time, limit int, lea
 	out := append([]repository.Payment(nil), s.due[:n]...)
 	s.due = s.due[n:]
 	return out, nil
-}
-
-func (s *fakeStore) LeasePaymentByClaimNo(_ context.Context, claimNo string, lease time.Duration) (*repository.Payment, error) {
-	s.leaseNo, s.leaseLease = claimNo, lease
-	return s.leased, s.leaseErr
 }
 
 // fakeCoins answers Transfer and Transaction with the test's functions and records what it was asked.
@@ -814,38 +804,4 @@ func TestRunDue(t *testing.T) {
 			t.Fatalf("RunDue = %d, %v; want the cancellation and the store error", n, err)
 		}
 	})
-}
-
-func TestRetry(t *testing.T) {
-	t.Run("leases the row and pays it", func(t *testing.T) {
-		failed := payment(1)
-		failed.Status, failed.FailureCode = repository.PaymentFailed, CodeServiceUnavailable
-		r := newRig(t, failed)
-		r.store.leased = &failed
-		got, err := r.svc.Retry(context.Background(), "RW-0001")
-		if err != nil || got.Status != repository.PaymentPaid {
-			t.Fatalf("Retry = %+v, %v", got, err)
-		}
-		if r.store.leaseNo != "RW-0001" || r.store.leaseLease != Lease {
-			t.Fatalf("lease(%q, %v)", r.store.leaseNo, r.store.leaseLease)
-		}
-		if len(r.coins.lookups) != 1 || len(r.coins.transfers) != 1 {
-			t.Fatalf("lookups %v, transfers %v: a retry looks the reference up first", r.coins.lookups, r.coins.transfers)
-		}
-	})
-
-	for name, leaseErr := range map[string]error{"unknown claim": repository.ErrNotFound, "already paid": repository.ErrAlreadyPaid,
-		"being sent": repository.ErrPaymentInProgress} {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t)
-			r.store.leaseErr = leaseErr
-			got, err := r.svc.Retry(context.Background(), "RW-0009")
-			if !errors.Is(err, leaseErr) || got != nil {
-				t.Fatalf("Retry = %+v, %v", got, err)
-			}
-			if len(r.coins.transfers) != 0 || len(r.coins.lookups) != 0 || r.guard.allowed != 0 {
-				t.Fatal("a refused retry reached the treasury")
-			}
-		})
-	}
 }

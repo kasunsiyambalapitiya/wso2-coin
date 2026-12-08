@@ -14,18 +14,17 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Payments (migration 0004): the row an approval writes, the sender's lease and outcomes, and the reads. Every read of
+-- Payments (migration 0004): the row an approval writes, the retry job's lease and outcomes, and the reads. Every read of
 -- a payment is joined to its claim (the claimant, the activity, who approved and when) and to the claim's SUBMITTED
 -- event (the claimant's name), as the claim reads are, so one row type shapes them all.
 
 -- name: InsertPayment :exec
--- Written in the approval's transaction. leased_until is the lease the approval's own attempt holds, so the retry job
--- and a retry by hand leave the row alone while that attempt runs. next_attempt_at stays set (the end of that lease), so
--- an approval whose attempt died before it recorded anything is due for the job once the lease has lapsed: a row with
--- no next_attempt_at is never due.
-INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, leased_until, created_at, updated_at)
+-- Written in the approval's transaction. The payment is due at once (next_attempt_at is the approval's instant) and held
+-- by nobody (leased_until stays NULL): the request pays nothing, the retry job takes the row at its next run and
+-- leases it then. A row with no next_attempt_at is never due.
+INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, created_at, updated_at)
 VALUES (sqlc.arg(claim_id), sqlc.arg(reference), sqlc.arg(amount), sqlc.arg(to_address), 'PENDING',
-    sqlc.arg(next_attempt_at), sqlc.arg(leased_until), sqlc.arg(created_at), sqlc.arg(created_at));
+    sqlc.arg(next_attempt_at), sqlc.arg(created_at), sqlc.arg(created_at));
 
 -- name: PaymentsByClaims :many
 -- The payments of these claims. A claim that has none is not in the result.
@@ -47,15 +46,23 @@ WHERE status IN ('PENDING', 'FAILED') AND next_attempt_at <= sqlc.arg(now) AND (
 ORDER BY next_attempt_at, claim_id LIMIT ? FOR UPDATE SKIP LOCKED;
 
 -- name: LeasePayments :exec
--- Gives a sender the claimed rows until leased_until: the job's claim and a retry by hand skip them until then. It
--- changes no other column (the back-off stays as it was) and does not count an attempt: the outcome does.
+-- Gives a sender the claimed rows until leased_until: the job's claim skips them, and a retry by hand is refused, until
+-- then. It changes no other column (the back-off stays as it was) and does not count an attempt: the outcome does.
 UPDATE rw_payments SET leased_until = ? WHERE claim_id IN (sqlc.slice('claim_ids'));
 
 -- name: LockPaymentByClaimNo :one
--- The payment of the claim with this number, locked, for a manual retry, with the lease on it (leased_until), which
+-- The payment of the claim with this number, locked, for a retry by hand, with the lease on it (leased_until), which
 -- says whether a sender holds it. The subquery locks nothing: only the payment's row is.
 SELECT claim_id, status, leased_until FROM rw_payments
 WHERE claim_id = (SELECT id FROM rw_claims WHERE claim_no = ?) FOR UPDATE;
+
+-- name: QueuePayment :exec
+-- Makes a payment due now, for a retry by hand: its next attempt (the back-off) is brought to the given instant, whatever
+-- it was, so the retry job takes it at its next run. It changes no other column: the status, the failure code, the
+-- attempts and the lease stay as they were, and it pays nothing. updated_at and next_attempt_at are two named arguments
+-- for the reason MarkPaymentPaid gives; the caller gives both the same instant.
+UPDATE rw_payments SET next_attempt_at = sqlc.arg(next_attempt_at), updated_at = sqlc.arg(updated_at)
+WHERE claim_id = sqlc.arg(claim_id);
 
 -- name: MarkPaymentPaid :execrows
 -- The transfer is found, ours or a replay: PAID, counted as one more attempt, with the failure forgotten and the

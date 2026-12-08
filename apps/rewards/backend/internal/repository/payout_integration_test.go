@@ -135,34 +135,42 @@ func newPayoutRig(t *testing.T) *payoutRig {
 	return &payoutRig{payFixture: f, ledger: l, svc: payout.New(f.s, l, openTreasury{}, func() time.Time { return f.now })}
 }
 
-// approve approves a new claim as the approvals service does: the claim's payout reference and payout.Lease.
+// approve approves a new claim as the approvals service does, with the claim's payout reference. Nothing is paid: the
+// payment is PENDING and due at once, for the job.
 func (r *payoutRig) approve() (*repository.Claim, *repository.Payment) {
 	r.t.Helper()
 	r.n++
 	c := sendAs(r.t, r.s, claimant, "external-certification", fmt.Sprintf("2027-02-%02d", r.n))
-	_, pay, err := r.s.ApproveClaim(context.Background(), c.ID, c.Version, nimal, payout.Reference(c.ID), payout.Lease)
+	approved, err := r.s.ApproveClaim(context.Background(), c.ID, c.Version, nimal, payout.Reference(c.ID))
 	if err != nil {
 		r.t.Fatalf("approve %s: %v", c.ClaimNo, err)
 	}
-	return c, pay
+	return c, approved.Payment
 }
 
 func (r *payoutRig) paidEmails() int {
 	return len(outboxRows(r.t, r.db, "WHERE template = 'claim_paid'"))
 }
 
-// An approval whose attempt moved the coins but lost the answer (a timeout) leaves a FAILED payment with a back-off.
-// The job does not touch it before the back-off, then looks the reference up, finds the transfer and records PAID
-// without sending again: one move, one claim_paid email, a second run of the job does nothing.
+// An approved claim is paid by the retry job, not by the approval. When the job's attempt moves the coins but loses
+// the answer (a timeout) the payment is FAILED with a back-off; the job does not touch it before the back-off, then
+// looks the reference up, finds the transfer and records PAID without sending again: one move, one claim_paid email,
+// a second run of the job does nothing.
 func TestPayoutTimeoutAfterTheMoveIsSettledByTheJob(t *testing.T) {
 	r := newPayoutRig(t)
 	ctx := context.Background()
 	_, pay := r.approve()
+	if attempts, moved, lookups := r.ledger.counts(); attempts != 0 || moved != 0 || lookups != 0 {
+		t.Fatalf("ledger: %d transfers asked, %d moved, %d lookups after the approval; want none, the job pays", attempts, moved, lookups)
+	}
 
 	r.ledger.loseReply = true
-	failed, err := r.svc.Pay(ctx, *pay) // the approval's own attempt
-	if err != nil || failed.Status != repository.PaymentFailed || failed.FailureCode != payout.CodeServiceUnavailable || failed.Attempts != 1 {
-		t.Fatalf("the approval's attempt = %+v, %v; want FAILED service_unavailable after one attempt", failed, err)
+	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 { // the job's first attempt, the instant of the approval
+		t.Fatalf("the job's first run = %d, %v; want the payment settled (as failed)", n, err)
+	}
+	failed := r.payment(pay.ClaimID)
+	if failed.Status != repository.PaymentFailed || failed.FailureCode != payout.CodeServiceUnavailable || failed.Attempts != 1 {
+		t.Fatalf("after the first run = %+v; want FAILED service_unavailable after one attempt", failed)
 	}
 
 	r.at(30 * time.Second)
@@ -189,21 +197,49 @@ func TestPayoutTimeoutAfterTheMoveIsSettledByTheJob(t *testing.T) {
 	}
 }
 
-// An approval whose attempt died without recording anything (the process went away) leaves a PENDING payment under
-// the approval's lease. The job leaves it until the lease has ended, then sends it; under a used reference that is a
-// replay, so the coins that moved are not moved again.
+// The job pays an approved claim at its first run, with one transfer and no lookup (nothing was attempted before), and
+// queues the claim_paid email with the payment: the approval itself paid nothing and queued nothing.
+func TestPayoutApprovedClaimIsPaidByTheJob(t *testing.T) {
+	r := newPayoutRig(t)
+	ctx := context.Background()
+	_, pay := r.approve()
+	if got := r.payment(pay.ClaimID); got.Status != repository.PaymentPending || got.Attempts != 0 || r.paidEmails() != 0 {
+		t.Fatalf("after the approval = %+v with %d claim_paid emails; want PENDING, no attempt, no email", got, r.paidEmails())
+	}
+
+	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 {
+		t.Fatalf("the job at the approval's instant = %d, %v; want the payment settled", n, err)
+	}
+	got := r.payment(pay.ClaimID)
+	if got.Status != repository.PaymentPaid || got.Attempts != 1 || got.FromAddress != ledgerPin || got.PaidAt == nil || got.LeasedUntil != nil {
+		t.Fatalf("after the job = %+v, want PAID after one attempt", got)
+	}
+	if attempts, moved, lookups := r.ledger.counts(); attempts != 1 || moved != 1 || lookups != 0 {
+		t.Fatalf("ledger: %d transfers asked, %d moved, %d lookups; want 1, 1 and 0", attempts, moved, lookups)
+	}
+	if n := r.paidEmails(); n != 1 {
+		t.Fatalf("%d claim_paid emails, want 1", n)
+	}
+}
+
+// A job attempt that died without recording anything (the process went away) leaves the payment under the lease the
+// job took. The job leaves it until the lease has ended, then sends it; under a used reference that is a replay, so the
+// coins that moved are not moved again.
 func TestPayoutAttemptThatDiedIsPickedUpAfterItsLease(t *testing.T) {
 	r := newPayoutRig(t)
 	ctx := context.Background()
 	_, pay := r.approve()
-	// The attempt moved the coins and the process died before it wrote anything.
+	// The job took the payment, the attempt moved the coins and the process died before it wrote anything.
+	if due, err := r.s.DuePayments(ctx, r.now, 1, payout.Lease); err != nil || len(due) != 1 {
+		t.Fatalf("the job's claim = %v, %v; want the payment", claimIDs(due), err)
+	}
 	if _, err := r.ledger.Transfer(ctx, coins.TransferRequest{ToAddress: pay.ToAddress, Amount: fmt.Sprint(pay.Amount), Reference: pay.Reference}); err != nil {
 		t.Fatal(err)
 	}
 
 	r.at(payout.Lease - time.Second)
 	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 0 {
-		t.Fatalf("the job inside the approval's lease = %d, %v; want nothing", n, err)
+		t.Fatalf("the job inside the dead attempt's lease = %d, %v; want nothing", n, err)
 	}
 	r.at(payout.Lease)
 	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 {
@@ -221,8 +257,8 @@ func TestPayoutAttemptThatDiedIsPickedUpAfterItsLease(t *testing.T) {
 }
 
 // A retry by hand while the job is sending the same payment is 409 payment_in_progress (ErrPaymentInProgress), also
-// for a FAILED payment: the job's attempt holds it, whatever its back-off says. When the job has paid it, a retry is
-// ErrAlreadyPaid. The coins move once.
+// for a FAILED payment: the job's attempt holds it, whatever its back-off says, and the row is left as it is. When the
+// job has paid it, a retry is ErrAlreadyPaid. The coins move once.
 func TestPayoutRetryDuringTheJobsAttemptIsRefused(t *testing.T) {
 	r := newPayoutRig(t)
 	ctx := context.Background()
@@ -248,25 +284,11 @@ func TestPayoutRetryDuringTheJobsAttemptIsRefused(t *testing.T) {
 		t.Fatal("the job did not reach the transfer")
 	}
 
-	// Run on its own goroutine: a retry that is not refused would wait at the transfer behind the job's.
-	type result struct {
-		got *repository.Payment
-		err error
+	if got, err := r.s.QueuePayment(ctx, c.ClaimNo); !errors.Is(err, repository.ErrPaymentInProgress) || got != nil {
+		t.Fatalf("a retry during the job's attempt = %+v, %v; want ErrPaymentInProgress", got, err)
 	}
-	retried := make(chan result, 1)
-	go func() {
-		got, err := r.svc.Retry(ctx, c.ClaimNo)
-		retried <- result{got, err}
-	}()
-	select {
-	case res := <-retried:
-		if !errors.Is(res.err, repository.ErrPaymentInProgress) || res.got != nil {
-			t.Fatalf("Retry during the job's attempt = %+v, %v; want ErrPaymentInProgress", res.got, res.err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Retry during the job's attempt was not refused: it took the payment the job is sending")
-	}
-	if got := r.payment(pay.ClaimID); got.Status != repository.PaymentFailed || got.LeasedUntil == nil || !got.LeasedUntil.Equal(t0.Add(time.Minute+payout.Lease)) {
+	if got := r.payment(pay.ClaimID); got.Status != repository.PaymentFailed || got.LeasedUntil == nil || !got.LeasedUntil.Equal(t0.Add(time.Minute+payout.Lease)) ||
+		got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(t0.Add(time.Minute)) {
 		t.Fatalf("the refused retry changed the row: %+v", got)
 	}
 
@@ -278,8 +300,8 @@ func TestPayoutRetryDuringTheJobsAttemptIsRefused(t *testing.T) {
 	if got := r.payment(pay.ClaimID); got.Status != repository.PaymentPaid || got.Attempts != 2 || got.LeasedUntil != nil {
 		t.Fatalf("after the job = %+v, want PAID after two attempts", got)
 	}
-	if got, err := r.svc.Retry(ctx, c.ClaimNo); !errors.Is(err, repository.ErrAlreadyPaid) || got != nil {
-		t.Fatalf("Retry after the payment = %+v, %v; want ErrAlreadyPaid", got, err)
+	if got, err := r.s.QueuePayment(ctx, c.ClaimNo); !errors.Is(err, repository.ErrAlreadyPaid) || got != nil {
+		t.Fatalf("a retry after the payment = %+v, %v; want ErrAlreadyPaid", got, err)
 	}
 	if _, moved, _ := r.ledger.counts(); moved != 1 {
 		t.Fatalf("%d transfers moved coins, want 1", moved)
@@ -289,59 +311,48 @@ func TestPayoutRetryDuringTheJobsAttemptIsRefused(t *testing.T) {
 	}
 }
 
-// Two retries by hand of one FAILED payment at once make one attempt: one is refused with ErrPaymentInProgress while
-// the other is at the transfer, and the coins move once.
-func TestPayoutParallelRetriesMakeOneAttempt(t *testing.T) {
+// A FAILED payment that waits for a person (no retry planned) is not touched by the job, however long it waits. Two
+// retries by hand of it at once both queue it, and the job then makes one attempt, pays it and queues one email: the
+// coins move once, and a run after that does nothing.
+func TestPayoutRetriesByHandQueueOneAttemptForTheJob(t *testing.T) {
 	r := newPayoutRig(t)
 	ctx := context.Background()
 	c, pay := r.approve()
 	r.at(5 * time.Minute)
-	if _, err := r.s.MarkFailed(ctx, pay.ClaimID, payout.CodeWalletNotFound, nil); err != nil { // for a person: no retry is planned
+	if _, err := r.s.MarkFailed(ctx, pay.ClaimID, payout.CodeInsufficientFunds, nil); err != nil { // for a person: no retry is planned
 		t.Fatal(err)
 	}
-
-	release := r.ledger.hold()
-	defer release()
-	type result struct {
-		got *repository.Payment
-		err error
+	r.at(time.Hour)
+	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 0 {
+		t.Fatalf("the job with nothing queued = %d, %v; want nothing: the payment waits for a person", n, err)
 	}
-	results := make(chan result, 2)
+
+	var wg sync.WaitGroup
 	for range 2 {
+		wg.Add(1)
 		go func() {
-			got, err := r.svc.Retry(ctx, c.ClaimNo)
-			results <- result{got, err}
+			defer wg.Done()
+			if got, err := r.s.QueuePayment(ctx, c.ClaimNo); err != nil || got.Status != repository.PaymentFailed {
+				t.Errorf("a retry by hand = %+v, %v; want the FAILED payment, queued", got, err)
+			}
 		}()
 	}
-	// One retry is at the transfer; the other is refused at once, which is what comes back first.
-	var first result
-	select {
-	case first = <-results:
-	case <-time.After(10 * time.Second):
-		t.Fatal("neither retry was refused while the other held the payment")
-	}
-	if !errors.Is(first.err, repository.ErrPaymentInProgress) || first.got != nil {
-		t.Fatalf("the retry that came back first = %+v, %v; want ErrPaymentInProgress", first.got, first.err)
+	wg.Wait()
+	if attempts, _, _ := r.ledger.counts(); attempts != 0 {
+		t.Fatalf("%d transfers asked by the retries; a retry pays nothing", attempts)
 	}
 
-	release()
-	var second result
-	select {
-	case second = <-results:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the retry that held the payment did not finish")
+	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 {
+		t.Fatalf("the job after the retries = %d, %v; want one payment settled", n, err)
 	}
-	if second.err != nil || second.got == nil || second.got.Status != repository.PaymentPaid {
-		t.Fatalf("the retry that held the payment = %+v, %v; want it paid", second.got, second.err)
-	}
-	if attempts, moved, _ := r.ledger.counts(); attempts != 1 || moved != 1 {
-		t.Fatalf("ledger: %d transfers asked, %d moved; want one attempt and one move", attempts, moved)
+	if attempts, moved, lookups := r.ledger.counts(); attempts != 1 || moved != 1 || lookups != 1 {
+		t.Fatalf("ledger: %d transfers asked, %d moved, %d lookups; want one attempt and one move (after one lookup, the payment had been tried)", attempts, moved, lookups)
 	}
 	if got := r.payment(pay.ClaimID); got.Status != repository.PaymentPaid || got.Attempts != 2 || got.LeasedUntil != nil {
-		t.Fatalf("the payment = %+v, want PAID after two attempts (the failure and the retry)", got)
+		t.Fatalf("the payment = %+v, want PAID after two attempts (the failure and the job's)", got)
 	}
-	if n := r.paidEmails(); n != 1 {
-		t.Fatalf("%d claim_paid emails, want 1", n)
+	if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 0 || r.paidEmails() != 1 {
+		t.Fatalf("a later run of the job = %d, %v with %d emails; want nothing more and one email", n, err, r.paidEmails())
 	}
 }
 
