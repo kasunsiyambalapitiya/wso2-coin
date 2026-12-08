@@ -138,6 +138,53 @@ func TestDebugRedirectReplacesReplyTo(t *testing.T) {
 	}
 }
 
+// In debug mode the "Something wrong? Contact" line of a real email names the debug addresses, as a link, like
+// the Reply-To: a tester who follows it writes to the debug addresses and not to the real People Operations list.
+// The notice still names the original address (as the original Reply-To), as text, never as a link. The emails come
+// from Render, so a change to the contact line that the redirect no longer recognises fails here.
+func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
+	captureLogs(t)
+	for _, tc := range allTemplates {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &recordingSender{}
+			s := WithDebugRedirect(inner, []string{" dev1@wso2.com", "", "dev<2>@wso2.com "})
+			r := mustRender(t, tc.name, tc.payload)
+			if err := s.SendEmail(context.Background(), []string{"lead@wso2.com"}, nil, nil,
+				[]string{"peopleops@wso2.com"}, r.Subject, r.HTML, nil); err != nil {
+				t.Fatal(err)
+			}
+			h := inner.got[0].html
+			assertContains(t, h, `Something wrong? Contact <a href="mailto:dev1@wso2.com,dev&lt;2&gt;@wso2.com"`,
+				`>dev1@wso2.com, dev&lt;2&gt;@wso2.com</a>.`)
+			if strings.Contains(h, "mailto:peopleops@wso2.com") {
+				t.Errorf("a link still names the real People Operations address:\n%s", h)
+			}
+			if got := strings.Count(h, "peopleops@wso2.com"); got != 1 {
+				t.Errorf("the real address appears %d times, want once (the notice's original Reply-To):\n%s", got, h)
+			}
+			assertContains(t, h, "Original Reply-To: peopleops@wso2.com")
+			if strings.Count(h, "Something wrong?") != 1 {
+				t.Error("the contact line must stay exactly once")
+			}
+		})
+	}
+}
+
+// An email with no contact line (no REWARDS_PEOPLE_OPS_EMAIL) gets none from the redirect either.
+func TestDebugRedirectAddsNoContactLine(t *testing.T) {
+	captureLogs(t)
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+	r, err := Render(TemplateClaimWaiting, []byte(waitingJSON), Common{WebURL: "https://one.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendEmail(context.Background(), []string{"lead@wso2.com"}, nil, nil, nil, r.Subject, r.HTML, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertOmits(t, inner.got[0].html, "Something wrong?", "mailto:")
+}
+
 func TestDebugRedirectWithoutBodyTag(t *testing.T) {
 	inner := &recordingSender{}
 	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
