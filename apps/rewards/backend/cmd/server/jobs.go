@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
@@ -48,6 +49,14 @@ const paymentInterval = 30 * time.Second
 // can take close to a minute). The job runs every 30 seconds, never twice at once (its lock), and payouts are low
 // volume.
 const paymentBatch = 10
+
+// warnJobsDisabled is the one startup WARN of JOBS_ENABLED=false. The retry job is the only thing that pays a payment (an
+// approval and a retry by hand only make one due), so with jobs off on every replica no payment is made: approvals stay
+// PENDING and a retry by hand only queues, until a replica runs the jobs again, and then the next run pays them.
+func warnJobsDisabled() {
+	slog.Warn("jobs_disabled", "detail", "background jobs are off on this replica; payouts are paused: approved claims stay PENDING "+
+		"and a retry by hand only queues, until jobs run on a replica again")
+}
 
 // jobStore is what the jobs read and write: the evidence cleanup's rows, the email outbox, to send from and to
 // delete from, and the failing payments the digest reads (repository.Store).

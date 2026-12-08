@@ -82,7 +82,8 @@ curl -H "x-jwt-assertion: $JWT" -F file=@receipt.pdf http://localhost:8080/evide
 loopback account URL; in Azure, ops create it (see Deployment). The evidence cleanup job runs hourly (its first run
 two minutes after the start) whenever evidence storage is set up, the email outbox job every 15 seconds whenever
 `EMAIL_BASE_URL` is set, and the outbox retention job hourly always (see Emails and Background jobs);
-`JOBS_ENABLED=false` turns them all off for a local run.
+`JOBS_ENABLED=false` turns them all off for a local run, the payment retry too, so with it no payment is made: an approved claim
+stays `PENDING` and a retry by hand only queues (see Payout).
 
 To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
 without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
@@ -120,7 +121,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
 | `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on), the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on), the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. **`payment_retry` is the only thing that pays a payment**, so with jobs off on every replica no payment is made: approvals stay `PENDING` ("coins on the way"), a retry by hand only queues, and nothing is lost or paid twice; the payments are paid by the next run once any replica has jobs on again. A replica with jobs off logs one `jobs_disabled` WARN at startup. Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -426,6 +427,8 @@ claim reads `PAID` within about a minute: up to 30 seconds for the next run, plu
 check (up to 10 seconds when one is due), the lookup (up to `UPSTREAM_TIMEOUT`, 25 seconds), the transfer (10 seconds) and the mark
 (10 seconds). A run pays up to 10 payments, one after another, so a backlog behind a slow transaction-service takes more than one
 run. A repeated approval is 409 `already_decided` (it names the caller); a repeated retry before the job runs is the same 200.
+This holds only while some replica runs the jobs: with `JOBS_ENABLED=false` on every replica nothing pays, so approvals stay `PENDING`
+and a retry by hand answers 200 but only queues, until jobs run again (see Background jobs). Nothing is lost or paid twice by the wait.
 
 **Payments for People Operations.** `GET /admin/payments` lists the payments for People Operations: the open ones oldest first, with each one's
 claimant, wallet, coins, status, failure code, attempts, next attempt and when the current run of failures began; `counts` has the three
@@ -613,7 +616,9 @@ is set, so there is a sender). `email_outbox_retention` runs hourly, whenever jo
 `payments_failed_digest` daily at 03:00 UTC, whenever jobs are on. The two hourly jobs make their first run two minutes
 after the replica starts (Stage redeploys more often than hourly, so an hourly first tick might never come; that run
 takes the job's lock too). So with `JOBS_ENABLED` on there is always at least the retention and the two payment jobs, and `JOBS_ENABLED=false`
-turns all of them off on a replica. A MySQL `GET_LOCK` per job, taken on a connection from a small pool of its own,
+turns all of them off on a replica. That includes `payment_retry`, the only thing that pays a payment: while no replica runs the jobs, no
+payment is made (approvals stay `PENDING`, a retry by hand only queues), and the next run after any replica runs them again pays what is due.
+Keep at least one replica's jobs on in every environment that pays. A MySQL `GET_LOCK` per job, taken on a connection from a small pool of its own,
 lets one replica run it at a time; `rw_job_state` keeps the last run and its status. MySQL user locks belong to the
 server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`): environments
 whose databases share one MySQL server never block each other's jobs.
@@ -699,7 +704,10 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
   and the blob is left alone. The job still says so: it logs a warning naming the upload id, counts it in
   `rowsAttached`, and the run ends failed. Treat any `rowsAttached` above 0 as a sign of a mismatched replica. To
   change the TTL cleanly, set `JOBS_ENABLED=false` on every replica, roll out the new `EVIDENCE_ORPHAN_TTL` until
-  every replica runs it, then turn the jobs back on; a rolling deploy without that costs nothing but failed runs.
+  every replica runs it, then turn the jobs back on; a rolling deploy without that costs nothing but failed runs. The pause has a
+  price: `JOBS_ENABLED=false` stops every job, `payment_retry` included, so no payment is made while it lasts (approvals stay
+  `PENDING`, a retry by hand only queues; the payments are paid by the next run once jobs are on again). Keep the pause short, or skip
+  it and accept the failed runs, where payouts matter more.
 - *Each database keeps to its own install id.* Two databases pointed at one container (another environment's
   settings, a database recreated next to an old container) have different install ids, so neither job lists or
   deletes the other's files. A point-in-time restore keeps the install id, so after a restore the job deletes the
@@ -768,7 +776,8 @@ first deploy, and again for each environment:
   updates it; nothing deletes one), or an approval is a 500 and a payment is never recorded as paid. The payments page,
   the retry job and the digest need no more than that (`SELECT` and `UPDATE`); the paid email needs `INSERT` on
   `rw_email_outbox`, which the email setup above already gives. Confirm the grants (`SHOW GRANTS`) in each environment
-  before the first approval there.
+  before the first approval there. Run the jobs (`JOBS_ENABLED` on) on at least one replica: `payment_retry` is the only thing that
+  pays, so no payment is made while every replica has jobs off.
   **Treasury.** Create Rewards' master wallet in the WSO2 Wallet app, add the `client_master_wallet` row in
   transaction-service that maps the client id of Rewards' OAuth2 app (`OAUTH2_CLIENT_ID`) to it, and fund it. Set
   `REWARDS_TREASURY_WALLET_ADDRESS` to that wallet's address (the pin; the service refuses to start without it) and

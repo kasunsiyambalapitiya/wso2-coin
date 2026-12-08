@@ -120,7 +120,8 @@ user assertion in the request context so slog and the clients never import Gin.
   `decide` and the claim's `rw_payments` row (PENDING, due at once: `next_attempt_at` is the approval's instant,
   `leased_until` NULL) in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service`
   has no payer and the request pays nothing: it answers the claim with `payment` PENDING, and the `payment_retry` job
-  (`payout.Service.RunDue`, the only place a payment is paid) takes the row within a minute. A payout error therefore
+  (`payout.Service.RunDue`, the only place a payment is paid) takes the row within a minute, while the jobs run
+  (`JOBS_ENABLED=false` on every replica pauses all payouts; see Jobs). A payout error therefore
   never reaches a request, and the approval stands whatever the payout does (M4). Every transfer carries
   `payout.Reference(claimID)` (`rewards:claim:<id>`, one per claim), which transaction-service records, so a repeat is
   a replay and never moves coins twice; an attempt that follows a recorded attempt looks the reference up first (an attempt
@@ -158,7 +159,9 @@ user assertion in the request context so slog and the clients never import Gin.
   30 seconds after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
   date>` key) are built whenever jobs are on. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
-  always at least one job, and `JOBS_ENABLED=false` turns them all off. A new job goes in `backgroundJobs`, uses the
+  always at least one job, and `JOBS_ENABLED=false` turns them all off, `payment_retry` too: it is the only payer, so with jobs
+  off on every replica no payment is made (approvals stay PENDING, a retry by hand only queues) until a replica runs the jobs
+  again, and `main` logs one `jobs_disabled` WARN (`warnJobsDisabled`) when it happens. A new job goes in `backgroundJobs`, uses the
   per-database lock through the runner and logs failures through `apierror.LogSafe`, as the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
   `stopGrace` (6 s, longer than the 5 s `markTimeout` of the outbox's mark) before `main` closes the database. User

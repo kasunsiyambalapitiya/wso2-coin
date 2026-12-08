@@ -44,7 +44,7 @@ import (
 const Lease = 2 * time.Minute
 
 // settleTimeout bounds the write that records an outcome. That write runs on a context of its own: once coins have
-// moved, a caller that went away (a cancelled request, a shutdown) must not leave the row unrecorded.
+// moved, a caller that went away (the job's run, cancelled at a shutdown) must not leave the row unrecorded.
 const settleTimeout = 10 * time.Second
 
 // Failure codes (plan call 11). A code says why the last attempt did not pay; it is never what the upstream

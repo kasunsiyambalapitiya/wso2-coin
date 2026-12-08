@@ -305,6 +305,28 @@ func TestPaymentJobsNeedNeitherEmailNorStorage(t *testing.T) {
 	}
 }
 
+// With JOBS_ENABLED=false the retry job is off too, and it is the only thing that pays a payment, so the one startup WARN
+// says so: jobs_disabled, that payouts are paused, and what that means for an approval and a retry by hand. It is one
+// line and holds no address, name, wallet or balance.
+func TestJobsDisabledWarning(t *testing.T) {
+	logs := captureLogs(t)
+	warnJobsDisabled()
+	out := logs.String()
+	if n := strings.Count(out, "\n"); n != 1 {
+		t.Fatalf("%d log lines, want 1: %s", n, out)
+	}
+	for _, want := range []string{"level=WARN", "msg=jobs_disabled", "payouts are paused", "PENDING", "retry by hand only queues"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the warning lacks %q: %s", want, out)
+		}
+	}
+	for _, private := range []string{"@", "0x", "wso2.com"} {
+		if strings.Contains(out, private) {
+			t.Errorf("the warning carries %q: %s", private, out)
+		}
+	}
+}
+
 // JOBS_ENABLED goes through the same boolean reader as the other switches: unset is on, and a value that is
 // not a boolean stops startup instead of leaving the jobs on.
 func TestJobsEnabledSetting(t *testing.T) {

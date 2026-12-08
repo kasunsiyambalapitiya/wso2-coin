@@ -179,7 +179,7 @@ func run() error {
 		runner = jobs.NewRunner(repo)
 		runner.Start(jobsCtx, jobList)
 	} else {
-		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
+		warnJobsDisabled()
 	}
 
 	gin.SetMode(gin.ReleaseMode)

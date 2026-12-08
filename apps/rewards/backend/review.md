@@ -53,7 +53,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       replayed in any case). A payment error never undoes an approval (the approval only writes the payment).
 - [ ] A payment is paid only by the retry job (`RunDue`): a request never pays. `Approve` writes the payment due at once and
       answers `PENDING`; a retry by hand (`QueuePayment`) only sets `next_attempt_at` to now. Neither calls the payout, and
-      `approvals.Service` has no payer.
+      `approvals.Service` has no payer. So `JOBS_ENABLED=false` pauses every payout: any text about that switch says so.
 - [ ] A payment is sent only by the holder of its lease, taken just before the attempt: the job takes one row at a time
       (`DuePayments` with a limit of 1), and a retry by hand is refused while `leased_until` is in the future, `FAILED`
       rows included. `leased_until` is only the lease and `next_attempt_at` only the back-off; an outcome ends the lease.

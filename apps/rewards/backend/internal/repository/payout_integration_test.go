@@ -319,7 +319,7 @@ func TestPayoutRetriesByHandQueueOneAttemptForTheJob(t *testing.T) {
 	ctx := context.Background()
 	c, pay := r.approve()
 	r.at(5 * time.Minute)
-	if _, err := r.s.MarkFailed(ctx, pay.ClaimID, payout.CodeInsufficientFunds, nil); err != nil { // for a person: no retry is planned
+	if _, err := r.s.MarkFailed(ctx, pay.ClaimID, payout.CodeWalletNotFound, nil); err != nil { // for a person: no retry is planned
 		t.Fatal(err)
 	}
 	r.at(time.Hour)

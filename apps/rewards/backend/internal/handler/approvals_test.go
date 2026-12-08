@@ -717,47 +717,38 @@ func TestApproveSucceeds(t *testing.T) {
 			By   string `json:"by"`
 		} `json:"history"`
 	}
-	for name, tc := range map[string]struct {
-		payment *repository.Payment
-		status  string
-		paidAt  *string
-	}{
-		"pending, as the approval wrote it": {&repository.Payment{Status: repository.PaymentPending}, "PENDING", nil},
-	} {
-		svc := &fakeApprovalService{approved: approvedItem(tc.payment)}
-		rec := approvalsHandler(svc, &fakeQueues{}, &fakeSigner{}).approveAs(leadUser, "RW-0012", approveBody)
-		if rec.Code != http.StatusOK {
-			t.Errorf("%s: status %d: %s", name, rec.Code, rec.Body)
-			continue
-		}
-		got := decode[answer](t, rec)
-		if got.ClaimNo != "RW-0012" || got.Status != "APPROVED" || got.Version != 2 || got.CanDecide == nil || *got.CanDecide {
-			t.Errorf("%s: claim = %+v", name, got)
-		}
-		if d := got.Decision; d.Outcome != "APPROVED" || d.Reason != nil || d.ByName == nil || *d.ByName != "Nimal Perera" || d.At != "2027-03-04T09:30:00Z" {
-			t.Errorf("%s: decision = %+v", name, d)
-		}
-		if got.Payment == nil || got.Payment.Status != tc.status || !reflect.DeepEqual(got.Payment.PaidAt, tc.paidAt) {
-			t.Errorf("%s: payment = %+v, want %s paid at %v", name, got.Payment, tc.status, tc.paidAt)
-		}
-		if len(got.History) != 2 || got.History[1].Type != "APPROVED" || got.History[1].By != "you" {
-			t.Errorf("%s: history = %+v", name, got.History)
-		}
-		// The payment is its status and paid time and nothing else: a fresh one is PENDING with a null time.
-		if raw := rec.Body.String(); !strings.Contains(raw, `"payment":{"status":"PENDING","paidAt":null}`) {
-			t.Errorf("%s: the answer's payment is not PENDING with no paid time: %s", name, raw)
-		}
-		// It says nothing about the wallets, the reference, the attempts or why one failed.
-		if raw := rec.Body.String(); strings.Contains(raw, "insufficient") || strings.Contains(raw, "failureCode") || strings.Contains(raw, "reference") ||
-			strings.Contains(raw, "lead@wso2.com") || strings.Contains(raw, "po@wso2.com") {
-			t.Errorf("%s: more than the payment's state is in the answer: %s", name, raw)
-		}
-		if cc := rec.Header().Get("Cache-Control"); cc != "" {
-			t.Errorf("%s: the handler set Cache-Control %q; NoStore does", name, cc)
-		}
+	svc := &fakeApprovalService{approved: approvedItem(&repository.Payment{Status: repository.PaymentPending})}
+	rec := approvalsHandler(svc, &fakeQueues{}, &fakeSigner{}).approveAs(leadUser, "RW-0012", approveBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	got := decode[answer](t, rec)
+	if got.ClaimNo != "RW-0012" || got.Status != "APPROVED" || got.Version != 2 || got.CanDecide == nil || *got.CanDecide {
+		t.Errorf("claim = %+v", got)
+	}
+	if d := got.Decision; d.Outcome != "APPROVED" || d.Reason != nil || d.ByName == nil || *d.ByName != "Nimal Perera" || d.At != "2027-03-04T09:30:00Z" {
+		t.Errorf("decision = %+v", d)
+	}
+	if got.Payment == nil || got.Payment.Status != "PENDING" || got.Payment.PaidAt != nil {
+		t.Errorf("payment = %+v, want PENDING with no paid time", got.Payment)
+	}
+	if len(got.History) != 2 || got.History[1].Type != "APPROVED" || got.History[1].By != "you" {
+		t.Errorf("history = %+v", got.History)
+	}
+	// The payment is its status and paid time and nothing else: a fresh one is PENDING with a null time.
+	if raw := rec.Body.String(); !strings.Contains(raw, `"payment":{"status":"PENDING","paidAt":null}`) {
+		t.Errorf("the answer's payment is not PENDING with no paid time: %s", raw)
+	}
+	// It says nothing about the wallets, the reference, the attempts or why one failed.
+	if raw := rec.Body.String(); strings.Contains(raw, "insufficient") || strings.Contains(raw, "failureCode") || strings.Contains(raw, "reference") ||
+		strings.Contains(raw, "lead@wso2.com") || strings.Contains(raw, "po@wso2.com") {
+		t.Errorf("more than the payment's state is in the answer: %s", raw)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "" {
+		t.Errorf("the handler set Cache-Control %q; NoStore does", cc)
 	}
 
-	svc := &fakeApprovalService{approved: approvedItem(&repository.Payment{Status: repository.PaymentPending})}
+	svc = &fakeApprovalService{approved: approvedItem(&repository.Payment{Status: repository.PaymentPending})}
 	approvalsHandler(svc, &fakeQueues{}, noURLs()).approveAs(leadUser, "RW-0012", `{"version": 4}`)
 	approvalsHandler(svc, &fakeQueues{}, noURLs()).approveAs(peopleOpsHouse, "RW-0012", approveBody)
 	want := []approveCall{

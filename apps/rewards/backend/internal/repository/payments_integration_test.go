@@ -327,7 +327,7 @@ func TestQueuePayment(t *testing.T) {
 	paidClaim, paid := f.approved()
 	waiting := sendAs(t, f.s, claimant, "fire-marshal", "2027-03-02")
 	f.at(5 * time.Minute)
-	if _, err := f.s.MarkFailed(ctx, noRetry.ClaimID, "insufficient_funds", nil); err != nil {
+	if _, err := f.s.MarkFailed(ctx, noRetry.ClaimID, "wallet_not_found", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.s.MarkFailed(ctx, backoff.ClaimID, "service_unavailable", ptr(t0.Add(65*time.Minute))); err != nil {
@@ -358,7 +358,7 @@ func TestQueuePayment(t *testing.T) {
 		attempts int
 	}{
 		"pending, due since the approval": {pendingClaim, repository.PaymentPending, "", 0},
-		"failed, no retry planned":        {noRetryClaim, repository.PaymentFailed, "insufficient_funds", 1},
+		"failed, no retry planned":        {noRetryClaim, repository.PaymentFailed, "wallet_not_found", 1},
 		"failed, next attempt in an hour": {backoffClaim, repository.PaymentFailed, "service_unavailable", 1},
 	} {
 		was := f.payment(tc.claim.ID)
@@ -378,7 +378,7 @@ func TestQueuePayment(t *testing.T) {
 	// A repeat before the job has run is the same answer in kind: still queued, still nothing paid, due at the new now.
 	later := f.at(10*time.Minute + 20*time.Second)
 	again, err := f.s.QueuePayment(ctx, noRetryClaim.ClaimNo)
-	if err != nil || again.Status != repository.PaymentFailed || again.FailureCode != "insufficient_funds" || again.Attempts != 1 ||
+	if err != nil || again.Status != repository.PaymentFailed || again.FailureCode != "wallet_not_found" || again.Attempts != 1 ||
 		again.NextAttemptAt == nil || !again.NextAttemptAt.Equal(later) {
 		t.Fatalf("a second queue = %+v, %v; want the same payment, queued, due at %v", again, err, later)
 	}
