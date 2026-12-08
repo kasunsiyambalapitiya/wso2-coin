@@ -1,0 +1,25 @@
+$kind: http-request
+description: 'A hackathon claim needs the event name (3 to 120 characters): 400 event_name_required.'
+method: POST
+url: '{{baseUrl}}/claims'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "clientRequestId": "{{$guid}}",
+      "activityId": "hackathon-take-part",
+      "dateCompleted": "{{dateCompleted}}",
+      "note": "Took part, but left the name out.",
+      "walletAddress": "{{walletAddress}}",
+      "links": ["https://example.com/hackathon/postman-run"]
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('errorCode is event_name_required', () => pm.expect(pm.response.json().errorCode).to.equal('event_name_required'));
+  language: text/javascript
+order: 11000

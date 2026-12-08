@@ -139,7 +139,7 @@ func (q *Queries) GetJobState(ctx context.Context, job string) (JobState, error)
 }
 
 const getPendingAlert = `-- name: GetPendingAlert :one
-SELECT id, user_email, variant_id, status, pending_variant_id, created_at, notified_at, closed_at FROM swag_stock_alerts WHERE user_email = ? AND variant_id = ? AND status = 'PENDING'
+SELECT id, variant_id, status, pending_variant_id, created_at, notified_at, closed_at, user_email FROM swag_stock_alerts WHERE user_email = ? AND variant_id = ? AND status = 'PENDING'
 `
 
 type GetPendingAlertParams struct {
@@ -152,13 +152,13 @@ func (q *Queries) GetPendingAlert(ctx context.Context, arg GetPendingAlertParams
 	var i StockAlert
 	err := row.Scan(
 		&i.ID,
-		&i.UserEmail,
 		&i.VariantID,
 		&i.Status,
 		&i.PendingVariantID,
 		&i.CreatedAt,
 		&i.NotifiedAt,
 		&i.ClosedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }
@@ -362,7 +362,7 @@ func (q *Queries) MarkEmailSent(ctx context.Context, id int64) error {
 }
 
 const pendingAlertsForProduct = `-- name: PendingAlertsForProduct :many
-SELECT a.id, a.user_email, a.variant_id, a.status, a.pending_variant_id, a.created_at, a.notified_at, a.closed_at FROM swag_stock_alerts a JOIN swag_variants v ON v.id = a.variant_id
+SELECT a.id, a.variant_id, a.status, a.pending_variant_id, a.created_at, a.notified_at, a.closed_at, a.user_email FROM swag_stock_alerts a JOIN swag_variants v ON v.id = a.variant_id
 WHERE v.product_id = ? AND a.status = 'PENDING' ORDER BY a.created_at FOR UPDATE
 `
 
@@ -377,13 +377,13 @@ func (q *Queries) PendingAlertsForProduct(ctx context.Context, productID string)
 		var i StockAlert
 		if err := rows.Scan(
 			&i.ID,
-			&i.UserEmail,
 			&i.VariantID,
 			&i.Status,
 			&i.PendingVariantID,
 			&i.CreatedAt,
 			&i.NotifiedAt,
 			&i.ClosedAt,
+			&i.UserEmail,
 		); err != nil {
 			return nil, err
 		}
@@ -399,7 +399,7 @@ func (q *Queries) PendingAlertsForProduct(ctx context.Context, productID string)
 }
 
 const pendingAlertsForVariant = `-- name: PendingAlertsForVariant :many
-SELECT id, user_email, variant_id, status, pending_variant_id, created_at, notified_at, closed_at FROM swag_stock_alerts WHERE variant_id = ? AND status = 'PENDING' ORDER BY created_at FOR UPDATE
+SELECT id, variant_id, status, pending_variant_id, created_at, notified_at, closed_at, user_email FROM swag_stock_alerts WHERE variant_id = ? AND status = 'PENDING' ORDER BY created_at FOR UPDATE
 `
 
 func (q *Queries) PendingAlertsForVariant(ctx context.Context, variantID string) ([]StockAlert, error) {
@@ -413,13 +413,13 @@ func (q *Queries) PendingAlertsForVariant(ctx context.Context, variantID string)
 		var i StockAlert
 		if err := rows.Scan(
 			&i.ID,
-			&i.UserEmail,
 			&i.VariantID,
 			&i.Status,
 			&i.PendingVariantID,
 			&i.CreatedAt,
 			&i.NotifiedAt,
 			&i.ClosedAt,
+			&i.UserEmail,
 		); err != nil {
 			return nil, err
 		}

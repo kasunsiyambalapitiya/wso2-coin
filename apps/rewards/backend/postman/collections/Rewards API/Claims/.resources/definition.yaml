@@ -1,0 +1,3 @@
+$kind: collection
+description: 'Send a claim, replay it, list, read and withdraw it, then the rule refusals. Sending and withdrawing share a limit of 10 a minute per user; a full run uses 9.'
+order: 7000

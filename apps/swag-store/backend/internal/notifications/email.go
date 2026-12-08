@@ -34,6 +34,7 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/reqctx"
 )
 
@@ -86,10 +87,15 @@ func NewEmailClient(cfg EmailConfig) *EmailClient {
 		TokenURL:     cfg.TokenURL,
 		Scopes:       cfg.Scopes,
 	}
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenFetchTimeout})
+	// Neither client follows a redirect: the token call would carry the client credentials to
+	// another origin and the service call the bearer and the email body. oauth2 builds its
+	// own client from the token one, so CheckRedirect is set on the returned client explicitly.
+	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
+		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
 	hc := cc.Client(tokenCtx)
+	hc.CheckRedirect = httpsec.RefuseRedirects
 	hc.Timeout = cfg.Timeout
-	if hc.Timeout == 0 {
+	if hc.Timeout <= 0 {
 		hc.Timeout = 25 * time.Second
 	}
 	return &EmailClient{http: hc, baseURL: strings.TrimRight(cfg.BaseURL, "/"), fromAddress: cfg.FromAddress}

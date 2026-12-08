@@ -225,7 +225,7 @@ func (q *Queries) DeleteCartLinesInOrder(ctx context.Context, arg DeleteCartLine
 }
 
 const getCartLineByVariant = `-- name: GetCartLineByVariant :one
-SELECT id, user_email, variant_id, quantity, added_at FROM swag_cart_lines WHERE user_email = ? AND variant_id = ?
+SELECT id, variant_id, quantity, added_at, user_email FROM swag_cart_lines WHERE user_email = ? AND variant_id = ?
 `
 
 type GetCartLineByVariantParams struct {
@@ -238,10 +238,10 @@ func (q *Queries) GetCartLineByVariant(ctx context.Context, arg GetCartLineByVar
 	var i CartLine
 	err := row.Scan(
 		&i.ID,
-		&i.UserEmail,
 		&i.VariantID,
 		&i.Quantity,
 		&i.AddedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }

@@ -16,7 +16,11 @@
 
 package httpsec
 
-import "testing"
+import (
+	"errors"
+	"net/http"
+	"testing"
+)
 
 func TestRequireSecureURL(t *testing.T) {
 	cases := []struct {
@@ -56,5 +60,11 @@ func TestIsLoopbackURL(t *testing.T) {
 		if got := IsLoopbackURL(url); got != want {
 			t.Errorf("IsLoopbackURL(%q) = %v, want %v", url, got, want)
 		}
+	}
+}
+
+func TestRefuseRedirectsStopsAtTheFirstResponse(t *testing.T) {
+	if err := RefuseRedirects(&http.Request{}, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("RefuseRedirects = %v, want http.ErrUseLastResponse", err)
 	}
 }

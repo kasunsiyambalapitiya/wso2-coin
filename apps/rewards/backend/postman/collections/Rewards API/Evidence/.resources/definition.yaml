@@ -1,0 +1,3 @@
+$kind: collection
+description: 'Evidence files: upload one, send it with a claim, delete one nobody has taken. Needs EVIDENCE_ACCOUNT_URL (Azurite locally).'
+order: 6000
