@@ -50,7 +50,10 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] No transfer without a stored reference: every transfer carries `payout.Reference(claimID)`, one per claim (`Pay`
       refuses a payment whose reference is not that, and `ck_payments_reference` keeps one from being stored), and an
       attempt that follows a recorded attempt looks the reference up before it sends (a transfer under a used reference is
-      replayed in any case). A payment error never undoes an approval (`Approve` logs it through `LogSafe` and answers 200).
+      replayed in any case). A payment error never undoes an approval (the approval only writes the payment).
+- [ ] A payment is paid only by the retry job (`RunDue`): a request never pays. `Approve` writes the payment due at once and
+      answers `PENDING`; a retry by hand (`QueuePayment`) only sets `next_attempt_at` to now. Neither calls the payout, and
+      `approvals.Service` has no payer.
 - [ ] A payment is sent only by the holder of its lease, taken just before the attempt: the job takes one row at a time
       (`DuePayments` with a limit of 1), and a retry by hand is refused while `leased_until` is in the future, `FAILED`
       rows included. `leased_until` is only the lease and `next_attempt_at` only the back-off; an outcome ends the lease.

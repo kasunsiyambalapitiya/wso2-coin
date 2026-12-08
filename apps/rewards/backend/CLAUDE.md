@@ -116,10 +116,12 @@ user assertion in the request context so slog and the clients never import Gin.
   retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the seed does
   not reach a catalog that already has rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.
-- **Payout.** An approval is `ApproveClaim`: `decide` and the claim's `rw_payments` row (PENDING, leased and due in
-  `payout.Lease`) in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service.Approve` then pays it
-  at once through `payout.Service.Pay` on `context.WithoutCancel(ctx)`, and **never returns a payout error**: the
-  approval stands (M4), the error is logged through `LogSafe`, and the row comes due again. Every transfer carries
+- **Payout.** The payment is written in the approve transaction and paid by the retry job. An approval is `ApproveClaim`:
+  `decide` and the claim's `rw_payments` row (PENDING, due at once: `next_attempt_at` is the approval's instant,
+  `leased_until` NULL) in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service`
+  has no payer and the request pays nothing: it answers the claim with `payment` PENDING, and the `payment_retry` job
+  (`payout.Service.RunDue`, the only place a payment is paid) takes the row within a minute. A payout error therefore
+  never reaches a request, and the approval stands whatever the payout does (M4). Every transfer carries
   `payout.Reference(claimID)` (`rewards:claim:<id>`, one per claim), which transaction-service records, so a repeat is
   a replay and never moves coins twice; an attempt that follows a recorded attempt looks the reference up first (an attempt
   that died before it recorded anything is not counted, and a transfer under a used reference is replayed in any case).
@@ -138,9 +140,12 @@ user assertion in the request context so slog and the clients never import Gin.
   the back-off are two columns: `next_attempt_at` is only the back-off and `leased_until` only the lease. The `payment_retry`
   job pays what is due (back-off come, no lease running), up to 10 a run, one at a time: `RunDue` leases one row for
   `payout.Lease`, 2 minutes, pays it, and only then takes the next, so no row is paid after its lease has ended. People
-  Operations' retry by hand (`PaymentsHandler.Retry`, `LeasePaymentByClaimNo`) takes any payment that is not PAID and that
-  nobody holds; a payment, PENDING or FAILED, whose lease is in the future is `ErrPaymentInProgress` (409
-  `payment_in_progress`), and `MarkPaid` and `MarkFailed` end the lease. `MarkPaid`
+  Operations' retry by hand (`PaymentsHandler.Retry`, `Store.QueuePayment`) never pays in the request: it queues any
+  payment that is not PAID and that nobody holds by setting `next_attempt_at` to now (the status, the failure code and the
+  attempts stay as they were, and a payment that waits for a person or sits in a long back-off becomes due) and answers 200
+  with the payment as it stands, so a repeat is the same 200; the job pays it at its next run. A payment, PENDING or FAILED,
+  whose lease is in the future is `ErrPaymentInProgress` (409 `payment_in_progress`), and `MarkPaid` and `MarkFailed` end the
+  lease. `MarkPaid`
   queues the `claim_paid` email in the same transaction as the `PAID` update, only when that call changed the row, so
   the email exists exactly when the payment was recorded and never twice. Never undo an approval for a payment error.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
@@ -149,8 +154,8 @@ user assertion in the request context so slog and the clients never import Gin.
   MySQL `GET_LOCK` per job on its own small pool, one replica at a time. `email_outbox` (every 15 seconds) is built
   only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `email_outbox_retention` (hourly) is built
   whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
-  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. `payment_retry` (every minute, first run
-  a minute after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
+  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. `payment_retry` (every 30 seconds, first run
+  30 seconds after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
   date>` key) are built whenever jobs are on. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
   always at least one job, and `JOBS_ENABLED=false` turns them all off. A new job goes in `backgroundJobs`, uses the

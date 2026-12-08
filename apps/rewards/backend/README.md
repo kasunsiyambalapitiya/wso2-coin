@@ -1,7 +1,7 @@
 # Rewards backend
 
 Go service for WSO2 Rewards: the activity catalog, coin claims with evidence, and claim tracking. One WSO2
-is its only client. It runs on Choreo and owns its own MySQL database. Approving a claim pays its coins from Rewards' own treasury wallet, through transaction-service (see "Payout"), which must have transfer references (wso2-coin #56).
+is its only client. It runs on Choreo and owns its own MySQL database. Approving a claim queues its coins to be paid, within a minute, from Rewards' own treasury wallet, through transaction-service (see "Payout"), which must have transfer references (wso2-coin #56).
 
 Conventions: [CLAUDE.md](CLAUDE.md). Pre-PR checklist: [review.md](review.md).
 
@@ -22,13 +22,13 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`, and the treasury wallet: `/wallets/master/balance`, `/wallets/master/transfer`, `/transactions/{reference}`, `PUT /fake/treasury-balance`), HR Entity GraphQL, email-service (`POST /send-email`, and `GET /sent` for the last 50 emails it was given) and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: loads the 16 activities of design §4 into an empty catalog, and does nothing to a catalog that has any category row, a retired one included (it prints `catalog: not empty, seed skipped`), so it never undoes a manager's edit; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, `POST /approvals/claims/{claimNo}/approval`, the catalog management routes under `/admin` (`AdminCatalogHandler`) and the People Operations payments under `/admin` (`PaymentsHandler`: the list, a retry by hand and the treasury); `NoStore` |
+| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, `POST /approvals/claims/{claimNo}/approval`, the catalog management routes under `/admin` (`AdminCatalogHandler`) and the People Operations payments under `/admin` (`PaymentsHandler`: the list, a retry by hand, which queues the payment for the retry job, and the treasury); `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`), the treasury's `Transfer` (idempotent on its reference), `Transaction` (a lookup by reference), `MasterBalance` and `Treasury` (the master wallet's address), and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SeedCatalog` (`SyncCatalog` is the same writes without the empty check, for test fixtures), the catalog management (`AdminCatalog`, `CatalogAudit`, `CreateCategory` and its two siblings, `UpdateCategory` and its two siblings, `MoveCatalogItem`, `RetireCatalogItem`, `RestoreCatalogItem`, `DeleteCatalogItem`), the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the approval transaction (`ApproveClaim`: the same `decide`, then the claim's payment row) and the payments (`rw_payments`: `DuePayments`, `LeasePaymentByClaimNo`, `MarkPaid`, `MarkFailed`, `PaymentsForClaims`, `ListPayments`, `FailedPaymentsSince`), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SeedCatalog` (`SyncCatalog` is the same writes without the empty check, for test fixtures), the catalog management (`AdminCatalog`, `CatalogAudit`, `CreateCategory` and its two siblings, `UpdateCategory` and its two siblings, `MoveCatalogItem`, `RetireCatalogItem`, `RestoreCatalogItem`, `DeleteCatalogItem`), the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the approval transaction (`ApproveClaim`: the same `decide`, then the claim's payment row, due at once) and the payments (`rw_payments`: `DuePayments`, `QueuePayment`, `MarkPaid`, `MarkFailed`, `PaymentsForClaims`, `ListPayments`, `FailedPaymentsSince`), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`, the field rules `CheckCategory`, `CheckSubcategory` and `CheckActivity`, and the id slugs `Slug` and `SlugCandidate`) |
-| `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`), rejects one (`Reject`) and approves one and pays it (`Approve`) |
-| `internal/payout` | Pays an approved claim from the treasury, once per claim: the transfer reference (`Reference`), the pinned-wallet check (`TreasuryGuard`), one attempt (`Pay`), the due payments (`RunDue`, what the `payment_retry` job runs), a retry by hand (`Retry`), and the failure codes and their back-off |
+| `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`), rejects one (`Reject`) and approves one (`Approve`: it writes the payment, and the retry job pays it) |
+| `internal/payout` | Pays an approved claim from the treasury, once per claim: the transfer reference (`Reference`), the pinned-wallet check (`TreasuryGuard`), one attempt (`Pay`), the due payments (`RunDue`, what the `payment_retry` job runs and the only place a payment is paid), and the failure codes and their back-off |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
@@ -215,7 +215,7 @@ curl -H "x-jwt-assertion: $JWT_PO" http://localhost:8080/approvals/waiting    # 
 
 The lead of the fakes, `lead.manager@wso2.com`, needs no group: send a Lead claim as `you@wso2.com` (`POST /claims`,
 with a wallet address from `GET /wallets` and a link), then `GET /approvals/queue` as the lead lists it, and
-`POST /approvals/claims/{claimNo}/rejection` with `{"version": 1, "reason": "…"}` rejects it, and `POST /approvals/claims/{claimNo}/approval` with `{"version": 1}` approves it and pays it from the fakes' treasury (the answer's `payment` is `PAID`).
+`POST /approvals/claims/{claimNo}/rejection` with `{"version": 1, "reason": "…"}` rejects it, and `POST /approvals/claims/{claimNo}/approval` with `{"version": 1}` approves it (the answer's `payment` is `PENDING`; within a minute the `payment_retry` job pays it from the fakes' treasury and the claim reads `PAID`).
 
 ## API surface
 
@@ -246,7 +246,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
-| `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`, and pays it from the treasury at once; answers the `ApprovalClaim` as APPROVED with its `payment` (`PENDING` or `PAID`), also when the payment did not go through (it is retried); can take about 30 seconds when transaction-service is slow (see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
+| `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
 | `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
 | `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption}`: 201 `AdminCategory`; 400 `name_required`, `name_too_long` or `caption_too_long` | 60 a minute (`admin`) |
@@ -268,7 +268,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `POST /admin/activities/{id}/restoration` | Puts a retired activity back, `{version}`: 204; 404; 409 `version_conflict`, `parent_retired` or `automatic_activity` | 60 a minute (`admin`) |
 | `DELETE /admin/activities/{id}` | Removes an activity no claim used, `?version=`: 204; 404; 409 `version_conflict`, `in_use` or `automatic_activity` | 60 a minute (`admin`) |
 | `GET /admin/payments` | The payments, for People Operations only (403 without the group): the open ones (`PENDING` and `FAILED`) oldest first, or `?status=PENDING`, `FAILED` or `PAID` (newest first), with `?limit=&offset=`, as `{items, total, counts}` (`counts` has the three statuses); 400 for another status | |
-| `POST /admin/payments/{claimNo}/retry` | One attempt to pay the claim's payment now, People Operations only; answers the `AdminPayment` after the attempt (200 also when it failed again, with its `failureCode`); 400 for a bad claim number; 404; 409 `already_paid` or `payment_in_progress` (a sender holds it: try again in a minute); can take close to a minute when transaction-service is slow (see Payout) | 60 a minute (`admin`) |
+| `POST /admin/payments/{claimNo}/retry` | Queues the claim's payment for the `payment_retry` job, People Operations only; answers at once with the `AdminPayment` as it now stands (200: its status and `failureCode` are what they were, its `nextAttemptAt` is about now; a repeat before the job runs is the same 200); 400 for a bad claim number; 404; 409 `already_paid` or `payment_in_progress` (the job is sending it: try again in a minute) | 60 a minute (`admin`) |
 | `GET /admin/treasury` | The treasury wallet, People Operations only: `{walletAddress, balance, lowBalanceThreshold, low, pinState}`; `balance` is null unless `pinState` is `ok`; 503 `coins_unavailable` | |
 
 ### Details
@@ -350,13 +350,13 @@ with `decision` and `canDecide: false`. The decision is final.
 `POST /approvals/claims/{claimNo}/approval` takes `{version}` (the same rules and refusals as the rejection, and no
 reason; an unknown field is 400) and is rate limited in the same `admin` bucket. One transaction (`ApproveClaim`) moves
 the claim to `APPROVED` through the same `decide`, adds an `APPROVED` event by the caller and writes the claim's payment
-row, `PENDING`, for the claim's coins to its wallet; the claim keeps its yearly slot and its hackathon name. Of two
-decisions at once, an approval and a rejection included, the first wins and the other is 409 `already_decided`. Then, in
-the same request and on a context that outlives it (a client that goes away cannot stop a payout that has begun), the
-payment is paid (see "Payout"). The payment never decides the answer: whatever it did, the approval stands and the
-answer is 200 with the claim as `GET /approvals/claims/{claimNo}` returns it, `decision.outcome` `APPROVED` and
-`payment` `PENDING` or `PAID`. A payment that could not be recorded is logged (by status or error number) and comes due
-again. The service logs `claim_approved` with the claim number and the activity, never a name, address or wallet.
+row, `PENDING`, for the claim's coins to its wallet, due at once and held by nobody; the claim keeps its yearly slot and its
+hackathon name. Of two decisions at once, an approval and a rejection included, the first wins and the other is 409
+`already_decided`. The request pays nothing: it answers 200 as soon as the transaction commits, with the claim as
+`GET /approvals/claims/{claimNo}` returns it, `decision.outcome` `APPROVED` and `payment` `{status: "PENDING", paidAt: null}`,
+and the `payment_retry` job pays the payment within a minute (see "Payout"). So a slow transaction-service never holds the
+approver's request, and no payout error can reach it. The service logs `claim_approved` with the claim number and the
+activity, never a name, address or wallet.
 
 The catalog routes under `/admin/catalog` and `/admin/{categories,subcategories,activities}` need the Catalog Manager
 group (`AUTH_CATALOG_MANAGER_GROUPS`, `PermManageCatalog`); People Operations alone is 403. A create answers 201 with
@@ -419,38 +419,41 @@ once `GET /admin/treasury` shows `pinState` `ok`, People Operations retries them
 logged as `payout_result` with the claim number, the result, the attempt number and the failure code, never a wallet
 address, a balance or a body.
 
-**Approve and Retry take time.** The approval's own attempt runs in the approval request: the treasury check (up to 10 seconds
-when one is due), the transfer (10 seconds) and the mark (10 seconds), so `POST /approvals/claims/{claimNo}/approval` can take
-about 30 seconds when transaction-service is slow. A retry by hand also looks the reference up (up to `UPSTREAM_TIMEOUT`, 25
-seconds), so `POST /admin/payments/{claimNo}/retry` can take close to a minute, which is close to `REST_WRITE_TIMEOUT` (60
-seconds). The client's timeout and the gateway's must allow both. A call that timed out may still have been stored: reload the
-claim or the payment. A repeated approval is 409 `already_decided` (it names the caller); a repeated retry is 409
-`payment_in_progress` while the first attempt runs and 409 `already_paid` once it has paid.
+**The job pays; the requests do not.** An approval writes the payment, due at once, and answers; a retry by hand makes a payment
+due now and answers (see below). Both are one short database write, so neither waits for transaction-service and neither can be
+cut by a gateway while the backend finishes. The `payment_retry` job (every 30 seconds, below) picks the payment up, so an approved
+claim reads `PAID` within about a minute: up to 30 seconds for the next run, plus the attempt, whose slowest parts are the treasury
+check (up to 10 seconds when one is due), the lookup (up to `UPSTREAM_TIMEOUT`, 25 seconds), the transfer (10 seconds) and the mark
+(10 seconds). A run pays up to 10 payments, one after another, so a backlog behind a slow transaction-service takes more than one
+run. A repeated approval is 409 `already_decided` (it names the caller); a repeated retry before the job runs is the same 200.
 
 **Payments for People Operations.** `GET /admin/payments` lists the payments for People Operations: the open ones oldest first, with each one's
 claimant, wallet, coins, status, failure code, attempts, next attempt and when the current run of failures began; `counts` has the three
-statuses whatever the list is narrowed to. `POST /admin/payments/{claimNo}/retry` makes one attempt now (the same attempt as the job's, on a
-context that outlives the request) and answers the payment as the attempt left it; a payment that failed again is still a 200. The retry refuses
-a payment that was paid (409 `already_paid`) and one a sender holds (409 `payment_in_progress`, "This payment is being sent. Try again in a
-minute."): the approval's own attempt, the job (which leases a payment as it begins to pay it) and an earlier retry hold the payment, `PENDING`
-or `FAILED`, under a lease of 2 minutes (`leased_until`, `payout.Lease`), and a retry that took it meanwhile could send the same reference twice at
-once. (transaction-service answers that with one move and one replay, so no coins are lost, but the retry would report a confusing result.) The
-lease is its own column: `next_attempt_at` is only the back-off, so a `FAILED` payment waiting out a back-off, which nobody holds, is taken by a
-retry, and one the job is sending is not. An outcome ends the lease; a sender that died leaves it to lapse. `GET /admin/treasury` shows the pinned wallet, its balance and `low` (the balance is under
+statuses whatever the list is narrowed to. `POST /admin/payments/{claimNo}/retry` queues the payment for the job: it sets the payment's `next_attempt_at` to now and changes
+nothing else (a `FAILED` payment stays `FAILED` with its failure code, no attempt is counted), so the job pays it at its next
+run, within the minute, and answers the payment as it now stands, 200, `nextAttemptAt` about now. That also takes a payment that
+waits for a person (no retry planned) or sits in a back-off of hours. A repeat before the job runs is the same 200. The retry
+refuses a payment that was paid (409 `already_paid`) and one the job is sending (409 `payment_in_progress`, "This payment is being
+sent. Try again in a minute."): the job leases a payment as it begins to pay it, `PENDING` or `FAILED`, for 2 minutes
+(`leased_until`, `payout.Lease`), and a retry that queued it meanwhile would make a second attempt on a reference that is being
+sent. The lease is its own column: `next_attempt_at` is only the back-off, so a `FAILED` payment waiting out a back-off, which nobody
+holds, is queued by a retry, and one the job is sending is not. An outcome ends the lease; a job that died leaves it to lapse.
+`GET /admin/treasury` shows the pinned wallet, its balance and `low` (the balance is under
 `REWARDS_TREASURY_LOW_BALANCE`; always false for 0), and `pinState` (the guard's state). The balance is returned only while the guard is `ok`
 and transaction-service reports the pinned wallet; if it reports another one, `pinState` is `mismatch` and there is no balance. The page's
 routes are `permPeopleOps`; the retry shares the `admin` bucket. The email link to the page is `/people-ops/rewards/payments`.
 
 **Locally.** Run `make fakes` and the server with the treasury pin of the fakes (`.env.example` sets it), as in the Developer
-guide. Send a claim as `you@wso2.com`, approve it as `lead.manager@wso2.com` (Roles section): the answer's `payment` is `PAID`,
-and `GET http://127.0.0.1:8081/sent` lists the emails the fake was given, each as `{subject, to, html}`: "Rewards claim RW-000N
-is waiting for your decision" and "Your Rewards claim RW-000N was paid" once the outbox job has run (up to 15 seconds; email
-needs `EMAIL_BASE_URL`, `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL`). To see a failure, `PUT http://127.0.0.1:8081/fake/treasury-balance`
-with `{"balance":"1"}` and approve another claim: its `payment` is `PENDING` for the employee, and for People Operations
-(`AUTH_PEOPLE_OPS_GROUPS` and a token with that group) `GET /admin/payments` shows it `FAILED` with `insufficient_funds`. Put the
-balance back (`{"balance":"5000"}`) and `POST /admin/payments/{claimNo}/retry` pays it (`PAID`); a second retry is 409
-`already_paid`. The job also pays a `FAILED` payment when its next attempt comes, a minute after the failure, so a retry made
-by a slow reader after that is 409 `already_paid` too, and the payment is `PAID` all the same.
+guide. Send a claim as `you@wso2.com`, approve it as `lead.manager@wso2.com` (Roles section): the answer's `payment` is `PENDING` at
+once, and within a minute (the job runs every 30 seconds) the claim reads `PAID`, and `GET http://127.0.0.1:8081/sent` lists the
+emails the fake was given, each as `{subject, to, html}`: "Rewards claim RW-000N is waiting for your decision" and "Your Rewards
+claim RW-000N was paid" once the outbox job has run (up to 15 seconds more; email needs `EMAIL_BASE_URL`, `EMAIL_FROM_ADDRESS` and
+`REWARDS_WEB_URL`). To see a failure, `PUT http://127.0.0.1:8081/fake/treasury-balance` with `{"balance":"1"}` and approve another
+claim: its `payment` is `PENDING` for the employee, and for People Operations (`AUTH_PEOPLE_OPS_GROUPS` and a token with that group)
+`GET /admin/payments` shows it `FAILED` with `insufficient_funds` after the job's run. Put the balance back (`{"balance":"5000"}`)
+and `POST /admin/payments/{claimNo}/retry` answers at once (still `FAILED`, its next attempt now); within a minute the job pays it
+(`PAID`), and a retry after that is 409 `already_paid`. The job also pays a `FAILED` payment when its next attempt comes, a minute
+after the failure, so a payment that is queued by hand may already have been paid by then.
 
 ### The local fakes
 
@@ -606,7 +609,7 @@ seconds, and read them there.
 
 Five jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
 is set, so there is a sender). `email_outbox_retention` runs hourly, whenever jobs are on, with or without email.
-`evidence_cleanup` runs hourly, where evidence storage is set up. `payment_retry` runs every minute and
+`evidence_cleanup` runs hourly, where evidence storage is set up. `payment_retry` runs every 30 seconds and
 `payments_failed_digest` daily at 03:00 UTC, whenever jobs are on. The two hourly jobs make their first run two minutes
 after the replica starts (Stage redeploys more often than hourly, so an hourly first tick might never come; that run
 takes the job's lock too). So with `JOBS_ENABLED` on there is always at least the retention and the two payment jobs, and `JOBS_ENABLED=false`
@@ -643,18 +646,20 @@ and is written only when something was deleted.
 
 ### payment_retry
 
-Every minute (its first run a minute after the start), `RunDue` pays up to 10 due payments, one at a time: it takes the payment that is
-due, `PENDING` or `FAILED` with its `next_attempt_at` (the back-off) come and no lease running (`leased_until` empty or past; the longest
-overdue first, `FOR UPDATE SKIP LOCKED`), leases it for 2 minutes, pays it as `Pay` does (the treasury check, a lookup of the reference
-when the payment has a recorded attempt, then the transfer) and records the outcome, and only then takes the next. Every attempt thus
-starts under a full lease and ends inside it (a slow attempt is under a minute: the check, the lookup, the transfer and the mark are
-each bounded), where a batch leased in one go would leave the later payments waiting after their lease ended, when a retry by hand may
-take them. The batch is 10 so that a run stays short when transaction-service is slow; the job runs every minute and payouts are low
-volume. A second replica does not run the job at the same time: it takes a database lock (`GET_LOCK`) for the whole run. A payment that does not go through
-is `FAILED` with its code and its next attempt (1 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours; a
-`wallet_not_found`, `reference_conflict` or `rejected` waits for a person). A payment whose outcome could not be recorded is logged
-(`payout_unsettled`, by claim number) and keeps its lease, so it comes due after the lease; the run then ends failed. The outcomes are logged by
-`payout` (`payout_result`), never with a wallet, a balance or a body.
+Every 30 seconds (its first run 30 seconds after the start), `RunDue` pays up to 10 due payments, one at a time. It is the only
+place a payment is paid: an approval writes its payment due at once, and a retry by hand only makes a payment due now, so this job
+is what pays them, within a minute of the request. It takes the payment that is due, `PENDING` or `FAILED` with its
+`next_attempt_at` (the back-off) come and no lease running (`leased_until` empty or past; the longest overdue first, `FOR UPDATE
+SKIP LOCKED`), leases it for 2 minutes, pays it as `Pay` does (the treasury check, a lookup of the reference when the payment has
+a recorded attempt, then the transfer) and records the outcome, and only then takes the next. Every attempt thus starts under a
+full lease and ends inside it (a slow attempt is under a minute: the check, the lookup, the transfer and the mark are each
+bounded), where a batch leased in one go would leave the later payments waiting after their lease ended. The batch is 10 so that
+a run stays short when transaction-service is slow; payouts are low volume. Runs never overlap: a replica runs a
+job's ticks in turn, and a second replica takes the database lock (`GET_LOCK`) for the whole run or skips the tick. A payment that does not go through is `FAILED` with its code and its next attempt (1
+minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours; a `wallet_not_found`, `reference_conflict` or
+`rejected` waits for a person, who retries it by hand, which makes it due now). A payment whose outcome could not be recorded is
+logged (`payout_unsettled`, by claim number) and keeps its lease, so it comes due after the lease; the run then ends failed. The
+outcomes are logged by `payout` (`payout_result`), never with a wallet, a balance or a body.
 
 ### payments_failed_digest
 
@@ -727,7 +732,10 @@ first deploy, and again for each environment:
   (409 `activity_inactive`, as when a catalog delete races a first claim for the same activity) from any other foreign
   key failure: without it MySQL leaves the constraint name out of the error, the send cannot recognise the foreign key
   and the answer is a 500. The grants of each environment have not been checked: confirm them (`SHOW GRANTS`) before the
-  first catalog write or send there. The email outbox's grants are under Email and the payments' (`rw_payments`) under Payout. `make seed` is for a new, empty
+  first catalog write or send there. The email outbox's grants are under Email and the payments' (`rw_payments`) under Payout.
+  A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database, as the environments
+  have) covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
+  under Email and Payout needs making then; the lists say what each table must at least have. `make seed` is for a new, empty
   database only; on one that already has a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
