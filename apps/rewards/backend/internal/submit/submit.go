@@ -163,7 +163,7 @@ type checked struct {
 // Submit sends user's claim and returns it. replayed is true when a claim with this clientRequestId already
 // existed, or a parallel send of the same request stored it first: that claim is returned and nothing else is
 // done. Refusals are *claims.Error, *InvalidError, the errors of this package and the repository's
-// ErrActivityInactive, ErrEvidenceNotUsable, ErrLimitReached and ErrEventClaimed.
+// ErrActivityInactive, ErrActivityChanged, ErrEvidenceNotUsable, ErrLimitReached and ErrEventClaimed.
 func (s *Service) Submit(ctx context.Context, user *reqctx.User, req Request) (claim *repository.Claim, replayed bool, err error) {
 	email := normEmail(user.Email)
 	requestID := strings.ToLower(strings.TrimSpace(req.ClientRequestID))
@@ -380,7 +380,11 @@ func (s *Service) checkWallet(ctx context.Context, wallet string) error {
 func (s *Service) afterRefusal(ctx context.Context, n repository.NewClaim, err error) (*repository.Claim, bool, error) {
 	var held repository.ErrEventClaimed
 	dupRequest := errors.Is(err, repository.ErrDuplicateRequest)
-	if dupRequest || errors.Is(err, repository.ErrLimitReached) || errors.Is(err, repository.ErrEvidenceNotUsable) || errors.As(err, &held) {
+	// A refusal that a parallel send of the same request could have caused (it took the slot, the hackathon name or
+	// the uploads, or its claim was stored before the activity was retired or changed) is first checked against the
+	// claim that request may have stored.
+	if dupRequest || errors.Is(err, repository.ErrLimitReached) || errors.Is(err, repository.ErrEvidenceNotUsable) || errors.As(err, &held) ||
+		errors.Is(err, repository.ErrActivityInactive) || errors.Is(err, repository.ErrActivityChanged) {
 		prev, lookupErr := s.byRequest(ctx, n.UserEmail, n.ClientRequestID)
 		if lookupErr != nil || prev != nil {
 			return s.replay(ctx, prev, lookupErr)

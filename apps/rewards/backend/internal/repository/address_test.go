@@ -30,7 +30,7 @@ func TestUsableAddress(t *testing.T) {
 	local64 := strings.Repeat("a", 64)
 	at320 := local64 + "@" + strings.Repeat("b", 252) + ".co" // 64 + 1 + 255 = 320, the width of the column
 	for _, good := range []string{
-		"lead@wso2.com", "people-ops@wso2.com", "o'brien+tag@wso2.com", "first.last@sub.wso2.com", "a@b", "x_y@z.io", at320,
+		"lead@example.com", "people-ops@example.com", "o'brien+tag@example.com", "first.last@sub.example.com", "a@b", "x_y@z.io", at320,
 	} {
 		if !repository.UsableAddress(good) {
 			t.Errorf("UsableAddress(%q) = false, want true", good)
@@ -40,24 +40,24 @@ func TestUsableAddress(t *testing.T) {
 		"empty":            "",
 		"blank":            " ",
 		"no @":             "nobody",
-		"nothing before @": "@wso2.com",
+		"nothing before @": "@example.com",
 		"nothing after @":  "lead@",
-		"two @":            "a@b@wso2.com",
-		"a list":           "a@wso2.com,b@wso2.com",
-		"a semicolon list": "a@wso2.com;b@wso2.com",
-		"a space":          "le ad@wso2.com",
-		"a tab":            "lead\t@wso2.com",
-		"a line break":     "lead\n@wso2.com",
-		"a colon":          "mailto:lead@wso2.com",
-		"angle brackets":   "<lead@wso2.com>",
-		"a quote":          `"lead"@wso2.com`,
-		"parentheses":      "lead(x)@wso2.com",
-		"square brackets":  "lead[x]@wso2.com",
-		"a backslash":      `lead\x@wso2.com`,
-		"non-ASCII":        "léad@wso2.com",
-		"a NUL":            "lead\x00@wso2.com",
-		"a control char":   "lead\x01@wso2.com",
-		"DEL":              "lead\x7f@wso2.com",
+		"two @":            "a@b@example.com",
+		"a list":           "a@example.com,b@example.com",
+		"a semicolon list": "a@example.com;b@example.com",
+		"a space":          "le ad@example.com",
+		"a tab":            "lead\t@example.com",
+		"a line break":     "lead\n@example.com",
+		"a colon":          "mailto:lead@example.com",
+		"angle brackets":   "<lead@example.com>",
+		"a quote":          `"lead"@example.com`,
+		"parentheses":      "lead(x)@example.com",
+		"square brackets":  "lead[x]@example.com",
+		"a backslash":      `lead\x@example.com`,
+		"non-ASCII":        "léad@example.com",
+		"a NUL":            "lead\x00@example.com",
+		"a control char":   "lead\x01@example.com",
+		"DEL":              "lead\x7f@example.com",
 		"321 characters":   at320 + "m",
 	} {
 		if repository.UsableAddress(bad) {

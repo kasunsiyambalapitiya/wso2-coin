@@ -691,8 +691,10 @@ func TestSubmitReplay(t *testing.T) {
 		t.Fatal("a replay ran more than the lookup")
 	}
 
+	// An activity retired or changed after the winner's send committed is the same: the winner's claim exists.
 	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached,
-		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, repository.ErrActivityChanged} {
 		w := newWorld()
 		w.claims.insertErr, w.claims.afterInsert = lost, first
 		got, replayed, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -702,7 +704,8 @@ func TestSubmitReplay(t *testing.T) {
 	}
 
 	// The same refusals for a request nobody else sent are the refusal itself.
-	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, repository.ErrActivityChanged} {
 		w := newWorld()
 		w.claims.insertErr = refusal
 		_, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -769,8 +772,8 @@ func quietLogs(t *testing.T) {
 func TestSubmitNotifyTo(t *testing.T) {
 	quietLogs(t)
 	recipients := approvals.Recipients{
-		PeopleOps:     "people-ops@wso2.com",
-		HouseEmails:   map[int]string{3: "house-3@wso2.com"},
+		PeopleOps:     "people-ops@example.com",
+		HouseEmails:   map[int]string{3: "house-3@example.com"},
 		GroupedHouses: map[int]bool{3: true},
 	}
 	for name, tc := range map[string]struct {
@@ -779,13 +782,13 @@ func TestSubmitNotifyTo(t *testing.T) {
 		mutate     func(*Request)
 		want       string
 	}{
-		"lead": {"external-certification", recipients, nil, "lead@wso2.com"},
+		"lead": {"external-certification", recipients, nil, "lead@wso2.com"}, // the world's lead (newWorld)
 		"named organizer": {"volunteer", recipients, func(r *Request) { r.OrganizerEmail = strPtr("Amaya@wso2.com") },
-			"amaya@wso2.com"},
-		"people ops":                  {"green-office-lead", recipients, nil, "people-ops@wso2.com"},
-		"organizer left blank":        {"volunteer", recipients, nil, "people-ops@wso2.com"},
-		"House with a group":          {"house-role", recipients, nil, "house-3@wso2.com"},
-		"House with no group":         {"house-role", approvals.Recipients{PeopleOps: "people-ops@wso2.com"}, nil, "people-ops@wso2.com"},
+			"amaya@wso2.com"}, // an employee of the world (newWorld), by the lower-cased address
+		"people ops":                  {"green-office-lead", recipients, nil, "people-ops@example.com"},
+		"organizer left blank":        {"volunteer", recipients, nil, "people-ops@example.com"},
+		"House with a group":          {"house-role", recipients, nil, "house-3@example.com"},
+		"House with no group":         {"house-role", approvals.Recipients{PeopleOps: "people-ops@example.com"}, nil, "people-ops@example.com"},
 		"people ops with no address":  {"green-office-lead", approvals.Recipients{}, nil, ""},
 		"lead, no People Ops address": {"external-certification", approvals.Recipients{}, nil, "lead@wso2.com"},
 	} {

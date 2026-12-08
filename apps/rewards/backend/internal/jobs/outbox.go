@@ -44,14 +44,15 @@ const (
 
 // OutboxStore is the outbox persistence (repository.Store). ClaimDueEmails leases the rows it returns, counting
 // the attempt, so a row that is sent, retried or failed here is not claimed again meanwhile. ReleaseEmails hands
-// back rows the run never tried: it returns the attempt the lease counted and makes them due at once. SkipStaleEmail
+// back rows the run never tried: it returns the attempt the lease counted and makes them due at once, and only while
+// a row still holds the run's lease (the claim's LeasedUntil), so a late hand-back leaves another run's rows alone. SkipStaleEmail
 // settles a claim_waiting row whose claim is no longer WAITING, without a send, and says whether it did.
 type OutboxStore interface {
 	ClaimDueEmails(ctx context.Context) ([]repository.OutboxEmail, error)
 	EmailSent(ctx context.Context, id int64) error
 	EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error
 	EmailFailed(ctx context.Context, id int64, reason string) error
-	ReleaseEmails(ctx context.Context, ids []int64) error
+	ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error
 	SkipStaleEmail(ctx context.Context, id int64) (bool, error)
 }
 
@@ -209,5 +210,8 @@ func (o *Outbox) release(ctx context.Context, left []repository.OutboxEmail) err
 	for _, e := range left {
 		ids = append(ids, e.ID)
 	}
-	return o.write(ctx, func(c context.Context) error { return o.store.ReleaseEmails(c, ids) })
+	// One claim, one lease: every row of the batch holds the same lease end. The store hands a row back only while
+	// it holds it, so a late release leaves a row another run has leased since alone.
+	leasedUntil := left[0].LeasedUntil
+	return o.write(ctx, func(c context.Context) error { return o.store.ReleaseEmails(c, ids, leasedUntil) })
 }

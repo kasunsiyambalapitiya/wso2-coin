@@ -27,7 +27,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 )
 
-var testCommon = Common{WebURL: "https://one.example/", ContactEmail: "peopleops@wso2.com"}
+var testCommon = Common{WebURL: "https://one.example/", ContactEmail: "peopleops@example.com"}
 
 // The extra keys are evidence content the outbox never carries; they are here to show that a payload which
 // did hold them would still not reach the email.
@@ -192,8 +192,8 @@ func TestRenderClaimWaitingSaysWhyForEveryRecordedKind(t *testing.T) {
 		}
 	}
 
-	lead := &catalog.Person{Email: "lead@wso2.com", Name: "Nimal Perera"}
-	organizer := &catalog.Person{Email: "org@wso2.com", Name: "Org Anizer"}
+	lead := &catalog.Person{Email: "lead@example.com", Name: "Nimal Perera"}
+	organizer := &catalog.Person{Email: "org@example.com", Name: "Org Anizer"}
 	house := &catalog.House{ID: 3, Name: "Phoenix"}
 	for _, activityKind := range []catalog.Approver{
 		catalog.ApproverLead, catalog.ApproverPeopleOps, catalog.ApproverHouseOrPeopleOps,
@@ -308,7 +308,7 @@ func TestEveryEmail(t *testing.T) {
 				t.Errorf("html starts with %.40q, want the doctype", h)
 			}
 			assertContains(t, h, wso2LogoURL, `href="https://one.example/rewards"`,
-				"Something wrong? Contact", `href="mailto:peopleops@wso2.com"`)
+				"Something wrong? Contact", `href="mailto:peopleops@example.com"`)
 			if strings.Contains(h, "<!-- [") {
 				t.Error("an unfilled placeholder is left")
 			}

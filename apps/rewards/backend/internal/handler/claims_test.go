@@ -178,6 +178,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		"no wallet":        {submit.ErrNoWallet, 409, "no_wallet"},
 		"no lead":          {submit.ErrNoLead, 409, "no_lead"},
 		"inactive":         {repository.ErrActivityInactive, 409, "activity_inactive"},
+		"changed":          {repository.ErrActivityChanged, 409, "activity_changed"},
 		"hr down":          {fmt.Errorf("%w: %w", submit.ErrHRUnavailable, errors.New("dial tcp: refused")), 503, "hr_unavailable"},
 		"coins down":       {fmt.Errorf("%w: %w", submit.ErrCoinsUnavailable, errors.New("timeout")), 503, "coins_unavailable"},
 		"database":         {fmt.Errorf("insert: %w", dup), 500, ""},

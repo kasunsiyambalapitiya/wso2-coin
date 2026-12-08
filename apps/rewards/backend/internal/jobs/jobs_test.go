@@ -34,14 +34,16 @@ import (
 )
 
 // Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns, so the grace must
-// cover the longest write a cancelled run still lands: the outbox's mark of a delivered email (markTimeout) and the
-// payout's record of a transfer's outcome (payout.SettleTimeout, the longer), each on a context of its own. With the
-// grace under the settle timeout a slow mark at a shutdown was cut off and a paid payment stayed unrecorded. The grace
-// also keeps a margin over the longest, so a mark that takes all of its time still finishes inside it.
-func TestStopGraceCoversTheLongestMark(t *testing.T) {
+// cover the writes a cancelled run still lands, each on a context of its own: the outbox's mark of a delivered email
+// (markTimeout) and the payout's record of a transfer's outcome (payout.SettleTimeout, the longer). A cancelled outbox
+// run can need two of them one after the other, the mark of the email whose send had just finished and then the
+// hand-back of the rows it did not try; with a grace for one the second was cut off and the untried rows waited out
+// their lease with a try counted. So the grace is two of the longest, and keeps a margin over them, so a pair that
+// takes all of its time still finishes inside it.
+func TestStopGraceCoversTwoWritesInARow(t *testing.T) {
 	longest := max(markTimeout, payout.SettleTimeout)
-	if stopGrace < longest+time.Second {
-		t.Errorf("stopGrace = %v, want at least %v (the longest mark, %v, and a second)", stopGrace, longest+time.Second, longest)
+	if want := 2*longest + time.Second; stopGrace < want {
+		t.Errorf("stopGrace = %v, want at least %v (two of the longest mark, %v, and a second)", stopGrace, want, longest)
 	}
 	if NewRunner(nil).grace != stopGrace {
 		t.Errorf("a runner's grace = %v, want stopGrace %v", NewRunner(nil).grace, stopGrace)

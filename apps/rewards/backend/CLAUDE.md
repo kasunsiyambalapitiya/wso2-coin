@@ -14,8 +14,10 @@ outbox job are Rewards' own. Rewards-only so far, to carry over when the copies 
 `httpsec.RefuseRedirects` (both upstream clients refuse redirects, on the token client too; the email client's two
 included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
 probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
-email is off (`repository.enqueue`), and the debug redirect's replacement of the Reply-To, and of the body's
-"Something wrong? Contact" line, by the debug addresses.
+email is off (`repository.enqueue`), the debug redirect's replacement of the Reply-To, and of the body's
+"Something wrong? Contact" line, by the debug addresses, and the email client's `tokenTransport` (the token is
+fetched on the send's own context, so a cancelled send does not wait for a token endpoint that does not answer;
+x/oauth2's token source keeps the context it was built with).
 
 ## Layout and layering
 
@@ -105,7 +107,14 @@ user assertion in the request context so slog and the clients never import Gin.
   activities (tenure) are read-only: every write to one is `ErrAutomaticActivity`. A catalog edit never changes a
   claim already sent (the claim keeps its snapshot). A delete checks `IsActivityClaimed` while it
   holds the activity's row, and a claim insert holds that row shared (its foreign key), so a delete and a first
-  claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. That answer is told by the
+  claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. A retire or an edit and a
+  send are serial too: `InsertClaim` starts with `lockActivity`, which reads the activity again under `FOR SHARE`
+  (`LockActivityForClaim`; a retire, an edit and a delete take the row exclusively), and refuses a retired or missing
+  one (`ErrActivityInactive`) and one whose yearly limit or hackathon group is no longer the one the claim was checked
+  under (`ErrActivityChanged`, 409 `activity_changed`); a name, coins, hint or approver change is not refused (the claim
+  keeps its snapshot). `submit.afterRefusal` replays a claim this request already stored before it reports either. The
+  yearly limit added to an activity, or the hackathon switch turned on, counts claims from that day on: claims already
+  sent that year are not counted (decided: not backfilled, not refused). The foreign-key answer is told by the
   foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
   1452 alone, so any other foreign key violation stays a logged 500. `MoveCatalogItem`, `RetireCatalogItem`,
   `RestoreCatalogItem` and the three `Update*` return `changed`, and the handler logs `catalog_changed` only for a
@@ -178,8 +187,10 @@ user assertion in the request context so slog and the clients never import Gin.
   `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
   the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
-  `stopGrace` (11 s: the longest mark a cancelled run still lands, the payout's 10 s `payout.SettleTimeout` against the
-  outbox's 5 s `markTimeout`, and a second) before `main` closes the database. User
+  `stopGrace` (`2*max(markTimeout, payout.SettleTimeout) + 1 s` = 21 s: a cancelled run can still land two writes in a
+  row, each up to the longest mark, which is the payout's 10 s `payout.SettleTimeout` against the outbox's 5 s
+  `markTimeout`: a cancelled outbox run marks the email it had just delivered SENT and then hands back the rows it did
+  not try) before `main` closes the database. User
   locks are server-wide, so the lock name carries the database
   (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the migrate lock
   `rewards_migrate` stays server-wide.
@@ -211,7 +222,9 @@ user assertion in the request context so slog and the clients never import Gin.
   cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
   sends). The lease counts an attempt for every row it takes, so a run that ends early (the lease nearly over, the
   run's context cancelled at a shutdown, a store error) hands the rows it never tried back in one statement
-  (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once); only a made send uses a
+  (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once, and only for a row that still
+  holds the run's lease, `next_attempt_at = OutboxEmail.LeasedUntil`, so a hand-back that arrives after the lease ran
+  out leaves a row another run has claimed since alone); only a made send uses a
   try, and a send that failed because the run's context is done was cut off, so it goes back too. The outcome writes
   (SENT, retry, FAILED) and the hand-back run on a context of their own (`WithoutCancel` + `markTimeout`), so a
   cancelled run still lands them. The email client's timeout is `min(UPSTREAM_TIMEOUT, 30 s)` (`emailTimeout` in

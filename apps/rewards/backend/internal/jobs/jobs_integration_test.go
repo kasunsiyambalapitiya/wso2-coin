@@ -362,7 +362,7 @@ func TestOutboxRetentionOnMySQL(t *testing.T) {
 
 	queue := func(key string) int64 {
 		t.Helper()
-		if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, key+"@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+		if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, key+"@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
 			t.Fatal(err)
 		}
 		var id int64
@@ -417,7 +417,7 @@ func TestOutboxRetentionOnMySQL(t *testing.T) {
 	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(sender.to) != 1 || sender.to[0] != "due@wso2.com" {
+	if len(sender.to) != 1 || sender.to[0] != "due@example.com" {
 		t.Fatalf("sent to %v, want only the due email", sender.to)
 	}
 	var status string
@@ -451,7 +451,7 @@ func TestOutboxJobHandsBackRowsItNeverTriedOnMySQL(t *testing.T) {
 	ctx := context.Background()
 	for i := range 5 {
 		key := "claim_waiting:" + string(rune('a'+i))
-		if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+		if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -673,7 +673,7 @@ func TestOutboxJobSkipsTheWaitingEmailOfAWithdrawnClaimOnMySQL(t *testing.T) {
 		c, err := s.InsertClaim(ctx, repository.NewClaim{
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
-			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@wso2.com",
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
 			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
 		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
@@ -681,8 +681,8 @@ func TestOutboxJobSkipsTheWaitingEmailOfAWithdrawnClaimOnMySQL(t *testing.T) {
 		}
 		return c
 	}
-	withdrawn, waiting := send("sam@wso2.com"), send("kim@wso2.com")
-	if _, err := s.WithdrawClaim(ctx, "sam@wso2.com", withdrawn.ClaimNo, "Sam Fernando"); err != nil {
+	withdrawn, waiting := send("sam@example.com"), send("kim@example.com")
+	if _, err := s.WithdrawClaim(ctx, "sam@example.com", withdrawn.ClaimNo, "Sam Fernando"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say

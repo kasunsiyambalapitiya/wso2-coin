@@ -46,6 +46,7 @@ const (
 	ErrMsgNoLead            = "HR has no lead on your record, so no one can approve this claim. Ask People Operations to add your lead, then send it again."
 	ErrMsgLimitReached      = "You have already used this activity's yearly limit for that year."
 	ErrMsgActivityInactive  = "This activity can no longer be claimed."
+	ErrMsgActivityChanged   = "This activity was changed while your claim was being sent. Please send it again."
 	ErrMsgHRUnavailable     = "Your HR record can't be read right now, so the claim can't be sent. Please try again later."
 	errMsgBadYear           = "year must be a year from 2000 to 2100."
 	errMsgBadStatus         = "status must be WAITING, APPROVED, REJECTED or WITHDRAWN."
@@ -60,6 +61,7 @@ const (
 	CodeLimitReached        = "limit_reached"
 	CodeEventAlreadyClaimed = "event_already_claimed"
 	CodeActivityInactive    = "activity_inactive"
+	CodeActivityChanged     = "activity_changed"
 	CodeStateConflict       = "state_conflict"
 )
 
@@ -178,6 +180,8 @@ func writeSubmitError(c *gin.Context, err error) {
 		writeErrorCode(c, http.StatusConflict, ErrMsgNoLead, CodeNoLead)
 	case errors.Is(err, repository.ErrActivityInactive):
 		writeErrorCode(c, http.StatusConflict, ErrMsgActivityInactive, CodeActivityInactive)
+	case errors.Is(err, repository.ErrActivityChanged):
+		writeErrorCode(c, http.StatusConflict, ErrMsgActivityChanged, CodeActivityChanged)
 	case errors.Is(err, submit.ErrHRUnavailable):
 		slog.ErrorContext(c.Request.Context(), "claims: HR failed while sending a claim", "err", apierror.LogSafe(err))
 		writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgHRUnavailable, CodeHRUnavailable)

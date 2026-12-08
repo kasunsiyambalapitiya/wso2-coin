@@ -582,7 +582,8 @@ a name of 1 to 120 characters (200 for an activity), a category's caption of at 
 kind but `AUTOMATIC`, and `hackathon`. A create and a `PUT` carry every one of them (a `PUT` replaces them all): a field
 left out is 400, and `hint`, `maxPerYear` and `limitText` take `null` for none. Tenure activities are `AUTOMATIC`: the
 system adds them, and every write to one is 409 `automatic_activity`. A change never touches a claim already sent: a
-claim keeps the name, coins, approver and limit it was sent with.
+claim keeps the name, coins, approver and limit it was sent with. A yearly limit added to an activity (or the hackathon
+switch turned on) counts claims from the day it is set: claims already sent that year are not counted against it.
 
 **Versions and the audit.** Every write adds one row to `rw_catalog_audit` (who, when, the item's fields before and
 after as JSON), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
@@ -626,11 +627,17 @@ write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothi
 takes it too, so it cannot read an empty catalog while a manager creates the first category and then seed over it. The
 lock belongs to the connection, which is dropped, not pooled, if its release fails.
 
-**Delete and a claim at the same moment.** A claim is inserted only under a shared lock on its activity's row (its
-foreign key), and a delete looks for claims while it holds that row exclusively, so the two are serial. Either the claim
-got there first and the delete is 409 `in_use`, or the row is gone and the send is 409 `activity_inactive`; neither is
-a 500, and nothing is left behind. An activity a claim used can only be retired, which leaves its claims in the queues
-and decidable.
+**A delete, a retire or an edit and a claim at the same moment.** The service reads the activity before it stores a
+claim, so a write to the activity can commit in between. The send's transaction therefore reads the activity again, first
+of all, under a shared lock (`SELECT ... FOR SHARE`), and a retire, an edit and a delete hold the row exclusively, so
+each is either before the send, which sees it, or waits until the send has committed. A send that finds the activity
+retired or gone is 409 `activity_inactive`; one that finds its yearly limit or its hackathon switch no longer the one the
+claim was checked under is 409 `activity_changed` (nothing is stored, and the same claim sent again is checked under the
+new rules). A change to the name, coins, hint or approver is not one of these: the claim keeps the snapshot it was sent
+with. A delete looks for claims while it holds the row exclusively, and the claim's foreign key holds it shared, so the
+two are serial too: either the claim got there first and the delete is 409 `in_use`, or the row is gone and the send is
+409 `activity_inactive`. None is a 500, and nothing is left behind. An activity a claim used can only be retired, which
+leaves its claims in the queues and decidable.
 
 **Logs.** A write that changed something logs one `catalog_changed` line with the item's `kind`, `id` and the audit
 `action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
@@ -688,21 +695,25 @@ address and a name), whether email is on or not. No log line holds an address, a
 outbox id and the template, or a count.
 
 **After a long email outage.** The backoff covers about 15 hours, so an outage longer than that leaves its emails
-`FAILED` and they are not tried again. Once the email service is back, queue them again by hand, with a database
-user that may `UPDATE` the table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the
-start of the outage, in UTC:
+`FAILED` and they are not tried again. That includes an email queued shortly before the outage that used up its six
+tries during it. Once the email service is back, queue them again by hand, with a database user that may `UPDATE` the
+table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the start of the outage, in UTC:
 
 ```sql
 UPDATE rw_email_outbox
 SET status = 'PENDING', attempts = 0, next_attempt_at = UTC_TIMESTAMP(6)
-WHERE status = 'FAILED' AND created_at >= '2026-12-10 00:00:00'
+WHERE status = 'FAILED' AND next_attempt_at >= '2026-12-10 00:00:00'
   AND (last_error IS NULL OR (last_error NOT LIKE 'render:%' AND last_error NOT LIKE 'skipped:%'));
 ```
 
-The `render:` rows are left out: an email that cannot be rendered fails again whatever the service does. So are the
-`skipped:` rows, the "waiting for your decision" emails that were not sent because their claim had been decided
-meanwhile (see Delivery): they would be skipped again. Do this within 30 days of the outage: the retention deletes a
-`FAILED` row 30 days after it was created, and it is gone then.
+The rows are picked by their last attempt, not by when they were queued (`created_at` does not change while an email
+is retried, so it would leave out an email queued before the outage). A `FAILED` row keeps in `next_attempt_at` the
+end of the lease its last attempt took, five minutes after that attempt began, so the statement takes every email
+whose last attempt began at the start of the outage or later, and, because of the five minutes, one whose last attempt
+began just before it. The `render:` rows are left out: an email that cannot be rendered fails again whatever the
+service does. So are the `skipped:` rows, the "waiting for your decision" emails that were not sent because their
+claim had been decided meanwhile (see Delivery): they would be skipped again. Do this within 30 days of the outage:
+the retention deletes a `FAILED` row 30 days after it was created, and it is gone then.
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
 "[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
@@ -732,9 +743,11 @@ server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE
 whose databases share one MySQL server never block each other's jobs.
 
 On a shutdown the server stops starting runs and waits for the ones in progress until its 15-second deadline (shared
-with the draining of requests). Runs still going then are cancelled, and it waits up to eleven seconds more for them (the longest write a cancelled run
-still lands is a payment's outcome, which has ten, and a delivered email's mark has five), so the database is not closed under a write that is still landing; a run that does
-not stop in that time is given up on and logged.
+with the draining of requests). Runs still going then are cancelled, and it waits up to twenty-one seconds more for them
+(a cancelled run can still land two writes in a row, each on a context of its own and up to the longest of them: an
+outbox run marks the email it had just delivered and then hands back the rows it did not try, five seconds each, and the
+longest write is a payment's outcome, which has ten), so the database is not closed under a write that is still landing;
+a run that does not stop in that time is given up on and logged.
 
 ### email_outbox
 
@@ -746,10 +759,13 @@ unknown template, a payload that is not JSON) is `FAILED` at once, and so, witho
 whose claim is no longer waiting (see Delivery). No send starts in the last minute of a lease, so a batch that runs
 long (a slow email service) does not reach the time its rows can be claimed again. A run that ends early, for that
 reason, because the server is shutting down or because the database fails, hands back every row it did not try, in one
-statement, with the attempt the lease counted returned, and they come due at once. A send that the shutdown cut off
+statement, with the attempt the lease counted returned, and they come due at once. A row goes back only while it
+still holds the lease that run took, so a run that resumes after its lease ran out, when another run has claimed the
+row, changes nothing. A send that the shutdown cut off
 was not refused by the email service, so it is not a try either and goes back with them. The email client's own
 timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
-`UPSTREAM_TIMEOUT` says. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
+`UPSTREAM_TIMEOUT` says, and it covers the call for the client-credentials token too; that call also stops when the
+send is cancelled, so a shutdown does not wait for a token endpoint that does not answer. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
 `outbox_failed`, which also carry `err`, the reason kept on the row; `outbox_lease_nearly_over` and
 `outbox_run_cancelled`, which carry `left`, the number of rows it did not start; and `outbox_skipped`, which carries
 `reason` (`claim_not_waiting`). Nothing else.
@@ -855,11 +871,13 @@ first deploy, and again for each environment:
   `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
   `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
   as the schema owner; without the writes a catalog write is a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
-  never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send tell a deleted activity
-  (409 `activity_inactive`, as when a catalog delete races a first claim for the same activity) from any other foreign
-  key failure: without it MySQL leaves the constraint name out of the error, the send cannot recognise the foreign key
-  and the answer is a 500. The grants of each environment have not been checked: confirm them (`SHOW GRANTS`) before the
-  first catalog write or send there. The email outbox's grants are under Email and the payments' (`rw_payments`) under Payout.
+  never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send read its activity again
+  under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
+  user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a
+  first claim for the same activity) from any other foreign key failure: without it MySQL leaves the constraint name out
+  of the error, the send cannot recognise the foreign key and the answer is a 500. The grants of each environment have
+  not been checked: confirm them (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants
+  are under Email and the payments' (`rw_payments`) under Payout.
   A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database, as the environments
   have) covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
   under Email and Payout needs making then; the lists say what each table must at least have. `make seed` is for a new, empty

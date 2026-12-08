@@ -552,6 +552,26 @@ func (q *Queries) ListClaims(ctx context.Context, arg ListClaimsParams) ([]ListC
 	return items, nil
 }
 
+const lockActivityForClaim = `-- name: LockActivityForClaim :one
+SELECT active, max_per_year, event_group FROM rw_activities WHERE id = ? FOR SHARE
+`
+
+type LockActivityForClaimRow struct {
+	Active     bool
+	MaxPerYear sql.NullInt16
+	EventGroup sql.NullString
+}
+
+// The activity's rules as the send transaction needs them, read again under a shared lock: a retire, an edit and a
+// delete all take the row's exclusive lock, so each of them is either committed before this read (and seen) or waits
+// until the send commits. No row: the activity was deleted.
+func (q *Queries) LockActivityForClaim(ctx context.Context, id string) (LockActivityForClaimRow, error) {
+	row := q.db.QueryRowContext(ctx, lockActivityForClaim, id)
+	var i LockActivityForClaimRow
+	err := row.Scan(&i.Active, &i.MaxPerYear, &i.EventGroup)
+	return i, err
+}
+
 const setClaimNo = `-- name: SetClaimNo :exec
 UPDATE rw_claims SET claim_no = ?, updated_at = updated_at WHERE id = ?
 `

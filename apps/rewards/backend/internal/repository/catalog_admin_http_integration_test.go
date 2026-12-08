@@ -235,7 +235,7 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 	a.expect(204, "", "DELETE", fmt.Sprintf("/admin/categories/learning?version=%d", a.version("learning")), "")
 
 	// An activity a claim used can be retired but never deleted.
-	if _, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02")); err != nil {
+	if _, err := send(s, newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02")); err != nil {
 		t.Fatal(err)
 	}
 	if fm := a.item("fire-marshal"); fm["claimed"] != true {
@@ -256,7 +256,7 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 	}
 	deleted, created := items[0].(map[string]any), items[4].(map[string]any)
 	if deleted["after"] != nil || deleted["before"] == nil || created["before"] != nil || created["after"] == nil ||
-		deleted["actorName"] != "Ada Admin" || deleted["actorEmail"] != "ada@wso2.com" || deleted["entityType"] != "ACTIVITY" {
+		deleted["actorName"] != "Ada Admin" || deleted["actorEmail"] != "ada@example.com" || deleted["entityType"] != "ACTIVITY" {
 		t.Errorf("deleted %v, created %v", deleted, created)
 	}
 	if after := created["after"].(map[string]any); after["name"] != "Fire warden" || after["coins"] != float64(5) || after["approver"] != "LEAD" {

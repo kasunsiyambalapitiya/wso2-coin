@@ -128,9 +128,9 @@ func (f *fakeAdminCatalog) DeleteCatalogItem(_ context.Context, a repository.Act
 
 // catalogManager is the signed-in user of these tests; the store is handed the address and the name as the token
 // gives them.
-var catalogManager = &reqctx.User{Email: "cat@wso2.com", UserID: "u-9", FirstName: "Cathy", LastName: "Manager"}
+var catalogManager = &reqctx.User{Email: "cat@example.com", UserID: "u-9", FirstName: "Cathy", LastName: "Manager"}
 
-var catalogManagerActor = repository.Actor{Email: "cat@wso2.com", Name: "Cathy Manager"}
+var catalogManagerActor = repository.Actor{Email: "cat@example.com", Name: "Cathy Manager"}
 
 // serveAdmin serves one request through the 20 catalog routes, as cmd/server mounts them, with user injected.
 func serveAdmin(h *AdminCatalogHandler, user *reqctx.User, method, path, body string) *httptest.ResponseRecorder {
@@ -257,12 +257,12 @@ func TestAdminCatalogTreeEmptyAndFailing(t *testing.T) {
 		t.Errorf("empty catalog: %d %s", rec.Code, rec.Body)
 	}
 	logs := captureLogs(t)
-	dup := &mysql.MySQLError{Number: 1213, Message: "Deadlock found for 'ada@wso2.com'"}
+	dup := &mysql.MySQLError{Number: 1213, Message: "Deadlock found for 'ada@example.com'"}
 	rec = serveAdmin(NewAdminCatalogHandler(&fakeAdminCatalog{err: fmt.Errorf("read: %w", dup)}), catalogManager, http.MethodGet, "/admin/catalog", "")
 	if got := decode[errorBody](t, rec); rec.Code != http.StatusInternalServerError || got.Message != ErrMsgInternal || got.ErrorCode != "" {
 		t.Errorf("failing store: %d %s", rec.Code, rec.Body)
 	}
-	if out := logs.String(); !strings.Contains(out, "mysql error 1213") || strings.Contains(out, "ada@wso2.com") {
+	if out := logs.String(); !strings.Contains(out, "mysql error 1213") || strings.Contains(out, "ada@example.com") {
 		t.Errorf("the log should hold the error number only: %s", out)
 	}
 }
@@ -380,7 +380,7 @@ func TestAdminCatalogWrites(t *testing.T) {
 			!strings.Contains(out, "id="+op.wantLogID) || !strings.Contains(out, "action="+op.wantLogAction) {
 			t.Errorf("%s: log %q, want one catalog_changed line with kind=%s id=%s action=%s", op.name, out, op.kind, op.wantLogID, op.wantLogAction)
 		}
-		for _, secret := range []string{"cat@wso2.com", "Cathy", "Manager", "Fire warden", "Learning", "Courses", "Grow"} {
+		for _, secret := range []string{"cat@example.com", "Cathy", "Manager", "Fire warden", "Learning", "Courses", "Grow"} {
 			if strings.Contains(out, secret) {
 				t.Errorf("%s: the log holds %q: %s", op.name, secret, out)
 			}
@@ -512,7 +512,7 @@ func TestAdminCatalogErrorMapping(t *testing.T) {
 	nouns := map[catalog.Kind]string{catalog.KindCategory: "category", catalog.KindSubcategory: "sub-category", catalog.KindActivity: "activity"}
 	parents := map[catalog.Kind]string{catalog.KindSubcategory: "category", catalog.KindActivity: "sub-category"}
 	children := map[catalog.Kind]string{catalog.KindCategory: "sub-categories", catalog.KindSubcategory: "activities", catalog.KindActivity: "children"}
-	boom := fmt.Errorf("update: %w", &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'ada@wso2.com' for key 'rw_x'"})
+	boom := fmt.Errorf("update: %w", &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'ada@example.com' for key 'rw_x'"})
 
 	logs := captureLogs(t)
 	for _, op := range adminOps() {
@@ -556,13 +556,13 @@ func TestAdminCatalogErrorMapping(t *testing.T) {
 			if rec.Code != tc.want.status || got.ErrorCode != tc.want.code || got.Message != tc.want.msg {
 				t.Errorf("%s, %s: %d %s, want %d %q %q", op.name, name, rec.Code, rec.Body, tc.want.status, tc.want.code, tc.want.msg)
 			}
-			if rec.Code != http.StatusNoContent && strings.Contains(rec.Body.String(), "wso2.com") {
+			if rec.Code != http.StatusNoContent && strings.Contains(rec.Body.String(), "example.com") {
 				t.Errorf("%s, %s: an address is in the answer: %s", op.name, name, rec.Body)
 			}
 		}
 	}
 	out := logs.String()
-	if !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "ada@wso2.com") || strings.Contains(out, "catalog_changed") {
+	if !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "ada@example.com") || strings.Contains(out, "catalog_changed") {
 		t.Errorf("the log should hold the error number only, no address and no catalog_changed line: %s", out)
 	}
 }
@@ -802,11 +802,11 @@ func TestAdminSlugParam(t *testing.T) {
 func TestAdminCatalogAudit(t *testing.T) {
 	at := time.Date(2027, 3, 4, 9, 30, 0, 0, time.UTC)
 	store := &fakeAdminCatalog{total: 7, entries: []repository.AuditEntry{
-		{ID: 12, Kind: catalog.KindActivity, EntityID: "fire-marshal", Action: "updated", ActorEmail: "amaya.silva@wso2.com", ActorName: "Amaya Silva", At: at,
+		{ID: 12, Kind: catalog.KindActivity, EntityID: "fire-marshal", Action: "updated", ActorEmail: "amaya@example.com", ActorName: "Test Admin", At: at,
 			Before: json.RawMessage(`{"coins": 5, "name": "Fire Marshal"}`), After: json.RawMessage(`{"coins": 7, "name": "Fire Marshal"}`)},
-		{ID: 11, Kind: catalog.KindCategory, EntityID: "learning", Action: "created", ActorEmail: "cat@wso2.com", At: at.Add(-time.Hour),
+		{ID: 11, Kind: catalog.KindCategory, EntityID: "learning", Action: "created", ActorEmail: "cat@example.com", At: at.Add(-time.Hour),
 			After: json.RawMessage(`{"name": "Learning"}`)},
-		{ID: 10, Kind: catalog.KindSubcategory, EntityID: "old-shelf", Action: "deleted", ActorEmail: "cat@wso2.com", ActorName: "", At: at.Add(-2 * time.Hour),
+		{ID: 10, Kind: catalog.KindSubcategory, EntityID: "old-shelf", Action: "deleted", ActorEmail: "cat@example.com", ActorName: "", At: at.Add(-2 * time.Hour),
 			Before: json.RawMessage(`{"name": "Old shelf"}`)},
 	}}
 	rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, http.MethodGet, "/admin/catalog/audit?entityType=ACTIVITY&entityId=fire-marshal&limit=20&offset=40", "")
@@ -824,8 +824,8 @@ func TestAdminCatalogAudit(t *testing.T) {
 		t.Fatalf("answer = %+v", got)
 	}
 	wantFirst := map[string]any{
-		"id": float64(12), "entityType": "ACTIVITY", "entityId": "fire-marshal", "action": "updated", "actorName": "Amaya Silva",
-		"actorEmail": "amaya.silva@wso2.com", "at": "2027-03-04T09:30:00Z",
+		"id": float64(12), "entityType": "ACTIVITY", "entityId": "fire-marshal", "action": "updated", "actorName": "Test Admin",
+		"actorEmail": "amaya@example.com", "at": "2027-03-04T09:30:00Z",
 		"before": map[string]any{"coins": float64(5), "name": "Fire Marshal"}, "after": map[string]any{"coins": float64(7), "name": "Fire Marshal"},
 	}
 	if !reflect.DeepEqual(got.Items[0], wantFirst) {
@@ -890,12 +890,12 @@ func TestAdminCatalogAuditRefusals(t *testing.T) {
 		}
 	}
 	logs := captureLogs(t)
-	boom := fmt.Errorf("read: %w", &mysql.MySQLError{Number: 1146, Message: "Table 'ada@wso2.com' doesn't exist"})
+	boom := fmt.Errorf("read: %w", &mysql.MySQLError{Number: 1146, Message: "Table 'ada@example.com' doesn't exist"})
 	rec := serveAdmin(NewAdminCatalogHandler(&fakeAdminCatalog{err: boom}), catalogManager, http.MethodGet, "/admin/catalog/audit", "")
 	if got := decode[errorBody](t, rec); rec.Code != http.StatusInternalServerError || got.Message != ErrMsgInternal || got.ErrorCode != "" {
 		t.Errorf("failing store: %d %s", rec.Code, rec.Body)
 	}
-	if out := logs.String(); !strings.Contains(out, "mysql error 1146") || strings.Contains(out, "ada@wso2.com") {
+	if out := logs.String(); !strings.Contains(out, "mysql error 1146") || strings.Contains(out, "ada@example.com") {
 		t.Errorf("the log should hold the error number only: %s", out)
 	}
 }
@@ -904,9 +904,9 @@ func TestAdminCatalogAuditRefusals(t *testing.T) {
 func TestAdminCatalogActor(t *testing.T) {
 	captureLogs(t) // a write logs its catalog_changed line
 	store := storeWithItems()
-	nameless := &reqctx.User{Email: "pat@wso2.com", UserID: "u-3"}
+	nameless := &reqctx.User{Email: "pat@example.com", UserID: "u-3"}
 	serveAdmin(NewAdminCatalogHandler(store), nameless, http.MethodPost, "/admin/categories", `{"name": "Learning", "caption": ""}`)
-	if len(store.calls) != 1 || store.calls[0].actor != (repository.Actor{Email: "pat@wso2.com"}) {
+	if len(store.calls) != 1 || store.calls[0].actor != (repository.Actor{Email: "pat@example.com"}) {
 		t.Errorf("actor = %+v", store.calls)
 	}
 }
