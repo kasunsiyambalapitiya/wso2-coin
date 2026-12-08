@@ -82,8 +82,11 @@ user assertion in the request context so slog and the clients never import Gin.
   whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
   off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
-  always at least one job, and `JOBS_ENABLED=false` turns them all off. A new job goes in `backgroundJobs`, uses the
-  per-database lock through the runner and logs failures through `apierror.LogSafe`, as the runner does.
+  always at least one job, and `JOBS_ENABLED=false` turns them all off. Queueing does not follow the jobs (they can be
+  on for one replica only), so email on with jobs off logs one `email_jobs_disabled` WARN at startup
+  (`warnEmailJobsDisabled`): the emails wait, and go out together when a replica runs the jobs. A new job goes in
+  `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
+  the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
   `stopGrace` (6 s, longer than the 5 s `markTimeout` of the outbox's mark) before `main` closes the database. User
   locks are server-wide, so the lock name carries the database

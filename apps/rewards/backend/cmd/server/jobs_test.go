@@ -88,6 +88,32 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// With email on and JOBS_ENABLED=false, every claim and rejection still queues an email (jobs can be on for one
+// replica only, and that one sends them), but this replica sends none, and if no replica does they pile up and go out
+// together when jobs are next turned on. Startup says so in one WARN, email_jobs_disabled, with no address. With email
+// off nothing is queued, so there is nothing to say.
+func TestEmailJobsDisabledWarning(t *testing.T) {
+	logs := captureLogs(t)
+	warnEmailJobsDisabled(nil) // email is off: no sender
+	if logs.Len() != 0 {
+		t.Fatalf("email is off, yet warned: %s", logs.String())
+	}
+
+	warnEmailJobsDisabled(&mailer{}) // email is on
+	out := logs.String()
+	if n := strings.Count(out, "\n"); n != 1 {
+		t.Fatalf("%d log lines, want 1: %s", n, out)
+	}
+	for _, want := range []string{"level=WARN", "msg=email_jobs_disabled", "queued", "JOBS_ENABLED"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the warning lacks %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "@") {
+		t.Errorf("the warning carries an address: %s", out)
+	}
+}
+
 func jobNames(list []jobs.Job) []string {
 	names := make([]string, 0, len(list))
 	for _, j := range list {

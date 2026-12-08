@@ -184,7 +184,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
 | `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call; the email client's timeout is this or 30 seconds, whichever is less (a send must end inside the last minute of the outbox lease) |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). With `EMAIL_BASE_URL` set, a replica with jobs off still queues emails, and when no replica has jobs on nothing sends them (they go out together once jobs are on): it logs one `email_jobs_disabled` WARN at startup. Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -418,7 +418,11 @@ claim.
 not run, `GET /health/dependencies` shows `email` as `not_configured` and startup logs that once. An event while
 email is off never gets an email, and no backlog is built to go out when it is switched on. With it set,
 `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL` are required, and startup warns about a missing
-`REWARDS_PEOPLE_OPS_EMAIL` or a House with an approver group and no address.
+`REWARDS_PEOPLE_OPS_EMAIL` or a House with an approver group and no address. Queueing does not depend on the
+background jobs: with `JOBS_ENABLED=false` (a local run, or every replica but one) a replica still queues, and the
+replica that has jobs on sends what all of them queued. When no replica has jobs on, the emails wait and are all sent
+together once jobs are on again, so startup logs one `email_jobs_disabled` WARN (no address) on a replica with email on
+and jobs off.
 
 **Delivery.** An email is a row in `rw_email_outbox`, written in the transaction of the change that causes it (a new
 claim, a rejection), so it exists exactly when the change was committed and a refused change leaves none; a dedupe

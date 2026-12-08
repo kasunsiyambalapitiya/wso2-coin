@@ -168,6 +168,7 @@ func run() error {
 		runner.Start(jobsCtx, jobList)
 	} else {
 		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
+		warnEmailJobsDisabled(mailer)
 	}
 
 	gin.SetMode(gin.ReleaseMode)
