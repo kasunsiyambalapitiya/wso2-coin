@@ -79,10 +79,11 @@ func run() error {
 
 // seed writes the catalog and prints what it holds.
 func seed(ctx context.Context, s *repository.Store) error {
-	if err := s.SyncCatalog(ctx, catalogseed.Catalog); err != nil {
+	c := catalogseed.Catalog()
+	if err := s.SyncCatalog(ctx, c); err != nil {
 		return err
 	}
-	fmt.Printf("catalog: %d categories, %d sub-categories, %d activities\n", len(catalogseed.Catalog.Categories), len(catalogseed.Catalog.Subcategories), len(catalogseed.Catalog.Activities))
+	fmt.Printf("catalog: %d categories, %d sub-categories, %d activities\n", len(c.Categories), len(c.Subcategories), len(c.Activities))
 	return nil
 }
 

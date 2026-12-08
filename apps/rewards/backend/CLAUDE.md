@@ -114,13 +114,24 @@ user assertion in the request context so slog and the clients never import Gin.
 - Integration tests skip unless `REWARDS_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `migrations` or `repository`.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
-  halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
+  halfway is replayed in full. Use `CREATE TABLE IF NOT EXISTS`; MySQL 8.4 has no `ADD COLUMN IF NOT EXISTS`, so
+  an `ALTER` that is not safe to repeat looks the column up in `information_schema` and runs through `PREPARE`
+  (it needs no `DELIMITER`):
+  `SET @n = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'rw_x' AND column_name = 'y');`
+  `SET @ddl = IF(@n = 0, 'ALTER TABLE rw_x ADD COLUMN y INT NULL', 'DO 0');`
+  `PREPARE s FROM @ddl; EXECUTE s; DEALLOCATE PREPARE s;`
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
 - DevOps source `resources/*.sql`; they do not run `make migrate` or `make seed`. After a new migration or a change
   to the starting catalog (`internal/catalogseed`), run `make sql` and commit `resources/` in the same PR:
-  `TestCommittedScriptsMatchTheGenerator` fails while they differ. Never edit those files by hand. A migration must
-  end in a semicolon (the generator refuses one that does not). The catalog goes into the creation script only,
-  into an empty catalog, so a catalog change for a deployed database is a new migration.
+  `TestCommittedScriptsMatchTheGenerator` fails while they differ. Never edit those files by hand. The generator
+  reads a migration as the mysql client does and refuses what a script cannot carry: no final `;`, `DELIMITER`,
+  or a stored program (trigger, procedure, function, event; they need `DELIMITER`).
+- The creation script loads the starting catalog in one transaction right after `0001`, only into an empty catalog,
+  and runs the later migrations after it. So a migration that writes catalog rows (a new activity, a changed coin
+  value, a retirement) must be replay-safe over the starting catalog (`INSERT ... ON DUPLICATE KEY UPDATE`, a
+  conditional `UPDATE`) and must also be mirrored in `internal/catalogseed`, or `make seed` reverts or retires it
+  locally and a new database differs from a deployed one. An edit of `internal/catalogseed` alone reaches only new
+  databases and `make seed`, never a deployed one.
 - M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table. An
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.

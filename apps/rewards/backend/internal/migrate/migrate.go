@@ -35,7 +35,7 @@ import (
 const errNoSuchTable = 1146
 
 // ErrSchemaBehind means the newest migration is not applied yet.
-var ErrSchemaBehind = errors.New("database schema is behind; run make migrate")
+var ErrSchemaBehind = errors.New("database schema is behind; apply the SQL scripts in resources/ (make migrate for a local database)")
 
 var fileRe = regexp.MustCompile(`^(\d{4})_[a-z0-9_]+\.sql$`)
 
@@ -188,7 +188,7 @@ func CheckCurrent(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	if err != nil {
 		var myErr *mysql.MySQLError
 		if errors.As(err, &myErr) && myErr.Number == errNoSuchTable {
-			return fmt.Errorf("%w (no rw_applied_migrations table)", ErrSchemaBehind)
+			return fmt.Errorf("%w (no rw_applied_migrations table: a new database takes the creation script)", ErrSchemaBehind)
 		}
 		return fmt.Errorf("read applied migrations: %w", err)
 	}

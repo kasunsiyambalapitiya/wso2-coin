@@ -25,7 +25,7 @@ import (
 
 func activity(t *testing.T, id string) repository.SeedActivity {
 	t.Helper()
-	for _, a := range Catalog.Activities {
+	for _, a := range Catalog().Activities {
 		if a.ID == id {
 			return a
 		}
@@ -37,8 +37,8 @@ func activity(t *testing.T, id string) repository.SeedActivity {
 // TestCatalogMatchesDesign pins design §4: 16 activities, their coins, limits and approvers, with the
 // slugs of backend-spec §7.1.
 func TestCatalogMatchesDesign(t *testing.T) {
-	if len(Catalog.Activities) != 16 {
-		t.Fatalf("catalog has %d activities, design §4 has 16", len(Catalog.Activities))
+	if len(Catalog().Activities) != 16 {
+		t.Fatalf("catalog has %d activities, design §4 has 16", len(Catalog().Activities))
 	}
 	one, two := 1, 2
 	want := []struct {
@@ -87,7 +87,7 @@ func TestCatalogMatchesDesign(t *testing.T) {
 // ids are unique, and the six category captions match the design.
 func TestCatalogIsConsistent(t *testing.T) {
 	cats := map[string]string{}
-	for _, c := range Catalog.Categories {
+	for _, c := range Catalog().Categories {
 		if _, dup := cats[c.ID]; dup {
 			t.Errorf("category %s listed twice", c.ID)
 		}
@@ -107,7 +107,7 @@ func TestCatalogIsConsistent(t *testing.T) {
 		}
 	}
 	subs := map[string]bool{}
-	for _, s := range Catalog.Subcategories {
+	for _, s := range Catalog().Subcategories {
 		if subs[s.ID] {
 			t.Errorf("sub-category %s listed twice", s.ID)
 		}
@@ -117,7 +117,7 @@ func TestCatalogIsConsistent(t *testing.T) {
 		}
 	}
 	seen := map[string]bool{}
-	for _, a := range Catalog.Activities {
+	for _, a := range Catalog().Activities {
 		if seen[a.ID] {
 			t.Errorf("activity %s listed twice", a.ID)
 		}
@@ -131,7 +131,20 @@ func TestCatalogIsConsistent(t *testing.T) {
 // The repository refuses a seed the schema would refuse; the catalog must pass it, or make seed and the SQL
 // scripts would both fail on it.
 func TestCatalogIsValid(t *testing.T) {
-	if err := Catalog.Validate(); err != nil {
+	if err := Catalog().Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Catalog hands out a fresh copy each time, so a caller that edits what it got (a test, say) cannot change what
+// make seed and make sql read next.
+func TestCatalogIsACopy(t *testing.T) {
+	a := Catalog()
+	a.Categories[0].Name = "changed"
+	a.Activities[0].Coins = 999
+	*a.Activities[0].MaxPerYear = 99
+	b := Catalog()
+	if b.Categories[0].Name == "changed" || b.Activities[0].Coins == 999 || *b.Activities[0].MaxPerYear == 99 {
+		t.Error("a change to one Catalog() result showed up in the next")
 	}
 }

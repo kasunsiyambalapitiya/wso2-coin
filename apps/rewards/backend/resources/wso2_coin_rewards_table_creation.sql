@@ -18,11 +18,14 @@
 --
 -- Run it once as the schema owner (a user that may create tables) against the Rewards database, before
 -- deploying the service version that ships these migrations. The service refuses to start until the newest
--- one, 0001_rewards_schema.sql, is recorded in rw_applied_migrations;
--- this script records each migration it applies.
--- It creates rw_applied_migrations, applies every migration in order and loads the starting activity catalog.
--- A second run is harmless as far as each migration is safe to replay (they must be), and the catalog is loaded
--- only into an empty one, so a row that was deleted or changed stays that way.
+-- one, 0001_rewards_schema.sql, is recorded in rw_applied_migrations; this script records each migration it applies.
+-- It creates rw_applied_migrations, applies the first migration, loads the starting activity catalog, then
+-- applies the other migrations in order.
+--
+-- Run it with the mysql client, or a tool that keeps one session (the catalog guard is a session variable), and
+-- without --force: with it, a failed statement would be followed by the tracking row of its migration.
+-- A second run is harmless as far as each migration is safe to replay (they must be), and the catalog is
+-- loaded only into an empty one, so a row that was deleted or changed stays that way.
 -- For a database that already exists, do not run this: run the update scripts of the migrations that
 -- rw_applied_migrations does not list yet (README, "Database").
 --
@@ -38,7 +41,7 @@ CREATE TABLE IF NOT EXISTS rw_applied_migrations (
     PRIMARY KEY (filename)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- Migration 0001_rewards_schema.sql
+-- Migration 0001_rewards_schema.sql (from migrations/0001_rewards_schema.sql; its comments are its own)
 -- Rewards schema, milestone 1: the activity catalog, claims with their evidence, yearly quotas, the job
 -- state and the install id (backend-spec §7). Every table carries the rw_ prefix (database team rule); constraint and
 -- index names leave it out: uq_ unique, idx_ plain, fk_ foreign key, ck_ check. Constraint names are unique
@@ -275,9 +278,11 @@ CREATE TABLE IF NOT EXISTS rw_install (
 INSERT INTO rw_install (id, install_id) VALUES (1, UUID()) ON DUPLICATE KEY UPDATE id = id;
 INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0001_rewards_schema.sql');
 
--- Starting activity catalog (design §4), exactly what make seed writes into an empty database. It is loaded
--- only when rw_categories is empty, read once before the first insert, so a second run never brings back a row
--- that was deleted or changed.
+-- Starting activity catalog (design §4): exactly what make seed writes into an empty database, for the schema of
+-- the first migration, so a later migration that touches the catalog runs on top of it (README, "Database").
+-- One transaction, loaded only when rw_categories is empty, which is read once before the first insert: a run
+-- that stops inside it loads nothing, and a second run never brings back a row that was deleted or changed.
+START TRANSACTION;
 SET @rw_catalog_empty = (SELECT COUNT(*) = 0 FROM rw_categories);
 INSERT INTO rw_categories (id, name, caption, sort_order, active)
 SELECT 'house', 'House', 'Roles and wins', 1, TRUE
@@ -390,3 +395,4 @@ FROM DUAL WHERE @rw_catalog_empty;
 INSERT INTO rw_activities (id, subcategory_id, name, hint, coins, max_per_year, limit_text, approver, event_group, automatic, sort_order, active)
 SELECT 'inter-company-competition', 'competitions', 'Represent WSO2 in a mercantile or inter-company competition', NULL, 10, NULL, NULL, 'PEOPLE_OPS', NULL, FALSE, 16, TRUE
 FROM DUAL WHERE @rw_catalog_empty;
+COMMIT;

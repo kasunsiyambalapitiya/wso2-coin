@@ -19,6 +19,8 @@ package sqlscripts_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -47,23 +49,43 @@ func committed(t *testing.T, name string) string {
 	return string(b)
 }
 
-// source runs a script the way the mysql client does for a DevOps engineer, on one connection (a user variable
-// belongs to its session) and from a session that is not the application's: the client character set is latin1,
-// and the zone is not UTC. The script's own SET statements have to put both right.
-func source(t *testing.T, db *sql.DB, script string) {
+// statements splits a script the way the mysql client does.
+func statements(t *testing.T, script string) []string {
 	t.Helper()
+	stmts, err := sqlscripts.Statements(script)
+	if err != nil {
+		t.Fatalf("split script: %v", err)
+	}
+	return stmts
+}
+
+// run sends statements one by one, as the mysql client does after it splits a file, on one session (a user
+// variable and a transaction belong to their session) that is not the application's: the client character set is
+// latin1 and the zone is not UTC, so the script's own SET statements have to put both right. extra runs first.
+// Like the client, it ends the session when it is done or a statement fails, which rolls back a transaction
+// still open (the connection is closed, not returned to the pool).
+func run(db *sql.DB, stmts []string, extra ...string) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	defer conn.Close()
-	for _, pre := range []string{"SET NAMES latin1", "SET time_zone = '+05:30'"} {
-		if _, err := conn.ExecContext(ctx, pre); err != nil {
-			t.Fatal(err)
+	defer func() {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn }) // closes the session
+		_ = conn.Close()
+	}()
+	pre := append([]string{"SET NAMES latin1", "SET time_zone = '+05:30'"}, extra...)
+	for _, stmt := range append(pre, stmts...) {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("statement %.70q: %w", stmt, err)
 		}
 	}
-	if _, err := conn.ExecContext(ctx, script); err != nil { // the test pools allow multiple statements
+	return nil
+}
+
+func source(t *testing.T, db *sql.DB, script string) {
+	t.Helper()
+	if err := run(db, statements(t, script)); err != nil {
 		t.Fatalf("source script: %v", err)
 	}
 }
@@ -148,14 +170,14 @@ func sameCatalog(t *testing.T, what string, got, want *sql.DB) {
 	}
 }
 
-// reference is a database made the way make migrate and make seed make one, from the given migrations.
-func reference(t *testing.T, fsys fs.FS) *sql.DB {
+// reference is a database made the way make migrate and make seed make one, from the given migrations and seed.
+func reference(t *testing.T, fsys fs.FS, seed repository.CatalogSeed) *sql.DB {
 	t.Helper()
 	db := testdb.OpenEmpty(t)
 	if _, err := migrate.Apply(context.Background(), db, fsys); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.New(db).SyncCatalog(context.Background(), catalogseed.Catalog); err != nil {
+	if err := repository.New(db).SyncCatalog(context.Background(), seed); err != nil {
 		t.Fatal(err)
 	}
 	return db
@@ -174,7 +196,7 @@ func migrationNames(t *testing.T, fsys fs.FS) []string {
 // tables, the same catalog rows, every migration recorded, and the service's startup checks pass.
 func TestCreationScriptMakesWhatMigrateAndSeedMake(t *testing.T) {
 	ctx := context.Background()
-	want := reference(t, migrations.FS)
+	want := reference(t, migrations.FS, catalogseed.Catalog())
 	got := testdb.OpenEmpty(t)
 	source(t, got, committed(t, sqlscripts.CreationName))
 
@@ -210,7 +232,7 @@ func TestCreationScriptMakesWhatMigrateAndSeedMake(t *testing.T) {
 // CHECK constraints' literals in utf8mb4 whatever the client says. It does not: without its SET NAMES a latin1
 // client stores them in latin1, so the table definitions differ from the migrator's.
 func TestCreationScriptNeedsItsCharacterSet(t *testing.T) {
-	want := schema(t, reference(t, migrations.FS))
+	want := schema(t, reference(t, migrations.FS, catalogseed.Catalog()))
 	got := testdb.OpenEmpty(t)
 	script := committed(t, sqlscripts.CreationName)
 	const setNames = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;\n"
@@ -294,18 +316,28 @@ func TestUpdateScriptBringsAnExistingDatabaseToTheNewestMigration(t *testing.T) 
 	}
 	both := fstest.MapFS{
 		"0001_rewards_schema.sql": {Data: first},
-		"0002_probe.sql": {Data: []byte(`-- Copyright (c) 2026 WSO2 LLC.
-
--- A probe table, for the generator's test.
+		"0002_probe.sql": {Data: []byte(`-- A probe table, for the generator's test.
 CREATE TABLE IF NOT EXISTS rw_probe (
-    id   INT NOT NULL,
-    note VARCHAR(20) NOT NULL DEFAULT 'ok',
+    id         INT NOT NULL,
+    note       VARCHAR(20) NOT NULL DEFAULT 'ok',
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (id),
     CONSTRAINT ck_probe_note CHECK (note <> 'bad')
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- A replay-safe ADD COLUMN, the pattern CLAUDE.md gives: MySQL has no ADD COLUMN IF NOT EXISTS, so the column is
+-- looked up first and the ALTER runs through PREPARE.
+SET @rw_probe_has_extra = (SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'rw_probe' AND column_name = 'extra');
+SET @rw_probe_ddl = IF(@rw_probe_has_extra = 0, 'ALTER TABLE rw_probe ADD COLUMN extra INT NULL', 'DO 0');
+PREPARE rw_probe_stmt FROM @rw_probe_ddl;
+EXECUTE rw_probe_stmt;
+DEALLOCATE PREPARE rw_probe_stmt;
+
+INSERT IGNORE INTO rw_probe (id) VALUES (1);
 `)},
 	}
-	files, err := sqlscripts.Generate(both, catalogseed.Catalog)
+	files, err := sqlscripts.Generate(both, catalogseed.Catalog())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +349,7 @@ CREATE TABLE IF NOT EXISTS rw_probe (
 	if update == "" {
 		t.Fatalf("no update script for 0002_probe.sql in %d files", len(files))
 	}
-	want := reference(t, both)
+	want := reference(t, both, catalogseed.Catalog())
 
 	// A new database from the creation script.
 	fresh := testdb.OpenEmpty(t)
@@ -345,5 +377,156 @@ CREATE TABLE IF NOT EXISTS rw_probe (
 	}
 	if applied, err := migrate.Apply(context.Background(), existing, both); err != nil || len(applied) != 0 {
 		t.Errorf("make migrate after the update applied %v, %v", applied, err)
+	}
+
+	// The update script sets the session zone too: the probe row's default time is UTC, although the sourcing
+	// session was at +05:30.
+	if n := query(t, existing, "SELECT COUNT(*) FROM rw_probe WHERE ABS(TIMESTAMPDIFF(MINUTE, created_at, UTC_TIMESTAMP(6))) <= 5")[0]; n != "1" {
+		t.Errorf("%s probe rows have a created_at of UTC now, want 1", n)
+	}
+
+	// A replay-safe migration can be sourced twice (here, the ADD COLUMN through PREPARE): nothing changes.
+	before := snapshot(t, existing)
+	source(t, existing, update)
+	if after := snapshot(t, existing); !reflect.DeepEqual(before, after) {
+		t.Error("a second run of the update script changed the database")
+	}
+}
+
+// A migration that writes catalog rows runs on top of the starting catalog, which the creation script loads right
+// after the first migration. Written as an upsert and mirrored in the seed, it gives a new database, and an
+// existing one that takes its update script, the catalog make migrate and make seed give.
+func TestCatalogMigrationRunsOnTopOfTheStartingCatalog(t *testing.T) {
+	first, err := fs.ReadFile(migrations.FS, "0001_rewards_schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	both := fstest.MapFS{
+		"0001_rewards_schema.sql": {Data: first},
+		"0002_extra_category.sql": {Data: []byte(`INSERT INTO rw_categories (id, name, caption, sort_order, active)
+VALUES ('extra', 'Extra', 'Added later', 7, TRUE)
+ON DUPLICATE KEY UPDATE name = 'Extra', caption = 'Added later', sort_order = 7, active = TRUE;
+`)},
+	}
+	seed := catalogseed.Catalog()
+	seed.Categories = append(seed.Categories, repository.SeedCategory{ID: "extra", Name: "Extra", Caption: "Added later"})
+	files, err := sqlscripts.Generate(both, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := map[string]string{}
+	for _, f := range files {
+		script[f.Name] = f.Content
+	}
+	want := reference(t, both, seed)
+
+	fresh := testdb.OpenEmpty(t)
+	source(t, fresh, script[sqlscripts.CreationName])
+	sameCatalog(t, "new database", fresh, want)
+	if n := query(t, fresh, "SELECT COUNT(*) FROM rw_categories")[0]; n != "7" {
+		t.Errorf("a new database has %s categories, want the 6 of the starting catalog and the migration's", n)
+	}
+	if n := query(t, fresh, "SELECT COUNT(*) FROM rw_activities")[0]; n != "16" {
+		t.Errorf("a new database has %s activities, want 16", n)
+	}
+
+	existing := testdb.OpenEmpty(t)
+	source(t, existing, committed(t, sqlscripts.CreationName))
+	source(t, existing, script[sqlscripts.UpdateName("0002_extra_category.sql")])
+	sameCatalog(t, "existing database after the update script", existing, want)
+}
+
+// A run that stops inside the catalog load leaves none of it (one transaction, rolled back when the session
+// ends), so the next run finds an empty catalog and loads all of it. Without the transaction the committed rows
+// would make the catalog non-empty and the rest would never be loaded.
+func TestAStoppedCatalogLoadLeavesNothingAndARerunLoadsAll(t *testing.T) {
+	stmts := statements(t, committed(t, sqlscripts.CreationName))
+	start := -1 // the capture of @rw_catalog_empty, the first statement of the load after START TRANSACTION
+	for i, s := range stmts {
+		if strings.HasPrefix(s, "SET @rw_catalog_empty") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatal("the creation script has no capture of @rw_catalog_empty")
+	}
+	refused := append([]string(nil), stmts...)
+	for i, s := range refused {
+		if strings.Contains(s, "'house-wins', 'house',") {
+			refused[i] = strings.Replace(s, "'house-wins', 'house',", "'house-wins', 'nowhere',", 1)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		stmts   []string
+		wantErr bool
+	}{
+		{"the session ends after five inserts", stmts[:start+1+5], false},
+		{"a row the schema refuses", refused, true},
+	} {
+		db := testdb.OpenEmpty(t)
+		if err := run(db, tc.stmts); (err != nil) != tc.wantErr {
+			t.Fatalf("%s: err = %v, want error: %v", tc.name, err, tc.wantErr)
+		}
+		for _, table := range []string{"rw_categories", "rw_subcategories", "rw_activities"} {
+			if n := query(t, db, "SELECT COUNT(*) FROM "+table)[0]; n != "0" {
+				t.Errorf("%s: %s holds %s rows of a stopped load, want none", tc.name, table, n)
+			}
+		}
+		source(t, db, committed(t, sqlscripts.CreationName))
+		for _, tc2 := range []struct{ q, want string }{
+			{"SELECT COUNT(*) FROM rw_categories", "6"},
+			{"SELECT COUNT(*) FROM rw_subcategories", "15"},
+			{"SELECT COUNT(*) FROM rw_activities", "16"},
+		} {
+			if got := query(t, db, tc2.q)[0]; got != tc2.want {
+				t.Errorf("%s: after the re-run %s = %s, want %s", tc.name, tc2.q, got, tc2.want)
+			}
+		}
+	}
+}
+
+// The catalog's text reads back exactly as the seed has it, in the default sql_mode and under
+// NO_BACKSLASH_ESCAPES, where a backslash escape would not mean what it says.
+func TestEveryValueSurvivesEverySQLMode(t *testing.T) {
+	odd := []string{
+		`O'Neil \ Co`, "two\nlines\r\n", "tab\tand nul\x00and ctrl-z\x1a", `ends with a backslash \`, `\n is not a newline`,
+		`say "hi" and 'bye'`, "සිංහල – தமிழ் 🎉", `100% _like_ ;--`,
+	}
+	one := 1
+	seed := repository.CatalogSeed{
+		Categories:    []repository.SeedCategory{{ID: "c", Name: odd[0], Caption: odd[1]}},
+		Subcategories: []repository.SeedSubcategory{{ID: "s", CategoryID: "c", Name: odd[2]}},
+		Activities: []repository.SeedActivity{{ID: "a", SubcategoryID: "s", Name: odd[3], Hint: odd[4], LimitText: odd[5],
+			Coins: 5, MaxPerYear: &one, Approver: "PEOPLE_OPS", EventGroup: "g"}},
+	}
+	files, err := sqlscripts.Generate(migrations.FS, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := statements(t, files[0].Content)
+	for _, mode := range []struct{ name, set string }{
+		{"default", "SET SESSION sql_mode = @@GLOBAL.sql_mode"},
+		{"NO_BACKSLASH_ESCAPES", "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')"},
+	} {
+		db := testdb.OpenEmpty(t)
+		if err := run(db, stmts, mode.set); err != nil {
+			t.Fatalf("%s: %v", mode.name, err)
+		}
+		var got []string
+		for _, q := range []string{
+			"SELECT name FROM rw_categories", "SELECT caption FROM rw_categories", "SELECT name FROM rw_subcategories",
+			"SELECT name FROM rw_activities", "SELECT hint FROM rw_activities", "SELECT limit_text FROM rw_activities",
+		} {
+			var v string
+			if err := db.QueryRow(q).Scan(&v); err != nil {
+				t.Fatalf("%s: %s: %v", mode.name, q, err)
+			}
+			got = append(got, v)
+		}
+		if !reflect.DeepEqual(got, odd[:6]) {
+			t.Errorf("%s: read back %q, want %q", mode.name, got, odd[:6])
+		}
 	}
 }

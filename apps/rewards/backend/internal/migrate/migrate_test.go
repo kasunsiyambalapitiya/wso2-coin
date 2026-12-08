@@ -17,6 +17,7 @@
 package migrate
 
 import (
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -68,5 +69,16 @@ func TestEmbeddedMigrationsListed(t *testing.T) {
 	latest, err := Latest(migrations.FS)
 	if err != nil || latest != "0001_rewards_schema.sql" {
 		t.Fatalf("latest = %q, %v", latest, err)
+	}
+}
+
+// A deployed database is brought up to date with the SQL under resources/, not with make migrate, so the error
+// the service stops with names both.
+func TestSchemaBehindErrorNamesTheScriptsAndMakeMigrate(t *testing.T) {
+	msg := ErrSchemaBehind.Error()
+	for _, want := range []string{"resources/", "make migrate"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("%q does not mention %q", msg, want)
+		}
 	}
 }

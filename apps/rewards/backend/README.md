@@ -28,7 +28,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
 | `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalogseed` | The starting catalog (design §4), in shelf order: the one list `make seed` and `make sql` both read |
-| `internal/sqlscripts` | The generator behind `make sql` (`Generate`, `Write`) and the unit test that compares `resources/` with its output |
+| `internal/sqlscripts` | The generator behind `make sql` (`Generate`, `Write`, and `Statements`, which reads a script as the mysql client does) and the unit test that compares `resources/` with its output |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) and rejects one (`Reject`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
@@ -400,7 +400,7 @@ file differs from what the generator writes, so a change that adds a migration o
 
 | File | For |
 |---|---|
-| `resources/wso2_coin_rewards_table_creation.sql` | A new, empty database: `SET NAMES utf8mb4`, the `rw_applied_migrations` table, every migration in order (each recorded), then the starting catalog |
+| `resources/wso2_coin_rewards_table_creation.sql` | A new, empty database: `SET NAMES utf8mb4`, the `rw_applied_migrations` table, `0001`, the starting catalog, then every later migration in order (each recorded) |
 | `resources/wso2_coin_rewards_table_update_<NNNN>_<name>.sql` | An existing database: one file per migration after `0001` (none exist yet), holding that migration and its row in `rw_applied_migrations` |
 
 Run each as the schema owner against the Rewards database, before deploying the service version that ships its
@@ -410,9 +410,16 @@ migrations (the service refuses to start until the newest migration is recorded)
 mysql --host=<host> --user=<schema owner> --password <database> < resources/wso2_coin_rewards_table_creation.sql
 ```
 
-- **New environment.** Source the creation script once. It loads the 16 activities only into an empty catalog
-  (`@rw_catalog_empty`, read before the first insert), so running it again never brings back a row that was
-  deleted or changed. The creation script records every migration, so a later `make migrate` finds nothing to do.
+- **Use the `mysql` client, in one session, without `--force`.** The creation script keeps a session variable
+  (`@rw_catalog_empty`), so a tool that opens a new session per statement loads no catalog. With `--force` the
+  client goes on after a failed statement, so the failed migration's tracking row would be written anyway and the
+  migration would count as applied. Without it the client stops at the first error.
+- **New environment.** Source the creation script once. It loads the 16 activities in one transaction, right after
+  `0001`, and only into an empty catalog (`@rw_catalog_empty`, read before the first insert). A run that stops
+  inside the load keeps none of it, so running the script again loads all of it; running it again after a good run
+  never brings back a row that was deleted or changed. The creation script records every migration, so a later
+  `make migrate` finds nothing to do. If `rw_applied_migrations` does not exist the environment counts as new; a
+  database that has tables but no tracking table was not made by `make migrate` or these scripts, so ask first.
 - **Existing environment.** List what is applied, then source, in number order, the update file of each migration
   that is not listed (`0002_x.sql` is `wso2_coin_rewards_table_update_0002_x.sql`):
 
@@ -420,11 +427,17 @@ mysql --host=<host> --user=<schema owner> --password <database> < resources/wso2
   SELECT filename FROM rw_applied_migrations ORDER BY filename;
   ```
 
-  An update file is safe to run twice only as far as its migration is (a `CREATE TABLE IF NOT EXISTS` is; an
-  `ALTER TABLE ... ADD COLUMN` is not), so run it only for a migration the query does not list.
-- **The catalog.** The creation script loads it once. A catalog change for an existing environment is a new numbered
-  migration (an update file carries it), not an edit of `internal/catalogseed` alone, which reaches only new
-  databases and `make seed`.
+  Migrations are written to be safe to replay (`CLAUDE.md`), so an update that stopped halfway is finished by
+  running it again, but run it only for a migration the query does not list.
+- **Check afterwards.** `SELECT filename FROM rw_applied_migrations ORDER BY filename;` ends with the newest file
+  in `migrations/`; `SELECT COUNT(*) FROM rw_install;` is 1; after a creation run `SELECT COUNT(*) FROM
+  rw_activities;` is 16.
+- **The catalog.** The creation script loads the starting catalog once, written for the first migration's schema,
+  and then runs the later migrations on top of it. A catalog change for an existing environment is therefore a new
+  numbered migration (its update file carries it). Such a migration must be replay-safe over the starting catalog
+  (an upsert, `INSERT ... ON DUPLICATE KEY UPDATE`) and the same change goes into `internal/catalogseed`: otherwise
+  `make seed` reverts or retires it on a local database, and a new database would not end up like a deployed one.
+  An edit of `internal/catalogseed` alone reaches only new databases and `make seed`.
 
 `make migrate` and `make seed` stay for local work.
 

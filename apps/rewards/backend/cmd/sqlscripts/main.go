@@ -40,7 +40,7 @@ func main() {
 func run() error {
 	out := flag.String("out", "resources", "directory to write the scripts to")
 	flag.Parse()
-	files, err := sqlscripts.Generate(migrations.FS, catalogseed.Catalog)
+	files, err := sqlscripts.Generate(migrations.FS, catalogseed.Catalog())
 	if err != nil {
 		return err
 	}
