@@ -154,18 +154,25 @@ user assertion in the request context so slog and the clients never import Gin.
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.
 - A PR that changes the database also updates `resources/dbscripts/schema.sql` and adds
-  `resources/dbscripts/migrations/NNNN_<short-feature-description>_<YYYYMMDD>.sql`, besides the Go migration.
-  DevOps run these by hand with the `mysql` client (README, "Database scripts for DevOps"): `schema.sql` into an empty
-  database, or only the new `dbscripts/migrations` files into an existing one. `schema.sql` gets the migration's body
-  appended (without its licence comment), then its `INSERT IGNORE INTO rw_applied_migrations` row; the new file is the
-  same body and row alone. The number counts the files in `dbscripts/migrations` (from `0001`), not the Go migration's
-  number, and the date is the feature's. Both start with `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;` and
-  `SET time_zone = '+00:00';` (a latin1 client would store a CHECK's text as latin1), hold no `DELIMITER` and no stored
-  program, and record the Go migration's file name, because the service refuses to start unless the newest one is
-  recorded. The starting catalog in `schema.sql` (right after `0001`) is a copy of what `cmd/seed` writes, so a change
-  to the seed changes it too. Check with the real `mysql` client in a latin1 session: `schema.sql` into an empty
-  database must give the same `SHOW CREATE TABLE` for every table and the same catalog rows as `make migrate` and
-  `make seed`, and a second run must change nothing.
+  `resources/dbscripts/migrations/NNNN_<short-feature-description>_<YYYYMMDD>.sql`, besides the Go migration. The
+  first `schema.sql` (the emails PR) already holds `0001` and `0002` and came with no file in `dbscripts/migrations`;
+  every later database PR adds one file there, numbered by that folder (from `0001`), not by the Go migration, and
+  dated by the feature. DevOps run these by hand with the `mysql` client (README, "Database scripts for DevOps"):
+  `schema.sql` into an empty database or over one made by `make migrate` before the scripts existed, or only the new
+  `dbscripts/migrations` files into one made from an earlier `schema.sql`. `schema.sql` gets the migration's body
+  appended (without its licence comment), then its `INSERT IGNORE INTO rw_applied_migrations` row. A new file holds,
+  in this order: the licence comment, a header comment (the feature, the PR, the Go migration; start from the last file
+  in the folder), the two `SET` lines, the same body and the same row. Both start with
+  `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;` and `SET time_zone = '+00:00';` (a latin1 client would store a
+  CHECK's text as latin1), hold no `DELIMITER` and no stored program, and record the Go migration's file name, because
+  the service refuses to start unless the newest one is recorded (and checks nothing older). Every statement must be
+  safe to run again (`CREATE TABLE IF NOT EXISTS`, `INSERT IGNORE`): `schema.sql` is sourced over an existing database
+  and a migration file that failed halfway is run again. A migration that cannot be (an `ALTER TABLE`) says so, and
+  how to run it again, in the file's header and in the README. The starting catalog in `schema.sql` (right after
+  `0001`) is a copy of what `cmd/seed` writes, so a change to the seed changes it too. Check with the real `mysql`
+  client in a latin1 session: `schema.sql` into an empty database must give the same `SHOW CREATE TABLE` for every
+  table and the same catalog rows as `make migrate` and `make seed`, a second run must change nothing, and over a
+  database at `0001` (with its seeded catalog) it must record every migration and keep the catalog and the install id.
 - `rw_claims.decided_at` is set exactly when the status is APPROVED or REJECTED (`ck_claims_decided`). A decision
   sets the status and `decided_at` in one statement; a withdrawal leaves it NULL. A test that fakes a decision
   sets `decided_at = UTC_TIMESTAMP(6)` too.
