@@ -21,8 +21,9 @@
 -- dedupe_key makes a queued email idempotent (for example claim_waiting:<claim id>): a second insert with the same
 -- key is ignored. template and dedupe_key are ASCII, set by the code, and compared byte for byte.
 -- to_email compares byte for byte like every stored email (utf8mb4_0900_bin, NO PAD) and is stored lower-cased,
--- which ck_email_outbox_to_email_lower enforces. last_error holds a failure's status or error number, never the
--- email service's response, which can echo an address.
+-- which ck_email_outbox_to_email_lower enforces. last_error holds the reason of a failed send, as apierror.LogSafe
+-- tells it: an HTTP status, a MySQL error number or the transport error text, never the email service's response,
+-- which can echo an address.
 -- payload_json holds what the template needs and never evidence content (no note, link or file).
 -- idx_email_outbox_due serves the sender's claim: PENDING rows whose next_attempt_at has come.
 

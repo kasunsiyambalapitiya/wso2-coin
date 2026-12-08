@@ -76,13 +76,17 @@ user assertion in the request context so slog and the clients never import Gin.
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
-- **Jobs.** Two jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
+- **Jobs.** Three jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
   MySQL `GET_LOCK` per job on its own small pool, one replica at a time. `email_outbox` (every 15 seconds) is built
-  only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `evidence_cleanup` (hourly; its first run is
-  2 minutes after the start, `Job.FirstAfter`, because Stage redeploys more often than hourly) is built only when
-  evidence storage is set up. With neither there are no jobs, and `JOBS_ENABLED=false` turns both off. A new job
-  goes in `backgroundJobs`, uses the per-database lock through the runner and logs failures through
-  `apierror.LogSafe`, as the runner does. User locks are server-wide, so the lock name carries the database
+  only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `email_outbox_retention` (hourly) is built
+  whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
+  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. The two hourly jobs make their first
+  run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
+  always at least one job, and `JOBS_ENABLED=false` turns them all off. A new job goes in `backgroundJobs`, uses the
+  per-database lock through the runner and logs failures through `apierror.LogSafe`, as the runner does.
+  `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
+  `stopGrace` (6 s, longer than the 5 s `markTimeout` of the outbox's mark) before `main` closes the database. User
+  locks are server-wide, so the lock name carries the database
   (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the migrate lock
   `rewards_migrate` stays server-wide.
   `evidence_cleanup` deletes only what is older than `EVIDENCE_ORPHAN_TTL`
@@ -93,10 +97,11 @@ user assertion in the request context so slog and the clients never import Gin.
   `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after the job chose it: the job keeps the
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
-  `email_outbox` (`jobs.Outbox`) sends what the outbox holds, then deletes SENT and FAILED rows created more than
-  30 days ago (500 a run; they hold an address and a name, and the claim's history is the record). Its logs carry
-  the outbox id and the template, or a count (`outbox_sent`, `outbox_failed`, `outbox_pruned`), never an address, a
-  subject or a body.
+  `email_outbox` (`jobs.Outbox`) sends what the outbox holds. `email_outbox_retention` (`jobs.OutboxRetention`)
+  deletes SENT and FAILED rows created more than 30 days ago (500 a run; they hold an address and a name, and the
+  claim's history is the record); the hourly scan needs no index. Their logs carry the outbox id and the template,
+  or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_pruned`), and
+  `err` (a `LogSafe` reason) on a retry or a failure; never an address, a subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
@@ -108,10 +113,14 @@ user assertion in the request context so slog and the clients never import Gin.
   note, link, file or wallet. Payloads and addresses are never logged; the job logs the id and the template. The
   outbox is at-least-once: `jobs.Outbox` leases a batch, marks a delivered row SENT on a context that outlives a
   cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
-  sends). A mailing-list member who sends a People Operations or House claim that is routed to their own list gets
-  its `claim_waiting` email: the backend cannot list a group's members, so it cannot leave them out. M8 still
-  holds, since the queues and the decisions exclude a person's own claim. A new template is a file in
-  `internal/notifications/templates`, a name in `loadTemplates`, a payload type and a case in `notifications.Render`.
+  sends). The lease counts an attempt for every row it takes, so a run that stops before the lease ends hands the
+  rows it never tried back in one statement (`ReleaseEmails`: attempt returned, due at once); only a made send uses
+  a try. The three outcome queries change a PENDING row only, so a late outcome never moves a SENT or FAILED row.
+  A FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member who sends a People
+  Operations or House claim that is routed to their own list gets its `claim_waiting` email: the backend cannot list
+  a group's members, so it cannot leave them out. M8 still holds, since the queues and the decisions exclude a
+  person's own claim. A new template is a file in `internal/notifications/templates`, a name in `loadTemplates`, a
+  payload type and a case in `notifications.Render`.
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`

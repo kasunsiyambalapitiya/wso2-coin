@@ -25,14 +25,14 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`; `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) and rejects one (`Reject`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
-| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it), `Outbox`, the email sender every 15 seconds, and `EvidenceCleanup`, the hourly job (see Background jobs) |
-| `internal/notifications` | The email-service client (`NewEmailClient`, `SendEmail`, `Health`), the debug redirect (`WithDebugRedirect`) and Rewards' two email templates (`Render`); copied from the Swag Store, with Rewards' changes (see Emails) |
+| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it), `Outbox`, the email sender every 15 seconds, `OutboxRetention`, the hourly delete of settled emails, and `EvidenceCleanup`, the hourly cleanup (see Background jobs) |
+| `internal/notifications` | The email-service client (`NewEmailClient`, `SendEmail`, `Health`), the debug redirect (`WithDebugRedirect`) and Rewards' two email templates (`Render`); copied from the Swag Store, with Rewards' changes (see CLAUDE.md) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
 ## Developer guide
@@ -79,8 +79,9 @@ curl -H "x-jwt-assertion: $JWT" -F file=@receipt.pdf http://localhost:8080/evide
 
 `make seed` creates the container only when `EVIDENCE_ACCOUNT_KEY` is set, which the service accepts only for a
 loopback account URL; in Azure, ops create it (see Deployment). The evidence cleanup job runs hourly (its first run
-two minutes after the start) whenever evidence storage is set up, and the email outbox job every 15 seconds whenever
-`EMAIL_BASE_URL` is set (see Emails and Background jobs); `JOBS_ENABLED=false` turns both off for a local run.
+two minutes after the start) whenever evidence storage is set up, the email outbox job every 15 seconds whenever
+`EMAIL_BASE_URL` is set, and the outbox retention job hourly always (see Emails and Background jobs);
+`JOBS_ENABLED=false` turns them all off for a local run.
 
 To call an endpoint, mint an unsigned token. With `AUTH_TOKEN_VALIDATOR_ENABLED=false` the server decodes any JWT
 without checking its signature, and it needs the `email` and `userid` (or, without it, `sub`) claims:
@@ -118,7 +119,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
 | `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: both the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -128,7 +129,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
 | `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent and no contact is shown |
-| `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup |
+| `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host |
 | `DB_PORT` | No | `3306` | MySQL port |
@@ -160,11 +161,11 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
 | `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL. Required with an `http` account URL |
-| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again. Startup logs that once. It uses the shared OAuth2 app |
+| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again (the retention job still deletes the settled ones after 30 days). Startup logs that once. It uses the shared OAuth2 app |
 | `EMAIL_SCOPES` | No | none | Scopes asked for the email service; a comma list |
-| `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email |
+| `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email. One plain ASCII address (the rule of the recipient settings: no list, bracket, quote or colon characters); anything else stops startup, naming the variable but not the address. It is sent as written |
 | `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
-| `REWARDS_WEB_URL` | With `EMAIL_BASE_URL` | none | One WSO2's address, the base of the links in emails (`https`; loopback `http` is allowed). A value that is not a secure URL stops startup |
+| `REWARDS_WEB_URL` | With `EMAIL_BASE_URL` | none | One WSO2's address, the base of the links in emails (`https`; loopback `http` is allowed). A link is this value plus a path, so it takes no query or fragment. A value that is not a secure URL, or that carries a query or a fragment, stops startup |
 
 Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is allowed). With
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` included, must be loopback. Startup never calls
@@ -358,10 +359,28 @@ email is off never gets an email, and no backlog is built to go out when it is s
 claim, a rejection), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
 key (`claim_waiting:<claim id>`) keeps a replayed step from queuing it twice. The `email_outbox` job sends the rows
 (see Background jobs): a failed send is retried after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours, and the
-sixth failure is final (`FAILED`, with the status or error number as its reason, never the service's reply). The
-outbox is at-least-once: an email may very rarely arrive twice (a replica that stops between the send and the
-mark), and one is not lost without a `FAILED` row. `SENT` and `FAILED` rows are deleted after 30 days. No log line
-holds an address, a subject or a body; the job logs the outbox id and the template.
+sixth failure is final (`FAILED`, with its reason: an HTTP status, a MySQL error number or the transport error text,
+never the service's reply). Only a send that was made counts as a failure: a row the job did not get to in a run
+keeps its tries. The outbox is at-least-once: an email may very rarely arrive twice (a replica that stops between
+the send and the mark), and one is not lost without a `FAILED` row. A `SENT` or `FAILED` row is never changed again.
+The `email_outbox_retention` job deletes `SENT` and `FAILED` rows created more than 30 days ago (they hold an
+address and a name), whether email is on or not. No log line holds an address, a subject or a body; the jobs log the
+outbox id and the template, or a count.
+
+**After a long email outage.** The backoff covers about 15 hours, so an outage longer than that leaves its emails
+`FAILED` and they are not tried again. Once the email service is back, queue them again by hand, with a database
+user that may `UPDATE` the table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the
+start of the outage, in UTC:
+
+```sql
+UPDATE rw_email_outbox
+SET status = 'PENDING', attempts = 0, next_attempt_at = UTC_TIMESTAMP(6)
+WHERE status = 'FAILED' AND created_at >= '2026-12-10 00:00:00'
+  AND (last_error IS NULL OR last_error NOT LIKE 'render:%');
+```
+
+The `render:` rows are left out: an email that cannot be rendered fails again whatever the service does. Do this
+within 30 days of the outage: the retention deletes a `FAILED` row 30 days after it was created, and it is gone then.
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
 "[Test copy] " in front, Cc and Bcc are dropped, and a notice at the top of the body names the people it was meant
@@ -374,14 +393,20 @@ seconds, and read them there.
 
 ## Background jobs
 
-Two jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
-is set, so there is a sender). `evidence_cleanup` runs hourly, with its first run two minutes after the replica
-starts (Stage redeploys more often than hourly, so an hourly first tick might never come; that run takes the job's
-lock too), where evidence storage is set up. With neither set up there are no jobs, and `JOBS_ENABLED=false` turns
-both off on a replica. A MySQL `GET_LOCK` per job, taken on a connection from a small pool of its own, lets one
-replica run it at a time; `rw_job_state` keeps the last run and its status. MySQL user locks belong to the server, so
-the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`): environments whose databases
-share one MySQL server never block each other's jobs.
+Three jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
+is set, so there is a sender). `email_outbox_retention` runs hourly, whenever jobs are on, with or without email.
+`evidence_cleanup` runs hourly, where evidence storage is set up. The two hourly jobs make their first run two minutes
+after the replica starts (Stage redeploys more often than hourly, so an hourly first tick might never come; that run
+takes the job's lock too). So with `JOBS_ENABLED` on there is always at least the retention, and `JOBS_ENABLED=false`
+turns all of them off on a replica. A MySQL `GET_LOCK` per job, taken on a connection from a small pool of its own,
+lets one replica run it at a time; `rw_job_state` keeps the last run and its status. MySQL user locks belong to the
+server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`): environments
+whose databases share one MySQL server never block each other's jobs.
+
+On a shutdown the server stops starting runs and waits for the ones in progress until its 15-second deadline (shared
+with the draining of requests). Runs still going then are cancelled, and it waits up to six seconds more for them (a
+delivered email's mark has five), so the database is not closed under a write that is still landing; a run that does
+not stop in that time is given up on and logged.
 
 ### email_outbox
 
@@ -389,10 +414,20 @@ Each run claims up to 20 due rows, the one due longest ago first (`FOR UPDATE SK
 minutes, counting the attempt, so a replica that stops mid-send leaves rows that come due again. It renders and sends
 each, marks it `SENT` (on a context that outlives a cancelled run, so a shutdown does not leave a delivered row
 pending), and retries or fails as described under Emails. A render failure (an unknown template, a payload that is
-not JSON) is `FAILED` at once. No send starts in the last minute of a lease, so a batch that runs long (a slow email service) does not
-reach the time its rows can be claimed again; the rows left come due when the lease is over. After the sends the run deletes up to 500
-`SENT` and `FAILED` rows created more than 30 days ago. The log lines carry an id and a template, or a count
-(`outbox_sent`, `outbox_failed`, `outbox_pruned`), and nothing else.
+not JSON) is `FAILED` at once. No send starts in the last minute of a lease, so a batch that runs long (a slow email
+service) does not reach the time its rows can be claimed again; the rows it did not get to are handed back in one
+statement, with the attempt the lease counted returned, and come due at once. The log lines carry the outbox id and
+the template: `outbox_sent`; `outbox_send_retry` and `outbox_failed`, which also carry `err`, the reason kept on the
+row; and `outbox_lease_nearly_over`, which carries `left`, the number of rows it did not start. Nothing else.
+
+### email_outbox_retention
+
+Each run deletes up to 500 `SENT` and `FAILED` rows created more than 30 days ago, oldest first, because a row holds
+an address and a name and nothing reads it once the email is settled (the claim's history is the record). A `PENDING`
+row is never deleted, however old. It is a job of its own, with its own lock, so the 30 days hold whether email is
+on, off or down. 500 an hour is 12,000 a day, far more than Rewards queues. It scans the table once an hour and
+needs no index for that. Its log line, `outbox_pruned`, carries `deleted`, a count,
+and is written only when something was deleted.
 
 ### evidence_cleanup
 
@@ -469,7 +504,7 @@ first deploy, and again for each environment:
   removes what no claim took.
 - **Email (once per environment).** Run `make migrate` before the deploy: `0002` creates `rw_email_outbox`, and the
   service refuses to start until the newest migration is applied. The service's database user needs DML on
-  `rw_email_outbox`, `DELETE` included (the outbox job deletes settled rows after 30 days). Set `EMAIL_BASE_URL`,
+  `rw_email_outbox`, `DELETE` included (`email_outbox_retention` deletes settled rows after 30 days), and `UPDATE` if ops will re-queue failed emails by hand. Set `EMAIL_BASE_URL`,
   `EMAIL_FROM_ADDRESS` (the email service accepts one pre-approved sender), `REWARDS_WEB_URL`,
   `REWARDS_PEOPLE_OPS_EMAIL` and `REWARDS_HOUSE_APPROVER_EMAILS`; the shared OAuth2 app must be allowed to call the
   email service (`EMAIL_SCOPES` if it needs one). Set `EMAIL_DEBUG_RECIPIENTS` in every environment but production.
