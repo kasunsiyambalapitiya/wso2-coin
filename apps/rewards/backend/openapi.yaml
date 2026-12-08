@@ -1385,7 +1385,7 @@ paths:
         "404":
           "$ref": "#/components/responses/Error"
         "409":
-          description: "version_conflict: the activity was written since the caller read it (\"Someone changed this activity. Reload to see their change.\"); automatic_activity: the activity is automatic (tenure) and refuses every write"
+          description: "version_conflict: the activity was written since the caller read it (\"Someone changed this activity. Reload to see their change.\"); automatic_activity: the activity is automatic (tenure) and refuses every write, whatever the body: it is decided before the field rules, so the activity read from the tree and sent back unchanged is 409 and not a 400 approver_not_allowed"
           content:
             application/json:
               schema:

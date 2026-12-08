@@ -166,6 +166,10 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 	a.expect(400, "", "PUT", "/admin/activities/fire-warden", `{"version": 1, "name": "X", "coins": 1, "approver": "LEAD"}`) // no hint, yearly limit, limit wording or hackathon
 	a.expect(400, "", "POST", "/admin/categories", `{"name": "X"}`)                                                          // no caption
 	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("X", 1, "LEAD"))
+	// The activity as GET /admin/catalog shows it, sent back unchanged (its approver is AUTOMATIC), and one the field
+	// rules would refuse: 409 for the activity, not 400 for a field.
+	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("3 months of service (once)", 5, "AUTOMATIC"))
+	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("", 0, "AUTOMATIC"))
 	a.expect(409, "automatic_activity", "POST", "/admin/activities/tenure-3-months/move", `{"direction": "up"}`)
 
 	// An edit at the version read is 200 and bumps it; the same version again is a stale one.

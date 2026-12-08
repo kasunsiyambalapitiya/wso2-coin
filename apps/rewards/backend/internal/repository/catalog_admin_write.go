@@ -438,9 +438,17 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 }
 
 // UpdateActivity replaces an activity's editable fields. ErrAutomaticActivity for an AUTOMATIC one, whatever the
-// version. The claims already sent keep the coins, name and limit they were sent with (M11). As for UpdateCategory,
-// fields it already has change nothing.
+// version and whatever the fields, so it is decided before the field rules: an AUTOMATIC activity read from the tree
+// and sent back unchanged has the approver AUTOMATIC, which the rules refuse for any other activity (400
+// approver_not_allowed), and the documented answer is 409 automatic_activity. The claims already sent keep the
+// coins, name and limit they were sent with (M11). As for UpdateCategory, fields it already has change nothing.
 func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version int, f catalog.ActivityFields) (item *AdminActivity, changed bool, err error) {
+	// The flag never changes for a row, so it is read without a lock here; the transaction below checks it again
+	// under the row lock. An unknown id (or a failed read, which the transaction meets again) falls through: the field
+	// rules come before its 404, as they do for every other write.
+	if row, err := s.q.GetActivity(ctx, id); err == nil && row.Automatic {
+		return nil, false, ErrAutomaticActivity
+	}
 	f, err = catalog.CheckActivity(f)
 	if err != nil {
 		return nil, false, err

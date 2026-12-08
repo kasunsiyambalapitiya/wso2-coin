@@ -580,6 +580,31 @@ func TestAutomaticActivityReadOnly(t *testing.T) {
 	if _, _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", 99, f); !errors.Is(err, repository.ErrAutomaticActivity) {
 		t.Errorf("update with a stale version = %v, want ErrAutomaticActivity", err)
 	}
+	// The activity as GET /admin/catalog shows it, sent back unchanged, and one with a field the rules refuse: the
+	// refusal of the activity comes before the field rules (the approver AUTOMATIC is one of them for any other
+	// activity), not after.
+	read := adminActivity(t, s, "tenure-3-months")
+	if _, _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", read.Version, read.Fields); !errors.Is(err, repository.ErrAutomaticActivity) {
+		t.Errorf("update with the activity's own fields = %v, want ErrAutomaticActivity", err)
+	}
+	bad := read.Fields
+	bad.Coins = 0
+	bad.Name = ""
+	if _, _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", 0, bad); !errors.Is(err, repository.ErrAutomaticActivity) {
+		t.Errorf("update with fields the rules refuse = %v, want ErrAutomaticActivity", err)
+	}
+	// The field rules still come first for any other activity, and for an unknown one (404 is the store's, after them).
+	var fe *catalog.FieldError
+	other := read.Fields
+	if _, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, other); !errors.As(err, &fe) || fe.Code != "approver_not_allowed" {
+		t.Errorf("update of an ordinary activity to AUTOMATIC = %v, want approver_not_allowed", err)
+	}
+	if _, _, err := s.UpdateActivity(ctx, ada, "nowhere", 0, bad); !errors.As(err, &fe) {
+		t.Errorf("update of an unknown activity with bad fields = %v, want a field error", err)
+	}
+	if _, _, err := s.UpdateActivity(ctx, ada, "nowhere", 0, fields("Fine")); !errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("update of an unknown activity = %v, want ErrNotFound", err)
+	}
 	for _, up := range []bool{true, false} {
 		if _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, "tenure-3-months", up); !errors.Is(err, repository.ErrAutomaticActivity) {
 			t.Errorf("move up=%v = %v, want ErrAutomaticActivity", up, err)
