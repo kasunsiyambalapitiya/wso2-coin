@@ -42,8 +42,8 @@ func TestFakeEmail(t *testing.T) {
 	srv := newTestServer(t)
 	// encoding/json sends the []byte template as base64, as the real client does.
 	status, body := call(t, srv, http.MethodPost, "/send-email", map[string]any{
-		"to": []string{"a@wso2.com", "b@wso2.com"}, "cc": []string{"c@wso2.com"}, "replyTo": []string{"ops@wso2.com"},
-		"from": "rewards@wso2.com", "subject": "Rewards claim RW-0012", "template": []byte("<p>Hello</p>"),
+		"to": []string{"a@example.com", "b@example.com"}, "cc": []string{"c@example.com"}, "replyTo": []string{"ops@example.com"},
+		"from": "rewards@example.com", "subject": "Rewards claim RW-0012", "template": []byte("<p>Hello</p>"),
 	}, "")
 	if status != http.StatusOK {
 		t.Fatalf("send = %d %s", status, body)
@@ -54,13 +54,13 @@ func TestFakeEmail(t *testing.T) {
 
 	_, body = call(t, srv, http.MethodGet, "/sent", nil, "")
 	got := decode[[]sentJSON](t, body)
-	if len(got) != 1 || got[0].Subject != "Rewards claim RW-0012" || got[0].HTML != "<p>Hello</p>" || strings.Join(got[0].To, ",") != "a@wso2.com,b@wso2.com" {
+	if len(got) != 1 || got[0].Subject != "Rewards claim RW-0012" || got[0].HTML != "<p>Hello</p>" || strings.Join(got[0].To, ",") != "a@example.com,b@example.com" {
 		t.Fatalf("sent = %s", body)
 	}
 
 	for i := range 60 {
 		call(t, srv, http.MethodPost, "/send-email", map[string]any{
-			"to": []string{"a@wso2.com"}, "from": "r@wso2.com", "subject": fmt.Sprint("n", i), "template": []byte("x"),
+			"to": []string{"a@example.com"}, "from": "r@example.com", "subject": fmt.Sprint("n", i), "template": []byte("x"),
 		}, "")
 	}
 	_, body = call(t, srv, http.MethodGet, "/sent", nil, "")
@@ -75,10 +75,10 @@ func TestFakeEmailRejectsBadBody(t *testing.T) {
 	if status, _ := call(t, srv, http.MethodPost, "/send-email", map[string]any{"to": []string{}, "subject": "S"}, ""); status != http.StatusBadRequest {
 		t.Errorf("no recipients = %d, want 400", status)
 	}
-	if status, _ := call(t, srv, http.MethodPost, "/send-email", map[string]any{"to": []string{"a@wso2.com"}}, ""); status != http.StatusBadRequest {
+	if status, _ := call(t, srv, http.MethodPost, "/send-email", map[string]any{"to": []string{"a@example.com"}}, ""); status != http.StatusBadRequest {
 		t.Errorf("no subject = %d, want 400", status)
 	}
-	if status, _ := call(t, srv, http.MethodPost, "/send-email", map[string]any{"to": []string{"a@wso2.com"}, "subject": "S", "typo": 1}, ""); status != http.StatusBadRequest {
+	if status, _ := call(t, srv, http.MethodPost, "/send-email", map[string]any{"to": []string{"a@example.com"}, "subject": "S", "typo": 1}, ""); status != http.StatusBadRequest {
 		t.Errorf("an unknown field = %d, want 400", status)
 	}
 }

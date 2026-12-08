@@ -86,8 +86,8 @@ func TestNewEmailOn(t *testing.T) {
 
 	cfg := &Config{
 		Email:            upstreamConfig{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "cid", ClientSecret: "secret"},
-		EmailFromAddress: "rewards@wso2.com",
-		EmailDebug:       []string{"dev@wso2.com"},
+		EmailFromAddress: "rewards@example.com",
+		EmailDebug:       []string{"dev@example.com"},
 	}
 	queue := &switchStub{}
 	sender, probe := newEmail(cfg, queue)
@@ -97,10 +97,10 @@ func TestNewEmailOn(t *testing.T) {
 	if probe.Name != "email" || probe.Check(context.Background()) != handler.StatusOK {
 		t.Fatalf("probe = %q, want email ok", probe.Name)
 	}
-	if err := sender.SendEmail(context.Background(), []string{"lead@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil); err != nil {
+	if err := sender.SendEmail(context.Background(), []string{"lead@example.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(sentTo) != 1 || sentTo[0] != "dev@wso2.com" {
+	if len(sentTo) != 1 || sentTo[0] != "dev@example.com" {
 		t.Fatalf("the email service was asked to send to %v, want only the debug recipient", sentTo)
 	}
 	if strings.Contains(logs.String(), "not configured") {
@@ -152,7 +152,7 @@ func TestNewEmailClientTimeoutIsTheCap(t *testing.T) {
 
 	cfg := &Config{
 		Email:            upstreamConfig{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "cid", ClientSecret: "secret"},
-		EmailFromAddress: "rewards@wso2.com",
+		EmailFromAddress: "rewards@example.com",
 		UpstreamTimeout:  10 * time.Minute,
 	}
 	sender, _ := newEmail(cfg, &switchStub{})
@@ -161,7 +161,7 @@ func TestNewEmailClientTimeoutIsTheCap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	begun := time.Now()
-	err := sender.SendEmail(ctx, []string{"lead@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
+	err := sender.SendEmail(ctx, []string{"lead@example.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
 	if err == nil {
 		t.Fatal("SendEmail = nil, want the timeout")
 	}
@@ -176,8 +176,8 @@ func TestNewEmailClientTimeoutIsTheCap(t *testing.T) {
 // list is empty has no group.
 func TestNewRecipients(t *testing.T) {
 	cfg := &Config{
-		PeopleOpsEmail:      "people-ops@wso2.com",
-		HouseApproverEmails: map[int]string{3: "house-3@wso2.com", 4: "house-4@wso2.com", 9: "house-9@wso2.com"},
+		PeopleOpsEmail:      "people-ops@example.com",
+		HouseApproverEmails: map[int]string{3: "house-3@example.com", 4: "house-4@example.com", 9: "house-9@example.com"},
 		Access: handler.AccessConfig{
 			PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"},
 			HouseGroups: map[int][]string{3: {"h3"}, 4: {}, 5: {"h5"}}, // 4 has an address but an empty group list; 5 has no address
@@ -191,12 +191,12 @@ func TestNewRecipients(t *testing.T) {
 		in   catalog.Resolved
 		want string
 	}{
-		"lead":                         {catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com"}, "lead@wso2.com"},
-		"people ops":                   {catalog.Resolved{Kind: catalog.ApproverPeopleOps}, "people-ops@wso2.com"},
-		"House with a group":           {house(3), "house-3@wso2.com"},
-		"House with an empty group":    {house(4), "people-ops@wso2.com"},
-		"House with a group, no email": {house(5), "people-ops@wso2.com"},
-		"House with an email only":     {house(9), "people-ops@wso2.com"},
+		"lead":                         {catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@example.com"}, "lead@example.com"},
+		"people ops":                   {catalog.Resolved{Kind: catalog.ApproverPeopleOps}, "people-ops@example.com"},
+		"House with a group":           {house(3), "house-3@example.com"},
+		"House with an empty group":    {house(4), "people-ops@example.com"},
+		"House with a group, no email": {house(5), "people-ops@example.com"},
+		"House with an email only":     {house(9), "people-ops@example.com"},
 	} {
 		if got := r.For(tc.in); got != tc.want {
 			t.Errorf("%s: For = %q, want %q", name, got, tc.want)

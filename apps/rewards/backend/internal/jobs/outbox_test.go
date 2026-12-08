@@ -173,7 +173,7 @@ func (m *mailSender) SendEmail(_ context.Context, to, _, _, replyTo []string, su
 	return m.err
 }
 
-const peopleOps = "people-ops@wso2.com"
+const peopleOps = "people-ops@example.com"
 
 func waitingEmail(id int64, to string, attempts int) repository.OutboxEmail {
 	payload := `{"claimNo":"RW-0012","employeeName":"Sam Lee","activityName":"Conference talk","coins":50,` +
@@ -213,7 +213,7 @@ func logLines(t *testing.T) func() []map[string]any {
 // A queued email is rendered and sent to its recipient, with People Operations as the reply-to, then marked sent.
 func TestOutboxRunSends(t *testing.T) {
 	captureLogs(t) // the job logs each email; this test is about what it does with it
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0))
+	store := newFakeOutbox(waitingEmail(1, "lead@example.com", 0))
 	sender := &mailSender{}
 	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestOutboxRunSends(t *testing.T) {
 	if len(sender.subjects) != 1 || !strings.Contains(sender.subjects[0], "RW-0012") {
 		t.Fatalf("subjects = %q, want one naming RW-0012", sender.subjects)
 	}
-	if !slices.Equal(sender.to[0], []string{"lead@wso2.com"}) || !slices.Equal(sender.replyTo[0], []string{peopleOps}) {
+	if !slices.Equal(sender.to[0], []string{"lead@example.com"}) || !slices.Equal(sender.replyTo[0], []string{peopleOps}) {
 		t.Fatalf("to %v, reply-to %v", sender.to[0], sender.replyTo[0])
 	}
 }
@@ -232,7 +232,7 @@ func TestOutboxRunSends(t *testing.T) {
 // Without a People Operations address the email carries no reply-to at all, not an empty one.
 func TestOutboxRunWithoutReplyTo(t *testing.T) {
 	captureLogs(t) // the job logs each email; this test is about what it does with it
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0))
+	store := newFakeOutbox(waitingEmail(1, "lead@example.com", 0))
 	sender := &mailSender{}
 	o := NewOutbox(store, sender, notifications.Common{WebURL: "https://one.example"}, "")
 	if err := o.Run(context.Background()); err != nil {
@@ -247,7 +247,7 @@ func TestOutboxRunWithoutReplyTo(t *testing.T) {
 func TestOutboxRunBacksOffThenFails(t *testing.T) {
 	captureLogs(t) // the job logs each email; this test is about what it does with it
 	now := time.Unix(1_800_000_000, 0)
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0))
+	store := newFakeOutbox(waitingEmail(1, "lead@example.com", 0))
 	sender := &mailSender{err: errors.New("email service is down")}
 	o := newOutbox(store, sender, now)
 
@@ -280,10 +280,10 @@ func TestOutboxRunBacksOffThenFails(t *testing.T) {
 func TestOutboxRunRenderFailureFailsAtOnce(t *testing.T) {
 	captureLogs(t) // the job logs each email; this test is about what it does with it
 	bad := []repository.OutboxEmail{
-		{ID: 1, Template: "nope", To: "x@wso2.com", Payload: []byte(`{}`)},
-		{ID: 2, Template: notifications.TemplateClaimWaiting, To: "x@wso2.com", Payload: []byte(`not json`)},
+		{ID: 1, Template: "nope", To: "x@example.com", Payload: []byte(`{}`)},
+		{ID: 2, Template: notifications.TemplateClaimWaiting, To: "x@example.com", Payload: []byte(`not json`)},
 	}
-	store := newFakeOutbox(append(bad, waitingEmail(3, "lead@wso2.com", 0))...)
+	store := newFakeOutbox(append(bad, waitingEmail(3, "lead@example.com", 0))...)
 	sender := &mailSender{}
 	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
 		t.Fatal(err)
@@ -300,7 +300,7 @@ func TestOutboxRunRenderFailureFailsAtOnce(t *testing.T) {
 // An email-service body can echo a recipient and a MySQL message quotes a key, so neither is logged or stored, and
 // no line holds an address, a subject or the body.
 func TestOutboxRunLogsIDTemplateAndSafeErrorsOnly(t *testing.T) {
-	const address = "lead@wso2.com"
+	const address = "lead@example.com"
 	lines := logLines(t)
 	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry '" + address + "' for key 'rw_email_outbox.uq_email_outbox_dedupe'"}
 	for name, tc := range map[string]struct {
@@ -362,7 +362,7 @@ func TestOutboxRunLogsIDTemplateAndSafeErrorsOnly(t *testing.T) {
 // A render failure is logged by its text through LogSafe too, with the id and the template only.
 func TestOutboxRunLogsRenderFailure(t *testing.T) {
 	lines := logLines(t)
-	store := newFakeOutbox(repository.OutboxEmail{ID: 4, Template: "nope", To: "x@wso2.com", Payload: []byte(`{}`)})
+	store := newFakeOutbox(repository.OutboxEmail{ID: 4, Template: "nope", To: "x@example.com", Payload: []byte(`{}`)})
 	if err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestOutboxRunLogsRenderFailure(t *testing.T) {
 // LogSafe), and a claim that fails sends nothing.
 func TestOutboxRunStoreFailures(t *testing.T) {
 	lines := logLines(t)
-	store := newFakeOutbox(waitingEmail(5, "lead@wso2.com", 0))
+	store := newFakeOutbox(waitingEmail(5, "lead@example.com", 0))
 	if err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -392,13 +392,13 @@ func TestOutboxRunStoreFailures(t *testing.T) {
 	}
 
 	boom := errors.New("db down")
-	store = newFakeOutbox(waitingEmail(6, "lead@wso2.com", 0))
+	store = newFakeOutbox(waitingEmail(6, "lead@example.com", 0))
 	store.marked = boom
 	if err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("EmailSent failed: Run = %v, want the store's error", err)
 	}
 
-	store = newFakeOutbox(waitingEmail(6, "lead@wso2.com", 0))
+	store = newFakeOutbox(waitingEmail(6, "lead@example.com", 0))
 	store.claimed = boom
 	sender := &mailSender{}
 	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); !errors.Is(err, boom) || len(sender.subjects) != 0 {
@@ -411,7 +411,7 @@ func TestOutboxRunStoreFailures(t *testing.T) {
 // that outlives the cancellation, with a short timeout of its own.
 func TestOutboxRunMarksSentAfterCancel(t *testing.T) {
 	captureLogs(t)
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0))
+	store := newFakeOutbox(waitingEmail(1, "lead@example.com", 0))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sender := &mailSender{onSend: cancel} // the shutdown deadline comes while the send is in flight
@@ -437,8 +437,8 @@ func TestOutboxRunStopsBeforeTheLeaseEnds(t *testing.T) {
 	t0 := time.Unix(1_800_000_000, 0)
 	clock := t0
 	store := newFakeOutbox(
-		waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 0), waitingEmail(3, "lead@wso2.com", 0),
-		waitingEmail(4, "lead@wso2.com", 0), waitingEmail(5, "lead@wso2.com", 0))
+		waitingEmail(1, "lead@example.com", 0), waitingEmail(2, "lead@example.com", 0), waitingEmail(3, "lead@example.com", 0),
+		waitingEmail(4, "lead@example.com", 0), waitingEmail(5, "lead@example.com", 0))
 	sender := &mailSender{onSend: func() { clock = clock.Add(90 * time.Second) }} // a slow email service
 	o := newOutbox(store, sender, t0)
 	o.now = func() time.Time { return clock }
@@ -477,7 +477,7 @@ func TestOutboxRunStopsBeforeTheLeaseEnds(t *testing.T) {
 func TestOutboxRunReleasesNothingWhenEveryRowWasTried(t *testing.T) {
 	captureLogs(t)
 	now := time.Unix(1_800_000_000, 0)
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 3))
+	store := newFakeOutbox(waitingEmail(1, "lead@example.com", 0), waitingEmail(2, "lead@example.com", 3))
 	if err := newOutbox(store, &mailSender{err: errors.New("down")}, now).Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -487,7 +487,7 @@ func TestOutboxRunReleasesNothingWhenEveryRowWasTried(t *testing.T) {
 
 	boom := errors.New("db down")
 	clock := now
-	store = newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 0))
+	store = newFakeOutbox(waitingEmail(1, "lead@example.com", 0), waitingEmail(2, "lead@example.com", 0))
 	store.releaseErr = boom
 	o := newOutbox(store, &mailSender{onSend: func() { clock = clock.Add(5 * time.Minute) }}, now)
 	o.now = func() time.Time { return clock }
@@ -500,7 +500,7 @@ func TestOutboxRunReleasesNothingWhenEveryRowWasTried(t *testing.T) {
 func batchOf(n int) []repository.OutboxEmail {
 	var list []repository.OutboxEmail
 	for i := range n {
-		list = append(list, waitingEmail(int64(i+1), "lead@wso2.com", 0))
+		list = append(list, waitingEmail(int64(i+1), "lead@example.com", 0))
 	}
 	return list
 }
@@ -658,7 +658,7 @@ func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
 	captureLogs(t)
 	for name, attempts := range map[string]int{"retry": 0, "failure": 5} {
 		t.Run(name, func(t *testing.T) {
-			store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", attempts), waitingEmail(2, "lead@wso2.com", attempts))
+			store := newFakeOutbox(waitingEmail(1, "lead@example.com", attempts), waitingEmail(2, "lead@example.com", attempts))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			store.beforeWrite = cancel
@@ -686,7 +686,7 @@ func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
 // go as usual, and the settled one is neither retried nor handed back.
 func TestOutboxRunSkipsAWaitingEmailOfAClaimThatIsNoLongerWaiting(t *testing.T) {
 	lines := logLines(t)
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 0), waitingEmail(3, "lead@wso2.com", 0))
+	store := newFakeOutbox(waitingEmail(1, "lead@example.com", 0), waitingEmail(2, "lead@example.com", 0), waitingEmail(3, "lead@example.com", 0))
 	store.stale = map[int64]bool{2: true}
 	sender := &mailSender{}
 	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
@@ -724,7 +724,7 @@ func TestOutboxRunSkipsAWaitingEmailOfAClaimThatIsNoLongerWaiting(t *testing.T) 
 func TestOutboxRunChecksOnlyWaitingEmails(t *testing.T) {
 	captureLogs(t)
 	payload, _ := json.Marshal(notifications.ClaimDecisionEmail{ClaimNo: "RW-0012", FirstName: "Sam", ActivityName: "Talk", Coins: 50, Reason: "No", DeciderName: "Nimal"})
-	store := newFakeOutbox(repository.OutboxEmail{ID: 1, Template: notifications.TemplateClaimRejected, To: "sam@wso2.com", Payload: payload})
+	store := newFakeOutbox(repository.OutboxEmail{ID: 1, Template: notifications.TemplateClaimRejected, To: "sam@example.com", Payload: payload})
 	store.stale = map[int64]bool{1: true} // would be skipped if it were asked about
 	if err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
 		t.Fatal(err)

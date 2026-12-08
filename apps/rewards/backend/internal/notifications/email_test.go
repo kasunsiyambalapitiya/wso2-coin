@@ -72,7 +72,7 @@ func newFakeEmailService(t *testing.T) *fakeEmailService {
 func (f *fakeEmailService) client() *EmailClient {
 	return NewEmailClient(EmailConfig{
 		BaseURL: f.srv.URL + "/", TokenURL: f.srv.URL + "/token", ClientID: "c", ClientSecret: "s",
-		FromAddress: "rewards@wso2.com", Timeout: 5 * time.Second,
+		FromAddress: "rewards@example.com", Timeout: 5 * time.Second,
 	})
 }
 
@@ -96,8 +96,8 @@ func TestSendEmailWireBody(t *testing.T) {
 	f := newFakeEmailService(t)
 	ctx := reqctx.WithCorrelationID(context.Background(), "corr-1")
 	att := []EmailAttachment{{ContentName: "a.txt", ContentType: "text/plain", Attachment: []byte("hi")}}
-	err := f.client().SendEmail(ctx, []string{"to@wso2.com"}, []string{"cc@wso2.com"}, []string{"bcc@wso2.com"},
-		[]string{"contact@wso2.com"}, "Subject", "<p>Hello</p>", att)
+	err := f.client().SendEmail(ctx, []string{"to@example.com"}, []string{"cc@example.com"}, []string{"bcc@example.com"},
+		[]string{"contact@example.com"}, "Subject", "<p>Hello</p>", att)
 	if err != nil {
 		t.Fatalf("SendEmail: %v", err)
 	}
@@ -127,10 +127,10 @@ func TestSendEmailWireBody(t *testing.T) {
 	if err := json.Unmarshal(c.body, &got); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	if len(got.To) != 1 || got.To[0] != "to@wso2.com" || len(got.CC) != 1 || len(got.BCC) != 1 || len(got.ReplyTo) != 1 {
+	if len(got.To) != 1 || got.To[0] != "to@example.com" || len(got.CC) != 1 || len(got.BCC) != 1 || len(got.ReplyTo) != 1 {
 		t.Errorf("recipients = %+v", got)
 	}
-	if got.From != "rewards@wso2.com" || got.Subject != "Subject" {
+	if got.From != "rewards@example.com" || got.Subject != "Subject" {
 		t.Errorf("from/subject = %q / %q", got.From, got.Subject)
 	}
 	if string(got.Template) != "<p>Hello</p>" {
@@ -148,7 +148,7 @@ func TestSendEmailWireBody(t *testing.T) {
 
 func TestSendEmailOmitsEmptyOptionalFields(t *testing.T) {
 	f := newFakeEmailService(t)
-	if err := f.client().SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "S", "<p>x</p>", nil); err != nil {
+	if err := f.client().SendEmail(context.Background(), []string{"to@example.com"}, nil, nil, nil, "S", "<p>x</p>", nil); err != nil {
 		t.Fatalf("SendEmail: %v", err)
 	}
 	c := f.only(t)
@@ -174,7 +174,7 @@ func TestSendEmailOmitsEmptyOptionalFields(t *testing.T) {
 func TestSendEmailNon2xxIsAPIError(t *testing.T) {
 	f := newFakeEmailService(t)
 	f.answer(http.StatusBadGateway, `{"message":"smtp down"}`)
-	err := f.client().SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "S", "<p>x</p>", nil)
+	err := f.client().SendEmail(context.Background(), []string{"to@example.com"}, nil, nil, nil, "S", "<p>x</p>", nil)
 	var ae *apierror.Error
 	if !errors.As(err, &ae) {
 		t.Fatalf("err = %v, want *apierror.Error", err)
@@ -190,7 +190,7 @@ func TestSendEmailValidates(t *testing.T) {
 	if err := c.SendEmail(context.Background(), nil, nil, nil, nil, "S", "<p>x</p>", nil); err == nil {
 		t.Error("no recipients: want error")
 	}
-	if err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "", "<p>x</p>", nil); err == nil {
+	if err := c.SendEmail(context.Background(), []string{"to@example.com"}, nil, nil, nil, "", "<p>x</p>", nil); err == nil {
 		t.Error("no subject: want error")
 	}
 	f.mu.Lock()
@@ -247,8 +247,8 @@ func TestEmailServiceRedirectIsNotFollowed(t *testing.T) {
 	}))
 	defer redirecting.Close()
 	c := NewEmailClient(EmailConfig{BaseURL: redirecting.URL, TokenURL: redirecting.URL + "/token", ClientID: "c",
-		ClientSecret: "s", FromAddress: "rewards@wso2.com", Timeout: 5 * time.Second})
-	err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
+		ClientSecret: "s", FromAddress: "rewards@example.com", Timeout: 5 * time.Second})
+	err := c.SendEmail(context.Background(), []string{"to@example.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
 	if err == nil {
 		t.Fatal("a redirect answer was accepted")
 	}
@@ -279,8 +279,8 @@ func TestEmailTokenEndpointRedirectIsNotFollowed(t *testing.T) {
 	defer svc.Close()
 
 	c := NewEmailClient(EmailConfig{BaseURL: svc.URL, TokenURL: tokens.URL + "/token", ClientID: "c", ClientSecret: "s",
-		FromAddress: "rewards@wso2.com", Timeout: 5 * time.Second})
-	if err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil); err == nil {
+		FromAddress: "rewards@example.com", Timeout: 5 * time.Second})
+	if err := c.SendEmail(context.Background(), []string{"to@example.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil); err == nil {
 		t.Fatal("a redirecting token endpoint was accepted")
 	}
 	if hits.Load() != 0 {
@@ -291,7 +291,7 @@ func TestEmailTokenEndpointRedirectIsNotFollowed(t *testing.T) {
 // What the outbox job logs for a failed send is apierror.LogSafe(err). Neither an email-service body nor a
 // token endpoint's text, which can echo an address, may be in it.
 func TestSendEmailFailuresLogNoBody(t *testing.T) {
-	const echoed = "jane.doe@wso2.com"
+	const echoed = "jane.doe@example.com"
 
 	f := newFakeEmailService(t)
 	f.answer(http.StatusBadRequest, `{"message":"bad recipient `+echoed+`"}`)
@@ -307,7 +307,7 @@ func TestSendEmailFailuresLogNoBody(t *testing.T) {
 	}))
 	defer tokens.Close()
 	c := NewEmailClient(EmailConfig{BaseURL: f.srv.URL, TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s",
-		FromAddress: "rewards@wso2.com", Timeout: 5 * time.Second})
+		FromAddress: "rewards@example.com", Timeout: 5 * time.Second})
 	err = c.SendEmail(context.Background(), []string{echoed}, nil, nil, nil, "S", "<p>x</p>", nil)
 	if err == nil {
 		t.Fatal("a refused token was accepted")

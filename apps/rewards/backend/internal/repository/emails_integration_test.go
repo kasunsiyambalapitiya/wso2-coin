@@ -101,12 +101,12 @@ func notified(t *testing.T, s *repository.Store, email, activityID, date, notify
 	return n
 }
 
-// employeesUnderNimal answers every email as an active employee of House 3 (Phoenix) whose lead is lead@wso2.com.
+// employeesUnderNimal answers every email as an active employee of House 3 (Phoenix) whose lead is lead@example.com.
 type employeesUnderNimal struct{}
 
 func (employeesUnderNimal) Lookup(_ context.Context, email string) (*hr.Employee, error) {
 	house := 3
-	return &hr.Employee{WorkEmail: email, EmployeeStatus: "Active", ManagerEmail: "lead@wso2.com", HouseID: &house, House: "Phoenix"}, nil
+	return &hr.Employee{WorkEmail: email, EmployeeStatus: "Active", ManagerEmail: "lead@example.com", HouseID: &house, House: "Phoenix"}, nil
 }
 
 // emailService is the send-claim service over the real store, with the mailboxes of the tests.
@@ -118,8 +118,8 @@ func emailService(s *repository.Store, recipients submit.Recipients) *submit.Ser
 }
 
 var testMailboxes = approvals.Recipients{
-	PeopleOps:     "people-ops@wso2.com",
-	HouseEmails:   map[int]string{3: "house-3@wso2.com"},
+	PeopleOps:     "people-ops@example.com",
+	HouseEmails:   map[int]string{3: "house-3@example.com"},
 	GroupedHouses: map[int]bool{3: true},
 }
 
@@ -132,7 +132,7 @@ func TestSendQueuesApproverEmail(t *testing.T) {
 	logs := emailLogs(t) // the service logs each send
 	ctx := context.Background()
 	svc := emailService(s, testMailboxes)
-	sam := &reqctx.User{Email: "sam@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+	sam := &reqctx.User{Email: "sam@example.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
 	req := submit.Request{
 		ClientRequestID: uuid.NewString(), ActivityID: "external-certification", DateCompleted: "2027-03-02",
 		Note: "Passed the exam, private-note-text.", WalletAddress: "0xAbC1", Links: links,
@@ -147,8 +147,8 @@ func TestSendQueuesApproverEmail(t *testing.T) {
 		t.Fatalf("%d rows after a send, want 1: %+v", len(rows), rows)
 	}
 	got := rows[0]
-	if got.Template != "claim_waiting" || got.To != "lead@wso2.com" || got.Status != "PENDING" || got.Dedupe != "claim_waiting:"+claim.ID {
-		t.Fatalf("row = %+v, want claim_waiting to lead@wso2.com, PENDING, dedupe claim_waiting:%s", got, claim.ID)
+	if got.Template != "claim_waiting" || got.To != "lead@example.com" || got.Status != "PENDING" || got.Dedupe != "claim_waiting:"+claim.ID {
+		t.Fatalf("row = %+v, want claim_waiting to lead@example.com, PENDING, dedupe claim_waiting:%s", got, claim.ID)
 	}
 	var payload notifications.ClaimWaitingEmail
 	if err := json.Unmarshal([]byte(got.Payload), &payload); err != nil {
@@ -172,7 +172,7 @@ func TestSendQueuesApproverEmail(t *testing.T) {
 	if c, replayed, err := svc.Submit(ctx, sam, req); err != nil || !replayed || c.ID != claim.ID {
 		t.Fatalf("replay = %+v, %v, %v", c, replayed, err)
 	}
-	dup := notified(t, s, "dup@wso2.com", "external-certification", "2027-03-02", "lead@wso2.com")
+	dup := notified(t, s, "dup@example.com", "external-certification", "2027-03-02", "lead@example.com")
 	if _, err := send(s, dup); err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestSendQueuesApproverEmail(t *testing.T) {
 		t.Fatalf("%d rows after a replay and a duplicate, want 2 (Sam's claim and dup's)", n)
 	}
 	_, errs := parallel(8, func(int) (*repository.Claim, error) {
-		return send(s, notified(t, s, "race@wso2.com", "external-certification", "2027-03-02", "lead@wso2.com"))
+		return send(s, notified(t, s, "race@example.com", "external-certification", "2027-03-02", "lead@example.com"))
 	})
 	if ok := countErrs(errs, nil); ok != 8 {
 		t.Fatalf("%d of 8 sends of distinct requests stored: %v", ok, errs)
@@ -228,7 +228,7 @@ func TestSendQueuesApproverEmail(t *testing.T) {
 		t.Fatalf("%d rows for Sam's first claim, want 1", n)
 	}
 	// Every address was usable, so nothing was skipped, and the log never carries one.
-	if strings.Contains(logs.String(), "email_skipped") || strings.Contains(logs.String(), "@") || strings.Contains(logs.String(), "wso2.com") {
+	if strings.Contains(logs.String(), "email_skipped") || strings.Contains(logs.String(), "@") || strings.Contains(logs.String(), "example.com") {
 		t.Errorf("log = %s", logs.String())
 	}
 }
@@ -246,13 +246,13 @@ func TestSendQueuesEmailForEveryApproverKind(t *testing.T) {
 		to       string
 		house    string
 	}{
-		{"lead", "external-certification", catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com", Name: "Nimal Perera"}, "lead@wso2.com", ""},
-		{"organizer", "onboarding-buddy", catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "org@wso2.com", Name: "Org Anizer"}, "org@wso2.com", ""},
-		{"House with a group", "house-role", catalog.Resolved{Kind: catalog.ApproverHouseOrPeopleOps, House: phoenix}, "house-3@wso2.com", "Phoenix"},
-		{"House with no group", "house-role", catalog.Resolved{Kind: catalog.ApproverHouseOrPeopleOps, House: &catalog.House{ID: 9, Name: "Griffin"}}, "people-ops@wso2.com", "Griffin"},
-		{"people ops", "fire-marshal", catalog.Resolved{Kind: catalog.ApproverPeopleOps}, "people-ops@wso2.com", ""},
+		{"lead", "external-certification", catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@example.com", Name: "Nimal Perera"}, "lead@example.com", ""},
+		{"organizer", "onboarding-buddy", catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "org@example.com", Name: "Org Anizer"}, "org@example.com", ""},
+		{"House with a group", "house-role", catalog.Resolved{Kind: catalog.ApproverHouseOrPeopleOps, House: phoenix}, "house-3@example.com", "Phoenix"},
+		{"House with no group", "house-role", catalog.Resolved{Kind: catalog.ApproverHouseOrPeopleOps, House: &catalog.House{ID: 9, Name: "Griffin"}}, "people-ops@example.com", "Griffin"},
+		{"people ops", "fire-marshal", catalog.Resolved{Kind: catalog.ApproverPeopleOps}, "people-ops@example.com", ""},
 	} {
-		n := newClaim(t, s, "kind-"+strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")+"@wso2.com", tc.activity, "2027-03-02")
+		n := newClaim(t, s, "kind-"+strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")+"@example.com", tc.activity, "2027-03-02")
 		n.Approver = tc.approver
 		if tc.approver.Kind == catalog.ApproverOrganizer {
 			n.OrganizerEmail = tc.approver.Email // ck_claims_organizer_named
@@ -282,7 +282,7 @@ func TestSendQueuesEmailForEveryApproverKind(t *testing.T) {
 // copy queue nothing.
 func TestRejectQueuesEmployeeEmail(t *testing.T) {
 	db, s := openEmailClaims(t)
-	first, err := send(s, notified(t, s, claimant, "external-certification", "2027-03-02", "lead@wso2.com"))
+	first, err := send(s, notified(t, s, claimant, "external-certification", "2027-03-02", "lead@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestRejectQueuesEmployeeEmail(t *testing.T) {
 	}
 
 	// Eight parallel rejections of one claim: one wins, so one email.
-	second, err := send(s, notified(t, s, claimant, "fire-marshal", "2027-03-02", "people-ops@wso2.com"))
+	second, err := send(s, notified(t, s, claimant, "fire-marshal", "2027-03-02", "people-ops@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func TestRejectEmailFirstName(t *testing.T) {
 	for i, tc := range []struct{ name, want string }{
 		{"Sam Fernando", "Sam"}, {"Madonna", "Madonna"}, {"  Ann   Marie Silva ", "Ann"}, {"", ""},
 	} {
-		n := notified(t, s, fmt.Sprintf("first%d@wso2.com", i), "external-certification", "2027-03-02", "lead@wso2.com")
+		n := notified(t, s, fmt.Sprintf("first%d@example.com", i), "external-certification", "2027-03-02", "lead@example.com")
 		n.UserName = tc.name
 		c, err := send(s, n)
 		if err != nil {
@@ -383,15 +383,15 @@ func TestNoMailingListNoEmail(t *testing.T) {
 		{"empty", ""},
 		{"blank", "   "},
 		{"no @", "nobody"},
-		{"nothing before @", "@wso2.com"},
+		{"nothing before @", "@example.com"},
 		{"nothing after @", "lead@"},
-		{"two @", "a@b@wso2.com"},
-		{"a list", "lead@wso2.com,po@wso2.com"},
-		{"a space", "le ad@wso2.com"},
-		{"angle brackets", "<lead@wso2.com>"},
-		{"a display name", `"Nimal" <lead@wso2.com>`},
-		{"non-ASCII", "léad@wso2.com"},
-		{"a control char", "lead\x00@wso2.com"},
+		{"two @", "a@b@example.com"},
+		{"a list", "lead@example.com,po@example.com"},
+		{"a space", "le ad@example.com"},
+		{"angle brackets", "<lead@example.com>"},
+		{"a display name", `"Nimal" <lead@example.com>`},
+		{"non-ASCII", "léad@example.com"},
+		{"a control char", "lead\x00@example.com"},
 		{"too long", tooLong},
 	}
 	for _, tc := range bad {
@@ -429,14 +429,14 @@ func TestNoMailingListNoEmail(t *testing.T) {
 		svc := emailService(s, nil)
 		req := submit.Request{ClientRequestID: uuid.NewString(), ActivityID: "external-certification", DateCompleted: "2027-03-02",
 			Note: "Did it.", WalletAddress: "0xAbC1", Links: links}
-		sam := &reqctx.User{Email: "sam@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+		sam := &reqctx.User{Email: "sam@example.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
 		if c, replayed, err := svc.Submit(context.Background(), sam, req); err != nil || replayed || c.Status != claims.StatusWaiting {
 			t.Fatalf("Submit = %+v, %v, %v", c, replayed, err)
 		}
 		if n := outboxCount(t, db); n != 0 {
 			t.Fatalf("%d emails queued with no Recipients", n)
 		}
-		assertSkipLog(t, logs.String(), "claim_waiting", "lead@wso2.com")
+		assertSkipLog(t, logs.String(), "claim_waiting", "lead@example.com")
 	})
 
 	t.Run("a People Operations claim with no People Operations address", func(t *testing.T) {
@@ -445,14 +445,14 @@ func TestNoMailingListNoEmail(t *testing.T) {
 		svc := emailService(s, approvals.Recipients{}) // no address for anyone but the lead and the organizer
 		req := submit.Request{ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal", DateCompleted: "2027-03-02",
 			Note: "Did it.", WalletAddress: "0xAbC1", Links: links}
-		sam := &reqctx.User{Email: "sam@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+		sam := &reqctx.User{Email: "sam@example.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
 		if c, _, err := svc.Submit(context.Background(), sam, req); err != nil || c.Status != claims.StatusWaiting {
 			t.Fatalf("Submit = %+v, %v", c, err)
 		}
 		if n := outboxCount(t, db); n != 0 {
 			t.Fatalf("%d emails queued with no People Operations address", n)
 		}
-		assertSkipLog(t, logs.String(), "claim_waiting", "wso2.com")
+		assertSkipLog(t, logs.String(), "claim_waiting", "example.com")
 	})
 
 	t.Run("reject, a claimant with no usable address", func(t *testing.T) {
@@ -486,7 +486,7 @@ func TestSkippedEmailIsLoggedOnlyWhenTheChangeCommits(t *testing.T) {
 	_, s := openEmailClaims(t)
 	logs := emailLogs(t)
 	svc := emailService(s, nil) // nobody has an address, so every claim_waiting email is skipped
-	sam := &reqctx.User{Email: "sam@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+	sam := &reqctx.User{Email: "sam@example.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
 	hackathon := func() submit.Request {
 		name := "WSO2 Hackathon, 2027"
 		return submit.Request{ClientRequestID: uuid.NewString(), ActivityID: "hackathon-take-part", DateCompleted: "2027-03-02",
@@ -536,7 +536,7 @@ func assertSkipLog(t *testing.T, log, template, address string) {
 	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "msg=email_skipped") || !strings.Contains(log, "template="+template) {
 		t.Errorf("log = %q, want a WARN email_skipped for %s", log, template)
 	}
-	if strings.Contains(log, "@") || strings.Contains(log, "wso2.com") || (strings.TrimSpace(address) != "" && strings.Contains(log, strings.TrimSpace(address))) {
+	if strings.Contains(log, "@") || strings.Contains(log, "example.com") || (strings.TrimSpace(address) != "" && strings.Contains(log, strings.TrimSpace(address))) {
 		t.Errorf("the log carries an address: %s", log)
 	}
 }
@@ -557,7 +557,7 @@ func TestEmailOffQueuesNothing(t *testing.T) {
 	if _, err := reject(s, c, nimal); err != nil {
 		t.Fatal(err)
 	}
-	direct, err := send(s, notified(t, s, "other@wso2.com", "external-certification", "2027-03-03", "lead@wso2.com"))
+	direct, err := send(s, notified(t, s, "other@example.com", "external-certification", "2027-03-03", "lead@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,19 +579,19 @@ func TestEmailOffQueuesNothing(t *testing.T) {
 func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
 	db, s := openEmailClaims(t)
 	ctx := context.Background()
-	waiting, err := send(s, notified(t, s, claimant, "external-certification", "2027-03-02", "lead@wso2.com"))
+	waiting, err := send(s, notified(t, s, claimant, "external-certification", "2027-03-02", "lead@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	withdrawn, err := send(s, notified(t, s, claimant, "fire-marshal", "2027-03-02", "people-ops@wso2.com"))
+	withdrawn, err := send(s, notified(t, s, claimant, "fire-marshal", "2027-03-02", "people-ops@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rejected, err := send(s, notified(t, s, "kim@wso2.com", "external-certification", "2027-03-02", "lead@wso2.com"))
+	rejected, err := send(s, notified(t, s, "kim@example.com", "external-certification", "2027-03-02", "lead@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	approved, err := send(s, notified(t, s, "lee@wso2.com", "external-certification", "2027-03-02", "lead@wso2.com"))
+	approved, err := send(s, notified(t, s, "lee@example.com", "external-certification", "2027-03-02", "lead@example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,7 +602,7 @@ func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The approval is made by hand, as the other tests do; it is the payout branch's decision.
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_by_email = 'kamal@wso2.com', decided_at = NOW(6) WHERE id = ?`, approved.ID); err != nil {
+	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_by_email = 'kamal@example.com', decided_at = NOW(6) WHERE id = ?`, approved.ID); err != nil {
 		t.Fatal(err)
 	}
 	rowID := func(key string) int64 {
@@ -636,7 +636,7 @@ func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
 		t.Fatalf("claim_rejected row: SkipStaleEmail = %v, %v, row %s; want false and PENDING", skipped, err, status(id))
 	}
 	// A waiting email whose claim cannot be found is sent as it is, and an unknown row is nothing.
-	if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-9999"}, "claim_waiting:no-such-claim"); err != nil {
+	if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-9999"}, "claim_waiting:no-such-claim"); err != nil {
 		t.Fatal(err)
 	}
 	id = rowID("claim_waiting:no-such-claim")

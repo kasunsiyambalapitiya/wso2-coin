@@ -50,7 +50,7 @@ func openOutbox(t *testing.T) (*sql.DB, *repository.Store) {
 func queueDue(t *testing.T, db *sql.DB, s *repository.Store, n int, prefix string) {
 	t.Helper()
 	for i := range n {
-		if err := s.QueueEmail(context.Background(), "claim_waiting", fmt.Sprintf("%s%02d@wso2.com", prefix, i),
+		if err := s.QueueEmail(context.Background(), "claim_waiting", fmt.Sprintf("%s%02d@example.com", prefix, i),
 			map[string]string{"claimNo": fmt.Sprintf("RW-%04d", i)}, fmt.Sprintf("%s:%d", prefix, i)); err != nil {
 			t.Fatal(err)
 		}
@@ -84,9 +84,9 @@ func TestOutboxClaimAndLease(t *testing.T) {
 	if len(first) != 20 {
 		t.Fatalf("first claim took %d, want 20", len(first))
 	}
-	if first[0].Template != "claim_waiting" || first[0].To != "u00@wso2.com" || first[0].Attempts != 0 ||
+	if first[0].Template != "claim_waiting" || first[0].To != "u00@example.com" || first[0].Attempts != 0 ||
 		!strings.Contains(string(first[0].Payload), "RW-0000") {
-		t.Fatalf("first row = %+v (payload %s), want the oldest, claim_waiting, to u00@wso2.com, no attempt yet", first[0], first[0].Payload)
+		t.Fatalf("first row = %+v (payload %s), want the oldest, claim_waiting, to u00@example.com, no attempt yet", first[0], first[0].Payload)
 	}
 
 	// The lease: five minutes on, one attempt counted, still PENDING, so a crash mid-send retries after it.
@@ -126,15 +126,15 @@ func TestOutboxClaimAndLease(t *testing.T) {
 
 	// The same dedupe key twice is one row; the address is stored trimmed and lower-case; "" is nothing.
 	for range 2 {
-		if err := s.QueueEmail(ctx, "claim_waiting", "  To@Wso2.com ", map[string]string{"claimNo": "RW-9"}, "claim_waiting:c-9"); err != nil {
+		if err := s.QueueEmail(ctx, "claim_waiting", "  To@example.com ", map[string]string{"claimNo": "RW-9"}, "claim_waiting:c-9"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-9'`); n != 1 {
 		t.Errorf("the same dedupe key twice made %d rows, want 1", n)
 	}
-	if to := scalar[string](t, db, `SELECT to_email FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-9'`); to != "to@wso2.com" {
-		t.Errorf("stored address = %q, want to@wso2.com", to)
+	if to := scalar[string](t, db, `SELECT to_email FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-9'`); to != "to@example.com" {
+		t.Errorf("stored address = %q, want to@example.com", to)
 	}
 	rows := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`)
 	logs := emailLogs(t)
@@ -505,14 +505,14 @@ func TestOutboxLateReleaseLeavesAnotherRunsRowAlone(t *testing.T) {
 func TestEnqueueOffWritesNothing(t *testing.T) {
 	db := testdb.Open(t)
 	s := repository.New(db)
-	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@wso2.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
+	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 0 {
 		t.Fatalf("a store with email off wrote %d rows", n)
 	}
 	s.EnableEmail()
-	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@wso2.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
+	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 1 {
@@ -531,10 +531,10 @@ func TestOutboxTableRules(t *testing.T) {
 		attempts      int
 		refused       string // the constraint or key, "" = accepted
 	}{
-		{"a plain row", "a@wso2.com", "k-1", 0, ""},
-		{"negative attempts", "a@wso2.com", "k-2", -1, "ck_email_outbox_attempts"},
-		{"a capital", "A@wso2.com", "k-3", 0, "ck_email_outbox_to_email_lower"},
-		{"the same dedupe key", "b@wso2.com", "k-1", 0, "uq_email_outbox_dedupe"},
+		{"a plain row", "a@example.com", "k-1", 0, ""},
+		{"negative attempts", "a@example.com", "k-2", -1, "ck_email_outbox_attempts"},
+		{"a capital", "A@example.com", "k-3", 0, "ck_email_outbox_to_email_lower"},
+		{"the same dedupe key", "b@example.com", "k-1", 0, "uq_email_outbox_dedupe"},
 	} {
 		_, err := db.Exec(insert, "claim_waiting", tc.to, tc.key, tc.attempts)
 		var me *mysql.MySQLError
