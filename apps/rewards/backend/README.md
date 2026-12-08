@@ -182,9 +182,9 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` | No | `60s` | HTTP server read timeout |
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
-| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call; the email client's timeout is this or 30 seconds, whichever is less (a send must end inside the last minute of the outbox lease) |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). With `EMAIL_BASE_URL` set, a replica with jobs off still queues emails, and when no replica has jobs on nothing sends them (they go out together once jobs are on): it logs one `email_jobs_disabled` WARN at startup. Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -521,16 +521,21 @@ claim.
 not run, `GET /health/dependencies` shows `email` as `not_configured` and startup logs that once. An event while
 email is off never gets an email, and no backlog is built to go out when it is switched on. With it set,
 `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL` are required, and startup warns about a missing
-`REWARDS_PEOPLE_OPS_EMAIL` or a House with an approver group and no address.
+`REWARDS_PEOPLE_OPS_EMAIL` or a House with an approver group and no address. Queueing does not depend on the
+background jobs: with `JOBS_ENABLED=false` (a local run, or every replica but one) a replica still queues, and the
+replica that has jobs on sends what all of them queued. When no replica has jobs on, the emails wait and are all sent
+together once jobs are on again, so startup logs one `email_jobs_disabled` WARN (no address) on a replica with email on
+and jobs off.
 
 **Delivery.** An email is a row in `rw_email_outbox`, written in the transaction of the change that causes it (a new
 claim, a rejection), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
 key (`claim_waiting:<claim id>`) keeps a replayed step from queuing it twice. The `email_outbox` job sends the rows
 (see Background jobs): a failed send is retried after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours, and the
 sixth failure is final (`FAILED`, with its reason: an HTTP status, a MySQL error number or the transport error text,
-never the service's reply). Only a send that was made counts as a failure: a row the job did not get to in a run
-keeps its tries. The outbox is at-least-once: an email may very rarely arrive twice (a replica that stops between
-the send and the mark), and one is not lost without a `FAILED` row. A `SENT` or `FAILED` row is never changed again.
+never the service's reply). Only a send that was made counts as a failure: a row the job did not get to in a run (or
+whose send a shutdown cut off) keeps its tries. The outbox is at-least-once: an email may very rarely arrive twice (a
+replica that stops between the send and the mark), and one is not lost without a `FAILED` row. A `SENT` or `FAILED`
+row is never changed again.
 The `email_outbox_retention` job deletes `SENT` and `FAILED` rows created more than 30 days ago (they hold an
 address and a name), whether email is on or not. No log line holds an address, a subject or a body; the jobs log the
 outbox id and the template, or a count.
@@ -551,8 +556,11 @@ The `render:` rows are left out: an email that cannot be rendered fails again wh
 within 30 days of the outage: the retention deletes a `FAILED` row 30 days after it was created, and it is gone then.
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
-"[Test copy] " in front, Cc and Bcc are dropped, and a notice at the top of the body names the people it was meant
-for. Set it in every environment but production, so real claims can be tried without writing to real people.
+"[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
+copy never reaches the real People Operations list), and a notice at the top of the body names the people it was
+meant for and the Reply-To it had. The "Something wrong? Contact" line of the body still names the People Operations
+address, as a link, since it is part of the email's text. Set it in every environment but production, so real claims
+can be tried without writing to real people.
 
 **Locally.** Run `make fakes` and set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and
 `REWARDS_WEB_URL` in `.env`. The fake sends nothing: `GET http://127.0.0.1:8081/sent` returns the last 50 emails it
@@ -580,13 +588,17 @@ not stop in that time is given up on and logged.
 
 Each run claims up to 20 due rows, the one due longest ago first (`FOR UPDATE SKIP LOCKED`), and leases them for five
 minutes, counting the attempt, so a replica that stops mid-send leaves rows that come due again. It renders and sends
-each, marks it `SENT` (on a context that outlives a cancelled run, so a shutdown does not leave a delivered row
-pending), and retries or fails as described under Emails. A render failure (an unknown template, a payload that is
-not JSON) is `FAILED` at once. No send starts in the last minute of a lease, so a batch that runs long (a slow email
-service) does not reach the time its rows can be claimed again; the rows it did not get to are handed back in one
-statement, with the attempt the lease counted returned, and come due at once. The log lines carry the outbox id and
-the template: `outbox_sent`; `outbox_send_retry` and `outbox_failed`, which also carry `err`, the reason kept on the
-row; and `outbox_lease_nearly_over`, which carries `left`, the number of rows it did not start. Nothing else.
+each, marks it `SENT`, and retries or fails as described under Emails; those writes, and the hand-back below, run on a
+context of their own, so a shutdown does not leave a delivered row pending or lose a retry. A render failure (an
+unknown template, a payload that is not JSON) is `FAILED` at once. No send starts in the last minute of a lease, so a
+batch that runs long (a slow email service) does not reach the time its rows can be claimed again. A run that ends
+early, for that reason, because the server is shutting down or because the database fails, hands back every row it did
+not try, in one statement, with the attempt the lease counted returned, and they come due at once. A send that the
+shutdown cut off was not refused by the email service, so it is not a try either and goes back with them. The email
+client's own timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
+`UPSTREAM_TIMEOUT` says. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
+`outbox_failed`, which also carry `err`, the reason kept on the row; and `outbox_lease_nearly_over` and
+`outbox_run_cancelled`, which carry `left`, the number of rows it did not start. Nothing else.
 
 ### email_outbox_retention
 
