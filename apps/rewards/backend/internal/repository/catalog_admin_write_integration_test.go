@@ -37,7 +37,7 @@ import (
 func TestCreateActivityMakesSlug(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
-	who := repository.Actor{Email: "  Ada@WSO2.com ", Name: "Ada Admin"}
+	who := repository.Actor{Email: "  Ada@EXAMPLE.com ", Name: "Ada Admin"}
 	for _, want := range []string{"volunteer-2", "volunteer-3"} {
 		a, err := s.CreateActivity(ctx, who, "volunteering", catalog.ActivityFields{
 			Name: " Volunteer ", Hint: " Give a day ", Coins: 5, MaxPerYear: perYear(2), Approver: catalog.ApproverOrganizer,
@@ -53,9 +53,9 @@ func TestCreateActivityMakesSlug(t *testing.T) {
 			t.Fatalf("created fields %+v", a.Fields)
 		}
 		rows := audit(t, db, catalog.KindActivity, want)
-		if len(rows) != 1 || rows[0].Action != "created" || rows[0].Email != "ada@wso2.com" || rows[0].Name.String != "Ada Admin" ||
+		if len(rows) != 1 || rows[0].Action != "created" || rows[0].Email != "ada@example.com" || rows[0].Name.String != "Ada Admin" ||
 			rows[0].Before.Valid || !rows[0].After.Valid {
-			t.Fatalf("audit of %s = %+v, want one created row by ada@wso2.com with no before", want, rows)
+			t.Fatalf("audit of %s = %+v, want one created row by ada@example.com with no before", want, rows)
 		}
 		if got := jsonValue(t, db, rows[0].After.String, "$.name"); got != "Volunteer" {
 			t.Errorf("after name = %q", got)
@@ -339,7 +339,7 @@ func TestUpdateThatChangesNothing(t *testing.T) {
 		t.Errorf("fire-marshal has %d audit rows, want the one real change", got)
 	}
 	// A change to the claimed flag is not one: the item reports whether a claim used it.
-	if _, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02")); err != nil {
+	if _, err := send(s, newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02")); err != nil {
 		t.Fatal(err)
 	}
 	if a, changed, err = s.UpdateActivity(ctx, ada, "fire-marshal", 1, edited); err != nil || changed || !a.Claimed || a.Version != 1 {
@@ -507,7 +507,7 @@ func TestBlankTextIsNull(t *testing.T) {
 func TestUpdateKeepsClaimSnapshot(t *testing.T) {
 	ctx := context.Background()
 	_, s := openAdmin(t)
-	claim, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02"))
+	claim, err := send(s, newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestUpdateKeepsClaimSnapshot(t *testing.T) {
 	if !a.Claimed || a.Fields.Coins != 12 || a.Fields.Name != "Fire Marshal (renamed)" || a.Fields.Approver != catalog.ApproverLead {
 		t.Errorf("updated %+v, want claimed, renamed, at 12 coins and the lead's approval", a)
 	}
-	got, err := s.ClaimByRequest(ctx, "sam@wso2.com", claim.ClientRequestID)
+	got, err := s.ClaimByRequest(ctx, "sam@example.com", claim.ClientRequestID)
 	if err != nil {
 		t.Fatal(err)
 	}

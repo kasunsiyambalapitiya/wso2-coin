@@ -44,7 +44,7 @@ func TestCatalogAudit(t *testing.T) {
 	_, s := openAdmin(t)
 	clock := time.Date(2027, 1, 5, 9, 0, 0, 0, time.UTC)
 	s.SetClock(func() time.Time { clock = clock.Add(time.Minute); return clock })
-	bob := repository.Actor{Email: "Bob@WSO2.com ", Name: ""} // a token with no name; the address is lower-cased
+	bob := repository.Actor{Email: "Bob@EXAMPLE.com ", Name: ""} // a token with no name; the address is lower-cased
 
 	// A category and a sub-category that share the slug "safety", then a few writes to one activity.
 	cat, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Safety", Caption: "Be safe"})
@@ -79,7 +79,7 @@ func TestCatalogAudit(t *testing.T) {
 
 	// The shape of an entry: who, when (the store's clock, UTC), and the fields before and after.
 	created, deleted := all[4], all[0]
-	if created.ID == 0 || created.ActorEmail != "ada@wso2.com" || created.ActorName != "Ada Admin" ||
+	if created.ID == 0 || created.ActorEmail != "ada@example.com" || created.ActorName != "Ada Admin" ||
 		!created.At.Equal(time.Date(2027, 1, 5, 9, 1, 0, 0, time.UTC)) || created.At.Location() != time.UTC {
 		t.Errorf("created entry %+v", created)
 	}
@@ -93,7 +93,7 @@ func TestCatalogAudit(t *testing.T) {
 	if before, after := fieldOf(t, updated.Before, "coins"), fieldOf(t, updated.After, "coins"); before != float64(5) || after != float64(7) {
 		t.Errorf("coins before %v after %v, want 5 and 7", before, after)
 	}
-	if retired := all[2]; retired.ActorEmail != "bob@wso2.com" || retired.ActorName != "" {
+	if retired := all[2]; retired.ActorEmail != "bob@example.com" || retired.ActorName != "" {
 		t.Errorf("a nameless actor: %+v, want the address lower-cased and no name", retired)
 	}
 

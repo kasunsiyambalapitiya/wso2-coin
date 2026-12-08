@@ -570,7 +570,7 @@ func TestSeedCatalogSkipsNonEmpty(t *testing.T) {
 			}
 		},
 		"made by a manager": func(_ *sql.DB, s *repository.Store) {
-			if _, err := s.CreateCategory(ctx, repository.Actor{Email: "m@wso2.com"}, catalog.CategoryFields{Name: "Made", Caption: "By hand"}); err != nil {
+			if _, err := s.CreateCategory(ctx, repository.Actor{Email: "m@example.com"}, catalog.CategoryFields{Name: "Made", Caption: "By hand"}); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -595,7 +595,7 @@ func TestSeedCatalogSkipsNonEmpty(t *testing.T) {
 // seeded items start at version 0 with no history.
 func TestSeedCatalogSkipsACatalogThatOnceHadItems(t *testing.T) {
 	ctx := context.Background()
-	manager := repository.Actor{Email: "m@wso2.com"}
+	manager := repository.Actor{Email: "m@example.com"}
 	for name, prepare := range map[string]func(db *sql.DB, s *repository.Store){
 		"every item deleted by a manager": func(_ *sql.DB, s *repository.Store) {
 			c, err := s.CreateCategory(ctx, manager, catalog.CategoryFields{Name: "House"})
@@ -622,7 +622,7 @@ func TestSeedCatalogSkipsACatalogThatOnceHadItems(t *testing.T) {
 		},
 		"only an audit row": func(db *sql.DB, _ *repository.Store) {
 			if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, before_json, after_json)
-				VALUES ('CATEGORY', 'house', 'deleted', 'm@wso2.com', '{"name": "House"}', NULL)`); err != nil {
+				VALUES ('CATEGORY', 'house', 'deleted', 'm@example.com', '{"name": "House"}', NULL)`); err != nil {
 				t.Fatal(err)
 			}
 		},

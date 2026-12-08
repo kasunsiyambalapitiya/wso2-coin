@@ -56,7 +56,7 @@ func adminSeed() repository.CatalogSeed {
 	}
 }
 
-var ada = repository.Actor{Email: "ada@wso2.com", Name: "Ada Admin"}
+var ada = repository.Actor{Email: "ada@example.com", Name: "Ada Admin"}
 
 func openAdmin(t *testing.T) (*sql.DB, *repository.Store) {
 	t.Helper()
@@ -168,7 +168,7 @@ func TestAdminCatalogListsEverything(t *testing.T) {
 	if _, _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture", Caption: "Care"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02")); err != nil {
+	if _, err := send(s, newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02")); err != nil {
 		t.Fatal(err)
 	}
 

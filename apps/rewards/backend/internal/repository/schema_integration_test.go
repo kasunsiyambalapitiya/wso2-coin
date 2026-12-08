@@ -153,7 +153,7 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 		`INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key)
 			VALUES ('claim_waiting', 'you@example.com', '{}', 'claim_waiting:c-1')`,
 		`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json)
-			VALUES ('ACTIVITY', 'act', 'created', 'you@wso2.com', '{}')`,
+			VALUES ('ACTIVITY', 'act', 'created', 'you@example.com', '{}')`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -254,7 +254,7 @@ func TestCatalogAuditTable(t *testing.T) {
 	}
 	// An action or slug that differs only by case is another one.
 	for _, id := range []string{"act", "Act"} {
-		if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json) VALUES ('ACTIVITY', ?, 'created', 'a@wso2.com', '{}')`, id); err != nil {
+		if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json) VALUES ('ACTIVITY', ?, 'created', 'a@example.com', '{}')`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -304,7 +304,7 @@ func TestCatalogAuditActionAndJSONChecks(t *testing.T) {
 		{"deleted", doc, doc, "ck_catalog_audit_after_json"}, // a delete has no after
 	} {
 		_, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, before_json, after_json)
-			VALUES ('ACTIVITY', 'act', ?, 'a@wso2.com', ?, ?)`, tc.action, tc.before, tc.after)
+			VALUES ('ACTIVITY', 'act', ?, 'a@example.com', ?, ?)`, tc.action, tc.before, tc.after)
 		label := fmt.Sprintf("%q with before %v, after %v", tc.action, tc.before != nil, tc.after != nil)
 		var me *mysql.MySQLError
 		switch {
