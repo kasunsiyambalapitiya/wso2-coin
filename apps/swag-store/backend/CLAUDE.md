@@ -23,6 +23,13 @@ request context so slog and the clients never import Gin.
 - **Admin writes** run in `inTx` together with an `audit(...)` row.
 - **Emails** are queued with `enqueue` in the same transaction as the change, with a dedupe key. The outbox
   job sends them. No email shows a wallet balance or address.
+- **The outbox is at-least-once.** `Outbox.Run` marks a row SENT on a context of its own (`markTimeout`, 5 s),
+  so a cancelled run still records a delivery; a replica that dies before the mark sends the email again after
+  the lease. `Runner.Stop` waits `stopGrace` (mark timeout plus 1 s) after cancelling the runs, and `main.go`
+  closes the databases only after `Stop`: keep that order. The claim leases a batch for `OutboxLease` and counts
+  a try per row; a run stops starting sends `outboxLeaseMargin` before the lease ends and hands the rest back
+  (`ReleaseEmails`: attempts - 1, due now), so a hung email-service cannot burn the six tries. The three outcome
+  queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`) change a PENDING row only.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   logged, never returned (`mapUpstreamErrorGeneric`).
 - **Logs.** Never log emails, names, balances, bodies or tokens. `userID` and `correlationID` are added

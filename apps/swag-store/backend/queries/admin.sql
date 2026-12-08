@@ -25,16 +25,28 @@ SELECT * FROM swag_notification_outbox
 WHERE status = 'PENDING' AND next_attempt_at <= ?
 ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED;
 
+-- name: ReleaseEmails :exec
+-- Hands back rows a run claimed and never tried (it stopped before the lease ended): returns the attempt the lease
+-- counted, so the retry budget counts real sends only, and makes them due at once. Only a PENDING row with an
+-- attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero.
+UPDATE swag_notification_outbox SET attempts = attempts - 1, next_attempt_at = ?
+WHERE id IN (sqlc.slice('ids')) AND status = 'PENDING' AND attempts > 0;
+
 -- name: MarkEmailSent :exec
+-- The three outcomes settle a PENDING row and nothing else: a replica whose lease ran out can finish a send that
+-- another replica already settled, and a late outcome must not move a SENT or FAILED row.
 UPDATE swag_notification_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), attempts = attempts + 1,
     last_error = NULL
-WHERE id = ?;
+WHERE id = ? AND status = 'PENDING';
 
 -- name: MarkEmailRetry :exec
-UPDATE swag_notification_outbox SET attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE id = ?;
+-- Also the lease: the claim puts it on the PENDING rows it has just locked.
+UPDATE swag_notification_outbox SET attempts = attempts + 1, next_attempt_at = ?, last_error = ?
+WHERE id = ? AND status = 'PENDING';
 
 -- name: MarkEmailFailed :exec
-UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ? WHERE id = ?;
+UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ?
+WHERE id = ? AND status = 'PENDING';
 
 -- name: InsertAdminAction :exec
 INSERT INTO swag_admin_actions (actor_email, actor_user_id, action, entity_type, entity_id, detail_json)

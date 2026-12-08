@@ -22,8 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,14 +139,40 @@ type fakeOutbox struct {
 	retry   map[int64]time.Time
 	failed  []int64
 	reasons []string // EmailRetry and EmailFailed
+
+	// EmailSent, like a database, refuses a context that is done; sentTimeout is the time the last one had left.
+	sentTimeout time.Duration
+
+	// ReleaseEmails does the same: it keeps the ids it was asked to hand back, and answers releaseErr.
+	released       []int64
+	releases       int
+	releaseTimeout time.Duration
+	releaseErr     error
 }
 
 func (f *fakeOutbox) ClaimDueEmails(context.Context) ([]repository.OutboxEmail, error) {
 	return f.emails, nil
 }
-func (f *fakeOutbox) EmailSent(_ context.Context, id int64) error {
+func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		f.sentTimeout = time.Until(d)
+	}
 	f.sent = append(f.sent, id)
 	return nil
+}
+func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
+	f.releases++
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		f.releaseTimeout = time.Until(d)
+	}
+	f.released = append(f.released, ids...)
+	return f.releaseErr
 }
 func (f *fakeOutbox) EmailRetry(_ context.Context, id int64, next time.Time, reason string) error {
 	f.retry[id] = next
@@ -157,14 +185,20 @@ func (f *fakeOutbox) EmailFailed(_ context.Context, id int64, reason string) err
 	return nil
 }
 
+// fakeSender is the email service: it keeps what it was asked to send and fails with err; onSend, when set, runs
+// after each send is taken (a test's way to cancel the run or move a clock).
 type fakeSender struct {
-	err  error
-	sent []string
-	to   [][]string
-	rto  [][]string
+	err    error
+	onSend func()
+	sent   []string
+	to     [][]string
+	rto    [][]string
 }
 
 func (f *fakeSender) SendEmail(_ context.Context, to, _, _, replyTo []string, subject, _ string, _ []notifications.EmailAttachment) error {
+	if f.onSend != nil {
+		defer f.onSend()
+	}
 	f.sent = append(f.sent, subject)
 	f.to = append(f.to, to)
 	f.rto = append(f.rto, replyTo)
@@ -441,6 +475,232 @@ func TestRunnerStopCancelsRunsAtTheDeadline(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(time.Second):
 		t.Fatal("the run was not cancelled after the shutdown deadline")
+	}
+}
+
+// Stop returns only when the runs it has just cancelled have finished what they were in the middle of: main closes
+// the database right after Stop, and a run cancelled at the shutdown deadline still has a write to land (the outbox
+// marks a delivered email SENT on a context of its own). So Stop waits for them after cancelling, as it waits for
+// them before.
+func TestRunnerStopWaitsForCancelledRunsToFinish(t *testing.T) {
+	captureLogs(t) // Stop warns that it is cancelling the run; this test is about the wait that follows
+	r := NewRunner(&fakeLocks{})
+	started := make(chan struct{})
+	var finished atomic.Bool
+	var once sync.Once
+	job := Job{Name: "outbox", Every: time.Millisecond, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+		once.Do(func() {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(100 * time.Millisecond) // the mark that must still land after the cancellation
+			finished.Store(true)
+		})
+		return "", nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{job})
+	<-started
+	cancel()
+	deadline, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer stop()
+	r.Stop(deadline)
+	if !finished.Load() {
+		t.Fatal("Stop returned before the cancelled run finished its work")
+	}
+}
+
+// The wait after the cancellation is bounded: a run that ignores its context must not hold the shutdown up for
+// good, so Stop gives up on it after the grace and says so.
+func TestRunnerStopGivesUpOnARunThatIgnoresItsContext(t *testing.T) {
+	logs := captureLogs(t)
+	r := NewRunner(&fakeLocks{})
+	r.grace = 100 * time.Millisecond
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	job := Job{Name: "outbox", Every: time.Millisecond, Run: func(context.Context, repository.JobState) (string, error) {
+		once.Do(func() { close(started); <-release }) // never looks at ctx
+		return "", nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{job})
+	<-started
+	cancel()
+	deadline, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	begun := time.Now()
+	r.Stop(deadline)
+	took := time.Since(begun)
+	close(release) // let the goroutine go
+	if took < 100*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("Stop took %v, want it to wait the 100ms grace for the run and then give up", took)
+	}
+	if got := logs.String(); !strings.Contains(got, "giving up") {
+		t.Errorf("log = %q, want a warning that Stop gave up on a run", got)
+	}
+}
+
+// The grace outlasts the write it exists for: the mark of a delivered email has markTimeout, and Stop must wait
+// longer than that, or the database can still close under it.
+func TestRunnerGraceCoversTheMark(t *testing.T) {
+	if got := NewRunner(&fakeLocks{}).grace; got < markTimeout+time.Second {
+		t.Fatalf("grace = %v, want at least the %v mark timeout plus a second", got, markTimeout)
+	}
+}
+
+// With nothing running, and with runs that finish inside the deadline, Stop is quick and quiet.
+func TestRunnerStopIsQuickWhenNothingRuns(t *testing.T) {
+	logs := captureLogs(t)
+	r := NewRunner(&fakeLocks{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{{Name: "outbox", Every: time.Hour, Run: func(context.Context, repository.JobState) (string, error) { return "", nil }}})
+	cancel()
+	begun := time.Now()
+	r.Stop(context.Background())
+	if took := time.Since(begun); took > time.Second {
+		t.Fatalf("Stop took %v with nothing running", took)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("log = %q, want nothing", logs.String())
+	}
+}
+
+// captureLogs sends the logs to a buffer for the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// The outbox is at-least-once. A shutdown that cancels the run's context right after a send went through must not
+// leave the delivered row PENDING (it would go out again after the lease): the row is marked SENT on a context
+// that outlives the cancellation, with a short timeout of its own.
+func TestOutboxRunMarksSentAfterCancel(t *testing.T) {
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: []repository.OutboxEmail{
+		{ID: 1, Template: notifications.TemplateOrderConfirmed, To: "you@wso2.com", Payload: orderPayload()},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sender := &fakeSender{onSend: cancel} // the shutdown deadline comes while the send is in flight
+	o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	if err := o.Run(ctx); err != nil {
+		t.Fatalf("Run = %v, want the delivered row marked", err)
+	}
+	if !slices.Equal(store.sent, []int64{1}) {
+		t.Fatalf("sent %v, want row 1 marked SENT although the context was cancelled", store.sent)
+	}
+	if store.sentTimeout <= 0 || store.sentTimeout > markTimeout {
+		t.Fatalf("the mark had %v left, want a timeout of its own of at most %v", store.sentTimeout, markTimeout)
+	}
+}
+
+// queuedEmails is n due emails with ids 1..n, none tried before.
+func queuedEmails(n int) []repository.OutboxEmail {
+	var list []repository.OutboxEmail
+	for i := range n {
+		list = append(list, repository.OutboxEmail{ID: int64(i + 1), Template: notifications.TemplateOrderConfirmed, To: "you@wso2.com", Payload: orderPayload()})
+	}
+	return list
+}
+
+// A batch is leased for repository.OutboxLease from its claim, and the claim counted a try for every row in it. A
+// send that would start in the last outboxLeaseMargin of the lease is not started: another replica may take the
+// row once the lease is over. The rows left were never tried, so they are handed back at once, with the try the
+// lease counted: a hung email service must not spend the six tries of emails that were never sent.
+func TestOutboxRunStopsBeforeTheLeaseEndsAndHandsBackWhatItNeverTried(t *testing.T) {
+	logs := captureLogs(t)
+	t0 := time.Unix(1_800_000_000, 0)
+	clock := t0
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(5)}
+	sender := &fakeSender{onSend: func() { clock = clock.Add(90 * time.Second) }} // a slow email service
+	o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	o.now = func() time.Time { return clock }
+
+	if err := o.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The cut is at the claim plus the lease less a minute: 4 minutes. Sends start at 0, 90 and 180 s; the one at
+	// 270 s would end after it, so rows 4 and 5 are left.
+	if want := []int64{1, 2, 3}; !slices.Equal(store.sent, want) {
+		t.Fatalf("sent %v, want %v: nothing starts once claim + lease - %v has passed", store.sent, want, outboxLeaseMargin)
+	}
+	if want := []int64{4, 5}; store.releases != 1 || !slices.Equal(store.released, want) {
+		t.Fatalf("handed back %v in %d call(s), want %v in one", store.released, store.releases, want)
+	}
+	if len(store.retry) != 0 || len(store.failed) != 0 {
+		t.Fatalf("retry %v, failed %v: a row never tried is neither", store.retry, store.failed)
+	}
+	if got := logs.String(); !strings.Contains(got, "outbox_lease_nearly_over") || !strings.Contains(got, "left=2") {
+		t.Errorf("log = %q, want a warning that the lease is nearly over with the 2 rows left", got)
+	}
+	if outboxLeaseMargin <= 0 || outboxLeaseMargin >= repository.OutboxLease {
+		t.Fatalf("margin %v, want a part of the %v lease", outboxLeaseMargin, repository.OutboxLease)
+	}
+}
+
+// The hand-back, like the mark of a sent email, runs on a context of its own: a run that reaches the cut after the
+// shutdown cancelled it must still give the rows back. A hand-back that fails is the run's error.
+func TestOutboxRunHandBackOutlivesACancelAndItsErrorIsReturned(t *testing.T) {
+	captureLogs(t)
+	t0 := time.Unix(1_800_000_000, 0)
+	clock := t0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3)}
+	sender := &fakeSender{onSend: func() { clock = clock.Add(5 * time.Minute); cancel() }}
+	o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	o.now = func() time.Time { return clock }
+	if err := o.Run(ctx); err != nil {
+		t.Fatalf("Run = %v, want the rows handed back although the context was cancelled", err)
+	}
+	if want := []int64{2, 3}; !slices.Equal(store.released, want) || !slices.Equal(store.sent, []int64{1}) {
+		t.Fatalf("sent %v, handed back %v; want row 1 sent and %v handed back", store.sent, store.released, want)
+	}
+	if store.releaseTimeout <= 0 || store.releaseTimeout > markTimeout {
+		t.Fatalf("the hand-back had %v left, want a timeout of its own of at most %v", store.releaseTimeout, markTimeout)
+	}
+
+	boom := errors.New("db down")
+	clock = t0
+	store = &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3), releaseErr: boom}
+	o = NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	o.now = func() time.Time { return clock }
+	if err := o.Run(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("Run = %v, want the failed hand-back", err)
+	}
+}
+
+// A batch that finishes inside the lease hands nothing back, and a claim that is already past the cut hands all of
+// it back without sending.
+func TestOutboxRunHandsBackNothingInTimeAndEverythingWhenLate(t *testing.T) {
+	captureLogs(t)
+	t0 := time.Unix(1_800_000_000, 0)
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3)}
+	o := NewOutbox(store, &fakeSender{}, notifications.Common{StoreURL: "https://one.example"}, "")
+	o.now = func() time.Time { return t0 }
+	if err := o.Run(context.Background()); err != nil || store.releases != 0 || len(store.sent) != 3 {
+		t.Fatalf("Run = %v, %d hand-backs, sent %v; want a clean run of 3 and no hand-back", err, store.releases, store.sent)
+	}
+
+	// The clock is past the cut by the time the first send would start (a slow claim).
+	calls := 0
+	store = &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3)}
+	sender := &fakeSender{}
+	o = NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	o.now = func() time.Time {
+		calls++
+		if calls == 1 {
+			return t0 // before the claim
+		}
+		return t0.Add(repository.OutboxLease) // after it
+	}
+	if err := o.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.sent) != 0 || !slices.Equal(store.released, []int64{1, 2, 3}) {
+		t.Fatalf("sent %v, handed back %v; want nothing sent and all 3 handed back", sender.sent, store.released)
 	}
 }
 

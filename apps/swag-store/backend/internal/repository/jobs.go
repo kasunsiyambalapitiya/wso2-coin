@@ -27,8 +27,8 @@ import (
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/store"
 )
 
-// outboxLease is how long a claimed email stays invisible to the next run.
-const outboxLease = 5 * time.Minute
+// OutboxLease is how long a claimed email stays invisible to the next run.
+const OutboxLease = 5 * time.Minute
 
 // OutboxEmail is one queued email.
 type OutboxEmail struct {
@@ -40,7 +40,10 @@ type OutboxEmail struct {
 }
 
 // ClaimDueEmails takes up to 20 due rows with SKIP LOCKED and leases them for
-// five minutes, so sending happens outside the transaction.
+// OutboxLease (five minutes), so sending happens outside the transaction. The
+// lease counts one attempt and moves next_attempt_at, so a replica that dies
+// mid-send leaves a row that comes due again; a run that stops before it has
+// tried a row gives that attempt back (ReleaseEmails).
 func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	var out []OutboxEmail
 	now := s.now().UTC()
@@ -51,7 +54,7 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 			return err
 		}
 		for _, r := range rows {
-			if _, err := s.leaseEmail(ctx, q, r.ID, now.Add(outboxLease)); err != nil {
+			if _, err := s.leaseEmail(ctx, q, r.ID, now.Add(OutboxLease)); err != nil {
 				return err
 			}
 			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts)})
@@ -66,13 +69,27 @@ func (s *Store) leaseEmail(ctx context.Context, q *store.Queries, id int64, unti
 	return err == nil, err
 }
 
+// ReleaseEmails hands back rows that ClaimDueEmails leased and the run never tried, because it stopped before the
+// lease ended: it returns the attempt the lease counted and makes the rows due now, so the retry budget counts
+// real sends only and a service that hangs cannot fail emails that were never sent. It touches only a PENDING row
+// that has an attempt to return (a row settled meanwhile stays settled), and does nothing for no ids.
+func (s *Store) ReleaseEmails(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids})
+}
+
+// The three outcomes below settle a row that is still PENDING and nothing else: a replica whose lease ran out can
+// finish a send that another replica already settled, and a late outcome must not move a SENT or FAILED row.
+
 // EmailSent marks a row sent.
 func (s *Store) EmailSent(ctx context.Context, id int64) error { return s.q.MarkEmailSent(ctx, id) }
 
 // EmailRetry schedules the next attempt. The lease already counted one attempt.
 func (s *Store) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE swag_notification_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ?`,
-		next.UTC(), truncate(reason, 256), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE swag_notification_outbox SET next_attempt_at = ?, last_error = ?
+WHERE id = ? AND status = 'PENDING'`, next.UTC(), truncate(reason, 256), id)
 	return err
 }
 

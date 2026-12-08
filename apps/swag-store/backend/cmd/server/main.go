@@ -215,7 +215,9 @@ func run() error {
 	defer cancel()
 	err = srv.Shutdown(shutdownCtx)
 	if runner != nil {
-		runner.Stop(shutdownCtx) // within the same deadline
+		// Within the same deadline, then a short grace for the marks of delivered emails. The deferred closes
+		// of the databases run after this returns, so no mark meets a closed pool.
+		runner.Stop(shutdownCtx)
 	}
 	return err
 }

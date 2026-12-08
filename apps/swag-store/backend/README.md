@@ -48,6 +48,26 @@ transaction-service accepts any payee, so the store guarantees it (spec §8.7):
 - An order confirms only when the reply's `toAddress`, `amount` and `reference` match. Otherwise it fails
   with `attention_reason = payment_mismatch`.
 
+### Email outbox
+
+Emails are queued in `swag_notification_outbox` in the same transaction as the change that causes them. The
+`outbox` job (every 15 s, under its job lock) claims up to 20 due rows, leases them for 5 minutes, and sends
+them one at a time.
+
+- **At-least-once.** A row is marked `SENT` after its send. A replica that dies between the send and the
+  mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
+  email arrives twice; one is never lost without a trace (a `FAILED` row keeps its reason).
+- **Shutdown.** On SIGTERM the jobs stop starting runs and the runs in progress finish. If they outlast the
+  15 s shutdown deadline, they are cancelled and the process waits up to 6 s more, so a delivered email's
+  mark (on its own context, 5 s limit) lands before the database is closed.
+- **Retries.** The claim counts a try for every row it leases. A failed send is retried after 1 min, 5 min,
+  30 min, 2 h and 12 h; the sixth failure is final. No send starts in the last minute of the lease: the rows
+  the run did not reach are handed back at once with the try the lease counted, so a slow or hung
+  email-service (up to `UPSTREAM_TIMEOUT` a send; keep it under 60 s) cannot spend the tries of emails that
+  were never sent.
+- **Late outcomes.** Sent, retry and failed change a `PENDING` row only, so a replica whose lease ran out
+  cannot move a row another replica already settled.
+
 ## Developer guide
 
 Requires Go 1.27.4 (the toolchain downloads it) and MySQL 8.4.

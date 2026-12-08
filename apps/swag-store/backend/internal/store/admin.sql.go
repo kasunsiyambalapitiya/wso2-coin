@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -322,7 +323,8 @@ func (q *Queries) MarkAlertNotified(ctx context.Context, id string) error {
 }
 
 const markEmailFailed = `-- name: MarkEmailFailed :exec
-UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ? WHERE id = ?
+UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ?
+WHERE id = ? AND status = 'PENDING'
 `
 
 type MarkEmailFailedParams struct {
@@ -336,7 +338,8 @@ func (q *Queries) MarkEmailFailed(ctx context.Context, arg MarkEmailFailedParams
 }
 
 const markEmailRetry = `-- name: MarkEmailRetry :exec
-UPDATE swag_notification_outbox SET attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE id = ?
+UPDATE swag_notification_outbox SET attempts = attempts + 1, next_attempt_at = ?, last_error = ?
+WHERE id = ? AND status = 'PENDING'
 `
 
 type MarkEmailRetryParams struct {
@@ -345,6 +348,7 @@ type MarkEmailRetryParams struct {
 	ID            int64
 }
 
+// Also the lease: the claim puts it on the PENDING rows it has just locked.
 func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) error {
 	_, err := q.db.ExecContext(ctx, markEmailRetry, arg.NextAttemptAt, arg.LastError, arg.ID)
 	return err
@@ -353,9 +357,11 @@ func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) 
 const markEmailSent = `-- name: MarkEmailSent :exec
 UPDATE swag_notification_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), attempts = attempts + 1,
     last_error = NULL
-WHERE id = ?
+WHERE id = ? AND status = 'PENDING'
 `
 
+// The three outcomes settle a PENDING row and nothing else: a replica whose lease ran out can finish a send that
+// another replica already settled, and a late outcome must not move a SENT or FAILED row.
 func (q *Queries) MarkEmailSent(ctx context.Context, id int64) error {
 	_, err := q.db.ExecContext(ctx, markEmailSent, id)
 	return err
@@ -432,6 +438,35 @@ func (q *Queries) PendingAlertsForVariant(ctx context.Context, variantID string)
 		return nil, err
 	}
 	return items, nil
+}
+
+const releaseEmails = `-- name: ReleaseEmails :exec
+UPDATE swag_notification_outbox SET attempts = attempts - 1, next_attempt_at = ?
+WHERE id IN (/*SLICE:ids*/?) AND status = 'PENDING' AND attempts > 0
+`
+
+type ReleaseEmailsParams struct {
+	NextAttemptAt time.Time
+	Ids           []int64
+}
+
+// Hands back rows a run claimed and never tried (it stopped before the lease ended): returns the attempt the lease
+// counted, so the retry budget counts real sends only, and makes them due at once. Only a PENDING row with an
+// attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero.
+func (q *Queries) ReleaseEmails(ctx context.Context, arg ReleaseEmailsParams) error {
+	query := releaseEmails
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.NextAttemptAt)
+	if len(arg.Ids) > 0 {
+		for _, v := range arg.Ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(arg.Ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
+	return err
 }
 
 const saveJobState = `-- name: SaveJobState :exec
