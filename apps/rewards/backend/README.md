@@ -453,8 +453,11 @@ The `render:` rows are left out: an email that cannot be rendered fails again wh
 within 30 days of the outage: the retention deletes a `FAILED` row 30 days after it was created, and it is gone then.
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
-"[Test copy] " in front, Cc and Bcc are dropped, and a notice at the top of the body names the people it was meant
-for. Set it in every environment but production, so real claims can be tried without writing to real people.
+"[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
+copy never reaches the real People Operations list), and a notice at the top of the body names the people it was
+meant for and the Reply-To it had. The "Something wrong? Contact" line of the body still names the People Operations
+address, as a link, since it is part of the email's text. Set it in every environment but production, so real claims
+can be tried without writing to real people.
 
 **Locally.** Run `make fakes` and set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and
 `REWARDS_WEB_URL` in `.env`. The fake sends nothing: `GET http://127.0.0.1:8081/sent` returns the last 50 emails it

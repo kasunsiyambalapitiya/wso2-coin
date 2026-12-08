@@ -11,7 +11,7 @@ outbox job are Rewards' own. Rewards-only so far, to carry over when the copies 
 `httpsec.RefuseRedirects` (both upstream clients refuse redirects, on the token client too; the email client's two
 included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
 probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
-email is off (`repository.enqueue`).
+email is off (`repository.enqueue`), and the debug redirect's replacement of the Reply-To by the debug addresses.
 
 ## Layout and layering
 

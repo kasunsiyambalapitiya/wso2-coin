@@ -70,8 +70,8 @@ func TestDebugRedirect(t *testing.T) {
 	if len(got.cc) != 0 || len(got.bcc) != 0 {
 		t.Errorf("cc/bcc = %v / %v, want dropped", got.cc, got.bcc)
 	}
-	if strings.Join(got.replyTo, ",") != "contact@wso2.com" {
-		t.Errorf("replyTo = %v, want kept", got.replyTo)
+	if strings.Join(got.replyTo, ",") != "dev1@wso2.com,dev2@wso2.com" {
+		t.Errorf("replyTo = %v, want the debug addresses: a reply to a test copy must not reach the real list", got.replyTo)
 	}
 	if got.subject != "[Test copy] Your order" {
 		t.Errorf("subject = %q", got.subject)
@@ -85,7 +85,7 @@ func TestDebugRedirect(t *testing.T) {
 	if bodyAt < 0 || noticeAt < bodyAt || helloAt < noticeAt {
 		t.Errorf("notice must sit just inside <body>, before the content:\n%s", got.html)
 	}
-	for _, want := range []string{"buyer@wso2.com", "cc.person@wso2.com", "&lt;evil&gt;@wso2.com"} {
+	for _, want := range []string{"buyer@wso2.com", "cc.person@wso2.com", "&lt;evil&gt;@wso2.com", "Reply-To", "contact@wso2.com"} {
 		if !strings.Contains(got.html, want) {
 			t.Errorf("notice does not name %q:\n%s", want, got.html)
 		}
@@ -103,6 +103,38 @@ func TestDebugRedirect(t *testing.T) {
 	}
 	if n := strings.Count(line, "\n"); n != 1 {
 		t.Errorf("log lines = %d, want 1", n)
+	}
+}
+
+// The Reply-To is replaced in debug mode, whatever it was: with the debug addresses, so a tester who replies to a
+// "[Test copy]" email writes to the debug addresses and not to the real list the email would have named. The notice
+// names the original Reply-To, as it names the recipients, so the tester can see where a reply would have gone, and
+// it is escaped like them. With no Reply-To the email still gets the debug addresses and the notice says nothing of
+// one.
+func TestDebugRedirectReplacesReplyTo(t *testing.T) {
+	captureLogs(t)
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+
+	if err := s.SendEmail(context.Background(), []string{"lead@wso2.com"}, nil, nil,
+		[]string{"people-ops@wso2.com", "<evil>@wso2.com"}, "S", "<p>Hi</p>", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendEmail(context.Background(), []string{"lead@wso2.com"}, nil, nil, nil, "S", "<p>Hi</p>", nil); err != nil {
+		t.Fatal(err)
+	}
+	with, without := inner.got[0], inner.got[1]
+	if strings.Join(with.replyTo, ",") != "dev@wso2.com" {
+		t.Errorf("replyTo = %v, want only the debug address", with.replyTo)
+	}
+	if !strings.Contains(with.html, "Reply-To: people-ops@wso2.com, &lt;evil&gt;@wso2.com") || strings.Contains(with.html, "<evil>") {
+		t.Errorf("the notice does not name the original Reply-To, escaped:\n%s", with.html)
+	}
+	if strings.Join(without.replyTo, ",") != "dev@wso2.com" {
+		t.Errorf("replyTo = %v, want the debug address although the email had none", without.replyTo)
+	}
+	if strings.Contains(without.html, "Reply-To") {
+		t.Errorf("the email had no Reply-To, yet the notice names one:\n%s", without.html)
 	}
 }
 
