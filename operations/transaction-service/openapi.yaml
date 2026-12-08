@@ -300,7 +300,7 @@ components:
         reference:
           type: string
           maxLength: 66
-          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,65}$"
+          pattern: "^$|^[A-Za-z0-9][A-Za-z0-9._:-]{0,65}$"
           description: >-
             Optional caller-supplied idempotency key, unique across all transactions.
             Use a caller-specific prefix such as rewards:claim:<id> so it cannot collide

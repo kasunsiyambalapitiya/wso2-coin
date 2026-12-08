@@ -363,6 +363,46 @@ func TestHandlerTransferReferenceConflict(t *testing.T) {
 	}
 }
 
+// A used reference is answered from its recorded transaction first, so reusing it with
+// a recipient the new-transfer checks would reject is a 409, while an unused reference
+// still gets those checks' 400.
+func TestHandlerTransferUsedReferenceWithRejectedRecipient(t *testing.T) {
+	tests := []struct {
+		name string
+		used bool
+		to   string
+		want int
+	}{
+		{"used reference, master wallet itself", true, "0xmaster", http.StatusConflict},
+		{"used reference, unknown wallet", true, "0xzzz", http.StatusConflict},
+		{"unused reference, master wallet itself", false, "0xmaster", http.StatusBadRequest},
+		{"unused reference, unknown wallet", false, "0xzzz", http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newTransferRepo(t)
+			if tt.used {
+				first := doTransfer(t, repo, `{"toAddress":"0xuser","amount":"12","reference":"rewards:claim:42"}`)
+				if first.Code != http.StatusCreated {
+					t.Fatalf("first status = %d, want 201; body = %s", first.Code, first.Body.String())
+				}
+			}
+
+			rec := doTransfer(t, repo, `{"toAddress":"`+tt.to+`","amount":"12","reference":"rewards:claim:42"}`)
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tt.want, rec.Body.String())
+			}
+			wantTxns := 0
+			if tt.used {
+				wantTxns = 1
+			}
+			if len(repo.txns) != wantTxns {
+				t.Errorf("recorded %d transactions, want %d", len(repo.txns), wantTxns)
+			}
+		})
+	}
+}
+
 func TestHandlerTransferInvalidReference(t *testing.T) {
 	repo := newTransferRepo(t)
 	rec := doTransfer(t, repo, `{"toAddress":"0xuser","amount":"12","reference":"bad ref!"}`)

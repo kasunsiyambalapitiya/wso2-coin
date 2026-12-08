@@ -105,7 +105,9 @@ type TransferResult struct {
 // the transfer is not idempotent. When it is set (validated like a payment reference,
 // without trimming) it is the caller's idempotency key: repeating it with the same
 // recipient and amount returns the original transaction without moving coins again,
-// and reusing it with different details is ErrReferenceConflict.
+// and reusing it with different details is ErrReferenceConflict. A used reference is
+// resolved before the new-transfer checks, so reusing it with a recipient those checks
+// would reject (the master wallet itself, an unknown wallet) is still a conflict.
 func (s *Service) Transfer(ctx context.Context, clientID string, req model.TransferRequest) (TransferResult, error) {
 	if req.Reference != "" && !validReference(req.Reference) {
 		return TransferResult{}, ErrInvalidReference
@@ -117,6 +119,15 @@ func (s *Service) Transfer(ctx context.Context, clientID string, req model.Trans
 	amount, err := money.ParseUnits(req.Amount)
 	if err != nil || amount.Sign() <= 0 {
 		return TransferResult{}, ErrInvalidAmount
+	}
+	if req.Reference != "" {
+		existing, err := s.repo.TransactionByReference(ctx, req.Reference)
+		if err != nil {
+			return TransferResult{}, err
+		}
+		if existing != nil {
+			return transferReplay(s.replayExisting(*existing, req.Reference, from, req.ToAddress, amount))
+		}
 	}
 	if strings.EqualFold(from, req.ToAddress) {
 		return TransferResult{}, ErrSelfTransfer
@@ -152,10 +163,10 @@ func (s *Service) Transfer(ctx context.Context, clientID string, req model.Trans
 }
 
 // replayTransfer resolves a failed settle of a transfer that carries a caller
-// reference. A duplicate reference is replayed (or conflicts). Insufficient funds is
-// also checked against the reference: a retry that arrives after the original
-// succeeded must not be reported as underfunded just because the wallet was drained
-// since. Any other error is returned unchanged.
+// reference that was unused when Transfer looked it up, so another request recorded it
+// since. A duplicate reference is replayed (or conflicts). Insufficient funds is also
+// checked against the reference: the other request may have drained the wallet, and
+// this one must not be reported as underfunded. Any other error is returned unchanged.
 func (s *Service) replayTransfer(ctx context.Context, settleErr error, ref, from, to string, amount *big.Int) (TransferResult, error) {
 	if errors.Is(settleErr, ErrInsufficientFunds) {
 		existing, err := s.repo.TransactionByReference(ctx, ref)
@@ -168,7 +179,12 @@ func (s *Service) replayTransfer(ctx context.Context, settleErr error, ref, from
 	} else if !errors.Is(settleErr, ErrDuplicateReference) {
 		return TransferResult{}, settleErr
 	}
-	res, err := s.replay(ctx, ref, from, to, amount)
+	return transferReplay(s.replay(ctx, ref, from, to, amount))
+}
+
+// transferReplay converts the outcome of replaying a payment-shaped record into the
+// transfer result.
+func transferReplay(res PaymentResult, err error) (TransferResult, error) {
 	if err != nil {
 		return TransferResult{}, err
 	}
@@ -245,7 +261,14 @@ func (s *Service) replay(ctx context.Context, reference, from, to string, amount
 	if existing == nil {
 		return PaymentResult{}, ErrReferenceConflict
 	}
-	plainAmount, err := s.enc.Decrypt(existing.Amount, amountAADForRow(*existing))
+	return s.replayExisting(*existing, reference, from, to, amount)
+}
+
+// replayExisting compares an already-recorded transaction with the requested
+// from/to/amount: it returns the original as an idempotent success when they match
+// and a conflict when they differ.
+func (s *Service) replayExisting(existing TxnRow, reference, from, to string, amount *big.Int) (PaymentResult, error) {
+	plainAmount, err := s.enc.Decrypt(existing.Amount, amountAADForRow(existing))
 	if err != nil {
 		return PaymentResult{}, ErrIntegrity
 	}

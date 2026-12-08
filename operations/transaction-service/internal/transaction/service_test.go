@@ -451,6 +451,126 @@ func TestTransferReferenceConflictAcrossClients(t *testing.T) {
 	}
 }
 
+// A used reference is answered from its recorded transaction before any new-transfer
+// check, so reusing it with a recipient those checks would reject is a conflict, not a
+// 400-class error.
+func TestTransferUsedReferenceWithRejectedRecipientIsConflict(t *testing.T) {
+	tests := []struct {
+		name string
+		to   string
+	}{
+		{"master wallet itself", "0xmaster"},
+		{"unknown wallet", "0xzzz"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc, repo, svc := newTransferFixture(t)
+			if _, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", "rewards:claim:42")); err != nil {
+				t.Fatalf("first Transfer: %v", err)
+			}
+
+			_, err := svc.Transfer(context.Background(), "client-1", transferReq(tt.to, "12", "rewards:claim:42"))
+			if !errors.Is(err, ErrReferenceConflict) {
+				t.Fatalf("Transfer error = %v, want ErrReferenceConflict", err)
+			}
+			if len(repo.txns) != 1 {
+				t.Errorf("recorded %d transactions, want 1", len(repo.txns))
+			}
+			if got := balanceOf(t, enc, repo, "0xmaster"); got != "88.000000000" {
+				t.Errorf("sender balance = %q, want 88.000000000", got)
+			}
+			if got := balanceOf(t, enc, repo, "0xuser"); got != "17.000000000" {
+				t.Errorf("recipient balance = %q, want 17.000000000", got)
+			}
+		})
+	}
+}
+
+// An unused reference gets the usual new-transfer checks, so these keep their own errors.
+func TestTransferUnusedReferenceStillRunsNewTransferChecks(t *testing.T) {
+	tests := []struct {
+		name    string
+		to      string
+		wantErr error
+	}{
+		{"self transfer", "0xmaster", ErrSelfTransfer},
+		{"unknown recipient", "0xzzz", ErrRecipientNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc, repo, svc := newTransferFixture(t)
+
+			_, err := svc.Transfer(context.Background(), "client-1", transferReq(tt.to, "12", "rewards:claim:42"))
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Transfer error = %v, want %v", err, tt.wantErr)
+			}
+			if len(repo.txns) != 0 {
+				t.Errorf("recorded %d transactions, want 0", len(repo.txns))
+			}
+			if got := balanceOf(t, enc, repo, "0xmaster"); got != "100.000000000" {
+				t.Errorf("sender balance changed: %q", got)
+			}
+		})
+	}
+}
+
+// lateRecordRepo reports every reference as unused on its first lookup and delegates
+// afterwards, as when a concurrent request records the reference between this
+// request's lookup and its insert.
+type lateRecordRepo struct {
+	*fakeRepo
+	lookups int
+}
+
+func (r *lateRecordRepo) TransactionByReference(ctx context.Context, reference string) (*TxnRow, error) {
+	r.lookups++
+	if r.lookups == 1 {
+		return nil, nil
+	}
+	return r.fakeRepo.TransactionByReference(ctx, reference)
+}
+
+// Two concurrent requests with the same reference both see it as unused; the loser's
+// insert collides and is answered as a replay.
+func TestTransferConcurrentDuplicateReferenceIsReplay(t *testing.T) {
+	enc, repo, _ := newTransferFixture(t)
+	seedExistingTxn(t, enc, repo, "rewards:claim:42", "0xmaster", "0xuser", "12")
+	svc := NewService(&lateRecordRepo{fakeRepo: repo}, enc)
+
+	res, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "12", "rewards:claim:42"))
+	if err != nil {
+		t.Fatalf("Transfer: %v", err)
+	}
+	if !res.Idempotent {
+		t.Error("a duplicate-insert loser should be answered as an idempotent replay")
+	}
+	if len(repo.txns) != 0 {
+		t.Errorf("recorded %d new transactions, want 0", len(repo.txns))
+	}
+	if got := balanceOf(t, enc, repo, "0xmaster"); got != "100.000000000" {
+		t.Errorf("sender balance moved: %q", got)
+	}
+}
+
+// The same race where the winner's transfer also drained the wallet: the loser must
+// still be answered as a replay, not as underfunded.
+func TestTransferConcurrentReferenceAfterBalanceDroppedIsReplay(t *testing.T) {
+	enc := newEnc(t)
+	repo := &fakeRepo{masters: map[string]string{"client-1": "0xmaster"}, byRef: map[string]*TxnRow{}}
+	seedWallet(t, enc, repo, "0xmaster", "10")
+	seedWallet(t, enc, repo, "0xuser", "65")
+	seedExistingTxn(t, enc, repo, "rewards:claim:42", "0xmaster", "0xuser", "60")
+	svc := NewService(&lateRecordRepo{fakeRepo: repo}, enc)
+
+	res, err := svc.Transfer(context.Background(), "client-1", transferReq("0xuser", "60", "rewards:claim:42"))
+	if err != nil {
+		t.Fatalf("Transfer error = %v, want an idempotent replay", err)
+	}
+	if !res.Idempotent {
+		t.Error("a loser of the race should be answered as an idempotent replay")
+	}
+}
+
 func TestTransferInvalidReference(t *testing.T) {
 	tests := []struct {
 		name      string
