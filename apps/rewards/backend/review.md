@@ -52,9 +52,12 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       or takes the locks in another order fails this item.
 - [ ] A catalog delete checks for claims (an activity) or children (a category, a sub-category) under the item's row
       lock, never before it, so a delete and a first claim cannot both succeed.
-- [ ] A catalog write that can change nothing (a move at the edge, a retire of a retired item, a restore of an active
-      one) reports `changed` and the handler logs `catalog_changed` only for a change.
+- [ ] A catalog write that can change nothing (a move with no sibling to swap with, a retire of a retired item, a
+      restore of an active one, a `PUT` of the values the item has) reports `changed` and the handler logs
+      `catalog_changed` only for a change; such a `PUT` writes no audit row and spends no version.
+- [ ] A move of an active item passes over retired siblings (`moveTarget`), and a create never reuses the slug of a
+      deleted item (`newSlug` counts its audit rows).
 - [ ] `make seed` still fills an empty catalog only: nothing in `cmd/seed` upserts over, retires or deletes a row of
-      a catalog that has any category.
+      a catalog that has any category, and `SeedCatalog` runs under the category lock.
 - [ ] A new catalog field is required in the create and `PUT` bodies (`nullableField` or a pointer, with a `validate`
       message) and in the `openapi.yaml` schema's `required`.

@@ -85,21 +85,31 @@ user assertion in the request context so slog and the clients never import Gin.
   step it has no use for, never reorders: (1) the category lock, a MySQL user lock named
   `rewards:<16 hex of SHA2(DATABASE())>:catalog-categories` (43 characters; per database, as the job locks are), for
   a create, move, retire, restore or delete of a **category** (it waits 10 s, then `ErrCategorySetBusy`, 503
-  `catalog_busy`; `UpdateCategory` rightly takes none); (2) the parent's row `FOR UPDATE`; (3) the siblings (a move
-  locks the whole set, renumbers 1…N and swaps, not just the pair); (4) the item's own row. A write that takes
-  them in another order can deadlock with the others. An item never changes its parent or its id. AUTOMATIC
+  `catalog_busy`; `UpdateCategory` takes none, by design), and for the seed (`SeedCatalog`, which is no catalog write
+  but must not read an empty catalog while a first category is being made); (2) the parent's row `FOR UPDATE`; (3) the
+  siblings (a move locks the whole set, renumbers 1…N and swaps, not just the pair: an **active** item swaps with the
+  nearest active sibling, passing over retired ones, which keep their place in the numbering, and a retired item with
+  its neighbour; `moveTarget`); (4) the item's own row. A write that takes them in another order can deadlock with
+  the others. An item never changes its parent or its id. AUTOMATIC
   activities (tenure) are read-only: every write to one is `ErrAutomaticActivity`. A catalog edit never changes a
   claim already sent (the claim keeps its snapshot). A delete checks `IsActivityClaimed` while it
   holds the activity's row, and a claim insert holds that row shared (its foreign key), so a delete and a first
   claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. That answer is told by the
   foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
-  1452 alone, so any other foreign key violation stays a logged 500. `MoveCatalogItem`, `RetireCatalogItem` and
-  `RestoreCatalogItem` return `changed`, and the handler logs `catalog_changed` only for a change (a retire of a
-  retired item is the same 204). A create or `PUT` body carries every field the contract requires, so an edit cannot
-  wipe a hint by leaving it out (`nullableField` tells a field left out from a null). `SlugCandidate` panics on a
-  suffix that is not 8 lower-case hex characters: only `randomHex` feeds it.
+  1452 alone, so any other foreign key violation stays a logged 500. `MoveCatalogItem`, `RetireCatalogItem`,
+  `RestoreCatalogItem` and the three `Update*` return `changed`, and the handler logs `catalog_changed` only for a
+  change (a retire of a retired item is the same 204; a move with no active sibling to swap with is the same 204; a
+  `PUT` that leaves the row as it was, which `catalogWrite.written` finds by comparing the snapshots before and
+  after, is the same 200 with the item at its current version, no audit row and no version spent). A create or
+  `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
+  (`nullableField` tells a field left out from a null). A deleted item's slug is never given to another: `newSlug`
+  treats an id that has any audit row as taken, so a new item is always at version 1. `SlugCandidate` returns
+  `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
+  table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed
+  (`ck_catalog_audit_*`, in `0003`): a new action needs a new migration.
 - **Catalog seed.** `make seed` (`cmd/seed`, `Store.SeedCatalog`) fills an **empty** catalog and does nothing to one
-  that has any category row, a retired or manager-made one included. It never upserts over a manager's edit, never
+  that has any category row, a retired or manager-made one included. The check and the writes run under the category
+  lock, so a seed cannot overtake a create of the first category. It never upserts over a manager's edit, never
   retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the seed does
   not reach a catalog that already has rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.

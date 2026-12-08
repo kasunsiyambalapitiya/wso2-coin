@@ -377,8 +377,9 @@ already has rows; the manager makes it.
 
 **Items.** A category holds sub-categories and a sub-category holds activities, each in a shelf order that the claim
 form follows. An item's id is the slug of its name when it is made (lower-case ASCII, accents dropped, other characters
-as hyphens, at most 55 characters; a taken slug gets `-2` to `-20`, then eight hex digits; a name with no Latin letter
-gets `category-`, `subcategory-` or `activity-` and eight hex digits), and it never changes: a rename keeps the id.
+as hyphens, at most 55 characters; a slug that is taken, or that a deleted item had, gets `-2` to `-20`, then eight hex
+digits; a name with no Latin letter gets `category-`, `subcategory-` or `activity-` and eight hex digits), and it never
+changes: a rename keeps the id. A deleted item's id is never given to another item.
 An item never changes its parent either; to move an activity, retire it and add it again. The fields and their limits:
 a name of 1 to 120 characters (200 for an activity), a category's caption of at most 200, an activity's hint of at most
 300, its limit wording of at most 60, coins from 1 to 10,000, a yearly limit from 1 to 127 or none, an approver of any
@@ -391,16 +392,23 @@ claim keeps the name, coins, approver and limit it was sent with.
 after as JSON), in the same transaction as the write, so a change exists exactly when its audit row does. The number of
 an item's rows is its version: a seeded item no one has written is at 0, and a `PUT`, retirement, restoration or delete
 names the version it read, so a write made since is 409 `version_conflict` and nobody overwrites a change they did not
-see. A move names none. The history outlives the items it describes: a deleted item's rows stay, and a new item given
-the same slug continues their count. `GET /admin/catalog/audit` lists it, newest first.
+see. A move names none. A `PUT` that gives the item the values it already has changes nothing: it is the same 200 with
+the item at its current version, writes no audit row, spends no version and is not logged. The history outlives the
+items it describes: a deleted item's rows stay, and since its slug is never given again, a new item always starts at
+version 1 with a history of its own. `GET /admin/catalog/audit` lists it, newest first. The table holds the history to
+its shape: `action` is one of the seven words the code writes, and `before` is NULL exactly for a create and `after`
+exactly for a delete (the checks `ck_catalog_audit_action`, `ck_catalog_audit_before_json` and
+`ck_catalog_audit_after_json`).
 
 **What a write does, in order.** One transaction, in this order: take the locks (below), read the item, check the
 version, check the rules that need the rows (a retire needs no active child, a restore needs an active parent, a delete
 needs no child at all, or for an activity no claim), write, audit. A move locks the whole sibling set, renumbers it 1 to
-N in its current order and swaps the item with the one before it or after it; the first item moved up and the last moved
-down change nothing, write no audit row and are not logged, and the answer is the same 204. A retire of a retired item
-and a restore of an active one are the same, whatever the version. Retire from the bottom up and restore from the top
-down; delete only what has nothing under it.
+N in its current order and swaps places: an active item with the nearest **active** sibling before it or after it, so
+the retired rows between them stay where they are (they show only under "Show retired", and one click should be one
+visible step), a retired item with the sibling next to it. An item with no sibling to swap with (the first moved up, the
+last moved down, an active one with only retired rows beyond it) changes nothing, writes no audit row and is not logged,
+and the answer is the same 204. A retire of a retired item and a restore of an active one are the same, whatever the
+version. Retire from the bottom up and restore from the top down; delete only what has nothing under it.
 
 **Locks.** Writes take their locks in one order, so two of them never wait for each other in a circle: the category set's
 named lock, then the parent's row (`FOR UPDATE`), then the siblings (a move), then the item's own row. A write skips a
@@ -408,8 +416,9 @@ step it has no use for and never reorders them. The named lock is a MySQL user l
 `rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:catalog-categories` (43 characters, so one database does
 not hold up another on the same server), taken only by a create, move, retire, restore or delete of a **category**:
 categories have no parent row to lock, so it serialises the set. An edit of one category's fields does not take it. A
-write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothing; the caller tries again. The lock
-belongs to the connection, which is dropped, not pooled, if its release fails.
+write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothing; the caller tries again. `make seed`
+takes it too, so it cannot read an empty catalog while a manager creates the first category and then seed over it. The
+lock belongs to the connection, which is dropped, not pooled, if its release fails.
 
 **Delete and a claim at the same moment.** A claim is inserted only under a shared lock on its activity's row (its
 foreign key), and a delete looks for claims while it holds that row exclusively, so the two are serial. Either the claim
@@ -418,7 +427,8 @@ a 500, and nothing is left behind. An activity a claim used can only be retired,
 and decidable.
 
 **Logs.** A write that changed something logs one `catalog_changed` line with the item's `kind`, `id` and the audit
-`action`, and never a name, a field or the actor; a refusal and a write that changed nothing log none.
+`action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
+a retired item, a `PUT` of the values the item has) log none.
 
 ## Emails
 
@@ -574,17 +584,19 @@ first deploy, and again for each environment:
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
   M1 table. An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
   changed file that was already applied would not run again and nothing would notice.
-- **Catalog management (once per environment).** Run `make migrate` before the deploy: `0003` creates
-  `rw_catalog_audit`, and the service refuses to start until the newest migration is applied. Then grant the
-  service's database user, which had only read the catalog tables (the seed ran as the schema owner): `SELECT` and
-  `INSERT` on `rw_catalog_audit` (it never updates or deletes an audit row), and `INSERT`, `UPDATE` and `DELETE` on
-  `rw_categories`, `rw_subcategories` and `rw_activities`. Without them a catalog write is a 500. `make seed` is for a
-  new, empty database only; on one that already has a catalog it does nothing. The category lock needs no privilege
-  (see Catalog management: 10 second wait, 503 `catalog_busy`), and a catalog delete that races a first claim for the
-  same activity answers that claim 409 `activity_inactive`.
-- **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
-  has DML only. The service refuses to start unless the newest migration is applied and `rw_install` holds the
-  install id (`0001` makes it). The service user needs `SELECT` on `rw_install`.
+- **Database grants (once per environment; confirm them in each).** `make migrate` runs before each deploy with
+  schema-owner rights (`0003` creates `rw_catalog_audit`), and the service refuses to start unless the newest migration
+  is applied and `rw_install` holds the install id (`0001` makes it). The service's own database user has DML only:
+  `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
+  `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
+  as the schema owner; without the writes a catalog write is a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
+  never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send tell a deleted activity
+  (409 `activity_inactive`, as when a catalog delete races a first claim for the same activity) from any other foreign
+  key failure: without it MySQL leaves the constraint name out of the error, the send cannot recognise the foreign key
+  and the answer is a 500. The grants of each environment have not been checked: confirm them (`SHOW GRANTS`) before the
+  first catalog write or send there. The email outbox's grants are under Email. `make seed` is for a new, empty
+  database only; on one that already has a catalog it does nothing. The category lock needs no privilege (see Catalog
+  management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
