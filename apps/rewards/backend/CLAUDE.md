@@ -12,9 +12,12 @@ outbox job are Rewards' own. Rewards-only so far, to carry over when the copies 
 included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
 probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
 email is off (`repository.enqueue`), the debug redirect's replacement of the Reply-To, and of the body's
-"Something wrong? Contact" line, by the debug addresses, and the email client's `tokenTransport` (the token is
-fetched on the send's own context, so a cancelled send does not wait for a token endpoint that does not answer;
-x/oauth2's token source keeps the context it was built with).
+"Something wrong? Contact" line, by the debug addresses, and `httpsec.NewBearerClient`, the client the email, HR and
+transaction-service clients are built on: the client-credentials token is kept while valid and fetched on the context of
+the call that needs it, inside the call's timeout, so a cancelled call (a request that went away, a job run cancelled at
+a shutdown) does not wait for a token endpoint that does not answer. x/oauth2's own token source keeps the context it
+was built with (Background), and retries a failed call with the other auth style, so it is not used; the copies of these
+clients in the other apps still use it.
 
 ## Layout and layering
 

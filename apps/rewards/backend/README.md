@@ -636,7 +636,8 @@ row, changes nothing. A send that the shutdown cut off
 was not refused by the email service, so it is not a try either and goes back with them. The email client's own
 timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
 `UPSTREAM_TIMEOUT` says, and it covers the call for the client-credentials token too; that call also stops when the
-send is cancelled, so a shutdown does not wait for a token endpoint that does not answer. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
+send is cancelled, so a shutdown does not wait for a token endpoint that does not answer. The HR and
+transaction-service clients fetch their token the same way, inside their own timeout and on the call's context. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
 `outbox_failed`, which also carry `err`, the reason kept on the row; `outbox_lease_nearly_over` and
 `outbox_run_cancelled`, which carry `left`, the number of rows it did not start; and `outbox_skipped`, which carries
 `reason` (`claim_not_waiting`). Nothing else.
