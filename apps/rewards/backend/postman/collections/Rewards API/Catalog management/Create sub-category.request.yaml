@@ -1,0 +1,33 @@
+$kind: http-request
+description: 'Adds a sub-category at the end of the category made above: 201, at version 1. Saves adminSubcategoryId and its version.'
+method: POST
+url: '{{baseUrl}}/admin/subcategories'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "categoryId": "{{adminCategoryId}}",
+      "name": "Postman sub-category {{adminSuffix}}"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 201) {
+      const s = pm.response.json();
+      pm.collectionVariables.set('adminSubcategoryId', s.id);
+      pm.collectionVariables.set('adminSubcategoryVersion', String(s.version));
+      pm.test('The sub-category is new, in its category, active, at version 1', () => {
+        pm.expect(s.id).to.equal('postman-sub-category-' + pm.collectionVariables.get('adminSuffix'));
+        pm.expect(s.categoryId).to.equal(pm.collectionVariables.get('adminCategoryId'));
+        pm.expect(s.active).to.equal(true);
+        pm.expect(s.version).to.equal(1);
+        pm.expect(s.activities).to.eql([]);
+      });
+    }
+  language: text/javascript
+order: 7000

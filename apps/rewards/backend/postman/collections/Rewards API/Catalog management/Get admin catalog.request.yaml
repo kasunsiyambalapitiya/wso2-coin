@@ -1,0 +1,33 @@
+$kind: http-request
+description: 'The whole catalog for the manager: every category, sub-category and activity, retired ones too, in shelf order, each with its version (the number of its history entries; a seeded item no one has written is 0). Needs the Catalog Manager group in userGroups (the service''s AUTH_CATALOG_MANAGER_GROUPS). Saves adminSuffix, which names the items this folder creates, so a run can be repeated.'
+method: GET
+url: '{{baseUrl}}/admin/catalog'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const tree = pm.response.json();
+    pm.test('Every category has its fields and a version', () => {
+      pm.expect(tree.categories).to.be.an('array').that.is.not.empty;
+      tree.categories.forEach((c) => {
+        ['id', 'name', 'caption', 'active', 'version', 'subcategories'].forEach((key) => pm.expect(c, c.id + ' ' + key).to.have.property(key));
+        pm.expect(c.version).to.be.a('number').at.least(0);
+      });
+    });
+    const activities = tree.categories.flatMap((c) => c.subcategories.flatMap((s) => s.activities));
+    pm.test('Every activity has its fields, retired ones included', () => {
+      activities.forEach((a) => {
+        ['id', 'subcategoryId', 'name', 'hint', 'coins', 'maxPerYear', 'limitText', 'approver', 'hackathon', 'automatic', 'active', 'claimed', 'version']
+          .forEach((key) => pm.expect(a, a.id + ' ' + key).to.have.property(key));
+      });
+    });
+    pm.test('tenure-3-months is automatic, so read-only', () => {
+      const a = activities.find((x) => x.id === 'tenure-3-months');
+      pm.expect(a, 'tenure-3-months').to.be.an('object');
+      pm.expect(a.automatic).to.equal(true);
+      pm.expect(a.approver).to.equal('AUTOMATIC');
+    });
+    pm.collectionVariables.set('adminSuffix', Date.now().toString(36));
+  language: text/javascript
+order: 1000

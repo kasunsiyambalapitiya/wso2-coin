@@ -1,0 +1,21 @@
+$kind: http-request
+description: 'A category that does not exist: 404, and nothing is written.'
+method: POST
+url: '{{baseUrl}}/admin/subcategories'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "categoryId": "no-such-category",
+      "name": "Orphan"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 404', () => pm.response.to.have.status(404));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+  language: text/javascript
+order: 9000

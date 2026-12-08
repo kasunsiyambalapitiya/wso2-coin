@@ -1,0 +1,34 @@
+$kind: http-request
+description: 'Adds a category at the end of the shelf: 201, id the slug of its name, active, at version 1, no sub-categories. Saves adminCategoryId and its version. The sub-categories and activities the next requests make go under it.'
+method: POST
+url: '{{baseUrl}}/admin/categories'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman category {{adminSuffix}}",
+      "caption": "Made by the Postman run"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 201) {
+      const c = pm.response.json();
+      pm.collectionVariables.set('adminCategoryId', c.id);
+      pm.collectionVariables.set('adminCategoryVersion', String(c.version));
+      pm.test('The category is new: its id is the slug of its name, it is active, at version 1, with no sub-categories', () => {
+        pm.expect(c.id).to.equal('postman-category-' + pm.collectionVariables.get('adminSuffix'));
+        pm.expect(c.name).to.equal('Postman category ' + pm.collectionVariables.get('adminSuffix'));
+        pm.expect(c.caption).to.equal('Made by the Postman run');
+        pm.expect(c.active).to.equal(true);
+        pm.expect(c.version).to.equal(1);
+        pm.expect(c.subcategories).to.eql([]);
+      });
+    }
+  language: text/javascript
+order: 2000

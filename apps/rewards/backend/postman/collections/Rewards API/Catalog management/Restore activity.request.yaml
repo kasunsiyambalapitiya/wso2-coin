@@ -1,0 +1,27 @@
+$kind: http-request
+description: 'Puts the retired activity back on the claim form: 204, one version up.'
+method: POST
+url: '{{baseUrl}}/admin/activities/:id/restoration'
+pathVariables:
+- key: id
+  value: '{{adminActivityId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminActivityVersion}}
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 204', () => pm.response.to.have.status(204));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('No body', () => pm.expect(pm.response.text()).to.equal(''));
+    if (pm.response.code === 204) {
+      pm.collectionVariables.set('adminActivityVersion', String(Number(pm.collectionVariables.get('adminActivityVersion')) + 1));
+    }
+  language: text/javascript
+order: 24000

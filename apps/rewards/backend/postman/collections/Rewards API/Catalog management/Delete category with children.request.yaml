@@ -1,0 +1,18 @@
+$kind: http-request
+description: 'A category with a sub-category, retired or not, cannot be deleted: 409 has_children. The version is in the query, since a DELETE has no body.'
+method: DELETE
+url: '{{baseUrl}}/admin/categories/:id?version={{adminCategoryVersion}}'
+pathVariables:
+- key: id
+  value: '{{adminCategoryId}}'
+queryParams:
+- key: version
+  value: '{{adminCategoryVersion}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 409', () => pm.response.to.have.status(409));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is has_children', () => pm.expect(pm.response.json().errorCode).to.equal('has_children'));
+  language: text/javascript
+order: 25000

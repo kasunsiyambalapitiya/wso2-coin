@@ -199,7 +199,9 @@ user assertion in the request context so slog and the clients never import Gin.
 5. Add the request, with its `pm.test` assertions, to `postman/collections/Rewards API` (one `*.request.yaml` per
    request, folders in end-to-end order). Run it from this directory against a local stack (fakes, Azurite,
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`
-   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs.
+   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs. A request for a
+   role's route needs the role's group in the environment's `userGroups` (the server's `AUTH_*_GROUPS`; the local
+   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder).
 
 ## Gotchas
 

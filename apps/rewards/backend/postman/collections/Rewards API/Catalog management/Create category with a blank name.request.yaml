@@ -1,0 +1,22 @@
+$kind: http-request
+description: 'A name the rules refuse: 400 name_required, and nothing is written.'
+method: POST
+url: '{{baseUrl}}/admin/categories'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "   ",
+      "caption": ""
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is name_required', () => pm.expect(pm.response.json().errorCode).to.equal('name_required'));
+  language: text/javascript
+order: 4000

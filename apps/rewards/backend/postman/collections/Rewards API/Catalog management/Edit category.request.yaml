@@ -1,0 +1,34 @@
+$kind: http-request
+description: 'Replaces the name and the caption, naming the version read: 200 with the category as it is now, one version up. Saves the new version.'
+method: PUT
+url: '{{baseUrl}}/admin/categories/:id'
+pathVariables:
+- key: id
+  value: '{{adminCategoryId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminCategoryVersion}},
+      "name": "Postman category {{adminSuffix}}",
+      "caption": "Edited by the Postman run"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 200) {
+      const c = pm.response.json();
+      pm.test('The caption changed and the version is one up', () => {
+        pm.expect(c.id).to.equal(pm.collectionVariables.get('adminCategoryId'));
+        pm.expect(c.caption).to.equal('Edited by the Postman run');
+        pm.expect(c.version).to.equal(Number(pm.collectionVariables.get('adminCategoryVersion')) + 1);
+      });
+      pm.collectionVariables.set('adminCategoryVersion', String(c.version));
+    }
+  language: text/javascript
+order: 5000

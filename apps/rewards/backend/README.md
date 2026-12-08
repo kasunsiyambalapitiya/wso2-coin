@@ -99,10 +99,13 @@ employee, change `email`; the fakes' special names are listed under "API surface
 
 ### Postman
 
-`postman/collections/Rewards API` is a Postman v3 collection that covers every route (28 requests, with a test on each).
-Use it with the `Rewards local` environment in `postman/environments`. With `mintLocalToken=true` and an empty
-`jwtAssertion`, the collection builds an unsigned token from `userEmail`, `userId`, `userFirstName` and
-`userLastName`, so it works only against a service started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints only
+`postman/collections/Rewards API` is a Postman v3 collection that covers the employee routes and every catalog
+management route (65 requests, with a test on each). Use it with the `Rewards local` environment in
+`postman/environments`. With `mintLocalToken=true` and an empty `jwtAssertion`, the collection builds an unsigned
+token from `userEmail`, `userId`, `userFirstName`, `userLastName` and `userGroups` (a comma list, the token's `groups`
+claim: the Catalog management folder needs a group of the service's `AUTH_CATALOG_MANAGER_GROUPS`, and the
+environment's `rewards-catalog-managers` is the value of `.env.example`), so it works only against a service started
+with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints only
 when `baseUrl` is `localhost`, `127.0.0.1` or `[::1]`: any other host stops the request with an error.
 The collection sends only `x-jwt-assertion`: use it against a local service, or one reached directly with a real
 `jwtAssertion` and `mintLocalToken=false`. Through the Choreo gateway the client must send a bearer access token,
@@ -110,7 +113,10 @@ which the collection does not.
 The folders are in end-to-end order: catalog, wallets, an evidence upload (`postman/fixtures/evidence-sample.pdf`,
 553 bytes), a claim for `external-certification` and its replay, the claim listed, read and withdrawn (twice, the
 second is 409 `state_conflict`), the rule refusals (`date_before_launch`, `event_name_required`,
-`event_already_claimed`, a malformed claim number) and the yearly limits. Responses fill the ids the next requests need
+`event_already_claimed`, a malformed claim number) and the yearly limits. The Catalog management folder (after Catalog)
+makes two categories, two sub-categories and two activities of its own, with names that carry a new suffix on every
+run, edits, moves, retires, restores and deletes them, reads their history and checks that the seeded catalog is as
+it was; a run leaves nothing behind but the history, so it can be repeated. Responses fill the ids the next requests need
 (the collection variables `claimNo`, `evidenceId`, `walletAddress` and others; the environment holds only the inputs,
 so a run leaves the tracked environment file unchanged), so a full run passes on a freshly seeded database with the
 fakes and Azurite running, and can be repeated.
@@ -122,7 +128,8 @@ postman collection run "postman/collections/Rewards API" -e "postman/environment
 postman collection lint "postman/collections/Rewards API"
 ```
 
-Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 9: wait a minute between runs.
+Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 9; the catalog writes share the
+admin limit of 60 a minute with the decisions, and the Catalog management folder uses 33: wait a minute between runs.
 Without Azurite the two uploads answer 503 `evidence_not_configured` and the claim requests that follow fail.
 When a route changes, update `openapi.yaml` and the matching request file.
 `.postman/` is git-ignored: linking the folder to a Postman workspace writes your own workspace id there.

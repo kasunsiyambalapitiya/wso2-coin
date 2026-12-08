@@ -1,0 +1,3 @@
+$kind: collection
+description: 'Catalog Manager role (userGroups must hold a group of AUTH_CATALOG_MANAGER_GROUPS). Makes two categories, two sub-categories and two activities of its own, edits, moves, retires, restores and deletes them, and reads the history; the run leaves the seeded catalog as it found it. Admin writes share a limit of 60 a minute per user; one run uses 33.'
+order: 3500
