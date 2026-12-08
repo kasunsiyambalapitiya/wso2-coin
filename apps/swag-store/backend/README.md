@@ -65,8 +65,9 @@ them one at a time.
 - **Retries.** The claim counts a try for every row it leases. A failed send is retried after 1 min, 5 min,
   30 min, 2 h and 12 h; the sixth failure is final. No send starts in the last minute of the lease: the rows
   the run did not reach are handed back at once with the try the lease counted, so a slow or hung
-  email-service (up to `UPSTREAM_TIMEOUT` a send; keep it under 60 s) cannot spend the tries of emails that
-  were never sent.
+  email-service cannot spend the tries of emails that were never sent. A send takes at most 30 s: the email
+  client's timeout is `UPSTREAM_TIMEOUT` but never more than 30 s, which keeps it inside that last minute
+  whatever `UPSTREAM_TIMEOUT` says.
 - **Late outcomes.** Sent, retry and failed change a `PENDING` row only, so a replica whose lease ran out
   cannot move a row another replica already settled. The hand-back changes a row only while it still holds
   the lease the run took (the claim returns it), so a run that comes back after its lease ran out leaves
@@ -160,7 +161,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 |---|---|---|---|
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` · `REST_WRITE_TIMEOUT` | No | `60s` | Server timeouts |
-| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit; an email send is cut off at 30 s at most |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
 | `JOBS_ENABLED` | No | `true` | `false` turns the jobs off on this replica |
 | `AUTH_JWKS_ENDPOINT` · `AUTH_ISSUER` · `AUTH_AUDIENCE` | Yes | — | Token checks. Audience is a comma list |

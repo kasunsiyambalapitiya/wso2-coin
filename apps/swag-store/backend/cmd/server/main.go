@@ -112,11 +112,7 @@ func run() error {
 	var sender notifications.Sender
 	emailProbe := handler.Probe{Name: "email", Check: func(context.Context) string { return handler.StatusNotConfigured }}
 	if cfg.Email.BaseURL != "" {
-		emailClient := notifications.NewEmailClient(notifications.EmailConfig{
-			BaseURL: cfg.Email.BaseURL, TokenURL: cfg.Email.TokenURL, ClientID: cfg.Email.ClientID,
-			ClientSecret: cfg.Email.ClientSecret, Scopes: cfg.Email.Scopes, FromAddress: cfg.EmailFromAddress,
-			Timeout: cfg.UpstreamTimeout,
-		})
+		emailClient := newEmailClient(cfg)
 		sender = notifications.WithDebugRedirect(emailClient, cfg.EmailDebug)
 		emailProbe = handler.ErrProbe("email", emailClient.Health)
 	}
@@ -222,6 +218,24 @@ func run() error {
 		runner.Stop(shutdownCtx)
 	}
 	return err
+}
+
+// emailTimeoutCap is the longest the email client waits for one send, whatever UPSTREAM_TIMEOUT says. The outbox
+// stops starting sends a minute before its batch's lease ends (jobs.outboxLeaseMargin), so the send in flight at that
+// cut must end inside the minute, or it can still be going when another replica takes the row. UPSTREAM_TIMEOUT has no
+// upper bound, so the client does not take it as it is. A variable only so a test can lower it.
+var emailTimeoutCap = 30 * time.Second
+
+// emailTimeout is the email client's timeout: UPSTREAM_TIMEOUT, but at most emailTimeoutCap.
+func emailTimeout(upstream time.Duration) time.Duration { return min(upstream, emailTimeoutCap) }
+
+// newEmailClient builds the email-service client from the settings. It calls nothing.
+func newEmailClient(cfg *Config) *notifications.EmailClient {
+	return notifications.NewEmailClient(notifications.EmailConfig{
+		BaseURL: cfg.Email.BaseURL, TokenURL: cfg.Email.TokenURL, ClientID: cfg.Email.ClientID,
+		ClientSecret: cfg.Email.ClientSecret, Scopes: cfg.Email.Scopes, FromAddress: cfg.EmailFromAddress,
+		Timeout: emailTimeout(cfg.UpstreamTimeout),
+	})
 }
 
 func openDB(ctx context.Context, cfg *Config) (*sql.DB, error) {
