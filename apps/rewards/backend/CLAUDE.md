@@ -4,7 +4,8 @@ Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infra
 (`middleware`, `reqctx`, `apierror`, `httpsec`, `migrate`, `testdb`, `dbconn`) are copies of the Swag Store
 backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
-`Wallets`, `Treasury`, `Health`, its own `Transfer`, `Transaction` and `MasterBalance`, and the employee queries only); a fix to
+`Wallets`, `Treasury`, `Health` and the employee queries only, its own `Transfer` and `MasterBalance`, and `Transaction`, which is
+a copy of the Swag Store client's method); a fix to
 their shared code (token, GraphQL, cache) goes in both. `payout.TreasuryGuard` is a copy of the Swag Store's
 `checkout/treasury.go`, with its logs changed to `LogSafe` and no wallet address. The
 organizer search's `hr.Directory` is ported from the wallet backend's `internal/people`.
@@ -115,22 +116,31 @@ user assertion in the request context so slog and the clients never import Gin.
   retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the seed does
   not reach a catalog that already has rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.
-- **Payout.** An approval is `ApproveClaim`: `decide` and the claim's `rw_payments` row (PENDING, due in `payout.Lease`)
-  in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service.Approve` then pays it
+- **Payout.** An approval is `ApproveClaim`: `decide` and the claim's `rw_payments` row (PENDING, leased and due in
+  `payout.Lease`) in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service.Approve` then pays it
   at once through `payout.Service.Pay` on `context.WithoutCancel(ctx)`, and **never returns a payout error**: the
   approval stands (M4), the error is logged through `LogSafe`, and the row comes due again. Every transfer carries
   `payout.Reference(claimID)` (`rewards:claim:<id>`, one per claim), which transaction-service records, so a repeat is
-  a replay and never moves coins twice; every attempt after the first looks the reference up first. Coins go out only
+  a replay and never moves coins twice; an attempt that follows a recorded attempt looks the reference up first (an attempt
+  that died before it recorded anything is not counted, and a transfer under a used reference is replayed in any case).
+  `Pay` sends nothing unless the payment's reference is `payout.Reference(claimID)` (`payout_bad_reference`, FAILED
+  `rejected`; an empty one would make transaction-service invent its own and so lose the idempotency), the table refuses any
+  other (`ck_payments_reference`, compared as binary: `ascii_bin` ignores trailing spaces), and an answer, to a transfer or a
+  lookup, must carry the reference that was sent, else `reference_conflict`. Coins go out only
   while `payout.TreasuryGuard` confirms transaction-service reports `REWARDS_TREASURY_WALLET_ADDRESS` as Rewards' own
   wallet (the config refuses to start without it), and a transfer found under the reference counts as paid only when
   it is from that wallet, to the claim's wallet and for the claim's coins; anything else is `reference_conflict`.
   A claim's `payment` is told to the employee as PENDING or PAID only (a FAILED payment shows PENDING), and only for
   an APPROVED claim; the failure code is never in a claim body. Logs carry the claim number, the result and the code,
   never a wallet address, a balance or what transaction-service answered. Payout needs transaction-service with
-  transfer references (wso2-coin #56). The `payment_retry` job pays what is due, 10 a run (`RunDue` leases the whole
-  batch for `payout.Lease`, 2 minutes, and pays one after another, so a larger batch could outlive it). People Operations'
-  retry by hand (`PaymentsHandler.Retry`, `LeasePaymentByClaimNo`) takes a FAILED payment or a PENDING one whose lease
-  has ended; a PENDING payment still under a lease is `ErrPaymentInProgress` (409 `payment_in_progress`). `MarkPaid`
+  transfer references (wso2-coin #56): without it the transfer is a 400 (the older service refuses the unknown `reference`
+  field), recorded `rejected`, so payments approved before it is deployed each need a manual retry afterwards. The lease and
+  the back-off are two columns: `next_attempt_at` is only the back-off and `leased_until` only the lease. The `payment_retry`
+  job pays what is due (back-off come, no lease running), up to 10 a run, one at a time: `RunDue` leases one row for
+  `payout.Lease`, 2 minutes, pays it, and only then takes the next, so no row is paid after its lease has ended. People
+  Operations' retry by hand (`PaymentsHandler.Retry`, `LeasePaymentByClaimNo`) takes any payment that is not PAID and that
+  nobody holds; a payment, PENDING or FAILED, whose lease is in the future is `ErrPaymentInProgress` (409
+  `payment_in_progress`), and `MarkPaid` and `MarkFailed` end the lease. `MarkPaid`
   queues the `claim_paid` email in the same transaction as the `PAID` update, only when that call changed the row, so
   the email exists exactly when the payment was recorded and never twice. Never undo an approval for a payment error.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for

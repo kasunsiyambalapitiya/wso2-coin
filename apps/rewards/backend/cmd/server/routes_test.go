@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -262,6 +263,7 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 type openapiSchema struct {
 	Type       string                   `yaml:"type"`
 	Nullable   bool                     `yaml:"nullable"`
+	Enum       []any                    `yaml:"enum"`
 	Properties map[string]openapiSchema `yaml:"properties"`
 	Required   []string                 `yaml:"required"`
 	AllOf      []any                    `yaml:"allOf"`
@@ -489,12 +491,29 @@ func TestOpenAPIPaymentRoutesDocumentTheirAnswers(t *testing.T) {
 			t.Errorf("openapi.yaml does not document %q", text)
 		}
 	}
-	// The payment's failure codes are the payout's, no more and no fewer.
-	for _, code := range []string{payout.CodeInsufficientFunds, payout.CodeWalletNotFound, payout.CodeTreasuryMismatch, payout.CodeTreasuryUnavailable,
-		payout.CodeNotRegistered, payout.CodeReferenceConflict, payout.CodeServiceUnavailable, payout.CodeRejected} {
-		if !strings.Contains(spec, `- "`+code+`"`) {
+	// The payment's failure codes are the payout's, no more and no fewer, and null: a PENDING or PAID payment carries a
+	// null failureCode, and a strict OpenAPI 3.0.3 validator refuses a null that a nullable enum does not list.
+	codes := []string{payout.CodeInsufficientFunds, payout.CodeWalletNotFound, payout.CodeTreasuryMismatch, payout.CodeTreasuryUnavailable,
+		payout.CodeNotRegistered, payout.CodeReferenceConflict, payout.CodeServiceUnavailable, payout.CodeRejected}
+	failureCode := loadOpenAPI(t).Components.Schemas["AdminPayment"].Properties["failureCode"]
+	listed := map[string]bool{}
+	for _, v := range failureCode.Enum {
+		if v == nil {
+			listed["null"] = true
+			continue
+		}
+		listed["code:"+fmt.Sprint(v)] = true
+	}
+	for _, code := range codes {
+		if !listed["code:"+code] {
 			t.Errorf("openapi.yaml's AdminPayment.failureCode does not list %q", code)
 		}
+	}
+	if !listed["null"] || !failureCode.Nullable {
+		t.Errorf("openapi.yaml's AdminPayment.failureCode is nullable: %v, lists null: %v; want both", failureCode.Nullable, listed["null"])
+	}
+	if len(listed) != len(codes)+1 {
+		t.Errorf("openapi.yaml's AdminPayment.failureCode lists %d values, want the %d codes and null", len(listed), len(codes))
 	}
 }
 

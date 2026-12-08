@@ -120,7 +120,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
 | `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on), the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -246,7 +246,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
-| `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`, and pays it from the treasury at once; answers the `ApprovalClaim` as APPROVED with its `payment` (`PENDING` or `PAID`), also when the payment did not go through (it is retried); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
+| `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`, and pays it from the treasury at once; answers the `ApprovalClaim` as APPROVED with its `payment` (`PENDING` or `PAID`), also when the payment did not go through (it is retried); can take about 30 seconds when transaction-service is slow (see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
 | `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
 | `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption}`: 201 `AdminCategory`; 400 `name_required`, `name_too_long` or `caption_too_long` | 60 a minute (`admin`) |
@@ -268,7 +268,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `POST /admin/activities/{id}/restoration` | Puts a retired activity back, `{version}`: 204; 404; 409 `version_conflict`, `parent_retired` or `automatic_activity` | 60 a minute (`admin`) |
 | `DELETE /admin/activities/{id}` | Removes an activity no claim used, `?version=`: 204; 404; 409 `version_conflict`, `in_use` or `automatic_activity` | 60 a minute (`admin`) |
 | `GET /admin/payments` | The payments, for People Operations only (403 without the group): the open ones (`PENDING` and `FAILED`) oldest first, or `?status=PENDING`, `FAILED` or `PAID` (newest first), with `?limit=&offset=`, as `{items, total, counts}` (`counts` has the three statuses); 400 for another status | |
-| `POST /admin/payments/{claimNo}/retry` | One attempt to pay the claim's payment now, People Operations only; answers the `AdminPayment` after the attempt (200 also when it failed again, with its `failureCode`); 400 for a bad claim number; 404; 409 `already_paid` or `payment_in_progress` (a sender holds it: try again in a minute) | 60 a minute (`admin`) |
+| `POST /admin/payments/{claimNo}/retry` | One attempt to pay the claim's payment now, People Operations only; answers the `AdminPayment` after the attempt (200 also when it failed again, with its `failureCode`); 400 for a bad claim number; 404; 409 `already_paid` or `payment_in_progress` (a sender holds it: try again in a minute); can take close to a minute when transaction-service is slow (see Payout) | 60 a minute (`admin`) |
 | `GET /admin/treasury` | The treasury wallet, People Operations only: `{walletAddress, balance, lowBalanceThreshold, low, pinState}`; `balance` is null unless `pinState` is `ok`; 503 `coins_unavailable` | |
 
 ### Details
@@ -388,45 +388,69 @@ the pinned one (`ok`). `/health/dependencies` shows the state as `treasury`: `ok
 transaction-service, set up as the Swag Store's treasury is: a wallet created in the WSO2 Wallet app, a
 `client_master_wallet` row in transaction-service that maps Rewards' client id to that wallet, and the wallet's address
 pinned here as `REWARDS_TREASURY_WALLET_ADDRESS`. Someone must fund the wallet before the first approval (who and with
-how much is for People Operations to decide); `GET /admin/treasury` shows its balance and `REWARDS_TREASURY_LOW_BALANCE`
-sets when the page warns that it is low. Payout also needs transaction-service with transfer references (wso2-coin #56)
-merged and deployed: without it a transfer is not idempotent on its reference. See "Deployment and open items".
+how much is an open item outside this code: the M2 design spec, section 13); `GET /admin/treasury` shows its balance and
+`REWARDS_TREASURY_LOW_BALANCE` sets when the page warns that it is low. Payout also needs transaction-service with transfer
+references (wso2-coin #56) merged and deployed. Without it the transfer is refused: the older service rejects the unknown
+`reference` field with a 400, which is `rejected` (no coins move, and it is never retried by itself), so payments approved
+before #56 is deployed stay `FAILED` with `rejected` until People Operations retries each one by hand after it is. See
+"Deployment and open items".
 
 A payment is one attempt at a time: the transfer (`POST /wallets/master/transfer`) carries the reference
 `rewards:claim:` and the claim's id (one per claim, 50 characters), which transaction-service records, so a repeat of the
-same transfer is answered as a replay and coins never move twice. The first attempt sends the transfer; every attempt
-after it first looks the reference up (`GET /transactions/{reference}`), because the one before may have moved the
-coins without Rewards hearing of it. A transfer found, or answered, under the reference is accepted only if it is from
-the treasury, to the claim's wallet and for the claim's coins; any other transfer under that reference is
-`reference_conflict` (never paid, never retried by itself). An attempt that does not pay leaves the payment `FAILED` with a code, never what transaction-service said:
+same transfer is answered as a replay and coins never move twice. An attempt sends nothing unless the payment's reference
+is exactly its claim's (the table refuses any other, and `Pay` checks it again: a payment that somehow holds another is
+`FAILED` with `rejected`, logged as `payout_bad_reference` with the claim number, and sends nothing, since an empty
+reference would make transaction-service invent its own and so make the transfer not idempotent). The first attempt sends the
+transfer; an attempt that follows a recorded attempt first looks the reference up (`GET /transactions/{reference}`), because
+the recorded one may have moved the coins without Rewards hearing of it. An attempt that died before it recorded anything
+is not counted, so the next one sends the transfer straight away, which is safe: transaction-service resolves a used
+reference first and answers it as a replay. A transfer found, or answered, under the reference is accepted only if it was
+answered under the reference that was sent, is from the treasury, to the claim's wallet and for the claim's coins; any
+other transfer under that reference is `reference_conflict` (never paid, never retried by itself). A `reference_conflict`
+can also hide a payment that was made: if transaction-service's mapping of Rewards' client to its master wallet changes
+between two treasury checks (up to 10 minutes), a transfer can leave from the new wallet, and the payment is recorded as
+`reference_conflict` although the employee was paid. Before paying one outside Rewards, look its reference up in
+transaction-service (`GET /transactions/{reference}`). An attempt that does not pay leaves the payment `FAILED` with a code, never what transaction-service said:
 `insufficient_funds`, `wallet_not_found`, `treasury_mismatch`, `treasury_unavailable`, `not_registered`,
 `reference_conflict`, `service_unavailable` or `rejected`. `wallet_not_found`, `reference_conflict` and `rejected` wait for
 a person; the rest are tried again after 1 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours
-(the `payment_retry` job, below). Every outcome is logged as `payout_result` with the claim
-number, the result, the attempt number and the failure code, never a wallet address, a balance or a body.
+(the `payment_retry` job, below). After a treasury outage or mismatch the payments sit in a back-off of up to 12 hours:
+once `GET /admin/treasury` shows `pinState` `ok`, People Operations retries them by hand instead of waiting. Every outcome is
+logged as `payout_result` with the claim number, the result, the attempt number and the failure code, never a wallet
+address, a balance or a body.
+
+**Approve and Retry take time.** The approval's own attempt runs in the approval request: the treasury check (up to 10 seconds
+when one is due), the transfer (10 seconds) and the mark (10 seconds), so `POST /approvals/claims/{claimNo}/approval` can take
+about 30 seconds when transaction-service is slow. A retry by hand also looks the reference up (up to `UPSTREAM_TIMEOUT`, 25
+seconds), so `POST /admin/payments/{claimNo}/retry` can take close to a minute, which is close to `REST_WRITE_TIMEOUT` (60
+seconds). The client's timeout and the gateway's must allow both. A call that timed out may still have been stored: reload the
+claim or the payment. A repeated approval is 409 `already_decided` (it names the caller); a repeated retry is 409
+`payment_in_progress` while the first attempt runs and 409 `already_paid` once it has paid.
 
 **Payments for People Operations.** `GET /admin/payments` lists the payments for People Operations: the open ones oldest first, with each one's
 claimant, wallet, coins, status, failure code, attempts, next attempt and when the current run of failures began; `counts` has the three
 statuses whatever the list is narrowed to. `POST /admin/payments/{claimNo}/retry` makes one attempt now (the same attempt as the job's, on a
 context that outlives the request) and answers the payment as the attempt left it; a payment that failed again is still a 200. The retry refuses
 a payment that was paid (409 `already_paid`) and one a sender holds (409 `payment_in_progress`, "This payment is being sent. Try again in a
-minute."): the approval's own attempt, the job's batch and an earlier retry hold a `PENDING` payment under a lease of 2 minutes (`payout.Lease`),
-and a retry that took it meanwhile could send the same reference twice at once. (transaction-service answers that with one move and one replay,
-so no coins are lost, but the retry would report a confusing result.) A `FAILED` payment is always taken: the job also holds the lease on a
-`FAILED` row it is retrying without changing its status, which a retry cannot tell from a back-off, so a retry made in those seconds sends the
-same reference twice, and the second is a replay. `GET /admin/treasury` shows the pinned wallet, its balance and `low` (the balance is under
+minute."): the approval's own attempt, the job (which leases a payment as it begins to pay it) and an earlier retry hold the payment, `PENDING`
+or `FAILED`, under a lease of 2 minutes (`leased_until`, `payout.Lease`), and a retry that took it meanwhile could send the same reference twice at
+once. (transaction-service answers that with one move and one replay, so no coins are lost, but the retry would report a confusing result.) The
+lease is its own column: `next_attempt_at` is only the back-off, so a `FAILED` payment waiting out a back-off, which nobody holds, is taken by a
+retry, and one the job is sending is not. An outcome ends the lease; a sender that died leaves it to lapse. `GET /admin/treasury` shows the pinned wallet, its balance and `low` (the balance is under
 `REWARDS_TREASURY_LOW_BALANCE`; always false for 0), and `pinState` (the guard's state). The balance is returned only while the guard is `ok`
 and transaction-service reports the pinned wallet; if it reports another one, `pinState` is `mismatch` and there is no balance. The page's
 routes are `permPeopleOps`; the retry shares the `admin` bucket. The email link to the page is `/people-ops/rewards/payments`.
 
 **Locally.** Run `make fakes` and the server with the treasury pin of the fakes (`.env.example` sets it), as in the Developer
 guide. Send a claim as `you@wso2.com`, approve it as `lead.manager@wso2.com` (Roles section): the answer's `payment` is `PAID`,
-and `GET http://127.0.0.1:8081/sent` holds `claim_waiting` and `claim_paid` once the outbox job has run (up to 15 seconds; email
+and `GET http://127.0.0.1:8081/sent` lists the emails the fake was given, each as `{subject, to, html}`: "Rewards claim RW-000N
+is waiting for your decision" and "Your Rewards claim RW-000N was paid" once the outbox job has run (up to 15 seconds; email
 needs `EMAIL_BASE_URL`, `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL`). To see a failure, `PUT http://127.0.0.1:8081/fake/treasury-balance`
 with `{"balance":"1"}` and approve another claim: its `payment` is `PENDING` for the employee, and for People Operations
 (`AUTH_PEOPLE_OPS_GROUPS` and a token with that group) `GET /admin/payments` shows it `FAILED` with `insufficient_funds`. Put the
 balance back (`{"balance":"5000"}`) and `POST /admin/payments/{claimNo}/retry` pays it (`PAID`); a second retry is 409
-`already_paid`.
+`already_paid`. The job also pays a `FAILED` payment when its next attempt comes, a minute after the failure, so a retry made
+by a slow reader after that is 409 `already_paid` too, and the payment is `PAID` all the same.
 
 ### The local fakes
 
@@ -619,14 +643,17 @@ and is written only when something was deleted.
 
 ### payment_retry
 
-Every minute (its first run a minute after the start), `RunDue` takes up to 10 due payments, `PENDING` or `FAILED` whose
-`next_attempt_at` has come (the longest overdue first, `FOR UPDATE SKIP LOCKED`), leases them for 2 minutes and pays them one after
-another, each as `Pay` does (the treasury check, a lookup of the reference when the payment was tried before, then the transfer). The
-batch is 10 and not more because every payment can take about 10 seconds when transaction-service is slow, and a batch that outlives its
-lease could be taken again by another replica; the job runs every minute and payouts are low volume. A payment that does not go through
+Every minute (its first run a minute after the start), `RunDue` pays up to 10 due payments, one at a time: it takes the payment that is
+due, `PENDING` or `FAILED` with its `next_attempt_at` (the back-off) come and no lease running (`leased_until` empty or past; the longest
+overdue first, `FOR UPDATE SKIP LOCKED`), leases it for 2 minutes, pays it as `Pay` does (the treasury check, a lookup of the reference
+when the payment has a recorded attempt, then the transfer) and records the outcome, and only then takes the next. Every attempt thus
+starts under a full lease and ends inside it (a slow attempt is under a minute: the check, the lookup, the transfer and the mark are
+each bounded), where a batch leased in one go would leave the later payments waiting after their lease ended, when a retry by hand may
+take them. The batch is 10 so that a run stays short when transaction-service is slow; the job runs every minute and payouts are low
+volume. A second replica does not run the job at the same time: it takes a database lock (`GET_LOCK`) for the whole run. A payment that does not go through
 is `FAILED` with its code and its next attempt (1 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours; a
 `wallet_not_found`, `reference_conflict` or `rejected` waits for a person). A payment whose outcome could not be recorded is logged
-(`payout_unsettled`, by claim number) and keeps its lease, so it comes due again; the run then ends failed. The outcomes are logged by
+(`payout_unsettled`, by claim number) and keeps its lease, so it comes due after the lease; the run then ends failed. The outcomes are logged by
 `payout` (`payout_result`), never with a wallet, a balance or a body.
 
 ### payments_failed_digest
@@ -739,8 +766,10 @@ first deploy, and again for each environment:
   `REWARDS_TREASURY_WALLET_ADDRESS` to that wallet's address (the pin; the service refuses to start without it) and
   `REWARDS_TREASURY_LOW_BALANCE`. `GET /health/dependencies` must say `treasury: ok` before the first approval:
   `mismatch` means the address is not the wallet transaction-service maps to Rewards' client, and the payments wait.
-  **Payout requires transaction-service with transfer references (wso2-coin #56) merged and deployed**: without it a
-  transfer is not idempotent on its reference, so deploy this only after it.
+  **Payout requires transaction-service with transfer references (wso2-coin #56) merged and deployed**: without it the
+  transfer is refused (the older service rejects the unknown `reference` field with a 400, recorded as `rejected`: no coins
+  move and nothing retries it by itself), so deploy this only after it. Payments approved before #56 is deployed each need a
+  manual Retry by People Operations after it is.
 - **Unknown `managerEmail`.** A Lead activity looks up the claimant's lead by `managerEmail`. No `managerEmail`, the
   claimant's own email, one HR does not know, or a lead whose HR status is not `Active` or `Marked leaver` (a lead
   who has left) refuses the claim with 409 `no_lead` (nothing is stored; the employee asks People Operations to
