@@ -336,7 +336,7 @@ paths:
           "$ref": "#/components/responses/Error"
     post:
       summary: "Send a claim"
-      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. The transaction reads the activity again under a shared lock, so a retire, an edit or a delete of the activity at the same moment is either before the send (activity_inactive, or activity_changed for a changed yearly limit or hackathon switch) or after it. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
+      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. The transaction reads the activity again under a shared lock and applies it as it is then, so a retire, an edit or a delete of the activity at the same moment is either before the send (and the send is answered as one made just after it: activity_inactive, limit_reached under a lowered limit, or the event-name errors for a hackathon switch turned on or off) or after it. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
       requestBody:
         required: true
         content:
@@ -371,7 +371,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
         "409":
-          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired or deleted, including while the claim was being sent); activity_changed (the activity's yearly limit or hackathon switch was changed while the claim was being sent: nothing was stored, and the same claim sent again is checked under the new rules)"
+          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired or deleted, including while the claim was being sent)"
           content:
             application/json:
               schema:

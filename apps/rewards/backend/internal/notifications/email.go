@@ -31,7 +31,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
@@ -73,7 +72,7 @@ type Sender interface {
 	SendEmail(ctx context.Context, to, cc, bcc, replyTo []string, subject, htmlBody string, attachments []EmailAttachment) error
 }
 
-// EmailClient calls infra email-service. The client-credentials token is fetched and kept by tokenTransport.
+// EmailClient calls infra email-service. The client-credentials token is fetched and kept by httpsec.NewBearerClient.
 // NewEmailClient never fails and contacts nothing, so a missing or wrong config only shows up on the first call.
 type EmailClient struct {
 	http        *http.Client
@@ -83,79 +82,17 @@ type EmailClient struct {
 
 // NewEmailClient builds the client.
 func NewEmailClient(cfg EmailConfig) *EmailClient {
-	// Neither client follows a redirect: the token call would carry the client credentials to another origin and the
-	// service call the bearer and the email body.
-	tokens := &http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects}
 	timeout := cfg.Timeout
 	if timeout <= 0 { // a negative value would otherwise mean no timeout
 		timeout = 25 * time.Second
 	}
-	hc := &http.Client{
-		Transport: &tokenTransport{
-			base: http.DefaultTransport,
-			conf: clientcredentials.Config{
-				ClientID:     cfg.ClientID,
-				ClientSecret: cfg.ClientSecret,
-				TokenURL:     cfg.TokenURL,
-				Scopes:       cfg.Scopes,
-			},
-			client: tokens,
-			gate:   make(chan struct{}, 1),
-		},
-		CheckRedirect: httpsec.RefuseRedirects,
-		Timeout:       timeout,
-	}
+	hc := httpsec.NewBearerClient(clientcredentials.Config{
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		TokenURL:     cfg.TokenURL,
+		Scopes:       cfg.Scopes,
+	}, timeout, tokenFetchTimeout)
 	return &EmailClient{http: hc, baseURL: strings.TrimRight(cfg.BaseURL, "/"), fromAddress: cfg.FromAddress}
-}
-
-// tokenTransport puts the bearer token on every request. It keeps the token while it is valid and fetches a new one
-// on the context of the request that needs it, so a send that is cancelled (the outbox run at a shutdown) or runs out
-// of time (the client's Timeout covers the token call too) stops waiting for a stalled token endpoint at once. The
-// token source x/oauth2 builds keeps the context it was made with, which cannot be a send's, so it is not used.
-type tokenTransport struct {
-	base   http.RoundTripper
-	conf   clientcredentials.Config
-	client *http.Client // makes the token calls: a timeout of its own, no redirects
-
-	// gate guards tok. It is a channel, not a mutex, so that a send waiting behind another one's token fetch can stop
-	// waiting when its own context ends.
-	gate chan struct{}
-	tok  *oauth2.Token
-}
-
-// RoundTrip implements http.RoundTripper.
-func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	tok, err := t.token(req.Context())
-	if err != nil {
-		if req.Body != nil {
-			_ = req.Body.Close() // a RoundTripper closes the body on every path
-		}
-		return nil, err
-	}
-	signed := req.Clone(req.Context()) // a RoundTripper does not change the request it is given
-	tok.SetAuthHeader(signed)
-	return t.base.RoundTrip(signed)
-}
-
-// token returns the kept token while it is valid (x/oauth2 treats one within ten seconds of its expiry as expired),
-// and otherwise fetches a new one. A failed fetch is returned as it is, so apierror.LogSafe finds the oauth2 error
-// code in it and never the response text.
-func (t *tokenTransport) token(ctx context.Context) (*oauth2.Token, error) {
-	select {
-	case t.gate <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	defer func() { <-t.gate }()
-	if t.tok.Valid() {
-		return t.tok, nil
-	}
-	tok, err := t.conf.Token(context.WithValue(ctx, oauth2.HTTPClient, t.client))
-	if err != nil {
-		return nil, err
-	}
-	t.tok = tok
-	return tok, nil
 }
 
 // sendEmailRequest is the wire body of POST /send-email.

@@ -23,7 +23,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -410,41 +409,5 @@ func TestSendEmailWaitingForAnotherTokenFetchIsCancellable(t *testing.T) {
 	stopFirst()
 	if err := <-firstDone; !errors.Is(err, context.Canceled) {
 		t.Errorf("first send err = %v, want it to wrap context.Canceled", err)
-	}
-}
-
-// The token is kept while it is valid and fetched again once it is not (x/oauth2 treats one within ten seconds of
-// its expiry as expired).
-func TestEmailTokenIsReusedUntilItExpires(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		expiresIn int
-		fetches   int32
-	}{{"valid for an hour", 3600, 1}, {"about to expire", 5, 3}} {
-		t.Run(tc.name, func(t *testing.T) {
-			var fetches atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/token" {
-					fetches.Add(1)
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":`+strconv.Itoa(tc.expiresIn)+`}`)
-					return
-				}
-				if got := r.Header.Get("Authorization"); got != "Bearer svc-token" {
-					t.Errorf("Authorization = %q", got)
-				}
-			}))
-			defer srv.Close()
-			c := NewEmailClient(EmailConfig{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s",
-				FromAddress: "rewards@example.com", Timeout: 5 * time.Second})
-			for range 3 {
-				if err := c.Health(context.Background()); err != nil {
-					t.Fatalf("Health: %v", err)
-				}
-			}
-			if got := fetches.Load(); got != tc.fetches {
-				t.Errorf("token fetches = %d, want %d", got, tc.fetches)
-			}
-		})
 	}
 }

@@ -33,7 +33,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
@@ -68,25 +67,21 @@ type Client struct {
 	baseURL string
 }
 
-// NewClient builds the client. Tokens are fetched lazily by x/oauth2.
+// NewClient builds the client. Tokens are fetched lazily (httpsec.NewBearerClient).
 func NewClient(cfg Config) *Client {
-	cc := clientcredentials.Config{
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 25 * time.Second
+	}
+	// The token is fetched on the call's own context and inside the call's timeout (httpsec.NewBearerClient), and
+	// neither call follows a redirect: the token call would carry the client credentials to another origin and the
+	// service call the user assertion and the bearer.
+	hc := httpsec.NewBearerClient(clientcredentials.Config{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
 		TokenURL:     cfg.TokenURL,
 		Scopes:       cfg.Scopes,
-	}
-	// Neither client follows a redirect: the token call would carry the client credentials to
-	// another origin and the service call the user assertion and the bearer. oauth2 builds its
-	// own client from the token one, so CheckRedirect is set on the returned client explicitly.
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
-		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
-	hc := cc.Client(tokenCtx)
-	hc.CheckRedirect = httpsec.RefuseRedirects
-	hc.Timeout = cfg.Timeout
-	if hc.Timeout <= 0 {
-		hc.Timeout = 25 * time.Second
-	}
+	}, timeout, tokenFetchTimeout)
 	return &Client{http: hc, baseURL: strings.TrimRight(cfg.BaseURL, "/")}
 }
 
