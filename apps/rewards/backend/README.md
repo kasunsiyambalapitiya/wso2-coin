@@ -241,6 +241,26 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
+| `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
+| `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
+| `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption}`: 201 `AdminCategory`; 400 `name_required`, `name_too_long` or `caption_too_long` | 60 a minute (`admin`) |
+| `PUT /admin/categories/{id}` | Replaces a category's `{version, name, caption}`: 200 `AdminCategory`; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `POST /admin/categories/{id}/move` | Swaps a category with its neighbour, `{direction: "up" \| "down"}`: 204; 404 | 60 a minute (`admin`) |
+| `POST /admin/categories/{id}/retirement` | Takes a category off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `has_active_children` | 60 a minute (`admin`) |
+| `POST /admin/categories/{id}/restoration` | Puts a retired category back, `{version}`: 204; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `DELETE /admin/categories/{id}` | Removes a category with no child at all, `?version=`: 204; 404; 409 `version_conflict` or `has_children` | 60 a minute (`admin`) |
+| `POST /admin/subcategories` | Adds a sub-category at the end of its category with `{categoryId, name}`: 201 `AdminSubcategory`; 404 unknown category; 409 `parent_retired` | 60 a minute (`admin`) |
+| `PUT /admin/subcategories/{id}` | Replaces a sub-category's `{version, name}`: 200 `AdminSubcategory`; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `POST /admin/subcategories/{id}/move` | Swaps a sub-category with its neighbour in its category, `{direction}`: 204; 404 | 60 a minute (`admin`) |
+| `POST /admin/subcategories/{id}/retirement` | Takes a sub-category off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `has_active_children` | 60 a minute (`admin`) |
+| `POST /admin/subcategories/{id}/restoration` | Puts a retired sub-category back, `{version}`: 204; 404; 409 `version_conflict` or `parent_retired` | 60 a minute (`admin`) |
+| `DELETE /admin/subcategories/{id}` | Removes a sub-category with no activity at all, `?version=`: 204; 404; 409 `version_conflict` or `has_children` | 60 a minute (`admin`) |
+| `POST /admin/activities` | Adds an activity at the end of its sub-category with `{subcategoryId, name, hint, coins, maxPerYear, limitText, approver, hackathon}`: 201 `AdminActivity`; 400 `approver_not_allowed` (and the other field codes); 404 unknown sub-category; 409 `parent_retired` | 60 a minute (`admin`) |
+| `PUT /admin/activities/{id}` | Replaces an activity's `{version, …}` fields: 200 `AdminActivity`; 404; 409 `version_conflict` or `automatic_activity` | 60 a minute (`admin`) |
+| `POST /admin/activities/{id}/move` | Swaps an activity with its neighbour in its sub-category, `{direction}`: 204; 404; 409 `automatic_activity` | 60 a minute (`admin`) |
+| `POST /admin/activities/{id}/retirement` | Takes an activity off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `automatic_activity` | 60 a minute (`admin`) |
+| `POST /admin/activities/{id}/restoration` | Puts a retired activity back, `{version}`: 204; 404; 409 `version_conflict`, `parent_retired` or `automatic_activity` | 60 a minute (`admin`) |
+| `DELETE /admin/activities/{id}` | Removes an activity no claim used, `?version=`: 204; 404; 409 `version_conflict`, `in_use` or `automatic_activity` | 60 a minute (`admin`) |
 
 ### Details
 
@@ -303,7 +323,7 @@ they may not open and an unknown number are the same 404, never a 403. `canDecid
 and the caller may decide it.
 
 `POST /approvals/claims/{claimNo}/rejection` takes `{version, reason}` (`version` of 1 or more, as `GET` returned it; an
-unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the admin writes will share. The
+unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the catalog writes share. The
 reason is trimmed and must be 1 to 500 characters (`reason_required`, `reason_too_long`: 400, checked before the claim is
 read). The caller's own claim is 403 `own_claim`, whatever their roles; a claim they may not decide, even one they may
 still view because they decided it, and an unknown number are the same 404. One transaction (`RejectClaim`) moves the
@@ -314,6 +334,21 @@ the second is 409 `already_decided` with the first decider's name in the message
 already rejected by Nimal Perera."), a claim the employee withdrew meanwhile is 409 `claim_withdrawn`, and a claim still
 waiting at another version is 409 `state_conflict`. The answer is the claim as `GET /approvals/claims/{claimNo}` returns it,
 with `decision` and `canDecide: false`. The decision is final.
+
+The catalog routes under `/admin/catalog` and `/admin/{categories,subcategories,activities}` need the Catalog Manager
+group (`AUTH_CATALOG_MANAGER_GROUPS`, `PermManageCatalog`); People Operations alone is 403. A create answers 201 with
+the item and a `PUT` 200 with the item as it is now, both with an empty list of children (read the tree again for
+those); a move, retirement, restoration and delete answer 204 and no body, and a retire of a retired item or a restore
+of an active one is 204 too, as a change is. A `PUT`, retirement, restoration or delete names the `version` it read
+(0 for a seeded item no one has written; missing or negative is 400, in the body or, for a delete, in `?version=`),
+and a move names none. A path id or a parent id in a body that is not a catalog id is 400 before the database is asked.
+A field a rule refuses is 400 with its own code (`name_required`, `name_too_long`, `caption_too_long`,
+`hint_too_long`, `limit_text_too_long`, `coins_out_of_range`, `max_per_year_out_of_range`, `approver_not_allowed`); an
+unknown item or parent is 404; a stale version is 409 `version_conflict`, and the other refusals are 409 with their codes
+(`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write to the set of
+categories that cannot get the database's category lock within 10 seconds is 503 `catalog_busy` ("The catalog is busy.
+Try again in a moment."); nothing was written. Each write that succeeds logs `catalog_changed` with the item's `kind`,
+`id` and the audit `action`, never a name or an address.
 
 ### The local fakes
 

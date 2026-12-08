@@ -47,8 +47,9 @@ const categorySetLock = "catalog-categories"
 // categorySetWait is how many seconds a write waits for the category lock. A write holds it for a few statements.
 const categorySetWait = 10
 
-// errCategorySetBusy: the category lock was not free for categorySetWait seconds.
-var errCategorySetBusy = errors.New("the catalog's category lock is held by another write")
+// ErrCategorySetBusy: the category lock was not free for categorySetWait seconds. A write that takes it (a create,
+// move, retire, restore or delete of a category) refuses with this, and the caller may try again (503 in a handler).
+var ErrCategorySetBusy = errors.New("the catalog's category lock is held by another write")
 
 // categorySetTx runs fn as a catalog write that holds the category lock (the first of the locks above), on one
 // connection: the lock belongs to the connection, so the transaction, and every retry of it after a deadlock, runs
@@ -96,7 +97,7 @@ func lockCategorySet(ctx context.Context, conn *sql.Conn) (release func(), err e
 		return nil, err
 	}
 	if !got.Valid || got.Int64 != 1 {
-		return nil, errCategorySetBusy
+		return nil, ErrCategorySetBusy
 	}
 	return func() {
 		var released sql.NullInt64

@@ -301,8 +301,8 @@ type CatalogAudit struct {
 	ActorEmail string
 	ActorName  sql.NullString
 	At         time.Time
-	BeforeJson json.RawMessage
-	AfterJson  json.RawMessage
+	BeforeJson sql.NullString
+	AfterJson  sql.NullString
 }
 
 type Category struct {

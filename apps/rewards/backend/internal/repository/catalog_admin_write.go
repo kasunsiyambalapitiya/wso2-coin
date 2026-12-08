@@ -108,11 +108,13 @@ func (w catalogWrite) audit(k catalog.Kind, id, action string, before, after any
 	})
 }
 
-func auditJSON(v any) (json.RawMessage, error) {
+// auditJSON is v as the JSON text of an audit column, NULL for nil.
+func auditJSON(v any) (sql.NullString, error) {
 	if v == nil {
-		return nil, nil
+		return sql.NullString{}, nil
 	}
-	return json.Marshal(v)
+	b, err := json.Marshal(v)
+	return sql.NullString{String: string(b), Valid: err == nil}, err
 }
 
 // The audit row's before and after: the editable fields of the item, with active and sort_order. They are

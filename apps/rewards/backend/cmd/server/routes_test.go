@@ -67,6 +67,28 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /approvals/claims/:claimNo": handler.PermAuthenticated,
 	// A decision is the record rule too: the service refuses a claim the caller may not decide with a 404.
 	"POST /approvals/claims/:claimNo/rejection": handler.PermAuthenticated,
+
+	// Catalog management: every route is the catalog manager's. A person who is only People Operations is refused.
+	"GET /admin/catalog":                        handler.PermManageCatalog,
+	"GET /admin/catalog/audit":                  handler.PermManageCatalog,
+	"POST /admin/categories":                    handler.PermManageCatalog,
+	"PUT /admin/categories/:id":                 handler.PermManageCatalog,
+	"POST /admin/categories/:id/move":           handler.PermManageCatalog,
+	"POST /admin/categories/:id/retirement":     handler.PermManageCatalog,
+	"POST /admin/categories/:id/restoration":    handler.PermManageCatalog,
+	"DELETE /admin/categories/:id":              handler.PermManageCatalog,
+	"POST /admin/subcategories":                 handler.PermManageCatalog,
+	"PUT /admin/subcategories/:id":              handler.PermManageCatalog,
+	"POST /admin/subcategories/:id/move":        handler.PermManageCatalog,
+	"POST /admin/subcategories/:id/retirement":  handler.PermManageCatalog,
+	"POST /admin/subcategories/:id/restoration": handler.PermManageCatalog,
+	"DELETE /admin/subcategories/:id":           handler.PermManageCatalog,
+	"POST /admin/activities":                    handler.PermManageCatalog,
+	"PUT /admin/activities/:id":                 handler.PermManageCatalog,
+	"POST /admin/activities/:id/move":           handler.PermManageCatalog,
+	"POST /admin/activities/:id/retirement":     handler.PermManageCatalog,
+	"POST /admin/activities/:id/restoration":    handler.PermManageCatalog,
+	"DELETE /admin/activities/:id":              handler.PermManageCatalog,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
@@ -81,6 +103,26 @@ var expectedLimits = map[string]rateLimit{
 
 	// Decisions share one bucket with the admin writes (backend-spec §3).
 	"POST /approvals/claims/:claimNo/rejection": {"admin", 60},
+
+	// The catalog writes share that bucket; the tree and the history are reads and have no limit.
+	"POST /admin/categories":                    {"admin", 60},
+	"PUT /admin/categories/:id":                 {"admin", 60},
+	"POST /admin/categories/:id/move":           {"admin", 60},
+	"POST /admin/categories/:id/retirement":     {"admin", 60},
+	"POST /admin/categories/:id/restoration":    {"admin", 60},
+	"DELETE /admin/categories/:id":              {"admin", 60},
+	"POST /admin/subcategories":                 {"admin", 60},
+	"PUT /admin/subcategories/:id":              {"admin", 60},
+	"POST /admin/subcategories/:id/move":        {"admin", 60},
+	"POST /admin/subcategories/:id/retirement":  {"admin", 60},
+	"POST /admin/subcategories/:id/restoration": {"admin", 60},
+	"DELETE /admin/subcategories/:id":           {"admin", 60},
+	"POST /admin/activities":                    {"admin", 60},
+	"PUT /admin/activities/:id":                 {"admin", 60},
+	"POST /admin/activities/:id/move":           {"admin", 60},
+	"POST /admin/activities/:id/retirement":     {"admin", 60},
+	"POST /admin/activities/:id/restoration":    {"admin", 60},
+	"DELETE /admin/activities/:id":              {"admin", 60},
 }
 
 func gin2openapi(path string) string {
@@ -301,6 +343,84 @@ func TestOpenAPIMeCarriesRoles(t *testing.T) {
 		if !slices.Contains(me.Required, prop) {
 			t.Errorf("Me.%s is not required", prop)
 		}
+	}
+}
+
+// catalogCodes is every response a catalog route documents, by the rules of its handler: the success it answers, the
+// guard's 401 and 403, the fixed 500, a 400 for all but the tree, and for a write the 413 (it has a body, but a
+// DELETE), the limiter's 429, a 404 for an item or a parent, a 409 for a refusal of the store and the 503 of the
+// category lock for the writes that take it.
+func catalogCodes(method, path string) []string {
+	codes := []string{"401", "403", "500"}
+	add := func(c ...string) { codes = append(codes, c...) }
+	switch {
+	case path == "/admin/catalog":
+		return append(codes, "200")
+	case path == "/admin/catalog/audit":
+		return append(codes, "200", "400")
+	}
+	add("400", "429")
+	byID := strings.Contains(path, "{id}")
+	switch {
+	case method == http.MethodPost && !byID:
+		add("201", "413")
+	case method == http.MethodPut:
+		add("200", "413")
+	case method == http.MethodDelete:
+		add("204")
+	default:
+		add("204", "413") // move, retirement, restoration
+	}
+	if byID || path != "/admin/categories" {
+		add("404")
+	}
+	// A 409 is a stale version or a rule of the store; only a create of a category, and the move of a category or a
+	// sub-category (no version, no rule), have none.
+	if path != "/admin/categories" && !(strings.HasSuffix(path, "/move") && !strings.HasPrefix(path, "/admin/activities")) {
+		add("409")
+	}
+	// The category lock: a create, a move, a retirement, a restoration and a delete of a category, not its edit.
+	if strings.HasPrefix(path, "/admin/categories") && method != http.MethodPut {
+		add("503")
+	}
+	return codes
+}
+
+// Every catalog route documents the answers its handler gives (the codes' text is in the descriptions), and each 503
+// is the one shared catalog_busy response.
+func TestOpenAPICatalogRoutesDocumentTheirAnswers(t *testing.T) {
+	doc := loadOpenAPI(t)
+	checked := 0
+	for _, r := range routeTable(&app{}) {
+		if !strings.HasPrefix(r.Path, "/admin/") {
+			continue
+		}
+		path := gin2openapi(r.Path)
+		op, ok := doc.Paths[path][strings.ToLower(r.Method)]
+		if !ok {
+			continue // TestEveryRegisteredRouteIsInOpenAPI says so
+		}
+		want := catalogCodes(r.Method, path)
+		for _, code := range want {
+			if _, ok := op.Responses[code]; !ok {
+				t.Errorf("%s %s documents no %s", r.Method, path, code)
+			}
+		}
+		for code := range op.Responses {
+			if !slices.Contains(want, code) {
+				t.Errorf("%s %s documents %s, which its handler never answers", r.Method, path, code)
+			}
+		}
+		if busy, ok := op.Responses["503"].(map[string]any); ok && busy["$ref"] != "#/components/responses/CatalogBusy" {
+			t.Errorf("%s %s documents its 503 as %v, want the shared CatalogBusy response", r.Method, path, busy)
+		}
+		checked++
+	}
+	if checked != 20 {
+		t.Errorf("checked %d catalog routes, want 20", checked)
+	}
+	if !strings.Contains(readDoc(t, "../../openapi.yaml"), "catalog_busy") {
+		t.Error("openapi.yaml does not document catalog_busy")
 	}
 }
 

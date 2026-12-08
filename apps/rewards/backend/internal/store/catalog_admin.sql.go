@@ -8,7 +8,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"time"
 )
 
@@ -244,6 +243,30 @@ func (q *Queries) CountAuditsByItem(ctx context.Context) ([]CountAuditsByItemRow
 	return items, nil
 }
 
+const countCatalogAudit = `-- name: CountCatalogAudit :one
+SELECT COUNT(*) FROM rw_catalog_audit
+WHERE (? IS NULL OR entity_type = ?)
+  AND (? IS NULL OR entity_id = ?)
+`
+
+type CountCatalogAuditParams struct {
+	EntityType NullCatalogEntityType
+	EntityID   sql.NullString
+}
+
+// The size of ListCatalogAudit before paging.
+func (q *Queries) CountCatalogAudit(ctx context.Context, arg CountCatalogAuditParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countCatalogAudit,
+		arg.EntityType,
+		arg.EntityType,
+		arg.EntityID,
+		arg.EntityID,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteActivity = `-- name: DeleteActivity :exec
 DELETE FROM rw_activities WHERE id = ?
 `
@@ -345,8 +368,8 @@ type InsertCatalogAuditParams struct {
 	ActorEmail string
 	ActorName  sql.NullString
 	At         time.Time
-	BeforeJson json.RawMessage
-	AfterJson  json.RawMessage
+	BeforeJson sql.NullString
+	AfterJson  sql.NullString
 }
 
 // before_json is NULL for a create and after_json for a delete. at is the store's clock, always passed: the
@@ -418,6 +441,65 @@ func (q *Queries) IsActivityClaimed(ctx context.Context, activityID string) (boo
 	var claimed bool
 	err := row.Scan(&claimed)
 	return claimed, err
+}
+
+const listCatalogAudit = `-- name: ListCatalogAudit :many
+SELECT id, entity_type, entity_id, action, actor_email, actor_name, at, before_json, after_json
+FROM rw_catalog_audit
+WHERE (? IS NULL OR entity_type = ?)
+  AND (? IS NULL OR entity_id = ?)
+ORDER BY id DESC
+LIMIT ? OFFSET ?
+`
+
+type ListCatalogAuditParams struct {
+	EntityType NullCatalogEntityType
+	EntityID   sql.NullString
+	Limit      int32
+	Offset     int32
+}
+
+// The audit rows, newest first, of one item (entity_type and entity_id), of one kind (entity_type) or of the whole
+// catalog (neither). id orders them, not at: two writes of one item are serial under its row lock, so their ids
+// run in the order they were applied, while their times are the store's clock at the start of each try.
+func (q *Queries) ListCatalogAudit(ctx context.Context, arg ListCatalogAuditParams) ([]CatalogAudit, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogAudit,
+		arg.EntityType,
+		arg.EntityType,
+		arg.EntityID,
+		arg.EntityID,
+		arg.Limit,
+		arg.Offset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CatalogAudit
+	for rows.Next() {
+		var i CatalogAudit
+		if err := rows.Scan(
+			&i.ID,
+			&i.EntityType,
+			&i.EntityID,
+			&i.Action,
+			&i.ActorEmail,
+			&i.ActorName,
+			&i.At,
+			&i.BeforeJson,
+			&i.AfterJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listClaimedActivityIDs = `-- name: ListClaimedActivityIDs :many

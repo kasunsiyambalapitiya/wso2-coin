@@ -19,7 +19,10 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
@@ -159,4 +162,56 @@ func activityFields(name string, hint, limitText sql.NullString, coins int32, ma
 		Name: name, Hint: hint.String, LimitText: limitText.String, Coins: int(coins), MaxPerYear: int16Ptr(maxPerYear),
 		Approver: catalog.Approver(approver), Hackathon: eventGroup.Valid && eventGroup.String == catalog.HackathonGroup,
 	}
+}
+
+// AuditEntry is one row of the catalog's audit: who made which change to which item, and when. Before and After are
+// the item's editable fields (with active and sort_order) as JSON, nil before a create and after a delete. An actor
+// whose token gave no name has "" as ActorName.
+type AuditEntry struct {
+	ID                                      int64
+	Kind                                    catalog.Kind
+	EntityID, Action, ActorEmail, ActorName string
+	At                                      time.Time
+	Before, After                           json.RawMessage
+}
+
+// CatalogAudit returns one page of the audit, newest first, and how many rows match before paging. k and id narrow
+// it: k "" is every kind, id "" every item. An id with no kind is that id in any kind (a category and a
+// sub-category may share a slug); a kind with an id is that one item. Any other kind is an error. The rows outlive
+// the items they describe, so a deleted item's history is still here.
+func (s *Store) CatalogAudit(ctx context.Context, k catalog.Kind, id string, limit, offset int) ([]AuditEntry, int, error) {
+	var kind store.NullCatalogEntityType
+	switch k {
+	case "":
+	case catalog.KindCategory, catalog.KindSubcategory, catalog.KindActivity:
+		kind = store.NullCatalogEntityType{CatalogEntityType: store.CatalogEntityType(k), Valid: true}
+	default:
+		return nil, 0, fmt.Errorf("unknown catalog kind %q", k)
+	}
+	total, err := s.q.CountCatalogAudit(ctx, store.CountCatalogAuditParams{EntityType: kind, EntityID: nullStr(id)})
+	if err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.q.ListCatalogAudit(ctx, store.ListCatalogAuditParams{
+		EntityType: kind, EntityID: nullStr(id), Limit: capInt32(limit), Offset: capInt32(offset),
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]AuditEntry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, AuditEntry{
+			ID: r.ID, Kind: catalog.Kind(r.EntityType), EntityID: r.EntityID, Action: r.Action, ActorEmail: r.ActorEmail,
+			ActorName: r.ActorName.String, At: r.At.UTC(), Before: rawJSON(r.BeforeJson), After: rawJSON(r.AfterJson),
+		})
+	}
+	return out, int(total), nil
+}
+
+// rawJSON is a nullable JSON column as the JSON itself, nil for NULL.
+func rawJSON(v sql.NullString) json.RawMessage {
+	if !v.Valid {
+		return nil
+	}
+	return json.RawMessage(v.String)
 }

@@ -9,6 +9,13 @@ sql:
         out: internal/store
         emit_interface: false
         emit_result_struct_pointers: false
+        # The audit's two JSON columns are NULL for a create's before and a delete's after, and database/sql cannot
+        # scan a NULL into the json.RawMessage sqlc picks for a JSON column.
+        overrides:
+          - column: "rw_catalog_audit.before_json"
+            go_type: "database/sql.NullString"
+          - column: "rw_catalog_audit.after_json"
+            go_type: "database/sql.NullString"
         # Every table is rw_*; the Go names drop the prefix. sqlc singularizes table names by itself
         # ("quota" becomes "quotum"), so the keys below are its singular forms.
         rename:

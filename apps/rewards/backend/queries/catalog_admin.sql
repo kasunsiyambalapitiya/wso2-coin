@@ -36,6 +36,23 @@ FROM rw_activities ORDER BY sort_order, id;
 -- The version of every item that has one: its number of audit rows. An item with no row is at version 0.
 SELECT entity_type, entity_id, COUNT(*) AS versions FROM rw_catalog_audit GROUP BY entity_type, entity_id;
 
+-- name: ListCatalogAudit :many
+-- The audit rows, newest first, of one item (entity_type and entity_id), of one kind (entity_type) or of the whole
+-- catalog (neither). id orders them, not at: two writes of one item are serial under its row lock, so their ids
+-- run in the order they were applied, while their times are the store's clock at the start of each try.
+SELECT id, entity_type, entity_id, action, actor_email, actor_name, at, before_json, after_json
+FROM rw_catalog_audit
+WHERE (sqlc.narg(entity_type) IS NULL OR entity_type = sqlc.narg(entity_type))
+  AND (sqlc.narg(entity_id) IS NULL OR entity_id = sqlc.narg(entity_id))
+ORDER BY id DESC
+LIMIT ? OFFSET ?;
+
+-- name: CountCatalogAudit :one
+-- The size of ListCatalogAudit before paging.
+SELECT COUNT(*) FROM rw_catalog_audit
+WHERE (sqlc.narg(entity_type) IS NULL OR entity_type = sqlc.narg(entity_type))
+  AND (sqlc.narg(entity_id) IS NULL OR entity_id = sqlc.narg(entity_id));
+
 -- name: ListClaimedActivityIDs :many
 -- The activities some claim ever used, which a delete refuses.
 SELECT DISTINCT activity_id FROM rw_claims;
