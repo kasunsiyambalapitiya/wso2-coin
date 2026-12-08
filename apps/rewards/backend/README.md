@@ -153,14 +153,7 @@ matter.
   `mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql`. It creates every table, records each
   migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only into
   an empty catalog). A second run changes nothing.
-- **Existing environment made before these scripts existed** (`make migrate` took it to `0001`, and
-  `rw_applied_migrations` lists only `0001_rewards_schema.sql`): run the current `schema.sql` over it once, with the
-  same command. It adds the tables the database lacks, records every migration, and keeps what is there: the catalog (it
-  is loaded only into an empty one) and the install id. This is safe because every statement of `schema.sql` can run
-  again (`CREATE TABLE IF NOT EXISTS`, the `INSERT IGNORE` of each tracking row, an install id insert that keeps an
-  existing row). Do not use the `dbscripts/migrations` files for it: the first `schema.sql` already holds `0001` and
-  `0002`, and no file covers `0002`.
-- **Existing environment made from an earlier `schema.sql`:** run the files of `resources/dbscripts/migrations/` that
+- **Existing environment (made from an earlier `schema.sql`):** run the files of `resources/dbscripts/migrations/` that
   are not applied yet, in the order of their numbers, each once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/migrations/<file>.sql`. A file is
   `NNNN_<short-feature-description>_<YYYYMMDD>.sql`: its number counts the files of that folder (from `0001`), not the
@@ -173,8 +166,8 @@ matter.
   times, and a file that holds anything else (an `ALTER TABLE`, an `INSERT`) says in its header how to run it again.
   The folder appears with the first database change after `schema.sql`'s first version.
 
-After either update, and before the deploy, run `SELECT filename FROM rw_applied_migrations ORDER BY filename;` and
-check that it lists every file of `migrations/` in the release, not only the newest: the service checks only the newest
+After an update, and before the deploy, run `SELECT filename FROM rw_applied_migrations ORDER BY filename;` and
+check that it lists the name of every Go migration in the release's `migrations/` folder, not only the newest: the service checks only the newest
 one, so a skipped migration goes unnoticed until something needs its table (a missing `rw_email_outbox` fails every
 claim and rejection once email is on).
 
