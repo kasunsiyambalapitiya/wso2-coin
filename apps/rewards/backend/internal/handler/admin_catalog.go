@@ -81,7 +81,8 @@ const (
 // whose audit row it writes, and answers the item as it is afterwards, without its children. The errors are the
 // repository's: a *catalog.FieldError for a field a rule refuses, ErrNotFound for an unknown item or parent,
 // ErrVersionConflict, ErrParentRetired, ErrAutomaticActivity, ErrInUse, ErrHasChildren, ErrHasActiveChildren, and
-// ErrCategorySetBusy when a write to the set of categories could not get its lock. An edit, a move, a retire or a
+// ErrCategorySetBusy when a write that takes the category lock (a create or a delete of any item, a move, retire or
+// restore of a category) could not get it. An edit, a move, a retire or a
 // restore reports whether it changed anything: an edit that gives the item the fields it has, a move with no sibling
 // to swap with, a retire of a retired item and a restore of an active one answer changed false, with the same status
 // as a change (200 with the item for an edit, 204 for the others) but are not logged.
@@ -676,7 +677,7 @@ func childNoun(k catalog.Kind) string {
 // writeCatalogError answers a write the store refused, with the status, errorCode and fixed message of the refusal:
 // a field a rule refuses is 400 with the rule's own code and message; an unknown item or parent is the ordinary 404;
 // a stale version, a retired parent, an automatic activity, an activity a claim used and a category or
-// sub-category with children are 409 with their codes; a write to the categories that could not get its lock is
+// sub-category with children are 409 with their codes; a write that could not get the category lock is
 // 503 catalog_busy, to try again. Anything else is the fixed 500, logged by action (the error's status or number
 // only). k is the kind of the item written, and the messages name it.
 func writeCatalogError(c *gin.Context, k catalog.Kind, action string, err error) {

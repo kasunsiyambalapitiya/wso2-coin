@@ -20,7 +20,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`, and the treasury wallet: `/wallets/master/balance`, `/wallets/master/transfer`, `/transactions/{reference}`, `PUT /fake/treasury-balance`), HR Entity GraphQL, email-service (`POST /send-email`, and `GET /sent` for the last 50 emails it was given) and a token endpoint, on `127.0.0.1:8081` |
-| `cmd/seed` | `make seed`: loads the 16 activities of design §4 into an empty catalog, and does nothing to a catalog that has any category row, a retired one included (it prints `catalog: not empty, seed skipped`), so it never undoes a manager's edit; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
+| `cmd/seed` | `make seed`: loads the 16 activities of design §4 into a catalog that never had an item, and does nothing to a catalog that has any category row, a retired one included, or any catalog audit row (it prints `catalog: has or had items, seed skipped`), so it never undoes a manager's edit or gives a new item a deleted one's slug; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, `POST /approvals/claims/{claimNo}/approval`, the catalog management routes under `/admin` (`AdminCatalogHandler`) and the People Operations payments under `/admin` (`PaymentsHandler`: the list, a retry by hand, which queues the payment for the retry job, and the treasury); `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`), the treasury's `Transfer` (idempotent on its reference), `Transaction` (a lookup by reference), `MasterBalance` and `Treasury` (the master wallet's address), and `Health` |
@@ -45,7 +45,7 @@ cp .env.example .env
 docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
   -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
-DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills an empty catalog; a catalog that has any category is left as it is
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills a catalog that never had an item; one with a category or an audit row is left as it is
 make fakes            # in another terminal: fakes on 127.0.0.1:8081
 go run ./cmd/server   # or: make build && ./server
 curl http://localhost:8080/health/dependencies
@@ -101,10 +101,13 @@ employee, change `email`; the fakes' special names are listed under "API surface
 
 ### Postman
 
-`postman/collections/Rewards API` is a Postman v3 collection that covers every route (28 requests, with a test on each).
-Use it with the `Rewards local` environment in `postman/environments`. With `mintLocalToken=true` and an empty
-`jwtAssertion`, the collection builds an unsigned token from `userEmail`, `userId`, `userFirstName` and
-`userLastName`, so it works only against a service started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints only
+`postman/collections/Rewards API` is a Postman v3 collection that covers the employee routes and every catalog
+management route (65 requests, with a test on each). Use it with the `Rewards local` environment in
+`postman/environments`. With `mintLocalToken=true` and an empty `jwtAssertion`, the collection builds an unsigned
+token from `userEmail`, `userId`, `userFirstName`, `userLastName` and `userGroups` (a comma list, the token's `groups`
+claim: the Catalog management folder needs a group of the service's `AUTH_CATALOG_MANAGER_GROUPS`, and the
+environment's `rewards-catalog-managers` is the value of `.env.example`), so it works only against a service started
+with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints only
 when `baseUrl` is `localhost`, `127.0.0.1` or `[::1]`: any other host stops the request with an error.
 The collection sends only `x-jwt-assertion`: use it against a local service, or one reached directly with a real
 `jwtAssertion` and `mintLocalToken=false`. Through the Choreo gateway the client must send a bearer access token,
@@ -112,7 +115,10 @@ which the collection does not.
 The folders are in end-to-end order: catalog, wallets, an evidence upload (`postman/fixtures/evidence-sample.pdf`,
 553 bytes), a claim for `external-certification` and its replay, the claim listed, read and withdrawn (twice, the
 second is 409 `state_conflict`), the rule refusals (`date_before_launch`, `event_name_required`,
-`event_already_claimed`, a malformed claim number) and the yearly limits. Responses fill the ids the next requests need
+`event_already_claimed`, a malformed claim number) and the yearly limits. The Catalog management folder (after Catalog)
+makes two categories, two sub-categories and two activities of its own, with names that carry a new suffix on every
+run, edits, moves, retires, restores and deletes them, reads their history and checks that the seeded catalog is as
+it was; a run leaves nothing behind but the history, so it can be repeated. Responses fill the ids the next requests need
 (the collection variables `claimNo`, `evidenceId`, `walletAddress` and others; the environment holds only the inputs,
 so a run leaves the tracked environment file unchanged), so a full run passes on a freshly seeded database with the
 fakes and Azurite running, and can be repeated.
@@ -124,7 +130,8 @@ postman collection run "postman/collections/Rewards API" -e "postman/environment
 postman collection lint "postman/collections/Rewards API"
 ```
 
-Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 9: wait a minute between runs.
+Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 9; the catalog writes share the
+admin limit of 60 a minute with the decisions, and the Catalog management folder uses 33: wait a minute between runs.
 Without Azurite the two uploads answer 503 `evidence_not_configured` and the claim requests that follow fail.
 When a route changes, update `openapi.yaml` and the matching request file.
 `.postman/` is git-ignored: linking the folder to a Postman workspace writes your own workspace id there.
@@ -135,7 +142,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
 | `make migrate` | Applies new migrations. Needs schema-owner rights |
-| `make seed` | Fills an empty activity catalog only: a catalog that has any category is left as it is. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container, whether or not it seeded |
+| `make seed` | Fills an activity catalog that never had an item only: a catalog that has any category, or any catalog audit row, is left as it is. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container, whether or not it seeded |
 | `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
@@ -151,8 +158,9 @@ matter.
 
 - **New environment (an empty database):** run `resources/dbscripts/schema.sql` once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql`. It creates every table, records each
-  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only into
-  an empty catalog). A second run changes nothing.
+  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only when the database has no category yet; it
+  reads the categories only, where `make seed` also reads the catalog audit, which a new database has none of). Run
+  it on a new database only: a second run changes nothing while the catalog still has a category.
 - **Existing environment (made from an earlier `schema.sql`):** run the files of `resources/dbscripts/migrations/` that
   are not applied yet, in the order of their numbers, each once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/migrations/<file>.sql`. A file is
@@ -436,9 +444,9 @@ A create or `PUT` that leaves out a field the contract requires (an activity's `
 field a rule refuses is 400 with its own code (`name_required`, `name_too_long`, `caption_too_long`,
 `hint_too_long`, `limit_text_too_long`, `coins_out_of_range`, `max_per_year_out_of_range`, `approver_not_allowed`); an
 unknown item or parent is 404; a stale version is 409 `version_conflict`, and the other refusals are 409 with their codes
-(`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write to the set of
-categories that cannot get the database's category lock within 10 seconds is 503 `catalog_busy` ("The catalog is busy.
-Try again in a moment."); nothing was written. Each write that changes something logs `catalog_changed` with the item's
+(`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write that takes the
+database's category lock (a create or a delete of any item, or a move, retire or restore of a category) and cannot
+get it within 10 seconds is 503 `catalog_busy` ("The catalog is busy. Try again in a moment."); nothing was written. Each write that changes something logs `catalog_changed` with the item's
 `kind`, `id` and the audit `action`, never a name or an address; a write that changed nothing logs none (see Catalog
 management).
 
@@ -546,9 +554,11 @@ The email fake (set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS`
 ## Catalog management
 
 Catalog Managers (`AUTH_CATALOG_MANAGER_GROUPS`) change the catalog through the `/admin` routes above; nothing else
-writes it after the first seed. `make seed` fills an **empty** catalog only: a database with any category row, a retired
-one included, is left exactly as it is and the run prints `catalog: not empty, seed skipped`, so it can never undo a
-manager's edit or retire what they added. A change to the seed in `cmd/seed` therefore does not reach a catalog that
+writes it after the first seed. `make seed` fills a catalog that **never had an item** only: a database with any category
+row, a retired one included, or any row in the catalog audit, is left exactly as it is and the run prints
+`catalog: has or had items, seed skipped`, so it can never undo a manager's edit, retire what they added, or give a new
+item the slug of one a manager deleted (it would start with that item's history, at its version). A catalog whose items
+were all deleted has no category but still has its audit rows, so it is not seeded again. A change to the seed in `cmd/seed` therefore does not reach a catalog that
 already has rows; the manager makes it.
 
 **Items.** A category holds sub-categories and a sub-category holds activities, each in a shelf order that the claim
@@ -565,7 +575,8 @@ system adds them, and every write to one is 409 `automatic_activity`. A change n
 claim keeps the name, coins, approver and limit it was sent with.
 
 **Versions and the audit.** Every write adds one row to `rw_catalog_audit` (who, when, the item's fields before and
-after as JSON), in the same transaction as the write, so a change exists exactly when its audit row does. The number of
+after as JSON), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
+move is the one write that also touches other rows, below). The number of
 an item's rows is its version: a seeded item no one has written is at 0, and a `PUT`, retirement, restoration or delete
 names the version it read, so a write made since is 409 `version_conflict` and nobody overwrites a change they did not
 see. A move names none. A `PUT` that gives the item the values it already has changes nothing: it is the same 200 with
@@ -583,15 +594,24 @@ N in its current order and swaps places: an active item with the nearest **activ
 the retired rows between them stay where they are (they show only under "Show retired", and one click should be one
 visible step), a retired item with the sibling next to it. An item with no sibling to swap with (the first moved up, the
 last moved down, an active one with only retired rows beyond it) changes nothing, writes no audit row and is not logged,
-and the answer is the same 204. A retire of a retired item and a restore of an active one are the same, whatever the
+and the answer is the same 204. A move is audited on the moved item only: one `moved_up` or `moved_down` row. The
+renumbering of its siblings (the swap partner and every row whose place changes, an AUTOMATIC activity's included) is
+not a change to them: they get no audit row and their version does not change. Their name, fields and active flag are
+as they were; the place belongs to the shelf. So when a delete left a gap, the moved item's own row can show the same
+place before and after, since the renumbering closed the gap, and the history of the siblings does not show their
+change of place. A retire of a retired item and a restore of an active one are the same, whatever the
 version. Retire from the bottom up and restore from the top down; delete only what has nothing under it.
 
 **Locks.** Writes take their locks in one order, so two of them never wait for each other in a circle: the category set's
 named lock, then the parent's row (`FOR UPDATE`), then the siblings (a move), then the item's own row. A write skips a
 step it has no use for and never reorders them. The named lock is a MySQL user lock,
 `rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:catalog-categories` (43 characters, so one database does
-not hold up another on the same server), taken only by a create, move, retire, restore or delete of a **category**:
-categories have no parent row to lock, so it serialises the set. An edit of one category's fields does not take it. A
+not hold up another on the same server), taken by a move, retire or restore of a **category** (categories have no parent
+row to lock, so it serialises the set) and by every **create and every delete, of any kind**. The creates and deletes
+take it because a new item's id is checked against the audit (a deleted item's id is never given to another) and a
+create and a delete of the same id under two parents lock different rows: without the lock the create could count no
+audit row, wait for the delete, succeed when it commits and start above version 1 with the old item's history. An edit
+of any item's fields, and the move, retire and restore of a sub-category or an activity, do not take it. A
 write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothing; the caller tries again. `make seed`
 takes it too, so it cannot read an empty catalog while a manager creates the first category and then seed over it. The
 lock belongs to the connection, which is dropped, not pooled, if its release fails.
@@ -671,10 +691,10 @@ within 30 days of the outage: the retention deletes a `FAILED` row 30 days after
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
 "[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
-copy never reaches the real People Operations list), and a notice at the top of the body names the people it was
-meant for and the Reply-To it had. The "Something wrong? Contact" line of the body still names the People Operations
-address, as a link, since it is part of the email's text. Set it in every environment but production, so real claims
-can be tried without writing to real people.
+copy never reaches the real People Operations list), the "Something wrong? Contact" line of the body names the same
+addresses instead of the People Operations address, and a notice at the top of the body names the people it was
+meant for and the Reply-To it had (as text, not a link). Production emails are not changed. Set it in every
+environment but production, so real claims can be tried without writing to real people.
 
 **Locally.** Run `make fakes` and set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and
 `REWARDS_WEB_URL` in `.env`. The fake sends nothing: `GET http://127.0.0.1:8081/sent` returns the last 50 emails it
@@ -825,7 +845,7 @@ first deploy, and again for each environment:
   A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database, as the environments
   have) covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
   under Email and Payout needs making then; the lists say what each table must at least have. `make seed` is for a new, empty
-  database only; on one that already has a catalog it does nothing. The category lock needs no privilege (see Catalog
+  database only; on one that has, or had, a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -268,15 +269,26 @@ const (
 	boxStyle = `margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;`
 )
 
-// contactLine is the "Something wrong?" line under the button, or nothing when no address is set. It mirrors the
-// contact paragraph of the Swag Store's layout, so both apps' emails end alike.
-func contactLine(email string) string {
-	if email == "" {
+// contactLine is the "Something wrong?" line under the button, or nothing when no address is given. It mirrors the
+// contact paragraph of the Swag Store's layout, so both apps' emails end alike. Production names one address
+// (REWARDS_PEOPLE_OPS_EMAIL); the debug redirect names the debug addresses (pointContactAt), as one link and a list.
+func contactLine(emails ...string) string {
+	if len(emails) == 0 || (len(emails) == 1 && emails[0] == "") {
 		return ""
 	}
-	e := escapeHTML(email)
 	return `<p style="margin:32px 0 0; padding-top:16px; border-top:1px solid #e8eaed; color:#8a8f98; font-size:13px; line-height:19px;">` +
-		`Something wrong? Contact <a href="mailto:` + e + `" style="color:#ff7300;">` + e + `</a>.</p>`
+		`Something wrong? Contact <a href="mailto:` + escapeHTML(strings.Join(emails, ",")) + `" style="color:#ff7300;">` +
+		escapeHTML(strings.Join(emails, ", ")) + `</a>.</p>`
+}
+
+// contactLineRE finds the paragraph contactLine writes. The redirect's test renders real emails through it, so a
+// change to the line that it no longer matches fails there.
+var contactLineRE = regexp.MustCompile(`<p [^>]*>Something wrong\? Contact .*?</p>`)
+
+// pointContactAt replaces the contact line of an email body, when it has one, by a line naming addrs. A body with no
+// contact line is returned as it is.
+func pointContactAt(htmlBody string, addrs []string) string {
+	return contactLineRE.ReplaceAllStringFunc(htmlBody, func(string) string { return contactLine(addrs...) })
 }
 
 // greeting is "Hi Sam," or, with no first name, "Hi,".

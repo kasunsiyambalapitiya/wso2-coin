@@ -39,9 +39,12 @@ JOIN rw_subcategories s ON s.id = a.subcategory_id
 JOIN rw_categories c ON c.id = s.category_id
 WHERE a.id = ?;
 
--- name: CatalogHasCategories :one
--- Whether the catalog has any category, a retired one included: the seed fills an empty catalog only.
-SELECT EXISTS (SELECT 1 FROM rw_categories) AS not_empty;
+-- name: CatalogEverHadItems :one
+-- Whether the catalog has, or ever had, an item: a category row, a retired one included, or a row of the catalog
+-- audit, which outlives the item it describes (a delete leaves its rows). The seed fills only a catalog that never
+-- had one: a seed over a catalog whose items were all deleted would give a new item the slug of a deleted one, and so
+-- its history and a version above 0.
+SELECT EXISTS (SELECT 1 FROM rw_categories) OR EXISTS (SELECT 1 FROM rw_catalog_audit) AS used;
 
 -- name: UpsertCategory :exec
 -- The upserts name each value once and repeat it by name in the UPDATE part, because VALUES() in an

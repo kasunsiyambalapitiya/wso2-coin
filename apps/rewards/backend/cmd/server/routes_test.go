@@ -362,7 +362,8 @@ func TestOpenAPIMeCarriesRoles(t *testing.T) {
 // catalogCodes is every response a catalog route documents, by the rules of its handler: the success it answers, the
 // guard's 401 and 403, the fixed 500, a 400 for all but the tree, and for a write the 413 (it has a body, but a
 // DELETE), the limiter's 429, a 404 for an item or a parent, a 409 for a refusal of the store and the 503 of the
-// category lock for the writes that take it.
+// category lock for the writes that take it (every create and delete, and the move, retirement and restoration of a
+// category).
 func catalogCodes(method, path string) []string {
 	codes := []string{"401", "403", "500"}
 	add := func(c ...string) { codes = append(codes, c...) }
@@ -392,8 +393,11 @@ func catalogCodes(method, path string) []string {
 	if path != "/admin/categories" && !(strings.HasSuffix(path, "/move") && !strings.HasPrefix(path, "/admin/activities")) {
 		add("409")
 	}
-	// The category lock: a create, a move, a retirement, a restoration and a delete of a category, not its edit.
-	if strings.HasPrefix(path, "/admin/categories") && method != http.MethodPut {
+	// The category lock: every create and every delete, of any kind (a create never takes the slug of an item whose
+	// delete is under way), and the move, retirement and restoration of a category; no edit, and no move, retirement
+	// or restoration of a sub-category or an activity.
+	creates := method == http.MethodPost && !byID
+	if creates || method == http.MethodDelete || (strings.HasPrefix(path, "/admin/categories") && method != http.MethodPut) {
 		add("503")
 	}
 	return codes

@@ -102,9 +102,10 @@ func (s *Store) retireOrRestore(ctx context.Context, a Actor, k catalog.Kind, id
 // first claim at the same moment are serial: the claim exists and this is ErrInUse, or the row is gone and the send
 // is ErrActivityInactive. The audit rows of the item stay, the delete one of them, so the version, their count,
 // does not go back. The refusals and their order are the retire's, less the no-op: an item that is not there is
-// ErrNotFound.
+// ErrNotFound. A delete of any kind holds the category lock (ErrCategorySetBusy when it is not free in time), so no
+// create takes the slug of the item while its delete is uncommitted (newSlug).
 func (s *Store) DeleteCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, version int) error {
-	return s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
+	return s.slugTx(ctx, k, a, func(w catalogWrite) error {
 		if _, err := w.lockParent(k, id); err != nil {
 			return err
 		}

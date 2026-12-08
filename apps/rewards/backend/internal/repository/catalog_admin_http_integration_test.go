@@ -166,6 +166,10 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 	a.expect(400, "", "PUT", "/admin/activities/fire-warden", `{"version": 1, "name": "X", "coins": 1, "approver": "LEAD"}`) // no hint, yearly limit, limit wording or hackathon
 	a.expect(400, "", "POST", "/admin/categories", `{"name": "X"}`)                                                          // no caption
 	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("X", 1, "LEAD"))
+	// The activity as GET /admin/catalog shows it, sent back unchanged (its approver is AUTOMATIC), and one the field
+	// rules would refuse: 409 for the activity, not 400 for a field.
+	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("3 months of service (once)", 5, "AUTOMATIC"))
+	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("", 0, "AUTOMATIC"))
 	a.expect(409, "automatic_activity", "POST", "/admin/activities/tenure-3-months/move", `{"direction": "up"}`)
 
 	// An edit at the version read is 200 and bumps it; the same version again is a stale one.
@@ -268,9 +272,16 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 	a.expect(400, "", "GET", "/admin/catalog/audit?entityType=WIDGET", "")
 }
 
-// A write to the set of categories that cannot get the database's category lock in time is 503 catalog_busy over the
-// real store, writes nothing and leaves nothing held; the same request goes through once the lock is free. The wait
-// is shortened to a second here (the server's is 10), and the lock is held on a connection of the test's own.
+// activityBody is the rest of an activity's request body (every field the contract requires, approver LEAD) after
+// the part the caller writes first.
+func activityBody(name string, coins int) string {
+	return fmt.Sprintf(`"name": %q, "hint": null, "coins": %d, "maxPerYear": null, "limitText": null, "approver": "LEAD", "hackathon": false}`, name, coins)
+}
+
+// A write that takes the database's category lock (a create or a delete of any item, a move, retire or restore of a
+// category) and cannot get it in time is 503 catalog_busy over the real store, writes nothing and leaves nothing
+// held; the same request goes through once the lock is free. The wait is shortened to a second here (the server's is
+// 10), and the lock is held on a connection of the test's own.
 func TestCategoryWriteBusyOverTheStore(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -299,18 +310,38 @@ func TestCategoryWriteBusyOverTheStore(t *testing.T) {
 	}
 	a.expect(503, "catalog_busy", "POST", "/admin/categories/tenure/move", `{"direction": "up"}`)
 	a.expect(503, "catalog_busy", "POST", "/admin/categories/tenure/retirement", `{"version": 0}`)
+	// A create of a sub-category or an activity and a delete of any kind take it too, so that a create never takes
+	// the slug of an item whose delete is under way (newSlug).
+	a.expect(503, "catalog_busy", "POST", "/admin/subcategories", `{"categoryId": "culture", "name": "Held up"}`)
+	a.expect(503, "catalog_busy", "POST", "/admin/activities", `{"subcategoryId": "safety", `+activityBody("Held up", 5))
+	a.expect(503, "catalog_busy", "DELETE", "/admin/activities/fire-marshal?version=0", "")
+	a.expect(503, "catalog_busy", "DELETE", "/admin/subcategories/safety?version=0", "")
+	a.expect(503, "catalog_busy", "DELETE", "/admin/categories/culture?version=0", "")
 	if _, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Held up"}); !errors.Is(err, repository.ErrCategorySetBusy) {
 		t.Errorf("CreateCategory under a held lock = %v, want ErrCategorySetBusy", err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories WHERE id = 'held-up'`); n != 0 {
 		t.Errorf("a busy refusal left %d categories", n)
 	}
+	for _, table := range []string{"rw_subcategories", "rw_activities"} {
+		if n := scalar[int](t, db, `SELECT COUNT(*) FROM `+table+` WHERE id = 'held-up'`); n != 0 {
+			t.Errorf("a busy refusal left %d rows in %s", n, table)
+		}
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities WHERE id = 'fire-marshal'`); n != 1 {
+		t.Error("a busy delete removed the activity")
+	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != audits {
 		t.Errorf("a busy refusal wrote %d audit rows", n-audits)
 	}
 
-	// A write that takes no category lock is not held up: an edit of a category's fields, a sub-category's write.
+	// A write that takes no category lock is not held up: an edit of any item's fields, and the retire, restore and
+	// move of a sub-category or an activity.
 	a.expect(200, "", "PUT", "/admin/categories/culture", `{"version": 0, "name": "Culture", "caption": "Care"}`)
+	a.expect(200, "", "PUT", "/admin/subcategories/safety", `{"version": 0, "name": "Safety first"}`)
+	a.expect(200, "", "PUT", "/admin/activities/fire-marshal", `{"version": 0, `+activityBody("Fire Marshal", 6))
+	a.expect(204, "", "POST", "/admin/activities/fire-marshal/retirement", `{"version": 1}`)
+	a.expect(204, "", "POST", "/admin/activities/fire-marshal/restoration", `{"version": 2}`)
 
 	if _, err := conn.ExecContext(ctx, `SELECT RELEASE_LOCK(?)`, name); err != nil {
 		t.Fatal(err)

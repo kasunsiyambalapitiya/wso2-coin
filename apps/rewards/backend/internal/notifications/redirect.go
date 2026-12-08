@@ -27,8 +27,9 @@ import (
 // it returns debug mail mode (EMAIL_DEBUG_RECIPIENTS): every email goes only
 // to the debug addresses, Cc and Bcc are dropped, the Reply-To is replaced by
 // the debug addresses (a reply to a test copy must not reach the real list),
-// the subject gets "[Test copy] " in front, and the body gets a notice at the
-// top naming whom it was meant for and the Reply-To it had. Set it in every
+// the "Something wrong? Contact" line of the body names the debug addresses
+// too, the subject gets "[Test copy] " in front, and the body gets a notice at
+// the top naming whom it was meant for and the Reply-To it had. Set it in every
 // non-production environment so real data can be exercised without reaching
 // real people.
 func WithDebugRedirect(s Sender, debug []string) Sender {
@@ -50,7 +51,7 @@ func (r *redirected) SendEmail(ctx context.Context, to, cc, bcc, replyTo []strin
 	slog.InfoContext(ctx, "email redirected",
 		"originalRecipients", len(to)+len(cc)+len(bcc), "debugRecipients", len(r.debug))
 	return r.inner.SendEmail(ctx, slices.Clone(r.debug), nil, nil, slices.Clone(r.debug),
-		"[Test copy] "+subject, withTestCopyNotice(htmlBody, to, cc, bcc, replyTo), attachments)
+		"[Test copy] "+subject, withTestCopyNotice(pointContactAt(htmlBody, r.debug), to, cc, bcc, replyTo), attachments)
 }
 
 // cleanAddresses trims the addresses and drops blanks, so a trailing comma in

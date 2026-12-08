@@ -172,7 +172,10 @@ func snapshotActivity(r store.LockActivityRow) activitySnapshot {
 // has it (insert reports that as a duplicate of the primary key, told apart by index name) and also when the audit
 // has any row for it: a deleted item's slug is never given to another, or the new item would start with the old
 // one's history and a version that is not 1. The next candidate is tried for either; any other error ends it. The
-// failed insert leaves the transaction usable.
+// failed insert leaves the transaction usable. The caller holds the category lock, which every create and every delete
+// of any kind takes: a delete of the same slug under another parent (the parent rows differ, so they alone would not
+// make the two serial) is either committed, and its audit row is counted here, or has not begun, and the insert then
+// meets the row it deleted or its absence; never half done between the count and the insert.
 func (w catalogWrite) newSlug(k catalog.Kind, name string, insert func(id string) error) (string, error) {
 	base := catalog.Slug(name)
 	for n := 1; n <= maxSlugTries; n++ {
@@ -244,8 +247,9 @@ func (s *Store) CreateCategory(ctx context.Context, a Actor, f catalog.CategoryF
 }
 
 // created writes the `created` audit row of a new item and returns its version, which is 1: newSlug gives out no id
-// that has audit rows. It is a count, not a constant: a delete of the same slug under another parent can commit
-// between newSlug's check and its insert (the locks are per parent), and the version then tells the truth.
+// that has audit rows, and the category lock keeps a delete of the same slug from committing between its check and
+// its insert. It is still a count, not a constant, so the 201 reports the version the next edit has to name even if
+// someone has put rows in the audit by hand.
 func (w catalogWrite) created(k catalog.Kind, id string, after any) (int, error) {
 	if err := w.audit(k, id, actionCreated, nil, after); err != nil {
 		return 0, err
@@ -312,7 +316,7 @@ func (s *Store) CreateSubcategory(ctx context.Context, a Actor, categoryID strin
 		return nil, err
 	}
 	var out *AdminSubcategory
-	err = s.catalogTx(ctx, a, func(w catalogWrite) error {
+	err = s.categorySetTx(ctx, a, func(w catalogWrite) error { // the category lock, for the slug: see newSlug
 		parent, err := w.q.LockCategory(w.ctx, categoryID)
 		if err != nil {
 			return notFound(err)
@@ -394,7 +398,7 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 		return nil, err
 	}
 	var out *AdminActivity
-	err = s.catalogTx(ctx, a, func(w catalogWrite) error {
+	err = s.categorySetTx(ctx, a, func(w catalogWrite) error { // the category lock, for the slug: see newSlug
 		parent, err := w.q.LockSubcategory(w.ctx, subcategoryID)
 		if err != nil {
 			return notFound(err)
@@ -434,9 +438,17 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 }
 
 // UpdateActivity replaces an activity's editable fields. ErrAutomaticActivity for an AUTOMATIC one, whatever the
-// version. The claims already sent keep the coins, name and limit they were sent with (M11). As for UpdateCategory,
-// fields it already has change nothing.
+// version and whatever the fields, so it is decided before the field rules: an AUTOMATIC activity read from the tree
+// and sent back unchanged has the approver AUTOMATIC, which the rules refuse for any other activity (400
+// approver_not_allowed), and the documented answer is 409 automatic_activity. The claims already sent keep the
+// coins, name and limit they were sent with (M11). As for UpdateCategory, fields it already has change nothing.
 func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version int, f catalog.ActivityFields) (item *AdminActivity, changed bool, err error) {
+	// The flag never changes for a row, so it is read without a lock here; the transaction below checks it again
+	// under the row lock. An unknown id (or a failed read, which the transaction meets again) falls through: the field
+	// rules come before its 404, as they do for every other write.
+	if row, err := s.q.GetActivity(ctx, id); err == nil && row.Automatic {
+		return nil, false, ErrAutomaticActivity
+	}
 	f, err = catalog.CheckActivity(f)
 	if err != nil {
 		return nil, false, err

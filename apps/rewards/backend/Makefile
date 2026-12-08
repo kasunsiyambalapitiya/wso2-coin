@@ -29,8 +29,9 @@ generate:
 migrate:
 	go run ./cmd/migrate
 
-# Fills an empty catalog with the activity catalog (design §4); a catalog that has any category is left as it is, so a
-# manager's edits survive a second run. Run it after migrate. Same database settings.
+# Fills a catalog that never had an item with the activity catalog (design §4); a catalog that has any category, or
+# any catalog audit row (every item deleted), is left as it is, so a manager's edits survive a second run and no new
+# item takes a deleted one's slug. Run it after migrate. Same database settings.
 seed:
 	go run ./cmd/seed
 

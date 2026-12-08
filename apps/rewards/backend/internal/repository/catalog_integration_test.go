@@ -514,7 +514,7 @@ func TestSyncCatalogRefusesDanglingParents(t *testing.T) {
 
 // SeedCatalog fills an empty catalog and then leaves it alone: a second call, with a seed that differs, writes
 // nothing, retires nothing and adds no audit row. Any category row makes the catalog non-empty, a retired one and
-// one a manager made included.
+// one a manager made included (an audit row does too: TestSeedCatalogSkipsACatalogThatOnceHadItems).
 func TestSeedCatalogSkipsNonEmpty(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.Open(t)
@@ -584,6 +584,78 @@ func TestSeedCatalogSkipsNonEmpty(t *testing.T) {
 		if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities`); n != 0 {
 			t.Errorf("%s: the skipped seed left %d activities", name, n)
 		}
+	}
+}
+
+// A catalog that once had an item is not seeded, though it has no category now: the audit rows outlive the items
+// they describe, and the seed would give a seeded item the slug of a deleted one, so the new item would start at the
+// deleted item's version with its history attached. The catalog here is one a manager emptied (every activity,
+// sub-category and category deleted, as the reviewer's scenario has it), and one with only an audit row left (the
+// state the first leaves, reached by deleting the rows by hand). A catalog that never had an item is seeded, and its
+// seeded items start at version 0 with no history.
+func TestSeedCatalogSkipsACatalogThatOnceHadItems(t *testing.T) {
+	ctx := context.Background()
+	manager := repository.Actor{Email: "m@wso2.com"}
+	for name, prepare := range map[string]func(db *sql.DB, s *repository.Store){
+		"every item deleted by a manager": func(_ *sql.DB, s *repository.Store) {
+			c, err := s.CreateCategory(ctx, manager, catalog.CategoryFields{Name: "House"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc, err := s.CreateSubcategory(ctx, manager, c.ID, catalog.SubcategoryFields{Name: "Roles"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := s.CreateActivity(ctx, manager, sc.ID, catalog.ActivityFields{Name: "Captain", Coins: 5, Approver: catalog.ApproverLead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteCatalogItem(ctx, manager, catalog.KindActivity, a.ID, a.Version); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteCatalogItem(ctx, manager, catalog.KindSubcategory, sc.ID, sc.Version); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteCatalogItem(ctx, manager, catalog.KindCategory, c.ID, c.Version); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"only an audit row": func(db *sql.DB, _ *repository.Store) {
+			if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, before_json, after_json)
+				VALUES ('CATEGORY', 'house', 'deleted', 'm@wso2.com', '{"name": "House"}', NULL)`); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := testdb.Open(t)
+			s := repository.New(db)
+			prepare(db, s)
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`); n != 0 {
+				t.Fatalf("test setup: %d categories, want none", n)
+			}
+			audits := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`)
+			if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || seeded {
+				t.Fatalf("seed = %v, %v, want false and no error", seeded, err)
+			}
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`) + scalar[int](t, db, `SELECT COUNT(*) FROM rw_subcategories`) +
+				scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities`); n != 0 {
+				t.Errorf("the skipped seed left %d rows", n)
+			}
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != audits {
+				t.Errorf("the skipped seed wrote %d audit rows", n-audits)
+			}
+		})
+	}
+
+	// A catalog that never had an item is seeded, at version 0 with no history.
+	db := testdb.Open(t)
+	s := repository.New(db)
+	if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || !seeded {
+		t.Fatalf("seed of a new catalog = %v, %v, want true", seeded, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != 0 {
+		t.Errorf("the seed wrote %d audit rows", n)
 	}
 }
 

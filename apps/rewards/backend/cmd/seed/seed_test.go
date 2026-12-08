@@ -177,7 +177,7 @@ func TestSeedCatalogFirstRunOnly(t *testing.T) {
 	if err != nil || seeded {
 		t.Fatalf("second run = %v, %v, want skipped", seeded, err)
 	}
-	if want := "catalog: not empty, seed skipped\n"; out.String() != want {
+	if want := "catalog: has or had items, seed skipped\n"; out.String() != want {
 		t.Errorf("second run printed %q, want %q", out.String(), want)
 	}
 	got, err := s.Activity(ctx, "fire-marshal")

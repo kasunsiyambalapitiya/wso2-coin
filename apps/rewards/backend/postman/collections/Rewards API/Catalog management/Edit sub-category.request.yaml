@@ -1,0 +1,34 @@
+$kind: http-request
+description: 'Replaces the name (its category never changes): 200, one version up. Saves the new version.'
+method: PUT
+url: '{{baseUrl}}/admin/subcategories/:id'
+pathVariables:
+- key: id
+  value: '{{adminSubcategoryId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminSubcategoryVersion}},
+      "name": "Postman sub-category {{adminSuffix}} (edited)"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 200) {
+      const s = pm.response.json();
+      pm.test('The name changed, the id and category did not, and the version is one up', () => {
+        pm.expect(s.id).to.equal(pm.collectionVariables.get('adminSubcategoryId'));
+        pm.expect(s.categoryId).to.equal(pm.collectionVariables.get('adminCategoryId'));
+        pm.expect(s.name).to.equal('Postman sub-category ' + pm.collectionVariables.get('adminSuffix') + ' (edited)');
+        pm.expect(s.version).to.equal(Number(pm.collectionVariables.get('adminSubcategoryVersion')) + 1);
+      });
+      pm.collectionVariables.set('adminSubcategoryVersion', String(s.version));
+    }
+  language: text/javascript
+order: 10000

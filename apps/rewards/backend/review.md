@@ -63,8 +63,9 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       reference or attempt count is in the `payment` object of an employee's claim body (the claim itself carries
       `walletAddress`, the wallet the employee named).
 - [ ] Every catalog write (create, edit, move, retire, restore, delete) goes through `catalogTx` or `categorySetTx`: it
-      takes its locks in the order of `catalog_admin_lock.go` (category lock, parent row, siblings, item row), checks
-      the version, writes and audits in one transaction. A write that skips the audit, edits or deletes an audit row,
+      takes its locks in the order of `catalog_admin_lock.go` (category lock, parent row, siblings, item row; every
+      create and every delete takes the category lock, so a create never takes the slug of an item whose delete is under
+      way), checks the version, writes and audits in one transaction. A write that skips the audit, edits or deletes an audit row,
       or takes the locks in another order fails this item.
 - [ ] A catalog delete checks for claims (an activity) or children (a category, a sub-category) under the item's row
       lock, never before it, so a delete and a first claim cannot both succeed.
@@ -73,7 +74,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       `catalog_changed` only for a change; such a `PUT` writes no audit row and spends no version.
 - [ ] A move of an active item passes over retired siblings (`moveTarget`), and a create never reuses the slug of a
       deleted item (`newSlug` counts its audit rows).
-- [ ] `make seed` still fills an empty catalog only: nothing in `cmd/seed` upserts over, retires or deletes a row of
-      a catalog that has any category, and `SeedCatalog` runs under the category lock.
+- [ ] `make seed` still fills a catalog that never had an item only: nothing in `cmd/seed` upserts over, retires or
+      deletes a row of a catalog that has any category or any audit row, and `SeedCatalog` runs under the category lock.
 - [ ] A new catalog field is required in the create and `PUT` bodies (`nullableField` or a pointer, with a `validate`
       message) and in the `openapi.yaml` schema's `required`.

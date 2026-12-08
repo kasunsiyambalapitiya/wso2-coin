@@ -1,0 +1,31 @@
+$kind: http-request
+description: 'The tenure activity sent back as the tree shows it (its approver is AUTOMATIC): 409 automatic_activity, not a 400 on the approver, because every write to an automatic activity is refused whatever the body and the version.'
+method: PUT
+url: '{{baseUrl}}/admin/activities/:id'
+pathVariables:
+- key: id
+  value: 'tenure-3-months'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": 0,
+      "name": "3 months of service (once)",
+      "hint": null,
+      "coins": 5,
+      "maxPerYear": 1,
+      "limitText": "Once",
+      "approver": "AUTOMATIC",
+      "hackathon": false
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 409', () => pm.response.to.have.status(409));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is automatic_activity', () => pm.expect(pm.response.json().errorCode).to.equal('automatic_activity'));
+  language: text/javascript
+order: 15000

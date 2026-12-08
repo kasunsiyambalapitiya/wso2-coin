@@ -30,7 +30,9 @@ import (
 // The locks of a catalog write, always taken in this order, so two writes never wait for each other in a circle:
 //
 //  1. for a write to the set of categories (a create, a move, a retire, a restore or a delete of a category, and
-//     the seed), the database's category lock, a MySQL user lock (categories have no parent row to lock);
+//     the seed) and for every create and every delete of an item of any kind, the database's category lock, a
+//     MySQL user lock (categories have no parent row to lock; a create and a delete of one slug under two parents
+//     share no row, and the lock is what makes them serial, see newSlug);
 //  2. the item's parent row, FOR UPDATE (a sub-category's category, an activity's sub-category): the lock every
 //     create, move, retire, restore and delete under that parent takes, so they are serial and a check of the
 //     parent's children cannot be overtaken;
@@ -51,8 +53,8 @@ const categorySetLock = "catalog-categories"
 const categorySetWait = 10
 
 // ErrCategorySetBusy: the category lock was not free for the wait (categorySetWait seconds). A write that takes it
-// (a create, move, retire, restore or delete of a category) refuses with this, and the caller may try again (503 in
-// a handler).
+// (a create or a delete of any item, a move, retire or restore of a category) refuses with this, and the caller may
+// try again (503 in a handler).
 var ErrCategorySetBusy = errors.New("the catalog's category lock is held by another write")
 
 // categorySetTx runs fn as a catalog write that holds the category lock (the first of the locks above), on one
@@ -84,8 +86,19 @@ func (s *Store) withCategoryLock(ctx context.Context, fn func(conn *sql.Conn) er
 	return fn(conn)
 }
 
-// catalogTxFor is the transaction of a write to an item of kind k: one that holds the category lock for a category,
-// and a plain one for a sub-category or an activity. Any other kind is refused.
+// slugTx is the transaction of a delete of an item of kind k (a create calls categorySetTx itself): it holds the
+// category lock whatever the kind, so that a delete and a create of the same slug under another parent are serial
+// (newSlug). Any other kind is refused.
+func (s *Store) slugTx(ctx context.Context, k catalog.Kind, a Actor, fn func(w catalogWrite) error) error {
+	switch k {
+	case catalog.KindCategory, catalog.KindSubcategory, catalog.KindActivity:
+		return s.categorySetTx(ctx, a, fn)
+	}
+	return fmt.Errorf("unknown catalog kind %q", k)
+}
+
+// catalogTxFor is the transaction of a move, a retire or a restore of an item of kind k: one that holds the category
+// lock for a category, and a plain one for a sub-category or an activity. Any other kind is refused.
 func (s *Store) catalogTxFor(ctx context.Context, k catalog.Kind, a Actor, fn func(w catalogWrite) error) error {
 	switch k {
 	case catalog.KindCategory:

@@ -5,13 +5,16 @@ description: 'WSO2 Rewards backend: the activity catalog, coin claims with evide
   The contract is openapi.yaml next to this folder. Errors are {message, errorCode}: message is always there, errorCode only on errors a client can act on (snake_case). Branch on errorCode only.
 
 
-  Auth: every request except Health sends x-jwt-assertion, so the collection is for a local service or one reached directly, not through the Choreo gateway (there the client sends a bearer access token and the gateway adds x-jwt-assertion; this collection sends no bearer token). Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName and userLastName. To call a service that checks signatures (reached directly), set jwtAssertion to a real x-jwt-assertion and mintLocalToken to false.
+  Auth: every request except Health sends x-jwt-assertion, so the collection is for a local service or one reached directly, not through the Choreo gateway (there the client sends a bearer access token and the gateway adds x-jwt-assertion; this collection sends no bearer token). Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName, userLastName and userGroups (the Catalog management folder needs a group of the service''s AUTH_CATALOG_MANAGER_GROUPS there). To call a service that checks signatures (reached directly), set jwtAssertion to a real x-jwt-assertion and mintLocalToken to false.
 
 
   The folders are in end-to-end order, so a full run works on a freshly seeded database: read the catalog and wallets, upload a file, send a claim (and replay it), list, read and withdraw it, then the rule refusals and the yearly limits. Responses fill the collection variables the next requests use (see Variables on the collection); the Rewards local environment holds only the inputs: baseUrl, the token settings and the user claims. Evidence uploads need Azurite (see the README).
 
 
-  Rate limits: sending and withdrawing a claim share 10 a minute per user and one full run uses 9, so wait about a minute before running it again.'
+  Catalog management (a Catalog Manager group in userGroups) makes and removes catalog items of its own, so it leaves the seeded catalog as it found it.
+
+
+  Rate limits: sending and withdrawing a claim share 10 a minute per user and one full run uses 9; the catalog writes share 60 a minute with the other admin writes and the folder uses 33. Wait about a minute before running it again.'
 variables:
 - key: launchDate
   value: ''
@@ -43,13 +46,52 @@ variables:
 - key: hackathonClaimNo
   value: ''
   description: Set by Claims › Send hackathon claim (withdrawn again at the end)
+- key: adminSuffix
+  value: ''
+  description: Set by Catalog management › Get admin catalog (a new one per run); it names the items the folder makes
+- key: adminCategoryId
+  value: ''
+  description: Set by Catalog management › Create category (deleted again by Delete category)
+- key: adminCategoryVersion
+  value: ''
+  description: The version of adminCategoryId, kept by the requests of Catalog management
+- key: adminCategory2Id
+  value: ''
+  description: Set by Catalog management › Create second category (deleted again by Delete second category)
+- key: adminCategory2Version
+  value: ''
+  description: The version of adminCategory2Id, kept by the requests of Catalog management
+- key: adminSubcategoryId
+  value: ''
+  description: Set by Catalog management › Create sub-category (deleted again by Delete sub-category)
+- key: adminSubcategoryVersion
+  value: ''
+  description: The version of adminSubcategoryId, kept by the requests of Catalog management
+- key: adminSubcategory2Id
+  value: ''
+  description: Set by Catalog management › Create second sub-category (deleted again by Delete second sub-category)
+- key: adminSubcategory2Version
+  value: ''
+  description: The version of adminSubcategory2Id, kept by the requests of Catalog management
+- key: adminActivityId
+  value: ''
+  description: Set by Catalog management › Create activity (deleted again by Delete activity)
+- key: adminActivityVersion
+  value: ''
+  description: The version of adminActivityId, kept by the requests of Catalog management
+- key: adminActivity2Id
+  value: ''
+  description: Set by Catalog management › Create second activity (deleted again by Delete second activity)
+- key: adminActivity2Version
+  value: ''
+  description: The version of adminActivity2Id, kept by the requests of Catalog management
 scripts:
 - type: http:beforeRequest
   code: |-
     // Local runs only: with AUTH_TOKEN_VALIDATOR_ENABLED=false the service decodes the
     // token without checking its signature. When jwtAssertion is empty and
     // mintLocalToken is "true", build an unsigned token from userEmail, userId,
-    // userFirstName and userLastName, and only when baseUrl is localhost, 127.0.0.1 or [::1].
+    // userFirstName, userLastName and userGroups, and only when baseUrl is localhost, 127.0.0.1 or [::1].
     // To send a real token (a service reached directly, not through the Choreo gateway, which
     // needs a bearer access token), set jwtAssertion and leave mintLocalToken "false".
     const CryptoJS = require('crypto-js');
@@ -66,12 +108,15 @@ scripts:
           + 'point baseUrl at a local service, or set mintLocalToken to "false" and jwtAssertion');
       }
       const now = Math.floor(Date.now() / 1000);
+      // The role groups of the token (README, "Roles"): they must match the service's AUTH_*_GROUPS for the admin requests.
+      const groups = (pm.variables.get('userGroups') || '').split(',').map((g) => g.trim()).filter(Boolean);
       const claims = {
         sub: pm.variables.get('userId'),
         email: pm.variables.get('userEmail'),
         userid: pm.variables.get('userId'),
         given_name: pm.variables.get('userFirstName'),
         family_name: pm.variables.get('userLastName'),
+        groups: groups,
         iat: now,
         exp: now + 3600,
       };

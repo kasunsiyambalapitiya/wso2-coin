@@ -1,0 +1,39 @@
+$kind: http-request
+description: 'Replaces every field of the activity (a PUT has no partial form), naming the version read: 200, coins 3 to 4, one version up. Saves the new version.'
+method: PUT
+url: '{{baseUrl}}/admin/activities/:id'
+pathVariables:
+- key: id
+  value: '{{adminActivityId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminActivityVersion}},
+      "name": "Postman activity {{adminSuffix}}",
+      "hint": "Ask your lead",
+      "coins": 4,
+      "maxPerYear": 2,
+      "limitText": null,
+      "approver": "LEAD",
+      "hackathon": false
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 200) {
+      const a = pm.response.json();
+      pm.test('The coins changed and the version is one up', () => {
+        pm.expect(a.id).to.equal(pm.collectionVariables.get('adminActivityId'));
+        pm.expect(a.coins).to.equal(4);
+        pm.expect(a.version).to.equal(Number(pm.collectionVariables.get('adminActivityVersion')) + 1);
+      });
+      pm.collectionVariables.set('adminActivityVersion', String(a.version));
+    }
+  language: text/javascript
+order: 14000

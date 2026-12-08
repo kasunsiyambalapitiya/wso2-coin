@@ -14,7 +14,8 @@ outbox job are Rewards' own. Rewards-only so far, to carry over when the copies 
 `httpsec.RefuseRedirects` (both upstream clients refuse redirects, on the token client too; the email client's two
 included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
 probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
-email is off (`repository.enqueue`), and the debug redirect's replacement of the Reply-To by the debug addresses.
+email is off (`repository.enqueue`), and the debug redirect's replacement of the Reply-To, and of the body's
+"Something wrong? Contact" line, by the debug addresses.
 
 ## Layout and layering
 
@@ -87,12 +88,19 @@ user assertion in the request context so slog and the clients never import Gin.
   apart, below), and never edit or delete an audit row. The locks are taken in this order and a write skips a
   step it has no use for, never reorders: (1) the category lock, a MySQL user lock named
   `rewards:<16 hex of SHA2(DATABASE())>:catalog-categories` (43 characters; per database, as the job locks are), for
-  a create, move, retire, restore or delete of a **category** (it waits 10 s, then `ErrCategorySetBusy`, 503
-  `catalog_busy`; `UpdateCategory` takes none, by design), and for the seed (`SeedCatalog`, which is no catalog write
+  a move, retire or restore of a **category** and for every **create and every delete of an item of any kind** (it
+  waits 10 s, then `ErrCategorySetBusy`, 503 `catalog_busy`; an edit takes none, by design, and nor does a move,
+  retire or restore of a sub-category or an activity). The creates and deletes take it so that a create never takes the
+  slug of an item whose delete is uncommitted: the two lock different parent rows and share no row, so without it the
+  create counts no audit row, waits on the deleted row, succeeds when the delete commits and starts at a version
+  above 1 with the old item's history (`newSlug`). The seed takes it too (`SeedCatalog`, which is no catalog write
   but must not read an empty catalog while a first category is being made); (2) the parent's row `FOR UPDATE`; (3) the
   siblings (a move locks the whole set, renumbers 1…N and swaps, not just the pair: an **active** item swaps with the
   nearest active sibling, passing over retired ones, which keep their place in the numbering, and a retired item with
-  its neighbour; `moveTarget`); (4) the item's own row. A write that takes them in another order can deadlock with
+  its neighbour; `moveTarget`; the move is audited on the moved item only: renumbering the siblings, AUTOMATIC rows
+  included, writes no audit row for them and does not change their version, so it is not a write to an AUTOMATIC
+  activity, and a moved item's row can show the same place before and after when a delete left a gap); (4) the
+  item's own row. A write that takes them in another order can deadlock with
   the others. An item never changes its parent or its id. AUTOMATIC
   activities (tenure) are read-only: every write to one is `ErrAutomaticActivity`. A catalog edit never changes a
   claim already sent (the claim keeps its snapshot). A delete checks `IsActivityClaimed` while it
@@ -106,15 +114,18 @@ user assertion in the request context so slog and the clients never import Gin.
   after, is the same 200 with the item at its current version, no audit row and no version spent). A create or
   `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
   (`nullableField` tells a field left out from a null). A deleted item's slug is never given to another: `newSlug`
-  treats an id that has any audit row as taken, so a new item is always at version 1. `SlugCandidate` returns
+  treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
+  always at version 1. `SlugCandidate` returns
   `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
   table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed
   (`ck_catalog_audit_*`, in `0003`): a new action needs a new migration.
-- **Catalog seed.** `make seed` (`cmd/seed`, `Store.SeedCatalog`) fills an **empty** catalog and does nothing to one
-  that has any category row, a retired or manager-made one included. The check and the writes run under the category
-  lock, so a seed cannot overtake a create of the first category. It never upserts over a manager's edit, never
-  retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the seed does
-  not reach a catalog that already has rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
+- **Catalog seed.** `make seed` (`cmd/seed`, `Store.SeedCatalog`) fills a catalog that **never had an item** and does
+  nothing to one that has any category row, a retired or manager-made one included, or any `rw_catalog_audit` row
+  (`CatalogEverHadItems`: the audit outlives the items it describes, so a catalog a manager emptied is not seeded, or
+  a seeded item would take a deleted item's slug, its history and its version). The check and the writes run under
+  the category lock, so a seed cannot overtake a create of the first category. It never upserts over a manager's
+  edit, never retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the
+  seed does not reach a catalog that already has, or had, rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.
 - **Payout.** The payment is written in the approve transaction and paid by the retry job. An approval is `ApproveClaim`:
   `decide` and the claim's `rw_payments` row (PENDING, due at once: `next_attempt_at` is the approval's instant,
@@ -228,7 +239,9 @@ user assertion in the request context so slog and the clients never import Gin.
 5. Add the request, with its `pm.test` assertions, to `postman/collections/Rewards API` (one `*.request.yaml` per
    request, folders in end-to-end order). Run it from this directory against a local stack (fakes, Azurite,
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`
-   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs.
+   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs. A request for a
+   role's route needs the role's group in the environment's `userGroups` (the server's `AUTH_*_GROUPS`; the local
+   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder).
 
 ## Gotchas
 

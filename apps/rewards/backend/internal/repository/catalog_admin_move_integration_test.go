@@ -266,6 +266,88 @@ func TestMoveSkipsRetiredSiblings(t *testing.T) {
 	}
 }
 
+// A move is audited on the moved item only. The renumbering of the siblings (the swap partner and every row whose
+// place changes, an AUTOMATIC activity's included) is not a change to them: it writes no audit row for them and does
+// not change their version. So when an earlier delete left a gap, the moved item's own row can show the same place
+// before and after, since the renumbering closed the gap and the item ended where it began.
+func TestMoveAuditsOnlyTheMovedItem(t *testing.T) {
+	ctx := context.Background()
+	db, s := openAdmin(t)
+
+	// Under the tenure sub-category, the AUTOMATIC row is made to sit last with a gap before it, as a delete of
+	// siblings leaves one: [a, b, tenure-3-months], places 4, 5 and 9.
+	a := mustActivity(t, s, "tenure-fixed-term", "Aa")
+	b := mustActivity(t, s, "tenure-fixed-term", "Bb")
+	if _, err := db.Exec(`UPDATE rw_activities SET sort_order = 9 WHERE id = 'tenure-3-months'`); err != nil {
+		t.Fatal(err)
+	}
+	for id, place := range map[string]int{a: 4, b: 5} {
+		if got := scalar[int](t, db, `SELECT sort_order FROM rw_activities WHERE id = ?`, id); got != place {
+			t.Fatalf("%s is at place %d, want %d", id, got, place)
+		}
+	}
+	order := func() []string { return idsInOrder(t, db, "rw_activities", "subcategory_id = 'tenure-fixed-term'") }
+	if got := order(); !slices.Equal(got, []string{a, b, "tenure-3-months"}) {
+		t.Fatalf("order before = %v", got)
+	}
+
+	// b up swaps with a; the renumbering moves the AUTOMATIC row from 9 to 3.
+	if changed, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, b, true); err != nil || !changed {
+		t.Fatalf("move = %v, %v", changed, err)
+	}
+	if got := order(); !slices.Equal(got, []string{b, a, "tenure-3-months"}) {
+		t.Fatalf("order after = %v", got)
+	}
+	if got := scalar[int](t, db, `SELECT sort_order FROM rw_activities WHERE id = 'tenure-3-months'`); got != 3 {
+		t.Fatalf("the AUTOMATIC row's place = %d, want 3 (renumbered)", got)
+	}
+	if rows := audit(t, db, catalog.KindActivity, "tenure-3-months"); len(rows) != 0 {
+		t.Errorf("the renumbered AUTOMATIC row has audit rows: %+v", rows)
+	}
+	if v := adminActivity(t, s, "tenure-3-months").Version; v != 0 {
+		t.Errorf("the renumbered AUTOMATIC row is at version %d, want 0", v)
+	}
+	if rows := audit(t, db, catalog.KindActivity, a); len(rows) != 1 || rows[0].Action != "created" {
+		t.Errorf("the swap partner's audit = %+v, want its created row alone", rows)
+	}
+	if v := adminActivity(t, s, a).Version; v != 1 {
+		t.Errorf("the swap partner is at version %d, want 1", v)
+	}
+	rows := audit(t, db, catalog.KindActivity, b)
+	if len(rows) != 2 || rows[1].Action != "moved_up" ||
+		jsonValue(t, db, rows[1].Before.String, "$.sortOrder") != "5" || jsonValue(t, db, rows[1].After.String, "$.sortOrder") != "1" {
+		t.Errorf("the moved item's audit = %+v, want created, then moved_up from place 5 to 1", rows)
+	}
+
+	// A gap left by a delete: places [x: 1, c: 2, d: 3] and x deleted leave [c: 2, d: 3]; c down renumbers to
+	// [c: 1, d: 2] and swaps to [d: 1, c: 2]. c ends at its old place 2: its row says 2 before and 2 after, and d,
+	// which went from 3 to 1, has no row. The places are set here, as the delete would have left them.
+	c := mustActivity(t, s, "volunteering", "Cc")
+	d := mustActivity(t, s, "volunteering", "Dd")
+	if err := s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, "volunteer", 0); err != nil {
+		t.Fatal(err)
+	}
+	for id, place := range map[string]int{c: 2, d: 3} {
+		if _, err := db.Exec(`UPDATE rw_activities SET sort_order = ? WHERE id = ?`, place, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if changed, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, c, false); err != nil || !changed {
+		t.Fatalf("move after the delete = %v, %v", changed, err)
+	}
+	if got := idsInOrder(t, db, "rw_activities", "subcategory_id = 'volunteering'"); !slices.Equal(got, []string{d, c}) {
+		t.Fatalf("order after the gap move = %v", got)
+	}
+	rows = audit(t, db, catalog.KindActivity, c)
+	if len(rows) != 2 || rows[1].Action != "moved_down" ||
+		jsonValue(t, db, rows[1].Before.String, "$.sortOrder") != "2" || jsonValue(t, db, rows[1].After.String, "$.sortOrder") != "2" {
+		t.Errorf("the moved item's audit = %+v, want created, then moved_down from place 2 to 2", rows)
+	}
+	if rows := audit(t, db, catalog.KindActivity, d); len(rows) != 1 || rows[0].Action != "created" {
+		t.Errorf("the renumbered sibling's audit = %+v, want its created row alone", rows)
+	}
+}
+
 // Ten moves at once among one parent's siblings must leave their sort_orders exactly 1…N: two moves that read the
 // order and renumbered side by side would leave a duplicate. Run for each kind, three times over.
 func TestParallelMoves(t *testing.T) {
