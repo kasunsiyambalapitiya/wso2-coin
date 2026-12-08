@@ -263,6 +263,161 @@ func TestHandlerWalletsMeInvalidUserToken(t *testing.T) {
 	}
 }
 
+func newTransferRepo(t *testing.T) *fakeRepo {
+	t.Helper()
+	enc := newEnc(t)
+	repo := &fakeRepo{
+		masters: map[string]string{"client-1": "0xmaster"},
+		byRef:   map[string]*TxnRow{},
+	}
+	seedWallet(t, enc, repo, "0xmaster", "100")
+	seedWallet(t, enc, repo, "0xuser", "5")
+	seedWallet(t, enc, repo, "0xother", "0")
+	return repo
+}
+
+// doTransfer issues a POST /wallets/master/transfer as client-1 with the given raw
+// JSON body, so requests that omit the optional reference can be sent as old callers do.
+func doTransfer(t *testing.T, repo *fakeRepo, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/wallets/master/transfer", strings.NewReader(body))
+	req = req.WithContext(middleware.WithClientID(req.Context(), "client-1"))
+	rec := httptest.NewRecorder()
+	newTestMux(t, repo).ServeHTTP(rec, req)
+	return rec
+}
+
+func TestHandlerTransferWithoutReferenceCreated(t *testing.T) {
+	rec := doTransfer(t, newTransferRepo(t), `{"toAddress":"0xuser","amount":"12"}`)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", rec.Code, rec.Body.String())
+	}
+	var got model.TransferResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.HasPrefix(got.Reference, "0x") || len(got.Reference) != 66 {
+		t.Errorf("reference = %q, want a generated 0x + 64 hex", got.Reference)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/transactions/"+got.Reference {
+		t.Errorf("Location = %q, want /transactions/%s", loc, got.Reference)
+	}
+}
+
+func TestHandlerTransferWithReferenceCreated(t *testing.T) {
+	rec := doTransfer(t, newTransferRepo(t), `{"toAddress":"0xuser","amount":"12","reference":"rewards:claim:42"}`)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "/transactions/rewards:claim:42" {
+		t.Errorf("Location = %q, want /transactions/rewards:claim:42", loc)
+	}
+	var got model.TransferResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := model.TransferResponse{Reference: "rewards:claim:42", FromAddress: "0xmaster", ToAddress: "0xuser", Amount: "12.000000000"}
+	if got != want {
+		t.Errorf("response = %+v, want %+v", got, want)
+	}
+}
+
+func TestHandlerTransferIdempotentReplay(t *testing.T) {
+	repo := newTransferRepo(t)
+	body := `{"toAddress":"0xuser","amount":"12","reference":"rewards:claim:42"}`
+	first := doTransfer(t, repo, body)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201; body = %s", first.Code, first.Body.String())
+	}
+
+	rec := doTransfer(t, repo, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (idempotent replay); body = %s", rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Errorf("Location = %q, want empty on idempotent replay", loc)
+	}
+	if rec.Body.String() != first.Body.String() {
+		t.Errorf("replay body = %s, want the original %s", rec.Body.String(), first.Body.String())
+	}
+	if len(repo.txns) != 1 {
+		t.Errorf("recorded %d transactions, want 1", len(repo.txns))
+	}
+}
+
+func TestHandlerTransferReferenceConflict(t *testing.T) {
+	repo := newTransferRepo(t)
+	first := doTransfer(t, repo, `{"toAddress":"0xuser","amount":"12","reference":"rewards:claim:42"}`)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201; body = %s", first.Code, first.Body.String())
+	}
+
+	rec := doTransfer(t, repo, `{"toAddress":"0xuser","amount":"13","reference":"rewards:claim:42"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+	if len(repo.txns) != 1 {
+		t.Errorf("recorded %d transactions, want 1", len(repo.txns))
+	}
+}
+
+// A used reference is answered from its recorded transaction first, so reusing it with
+// a recipient the new-transfer checks would reject is a 409, while an unused reference
+// still gets those checks' 400.
+func TestHandlerTransferUsedReferenceWithRejectedRecipient(t *testing.T) {
+	tests := []struct {
+		name string
+		used bool
+		to   string
+		want int
+	}{
+		{"used reference, master wallet itself", true, "0xmaster", http.StatusConflict},
+		{"used reference, unknown wallet", true, "0xzzz", http.StatusConflict},
+		{"unused reference, master wallet itself", false, "0xmaster", http.StatusBadRequest},
+		{"unused reference, unknown wallet", false, "0xzzz", http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newTransferRepo(t)
+			if tt.used {
+				first := doTransfer(t, repo, `{"toAddress":"0xuser","amount":"12","reference":"rewards:claim:42"}`)
+				if first.Code != http.StatusCreated {
+					t.Fatalf("first status = %d, want 201; body = %s", first.Code, first.Body.String())
+				}
+			}
+
+			rec := doTransfer(t, repo, `{"toAddress":"`+tt.to+`","amount":"12","reference":"rewards:claim:42"}`)
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tt.want, rec.Body.String())
+			}
+			wantTxns := 0
+			if tt.used {
+				wantTxns = 1
+			}
+			if len(repo.txns) != wantTxns {
+				t.Errorf("recorded %d transactions, want %d", len(repo.txns), wantTxns)
+			}
+		})
+	}
+}
+
+func TestHandlerTransferInvalidReference(t *testing.T) {
+	repo := newTransferRepo(t)
+	rec := doTransfer(t, repo, `{"toAddress":"0xuser","amount":"12","reference":"bad ref!"}`)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+	}
+	if want := `{"message":"Invalid reference."}`; strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("body = %s, want %s", rec.Body.String(), want)
+	}
+	if len(repo.txns) != 0 {
+		t.Errorf("recorded %d transactions, want 0", len(repo.txns))
+	}
+}
+
 func TestHandlerSearchRejectsTooManyAddresses(t *testing.T) {
 	addrs := make([]string, maxSearchAddresses+1)
 	for i := range addrs {

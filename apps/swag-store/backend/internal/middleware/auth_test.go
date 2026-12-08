@@ -17,13 +17,16 @@
 package middleware
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -169,6 +172,7 @@ func TestAuthRejects(t *testing.T) {
 		"expired":          sign(t, testKey, with("exp", time.Now().Add(-time.Hour).Unix())),
 		"no expiry":        sign(t, testKey, without("exp")),
 		"missing email":    sign(t, testKey, without("email")),
+		"email unverified": sign(t, testKey, with("email_verified", false)),
 		"no userid or sub": sign(t, testKey, without("userid")),
 		"bad groups type":  sign(t, testKey, with("groups", 7)),
 		"garbage":          "not.a.token",
@@ -190,6 +194,190 @@ func TestAuthRejects(t *testing.T) {
 	for _, b := range bodies[1:] {
 		if b != bodies[0] {
 			t.Fatalf("401 bodies differ, the reason leaks: %q vs %q", b, bodies[0])
+		}
+	}
+}
+
+// Accounts come only from the company directory, so only an explicit false is
+// refused. A claim that is missing, null or the wrong type is accepted, and
+// must not make the whole token fail to parse.
+func TestAuthEmailVerified(t *testing.T) {
+	cases := []struct {
+		name    string
+		claim   any
+		present bool
+		want    int
+	}{
+		{"bool false", false, true, http.StatusUnauthorized},
+		{`string "false"`, "false", true, http.StatusUnauthorized},
+		{`string "FALSE"`, "FALSE", true, http.StatusUnauthorized},
+		{`string " False "`, " False ", true, http.StatusUnauthorized},
+		{"bool true", true, true, http.StatusOK},
+		{`string "true"`, "true", true, http.StatusOK},
+		{"absent", nil, false, http.StatusOK},
+		{"null", nil, true, http.StatusOK},
+		{"number 1", 1, true, http.StatusOK},
+		{"number 0", 0, true, http.StatusOK},
+		{"object", map[string]any{}, true, http.StatusOK},
+		{"array", []string{"false"}, true, http.StatusOK},
+		{"other string", "maybe", true, http.StatusOK},
+		{"empty string", "", true, http.StatusOK},
+	}
+	for _, validator := range []bool{true, false} {
+		for _, tc := range cases {
+			name := tc.name + " (validator on)"
+			if !validator {
+				name = tc.name + " (decode only)"
+			}
+			t.Run(name, func(t *testing.T) {
+				var buf bytes.Buffer
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+				defer slog.SetDefault(prev)
+
+				cfg := testAuthConfig()
+				cfg.ValidatorEnabled = validator
+				r, user, _ := authRouter(cfg)
+				c := goodClaims()
+				if tc.present {
+					c["email_verified"] = tc.claim
+				}
+				req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+				req.Header.Set("x-jwt-assertion", sign(t, testKey, c))
+				rec := serve(r, req)
+				if rec.Code != tc.want {
+					t.Fatalf("status = %d, want %d (body %s)", rec.Code, tc.want, rec.Body)
+				}
+				if tc.want == http.StatusOK {
+					if user.Email != "you@wso2.com" {
+						t.Fatalf("user = %+v", *user)
+					}
+					return
+				}
+				if !strings.Contains(rec.Body.String(), errMsgUnauthorized) {
+					t.Errorf("401 body = %s, want the standard message", rec.Body)
+				}
+				out := buf.String()
+				if !strings.Contains(out, "email not verified") {
+					t.Errorf("refusal not logged: %s", out)
+				}
+				if strings.Contains(strings.ToLower(out), "you@wso2.com") {
+					t.Errorf("log leaked the email: %s", out)
+				}
+			})
+		}
+	}
+}
+
+// noEmailVerifiedWarning is the once-per-process WARN for a token without the
+// email_verified claim.
+const noEmailVerifiedWarning = "auth: token has no email_verified claim; accepting it (accounts come from the company directory)"
+
+// freshNoEmailVerifiedWarning re-arms the once-per-process WARN for one test
+// and captures the log. The once is re-armed again on cleanup, so no test
+// sees another's state.
+func freshNoEmailVerifiedWarning(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	warnNoEmailVerifiedOnce = sync.Once{}
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		warnNoEmailVerifiedOnce = sync.Once{}
+	})
+	return &buf
+}
+
+// A token without the claim is accepted, and the first one per process is
+// logged as a WARN. The WARN carries no email, user id or token.
+func TestAuthWarnsOnceWhenEmailVerifiedAbsent(t *testing.T) {
+	for _, validator := range []bool{true, false} {
+		name := "validator on"
+		if !validator {
+			name = "decode only"
+		}
+		t.Run(name, func(t *testing.T) {
+			buf := freshNoEmailVerifiedWarning(t)
+			cfg := testAuthConfig()
+			cfg.ValidatorEnabled = validator
+			r, user, _ := authRouter(cfg)
+			token := sign(t, testKey, goodClaims())
+			for i := 1; i <= 2; i++ {
+				req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+				req.Header.Set("x-jwt-assertion", token)
+				if rec := serve(r, req); rec.Code != http.StatusOK {
+					t.Fatalf("request %d: status = %d, want 200 (body %s)", i, rec.Code, rec.Body)
+				}
+				if user.Email != "you@wso2.com" {
+					t.Fatalf("request %d: user = %+v", i, *user)
+				}
+			}
+			out := buf.String()
+			var warns []string
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, "no email_verified claim") {
+					warns = append(warns, line)
+				}
+			}
+			if len(warns) != 1 {
+				t.Fatalf("got %d no-claim lines across two requests, want 1:\n%s", len(warns), out)
+			}
+			w := warns[0]
+			if !strings.Contains(w, "level=WARN") {
+				t.Errorf("not a WARN: %s", w)
+			}
+			if !strings.Contains(w, noEmailVerifiedWarning) {
+				t.Errorf("message = %s, want %q", w, noEmailVerifiedWarning)
+			}
+			if strings.Contains(w, "@") {
+				t.Errorf("WARN carries an address: %s", w)
+			}
+			if strings.Contains(w, "u-1") {
+				t.Errorf("WARN carries the user id: %s", w)
+			}
+			if strings.Contains(w, token) {
+				t.Errorf("WARN carries the token: %s", w)
+			}
+		})
+	}
+}
+
+// A claim that was sent, whatever its value, is not an absent claim. JSON null
+// counts as sent.
+func TestAuthNoWarnWhenEmailVerifiedPresent(t *testing.T) {
+	cases := []struct {
+		name  string
+		claim any
+		want  int
+	}{
+		{"bool true", true, http.StatusOK},
+		{`string "true"`, "true", http.StatusOK},
+		{"bool false", false, http.StatusUnauthorized},
+		{"null", nil, http.StatusOK},
+	}
+	for _, validator := range []bool{true, false} {
+		for _, tc := range cases {
+			name := tc.name + " (validator on)"
+			if !validator {
+				name = tc.name + " (decode only)"
+			}
+			t.Run(name, func(t *testing.T) {
+				buf := freshNoEmailVerifiedWarning(t)
+				cfg := testAuthConfig()
+				cfg.ValidatorEnabled = validator
+				r, _, _ := authRouter(cfg)
+				c := goodClaims()
+				c["email_verified"] = tc.claim
+				req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+				req.Header.Set("x-jwt-assertion", sign(t, testKey, c))
+				if rec := serve(r, req); rec.Code != tc.want {
+					t.Fatalf("status = %d, want %d (body %s)", rec.Code, tc.want, rec.Body)
+				}
+				if out := buf.String(); strings.Contains(out, "no email_verified claim") {
+					t.Errorf("a claim that was sent logged the no-claim WARN: %s", out)
+				}
+			})
 		}
 	}
 }

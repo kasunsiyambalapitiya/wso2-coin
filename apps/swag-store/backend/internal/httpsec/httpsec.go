@@ -14,16 +14,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package httpsec guards the base URLs of upstream services: every one must be
-// https, except a loopback host used for local fakes.
+// Package httpsec guards calls to upstream services: every base URL must be
+// https, except a loopback host used for local fakes, and no call follows a
+// redirect.
 package httpsec
 
 import (
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 )
+
+// RefuseRedirects is an http.Client CheckRedirect for upstream clients. It
+// stops at the first redirect and hands back the 3xx response itself, which
+// callers treat like any other non-2xx answer. A followed redirect would carry
+// the caller's headers (the user assertion) and, through the oauth2 transport,
+// the service bearer to whatever origin the Location names.
+func RefuseRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
 
 // RequireSecureURL returns an error unless raw is an absolute https URL, or an
 // http URL whose host is loopback. Credentials in the URL are refused, because

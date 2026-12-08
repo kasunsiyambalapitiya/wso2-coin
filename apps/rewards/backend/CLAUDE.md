@@ -217,6 +217,10 @@ user assertion in the request context so slog and the clients never import Gin.
 3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`, and to `expectedLimits` if the route has a
    rate limit (`TestRouteRateLimitsMatchSpec` fails on a limit that is not written there).
 4. Document the operation in `openapi.yaml` with a `403` response.
+5. Add the request, with its `pm.test` assertions, to `postman/collections/Rewards API` (one `*.request.yaml` per
+   request, folders in end-to-end order). Run it from this directory against a local stack (fakes, Azurite,
+   `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`
+   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs.
 
 ## Gotchas
 

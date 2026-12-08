@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -213,9 +214,71 @@ func TestEmailHealth(t *testing.T) {
 	}
 }
 
+// A zero or negative Timeout falls back to the 25 s default (a negative one would otherwise mean no timeout).
 func TestNewEmailClientDefaultTimeout(t *testing.T) {
-	c := NewEmailClient(EmailConfig{})
-	if c.http.Timeout != 25*time.Second {
-		t.Errorf("timeout = %v, want 25s", c.http.Timeout)
+	for _, in := range []time.Duration{0, -time.Second} {
+		if got := NewEmailClient(EmailConfig{Timeout: in}).http.Timeout; got != 25*time.Second {
+			t.Errorf("Timeout %v: client timeout = %v, want 25s", in, got)
+		}
+	}
+}
+
+// A redirect would carry the service bearer and the email body to another origin, so the client stops at
+// the 3xx (307 would resend the POST). It then takes the ordinary non-2xx path.
+func TestEmailServiceRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		t.Errorf("redirect followed to %s with auth=%q", r.URL.Path, r.Header.Get("Authorization"))
+	}))
+	defer other.Close()
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		http.Redirect(w, r, other.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirecting.Close()
+	c := NewEmailClient(EmailConfig{BaseURL: redirecting.URL, TokenURL: redirecting.URL + "/token", ClientID: "c",
+		ClientSecret: "s", FromAddress: "store@wso2.com", Timeout: 5 * time.Second})
+	err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
+	if err == nil {
+		t.Fatal("a redirect answer was accepted")
+	}
+	if got := apierror.Status(err); got != http.StatusTemporaryRedirect {
+		t.Fatalf("status = %d (%v), want 307 through the non-2xx path", got, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the redirect target was hit %d times", hits.Load())
+	}
+}
+
+// A token endpoint that redirects would carry the client credentials on (307 resends the POST body).
+func TestEmailTokenEndpointRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer other.Close()
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	defer tokens.Close()
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the email service was called without a token")
+	}))
+	defer svc.Close()
+
+	c := NewEmailClient(EmailConfig{BaseURL: svc.URL, TokenURL: tokens.URL + "/token", ClientID: "c", ClientSecret: "s",
+		FromAddress: "store@wso2.com", Timeout: 5 * time.Second})
+	if err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil); err == nil {
+		t.Fatal("a redirecting token endpoint was accepted")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the token redirect target was hit %d times", hits.Load())
 	}
 }

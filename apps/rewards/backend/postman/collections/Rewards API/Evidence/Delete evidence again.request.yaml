@@ -1,0 +1,18 @@
+$kind: http-request
+description: 'The upload is gone: 404 with no errorCode. Someone else''s upload, one already sent with a claim and an unknown id are all the same 404.'
+method: DELETE
+url: '{{baseUrl}}/evidence/:id'
+pathVariables:
+- key: id
+  value: '{{throwawayEvidenceId}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 404', () => pm.response.to.have.status(404));
+    pm.test('Error has a message and no errorCode', () => {
+      const body = pm.response.json();
+      pm.expect(body.message).to.be.a('string').and.not.be.empty;
+      pm.expect(body.errorCode).to.be.undefined;
+    });
+  language: text/javascript
+order: 4000

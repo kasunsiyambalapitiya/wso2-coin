@@ -91,7 +91,7 @@ func (q *Queries) FlagUncollected(ctx context.Context, readyAt sql.NullTime) (in
 }
 
 const getOrder = `-- name: GetOrder :one
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE id = ?
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE id = ?
 `
 
 func (q *Queries) GetOrder(ctx context.Context, id string) (Order, error) {
@@ -100,7 +100,6 @@ func (q *Queries) GetOrder(ctx context.Context, id string) (Order, error) {
 	err := row.Scan(
 		&i.ID,
 		&i.OrderNo,
-		&i.UserEmail,
 		&i.UserID,
 		&i.UserName,
 		&i.Status,
@@ -121,12 +120,13 @@ func (q *Queries) GetOrder(ctx context.Context, id string) (Order, error) {
 		&i.CollectedByEmail,
 		&i.ReminderSentAt,
 		&i.UpdatedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }
 
 const getOrderByKey = `-- name: GetOrderByKey :one
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE user_email = ? AND idempotency_key = ?
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE user_email = ? AND idempotency_key = ?
 `
 
 type GetOrderByKeyParams struct {
@@ -140,7 +140,6 @@ func (q *Queries) GetOrderByKey(ctx context.Context, arg GetOrderByKeyParams) (O
 	err := row.Scan(
 		&i.ID,
 		&i.OrderNo,
-		&i.UserEmail,
 		&i.UserID,
 		&i.UserName,
 		&i.Status,
@@ -161,12 +160,13 @@ func (q *Queries) GetOrderByKey(ctx context.Context, arg GetOrderByKeyParams) (O
 		&i.CollectedByEmail,
 		&i.ReminderSentAt,
 		&i.UpdatedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }
 
 const getOrderByNo = `-- name: GetOrderByNo :one
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE order_no = ?
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE order_no = ?
 `
 
 func (q *Queries) GetOrderByNo(ctx context.Context, orderNo string) (Order, error) {
@@ -175,7 +175,6 @@ func (q *Queries) GetOrderByNo(ctx context.Context, orderNo string) (Order, erro
 	err := row.Scan(
 		&i.ID,
 		&i.OrderNo,
-		&i.UserEmail,
 		&i.UserID,
 		&i.UserName,
 		&i.Status,
@@ -196,12 +195,13 @@ func (q *Queries) GetOrderByNo(ctx context.Context, orderNo string) (Order, erro
 		&i.CollectedByEmail,
 		&i.ReminderSentAt,
 		&i.UpdatedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }
 
 const getOrderByNoForUser = `-- name: GetOrderByNoForUser :one
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE order_no = ? AND user_email = ?
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE order_no = ? AND user_email = ?
 `
 
 type GetOrderByNoForUserParams struct {
@@ -215,7 +215,6 @@ func (q *Queries) GetOrderByNoForUser(ctx context.Context, arg GetOrderByNoForUs
 	err := row.Scan(
 		&i.ID,
 		&i.OrderNo,
-		&i.UserEmail,
 		&i.UserID,
 		&i.UserName,
 		&i.Status,
@@ -236,6 +235,7 @@ func (q *Queries) GetOrderByNoForUser(ctx context.Context, arg GetOrderByNoForUs
 		&i.CollectedByEmail,
 		&i.ReminderSentAt,
 		&i.UpdatedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }
@@ -453,7 +453,7 @@ func (q *Queries) ListOrderNotes(ctx context.Context, orderID string) ([]OrderNo
 }
 
 const listOrdersForUser = `-- name: ListOrdersForUser :many
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE user_email = ? ORDER BY placed_at DESC, id DESC LIMIT ? OFFSET ?
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE user_email = ? ORDER BY placed_at DESC, id DESC LIMIT ? OFFSET ?
 `
 
 type ListOrdersForUserParams struct {
@@ -474,7 +474,6 @@ func (q *Queries) ListOrdersForUser(ctx context.Context, arg ListOrdersForUserPa
 		if err := rows.Scan(
 			&i.ID,
 			&i.OrderNo,
-			&i.UserEmail,
 			&i.UserID,
 			&i.UserName,
 			&i.Status,
@@ -495,6 +494,7 @@ func (q *Queries) ListOrdersForUser(ctx context.Context, arg ListOrdersForUserPa
 			&i.CollectedByEmail,
 			&i.ReminderSentAt,
 			&i.UpdatedAt,
+			&i.UserEmail,
 		); err != nil {
 			return nil, err
 		}
@@ -510,7 +510,7 @@ func (q *Queries) ListOrdersForUser(ctx context.Context, arg ListOrdersForUserPa
 }
 
 const lockOrder = `-- name: LockOrder :one
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE id = ? FOR UPDATE
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE id = ? FOR UPDATE
 `
 
 func (q *Queries) LockOrder(ctx context.Context, id string) (Order, error) {
@@ -519,7 +519,6 @@ func (q *Queries) LockOrder(ctx context.Context, id string) (Order, error) {
 	err := row.Scan(
 		&i.ID,
 		&i.OrderNo,
-		&i.UserEmail,
 		&i.UserID,
 		&i.UserName,
 		&i.Status,
@@ -540,6 +539,7 @@ func (q *Queries) LockOrder(ctx context.Context, id string) (Order, error) {
 		&i.CollectedByEmail,
 		&i.ReminderSentAt,
 		&i.UpdatedAt,
+		&i.UserEmail,
 	)
 	return i, err
 }
@@ -620,7 +620,7 @@ func (q *Queries) NextOrderNumber(ctx context.Context) (int64, error) {
 }
 
 const ordersNeedingReminder = `-- name: OrdersNeedingReminder :many
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders
 WHERE status = 'READY_FOR_PICKUP' AND ready_at <= ? AND reminder_sent_at IS NULL
 ORDER BY ready_at LIMIT 100
 `
@@ -637,7 +637,6 @@ func (q *Queries) OrdersNeedingReminder(ctx context.Context, readyAt sql.NullTim
 		if err := rows.Scan(
 			&i.ID,
 			&i.OrderNo,
-			&i.UserEmail,
 			&i.UserID,
 			&i.UserName,
 			&i.Status,
@@ -658,6 +657,7 @@ func (q *Queries) OrdersNeedingReminder(ctx context.Context, readyAt sql.NullTim
 			&i.CollectedByEmail,
 			&i.ReminderSentAt,
 			&i.UpdatedAt,
+			&i.UserEmail,
 		); err != nil {
 			return nil, err
 		}
@@ -673,7 +673,7 @@ func (q *Queries) OrdersNeedingReminder(ctx context.Context, readyAt sql.NullTim
 }
 
 const pendingPaymentOrders = `-- name: PendingPaymentOrders :many
-SELECT id, order_no, user_email, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at FROM swag_orders WHERE status = 'PENDING_PAYMENT' AND placed_at <= ? ORDER BY placed_at LIMIT 50
+SELECT id, order_no, user_id, user_name, status, pickup_office_id, office_name, wallet_address, total_coins, payment_reference, idempotency_key, failure_code, attention_reason, payment_checks, placed_at, confirmed_at, failed_at, ready_at, collected_at, collected_by_email, reminder_sent_at, updated_at, user_email FROM swag_orders WHERE status = 'PENDING_PAYMENT' AND placed_at <= ? ORDER BY placed_at LIMIT 50
 `
 
 func (q *Queries) PendingPaymentOrders(ctx context.Context, placedAt time.Time) ([]Order, error) {
@@ -688,7 +688,6 @@ func (q *Queries) PendingPaymentOrders(ctx context.Context, placedAt time.Time) 
 		if err := rows.Scan(
 			&i.ID,
 			&i.OrderNo,
-			&i.UserEmail,
 			&i.UserID,
 			&i.UserName,
 			&i.Status,
@@ -709,6 +708,7 @@ func (q *Queries) PendingPaymentOrders(ctx context.Context, placedAt time.Time) 
 			&i.CollectedByEmail,
 			&i.ReminderSentAt,
 			&i.UpdatedAt,
+			&i.UserEmail,
 		); err != nil {
 			return nil, err
 		}
