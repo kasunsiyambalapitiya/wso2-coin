@@ -71,8 +71,6 @@ var subcategories = []repository.SeedSubcategory{
 // perYear is a yearly limit; nil (no limit) is the common case.
 func perYear(n int) *int { return &n }
 
-const hackathonGroup = "hackathon" // both hackathon rows: one claim per hackathon (design §5.9)
-
 var activities = []repository.SeedActivity{
 	{ID: "house-role", SubcategoryID: "house-roles", Name: "House Captain or Committee role (for the year)",
 		Coins: 5, MaxPerYear: perYear(1), Approver: catalog.ApproverHouseOrPeopleOps},
@@ -82,9 +80,9 @@ var activities = []repository.SeedActivity{
 		Coins: 10, Approver: catalog.ApproverLead},
 	{ID: "hackathon-take-part", SubcategoryID: "hackathons", Name: "Take part in a hackathon",
 		Hint:  `Won it? Claim "Win a hackathon" instead. One claim per hackathon.`,
-		Coins: 8, Approver: catalog.ApproverPeopleOps, EventGroup: hackathonGroup},
+		Coins: 8, Approver: catalog.ApproverPeopleOps, EventGroup: catalog.HackathonGroup},
 	{ID: "hackathon-win", SubcategoryID: "hackathons", Name: "Win a hackathon",
-		Coins: 10, Approver: catalog.ApproverPeopleOps, EventGroup: hackathonGroup},
+		Coins: 10, Approver: catalog.ApproverPeopleOps, EventGroup: catalog.HackathonGroup},
 	{ID: "volunteer", SubcategoryID: "volunteering", Name: "Take part in a CSR, community, environmental or blood donation activity",
 		Coins: 5, Approver: catalog.ApproverOrganizer},
 	{ID: "mentor", SubcategoryID: "mentoring", Name: "Mentor students or a community group",
