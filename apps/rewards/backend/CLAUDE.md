@@ -94,7 +94,10 @@ user assertion in the request context so slog and the clients never import Gin.
   but must not read an empty catalog while a first category is being made); (2) the parent's row `FOR UPDATE`; (3) the
   siblings (a move locks the whole set, renumbers 1…N and swaps, not just the pair: an **active** item swaps with the
   nearest active sibling, passing over retired ones, which keep their place in the numbering, and a retired item with
-  its neighbour; `moveTarget`); (4) the item's own row. A write that takes them in another order can deadlock with
+  its neighbour; `moveTarget`; the move is audited on the moved item only: renumbering the siblings, AUTOMATIC rows
+  included, writes no audit row for them and does not change their version, so it is not a write to an AUTOMATIC
+  activity, and a moved item's row can show the same place before and after when a delete left a gap); (4) the
+  item's own row. A write that takes them in another order can deadlock with
   the others. An item never changes its parent or its id. AUTOMATIC
   activities (tenure) are read-only: every write to one is `ErrAutomaticActivity`. A catalog edit never changes a
   claim already sent (the claim keeps its snapshot). A delete checks `IsActivityClaimed` while it

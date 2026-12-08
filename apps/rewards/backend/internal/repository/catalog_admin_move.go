@@ -57,6 +57,12 @@ func moveTarget(sibs []sibling, at int, up bool) int {
 // moved down, or an active one with only retired rows beyond it) changes nothing and writes no audit row: changed
 // is false for it, true for a swap. A move names no version: it changes the place, which an edit does not carry.
 // ErrAutomaticActivity for an AUTOMATIC activity, ErrNotFound for an unknown item.
+//
+// A move is audited on the moved item only (one moved_up or moved_down row). The renumbering of the siblings, the
+// swap partner and every row whose place changes, an AUTOMATIC activity's included, is not a change to them: they get
+// no audit row and their version does not change, since their name, fields and active flag are as they were and the
+// place is the shelf's, not theirs. So when a delete left a gap, the moved item's own row can show the same place
+// before and after.
 func (s *Store) MoveCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, up bool) (changed bool, err error) {
 	err = s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
 		changed = false // a transaction that deadlocks is run again from here

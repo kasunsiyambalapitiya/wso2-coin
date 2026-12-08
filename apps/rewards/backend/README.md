@@ -454,7 +454,8 @@ system adds them, and every write to one is 409 `automatic_activity`. A change n
 claim keeps the name, coins, approver and limit it was sent with.
 
 **Versions and the audit.** Every write adds one row to `rw_catalog_audit` (who, when, the item's fields before and
-after as JSON), in the same transaction as the write, so a change exists exactly when its audit row does. The number of
+after as JSON), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
+move is the one write that also touches other rows, below). The number of
 an item's rows is its version: a seeded item no one has written is at 0, and a `PUT`, retirement, restoration or delete
 names the version it read, so a write made since is 409 `version_conflict` and nobody overwrites a change they did not
 see. A move names none. A `PUT` that gives the item the values it already has changes nothing: it is the same 200 with
@@ -472,7 +473,12 @@ N in its current order and swaps places: an active item with the nearest **activ
 the retired rows between them stay where they are (they show only under "Show retired", and one click should be one
 visible step), a retired item with the sibling next to it. An item with no sibling to swap with (the first moved up, the
 last moved down, an active one with only retired rows beyond it) changes nothing, writes no audit row and is not logged,
-and the answer is the same 204. A retire of a retired item and a restore of an active one are the same, whatever the
+and the answer is the same 204. A move is audited on the moved item only: one `moved_up` or `moved_down` row. The
+renumbering of its siblings (the swap partner and every row whose place changes, an AUTOMATIC activity's included) is
+not a change to them: they get no audit row and their version does not change. Their name, fields and active flag are
+as they were; the place belongs to the shelf. So when a delete left a gap, the moved item's own row can show the same
+place before and after, since the renumbering closed the gap, and the history of the siblings does not show their
+change of place. A retire of a retired item and a restore of an active one are the same, whatever the
 version. Retire from the bottom up and restore from the top down; delete only what has nothing under it.
 
 **Locks.** Writes take their locks in one order, so two of them never wait for each other in a circle: the category set's
