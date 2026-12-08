@@ -15,9 +15,10 @@
 -- under the License.
 
 -- Catalog management: the whole catalog for the manager's screen, and the writes that create, edit, order, retire,
--- restore and delete its items. Every write runs in one transaction in this order: lock the parent's row (and, for
--- a category, the database's category lock, which is not a row), then the item's, count the item's audit rows (its
--- version), write, audit.
+-- restore and delete its items. Every write runs in one transaction. Its locks are taken in this order and a write
+-- skips a step it has no use for (catalog_admin_lock.go): the database's category lock (a MySQL user lock, not a row;
+-- for a write to the set of categories), then the parent's row, then the siblings (a move locks them all), then the
+-- item's own row. Then it counts the item's audit rows (its version), writes and audits.
 
 -- name: AdminListCategories :many
 -- Every category, retired ones too, in shelf order.
@@ -127,14 +128,15 @@ SELECT category_id FROM rw_subcategories WHERE id = sqlc.arg(id);
 SELECT subcategory_id FROM rw_activities WHERE id = sqlc.arg(id);
 
 -- name: LockCategoryOrder :many
--- Every category, locked, in shelf order (a move's sibling set: categories have no parent).
-SELECT id, sort_order FROM rw_categories ORDER BY sort_order, id FOR UPDATE;
+-- Every category, locked, in shelf order (a move's sibling set: categories have no parent). active tells a move which
+-- siblings an active item may swap with.
+SELECT id, sort_order, active FROM rw_categories ORDER BY sort_order, id FOR UPDATE;
 
 -- name: LockSubcategoryOrder :many
-SELECT id, sort_order FROM rw_subcategories WHERE category_id = sqlc.arg(category_id) ORDER BY sort_order, id FOR UPDATE;
+SELECT id, sort_order, active FROM rw_subcategories WHERE category_id = sqlc.arg(category_id) ORDER BY sort_order, id FOR UPDATE;
 
 -- name: LockActivityOrder :many
-SELECT id, sort_order FROM rw_activities WHERE subcategory_id = sqlc.arg(subcategory_id) ORDER BY sort_order, id FOR UPDATE;
+SELECT id, sort_order, active FROM rw_activities WHERE subcategory_id = sqlc.arg(subcategory_id) ORDER BY sort_order, id FOR UPDATE;
 
 -- name: SetCategoryOrder :exec
 UPDATE rw_categories SET sort_order = sqlc.arg(sort_order) WHERE id = sqlc.arg(id);

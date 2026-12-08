@@ -17,6 +17,7 @@
 package catalog
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -102,7 +103,10 @@ func TestSlugCandidate(t *testing.T) {
 		{"too-long base, first try", base70, KindCategory, 1, strings.Repeat("x", 30)},
 		{"try below one is the base", "fire-marshal", KindActivity, 0, "fire-marshal"},
 	} {
-		got := SlugCandidate(tc.base, tc.kind, tc.n, hex)
+		got, err := SlugCandidate(tc.base, tc.kind, tc.n, hex)
+		if err != nil {
+			t.Errorf("%s: SlugCandidate: %v", tc.name, err)
+		}
 		if got != tc.want {
 			t.Errorf("%s: SlugCandidate = %q, want %q", tc.name, got, tc.want)
 		}
@@ -115,8 +119,8 @@ func TestSlugCandidate(t *testing.T) {
 	}
 
 	// The longest base Slug returns, taken to the end of the fallback, fills the id exactly.
-	if got := SlugCandidate(base55, KindActivity, 21, hex); len(got) != 64 {
-		t.Errorf("55-character base with the hex suffix is %d characters, want 64", len(got))
+	if got, err := SlugCandidate(base55, KindActivity, 21, hex); err != nil || len(got) != 64 {
+		t.Errorf("55-character base with the hex suffix is %d characters (%v), want 64", len(got), err)
 	}
 }
 
@@ -124,37 +128,35 @@ func TestSlugCandidate(t *testing.T) {
 func TestSlugCandidatesOfALongName(t *testing.T) {
 	base := Slug(strings.Repeat("Represent WSO2 in a competition ", 10))
 	for n := 1; n <= 25; n++ {
-		got := SlugCandidate(base, KindActivity, n, "deadbeef")
-		if len(got) > 64 || !ValidSlug(got) {
-			t.Errorf("candidate %d = %q (%d characters)", n, got, len(got))
+		got, err := SlugCandidate(base, KindActivity, n, "deadbeef")
+		if err != nil || len(got) > 64 || !ValidSlug(got) {
+			t.Errorf("candidate %d = %q (%d characters, %v)", n, got, len(got), err)
 		}
 	}
 }
 
 // The hex suffix is 8 lower-case hex characters, which the caller draws afresh for each try. A suffix that is not
-// would make an id that is too long or fails ValidSlug, so SlugCandidate refuses it (it panics: the value is the
-// caller's own, never a request's) wherever the suffix is used, and ignores it where it is not.
+// would make an id that is too long or fails ValidSlug, so SlugCandidate refuses it with ErrBadSlugSuffix and an
+// empty id (an error, not a panic: a bug in the caller's draw must not take the process down mid-request) wherever
+// the suffix is used, and ignores it where it is not.
 func TestSlugCandidateRefusesABadHex(t *testing.T) {
-	panics := func(f func()) (did bool) {
-		defer func() { did = recover() != nil }()
-		f()
-		return false
-	}
 	for _, hex := range []string{"", "abc", "0123abc", "0123abcde", "0123ABCD", "0123abcg", "0123abc-", " 0123abc", "0123abc\n"} {
-		if !panics(func() { SlugCandidate("fire-marshal", KindActivity, 21, hex) }) {
-			t.Errorf("hex %q after the numbered tries was accepted", hex)
+		if got, err := SlugCandidate("fire-marshal", KindActivity, 21, hex); !errors.Is(err, ErrBadSlugSuffix) || got != "" {
+			t.Errorf("hex %q after the numbered tries = %q, %v, want ErrBadSlugSuffix and no id", hex, got, err)
 		}
-		if !panics(func() { SlugCandidate("", KindCategory, 1, hex) }) {
-			t.Errorf("hex %q for an empty base was accepted", hex)
+		if got, err := SlugCandidate("", KindCategory, 1, hex); !errors.Is(err, ErrBadSlugSuffix) || got != "" {
+			t.Errorf("hex %q for an empty base = %q, %v, want ErrBadSlugSuffix and no id", hex, got, err)
 		}
 		// Where the suffix is not used, it is not looked at.
-		if panics(func() { SlugCandidate("fire-marshal", KindActivity, 1, hex) }) || panics(func() { SlugCandidate("fire-marshal", KindActivity, 20, hex) }) {
-			t.Errorf("hex %q was refused on a numbered try, where it is not used", hex)
+		for _, n := range []int{1, 20} {
+			if got, err := SlugCandidate("fire-marshal", KindActivity, n, hex); err != nil || got == "" {
+				t.Errorf("hex %q on numbered try %d = %q, %v, want the id, where the suffix is not used", hex, n, got, err)
+			}
 		}
 	}
 	for _, hex := range []string{"00000000", "0123abcd", "ffffffff", "deadbeef"} {
-		if panics(func() { SlugCandidate("fire-marshal", KindActivity, 21, hex) }) {
-			t.Errorf("hex %q was refused", hex)
+		if _, err := SlugCandidate("fire-marshal", KindActivity, 21, hex); err != nil {
+			t.Errorf("hex %q was refused: %v", hex, err)
 		}
 	}
 }

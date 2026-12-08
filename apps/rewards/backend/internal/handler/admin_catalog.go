@@ -81,18 +81,19 @@ const (
 // whose audit row it writes, and answers the item as it is afterwards, without its children. The errors are the
 // repository's: a *catalog.FieldError for a field a rule refuses, ErrNotFound for an unknown item or parent,
 // ErrVersionConflict, ErrParentRetired, ErrAutomaticActivity, ErrInUse, ErrHasChildren, ErrHasActiveChildren, and
-// ErrCategorySetBusy when a write to the set of categories could not get its lock. A move, a retire or a restore
-// reports whether it changed anything: a move at the edge, a retire of a retired item and a restore of an active one
-// answer (false, nil), which is the same 204 as a change but is not logged.
+// ErrCategorySetBusy when a write to the set of categories could not get its lock. An edit, a move, a retire or a
+// restore reports whether it changed anything: an edit that gives the item the fields it has, a move with no sibling
+// to swap with, a retire of a retired item and a restore of an active one answer changed false, with the same status
+// as a change (200 with the item for an edit, 204 for the others) but are not logged.
 type AdminCatalogStore interface {
 	AdminCatalog(ctx context.Context) ([]repository.AdminCategory, error)
 	CatalogAudit(ctx context.Context, k catalog.Kind, id string, limit, offset int) ([]repository.AuditEntry, int, error)
 	CreateCategory(ctx context.Context, a repository.Actor, f catalog.CategoryFields) (*repository.AdminCategory, error)
-	UpdateCategory(ctx context.Context, a repository.Actor, id string, version int, f catalog.CategoryFields) (*repository.AdminCategory, error)
+	UpdateCategory(ctx context.Context, a repository.Actor, id string, version int, f catalog.CategoryFields) (item *repository.AdminCategory, changed bool, err error)
 	CreateSubcategory(ctx context.Context, a repository.Actor, categoryID string, f catalog.SubcategoryFields) (*repository.AdminSubcategory, error)
-	UpdateSubcategory(ctx context.Context, a repository.Actor, id string, version int, f catalog.SubcategoryFields) (*repository.AdminSubcategory, error)
+	UpdateSubcategory(ctx context.Context, a repository.Actor, id string, version int, f catalog.SubcategoryFields) (item *repository.AdminSubcategory, changed bool, err error)
 	CreateActivity(ctx context.Context, a repository.Actor, subcategoryID string, f catalog.ActivityFields) (*repository.AdminActivity, error)
-	UpdateActivity(ctx context.Context, a repository.Actor, id string, version int, f catalog.ActivityFields) (*repository.AdminActivity, error)
+	UpdateActivity(ctx context.Context, a repository.Actor, id string, version int, f catalog.ActivityFields) (item *repository.AdminActivity, changed bool, err error)
 	MoveCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, up bool) (changed bool, err error)
 	RetireCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) (changed bool, err error)
 	RestoreCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) (changed bool, err error)
@@ -441,7 +442,8 @@ func (h *AdminCatalogHandler) CreateCategory(c *gin.Context) {
 	writeJSON(c, http.StatusCreated, toAdminCategory(*cat))
 }
 
-// UpdateCategory answers PUT /admin/categories/{id} {version, name, caption}: 200 and the category as it is now.
+// UpdateCategory answers PUT /admin/categories/{id} {version, name, caption}: 200 and the category as it is now. A
+// body that changes nothing is the same 200 with the item at the version the caller named, and nothing is logged.
 func (h *AdminCatalogHandler) UpdateCategory(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -451,12 +453,14 @@ func (h *AdminCatalogHandler) UpdateCategory(c *gin.Context) {
 	if !readJSON(c, &body) {
 		return
 	}
-	cat, err := h.store.UpdateCategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.CategoryFields{Name: body.Name, Caption: *body.Caption})
+	cat, changed, err := h.store.UpdateCategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.CategoryFields{Name: body.Name, Caption: *body.Caption})
 	if err != nil {
 		writeCatalogError(c, catalog.KindCategory, actionCatalogUpdated, err)
 		return
 	}
-	logChanged(c, catalog.KindCategory, cat.ID, actionCatalogUpdated)
+	if changed {
+		logChanged(c, catalog.KindCategory, cat.ID, actionCatalogUpdated)
+	}
 	writeJSON(c, http.StatusOK, toAdminCategory(*cat))
 }
 
@@ -476,7 +480,8 @@ func (h *AdminCatalogHandler) CreateSubcategory(c *gin.Context) {
 	writeJSON(c, http.StatusCreated, toAdminSubcategory(*sub))
 }
 
-// UpdateSubcategory answers PUT /admin/subcategories/{id} {version, name}: 200 and the sub-category as it is now.
+// UpdateSubcategory answers PUT /admin/subcategories/{id} {version, name}: 200 and the sub-category as it is now (a
+// body that changes nothing: as for UpdateCategory).
 func (h *AdminCatalogHandler) UpdateSubcategory(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -486,12 +491,14 @@ func (h *AdminCatalogHandler) UpdateSubcategory(c *gin.Context) {
 	if !readJSON(c, &body) {
 		return
 	}
-	sub, err := h.store.UpdateSubcategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.SubcategoryFields{Name: body.Name})
+	sub, changed, err := h.store.UpdateSubcategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.SubcategoryFields{Name: body.Name})
 	if err != nil {
 		writeCatalogError(c, catalog.KindSubcategory, actionCatalogUpdated, err)
 		return
 	}
-	logChanged(c, catalog.KindSubcategory, sub.ID, actionCatalogUpdated)
+	if changed {
+		logChanged(c, catalog.KindSubcategory, sub.ID, actionCatalogUpdated)
+	}
 	writeJSON(c, http.StatusOK, toAdminSubcategory(*sub))
 }
 
@@ -513,7 +520,8 @@ func (h *AdminCatalogHandler) CreateActivity(c *gin.Context) {
 }
 
 // UpdateActivity answers PUT /admin/activities/{id} {version, name, hint, coins, maxPerYear, limitText, approver,
-// hackathon}: 200 and the activity as it is now. An AUTOMATIC activity is 409 automatic_activity.
+// hackathon}: 200 and the activity as it is now (a body that changes nothing: as for UpdateCategory). An AUTOMATIC
+// activity is 409 automatic_activity.
 func (h *AdminCatalogHandler) UpdateActivity(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -523,12 +531,14 @@ func (h *AdminCatalogHandler) UpdateActivity(c *gin.Context) {
 	if !readJSON(c, &body) {
 		return
 	}
-	act, err := h.store.UpdateActivity(c.Request.Context(), actorOf(c), id, *body.Version, body.fields())
+	act, changed, err := h.store.UpdateActivity(c.Request.Context(), actorOf(c), id, *body.Version, body.fields())
 	if err != nil {
 		writeCatalogError(c, catalog.KindActivity, actionCatalogUpdated, err)
 		return
 	}
-	logChanged(c, catalog.KindActivity, act.ID, actionCatalogUpdated)
+	if changed {
+		logChanged(c, catalog.KindActivity, act.ID, actionCatalogUpdated)
+	}
 	writeJSON(c, http.StatusOK, toAdminActivity(*act))
 }
 
@@ -537,8 +547,10 @@ func (h *AdminCatalogHandler) UpdateActivity(c *gin.Context) {
 // answer 204 and no body, and they read nothing of the receiver until a request comes (the route table builds them
 // from a zero app). The route chain sets Cache-Control; these set no header.
 
-// Move answers POST …/{id}/move {direction: "up" | "down"}: the item swaps places with the sibling before it, or
-// after it. An item already at that edge stays, and the answer is 204 as for a move (but nothing is logged).
+// Move answers POST …/{id}/move {direction: "up" | "down"}: an active item swaps places with the nearest active
+// sibling before it, or after it, passing over retired ones (they keep their place); a retired item swaps with the
+// sibling next to it. An item with no sibling to swap with (at the edge, or with only retired ones beyond it) stays,
+// and the answer is 204 as for a move (but nothing is logged).
 func (h *AdminCatalogHandler) Move(k catalog.Kind) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := pathID(c)

@@ -29,14 +29,34 @@ import (
 type sibling struct {
 	id        string
 	sortOrder int32
+	active    bool
 }
 
-// MoveCatalogItem swaps an item with the sibling before it (up) or after it, retired siblings included. It takes
-// the locks of catalog_admin_lock.go and locks the whole sibling set, then renumbers it 1 … N in its current order
-// before it swaps, so two moves at once cannot interleave and leave two items in one place. The first item moved up,
-// and the last moved down, change nothing and write no audit row: changed is false for them, true for a swap. A move
-// names no version: it changes the place, which an edit does not carry. ErrAutomaticActivity for an AUTOMATIC
-// activity, ErrNotFound for an unknown item.
+// moveTarget is the index of the sibling that the one at `at` swaps places with, or -1 when there is none: the
+// nearest one before it (up) or after it. An active item passes over the retired rows in its way (they are on the
+// shelf only with "Show retired", so a click is one visible step); a retired item swaps with its neighbour, whatever
+// that is.
+func moveTarget(sibs []sibling, at int, up bool) int {
+	step := 1
+	if up {
+		step = -1
+	}
+	for i := at + step; i >= 0 && i < len(sibs); i += step {
+		if !sibs[at].active || sibs[i].active {
+			return i
+		}
+	}
+	return -1
+}
+
+// MoveCatalogItem swaps an item with a sibling: an active item with the nearest active one before it (up) or after
+// it, so the retired rows between them keep their relative place; a retired item with the sibling next to it, which
+// may be active (it is only on the screen with "Show retired"). It takes the locks of catalog_admin_lock.go and locks
+// the whole sibling set, then renumbers it 1 … N in its current order before it swaps, so two moves at once cannot
+// interleave and leave two items in one place. An item with no sibling to swap with (the first moved up, the last
+// moved down, or an active one with only retired rows beyond it) changes nothing and writes no audit row: changed
+// is false for it, true for a swap. A move names no version: it changes the place, which an edit does not carry.
+// ErrAutomaticActivity for an AUTOMATIC activity, ErrNotFound for an unknown item.
 func (s *Store) MoveCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, up bool) (changed bool, err error) {
 	err = s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
 		changed = false // a transaction that deadlocks is run again from here
@@ -55,11 +75,12 @@ func (s *Store) MoveCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id
 		if before.automatic {
 			return ErrAutomaticActivity
 		}
-		to, action := at+1, actionMovedDown
+		action := actionMovedDown
 		if up {
-			to, action = at-1, actionMovedUp
+			action = actionMovedUp
 		}
-		if to < 0 || to >= len(sibs) {
+		to := moveTarget(sibs, at, up)
+		if to < 0 {
 			return nil // already at the edge
 		}
 		sibs[at], sibs[to] = sibs[to], sibs[at]
@@ -100,19 +121,19 @@ func (w catalogWrite) lockSiblings(k catalog.Kind, id string) ([]sibling, error)
 		if err != nil {
 			return nil, err
 		}
-		return siblingsOf(rows, func(r store.LockCategoryOrderRow) sibling { return sibling{r.ID, r.SortOrder} }), nil
+		return siblingsOf(rows, func(r store.LockCategoryOrderRow) sibling { return sibling{r.ID, r.SortOrder, r.Active} }), nil
 	case catalog.KindSubcategory:
 		rows, err := w.q.LockSubcategoryOrder(w.ctx, parent.id)
 		if err != nil {
 			return nil, err
 		}
-		return siblingsOf(rows, func(r store.LockSubcategoryOrderRow) sibling { return sibling{r.ID, r.SortOrder} }), nil
+		return siblingsOf(rows, func(r store.LockSubcategoryOrderRow) sibling { return sibling{r.ID, r.SortOrder, r.Active} }), nil
 	case catalog.KindActivity:
 		rows, err := w.q.LockActivityOrder(w.ctx, parent.id)
 		if err != nil {
 			return nil, err
 		}
-		return siblingsOf(rows, func(r store.LockActivityOrderRow) sibling { return sibling{r.ID, r.SortOrder} }), nil
+		return siblingsOf(rows, func(r store.LockActivityOrderRow) sibling { return sibling{r.ID, r.SortOrder, r.Active} }), nil
 	}
 	return nil, fmt.Errorf("unknown catalog kind %q", k)
 }

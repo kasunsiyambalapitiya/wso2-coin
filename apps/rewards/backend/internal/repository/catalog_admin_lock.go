@@ -29,8 +29,8 @@ import (
 
 // The locks of a catalog write, always taken in this order, so two writes never wait for each other in a circle:
 //
-//  1. for a write to the set of categories (a create, a move, a retire, a restore or a delete of a category), the
-//     database's category lock, a MySQL user lock (categories have no parent row to lock);
+//  1. for a write to the set of categories (a create, a move, a retire, a restore or a delete of a category, and
+//     the seed), the database's category lock, a MySQL user lock (categories have no parent row to lock);
 //  2. the item's parent row, FOR UPDATE (a sub-category's category, an activity's sub-category): the lock every
 //     create, move, retire, restore and delete under that parent takes, so they are serial and a check of the
 //     parent's children cannot be overtaken;
@@ -63,6 +63,14 @@ func (s *Store) categorySetTx(ctx context.Context, a Actor, fn func(w catalogWri
 	if err != nil {
 		return err
 	}
+	return s.withCategoryLock(ctx, func(conn *sql.Conn) error { return s.catalogTxOn(ctx, conn, a, fn) })
+}
+
+// withCategoryLock runs fn on a connection that holds the category lock, and lets the lock go when fn returns.
+// ErrCategorySetBusy when the lock is not free within the wait. SeedCatalog takes it too, though it is no catalog
+// write (it has no actor and writes no audit row): it must not read an empty catalog while a create of the first
+// category is under way.
+func (s *Store) withCategoryLock(ctx context.Context, fn func(conn *sql.Conn) error) error {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -73,7 +81,7 @@ func (s *Store) categorySetTx(ctx context.Context, a Actor, fn func(w catalogWri
 		return err
 	}
 	defer release()
-	return s.catalogTxOn(ctx, conn, a, fn)
+	return fn(conn)
 }
 
 // catalogTxFor is the transaction of a write to an item of kind k: one that holds the category lock for a category,

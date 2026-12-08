@@ -51,8 +51,9 @@ type adminCall struct {
 }
 
 // fakeAdminCatalog is the catalog store: it answers the tree and the audit it is given, hands back the item it
-// is given for a create or an edit, and fails every call with err when err is set. A move, retire or restore
-// reports a change unless unchanged is set (an edge move, a retire of a retired item). It records every call.
+// is given for a create or an edit, and fails every call with err when err is set. A move, retire, restore or edit
+// reports a change unless unchanged is set (an edge move, a retire of a retired item, a PUT of the fields the item has).
+// It records every call.
 type fakeAdminCatalog struct {
 	tree      []repository.AdminCategory
 	entries   []repository.AuditEntry
@@ -80,9 +81,9 @@ func (f *fakeAdminCatalog) CreateCategory(_ context.Context, a repository.Actor,
 	return f.cat, f.err
 }
 
-func (f *fakeAdminCatalog) UpdateCategory(_ context.Context, a repository.Actor, id string, version int, fl catalog.CategoryFields) (*repository.AdminCategory, error) {
+func (f *fakeAdminCatalog) UpdateCategory(_ context.Context, a repository.Actor, id string, version int, fl catalog.CategoryFields) (*repository.AdminCategory, bool, error) {
 	f.calls = append(f.calls, adminCall{op: "UpdateCategory", actor: a, id: id, version: version, cat: fl})
-	return f.cat, f.err
+	return f.cat, f.err == nil && !f.unchanged, f.err
 }
 
 func (f *fakeAdminCatalog) CreateSubcategory(_ context.Context, a repository.Actor, parent string, fl catalog.SubcategoryFields) (*repository.AdminSubcategory, error) {
@@ -90,9 +91,9 @@ func (f *fakeAdminCatalog) CreateSubcategory(_ context.Context, a repository.Act
 	return f.sub, f.err
 }
 
-func (f *fakeAdminCatalog) UpdateSubcategory(_ context.Context, a repository.Actor, id string, version int, fl catalog.SubcategoryFields) (*repository.AdminSubcategory, error) {
+func (f *fakeAdminCatalog) UpdateSubcategory(_ context.Context, a repository.Actor, id string, version int, fl catalog.SubcategoryFields) (*repository.AdminSubcategory, bool, error) {
 	f.calls = append(f.calls, adminCall{op: "UpdateSubcategory", actor: a, id: id, version: version, sub: fl})
-	return f.sub, f.err
+	return f.sub, f.err == nil && !f.unchanged, f.err
 }
 
 func (f *fakeAdminCatalog) CreateActivity(_ context.Context, a repository.Actor, parent string, fl catalog.ActivityFields) (*repository.AdminActivity, error) {
@@ -100,9 +101,9 @@ func (f *fakeAdminCatalog) CreateActivity(_ context.Context, a repository.Actor,
 	return f.act, f.err
 }
 
-func (f *fakeAdminCatalog) UpdateActivity(_ context.Context, a repository.Actor, id string, version int, fl catalog.ActivityFields) (*repository.AdminActivity, error) {
+func (f *fakeAdminCatalog) UpdateActivity(_ context.Context, a repository.Actor, id string, version int, fl catalog.ActivityFields) (*repository.AdminActivity, bool, error) {
 	f.calls = append(f.calls, adminCall{op: "UpdateActivity", actor: a, id: id, version: version, act: fl})
-	return f.act, f.err
+	return f.act, f.err == nil && !f.unchanged, f.err
 }
 
 func (f *fakeAdminCatalog) MoveCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, up bool) (bool, error) {
@@ -403,6 +404,26 @@ func TestAdminCatalogNoOpLogsNothing(t *testing.T) {
 		}
 		if out := logs.String(); out != "" {
 			t.Errorf("%s: a write that changed nothing logged %q", op.name, out)
+		}
+	}
+}
+
+// A PUT that changes nothing answers what a change does, 200 and the item, but logs no catalog_changed line: the
+// store reports changed false and the item is at the version the caller named.
+func TestAdminCatalogNoOpUpdateAnswersTheItemAndLogsNothing(t *testing.T) {
+	for _, op := range adminOps() {
+		if op.method != http.MethodPut {
+			continue
+		}
+		logs := captureLogs(t)
+		store := storeWithItems()
+		store.unchanged = true
+		rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, op.method, op.path, op.body)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"version":1`) || len(store.calls) != 1 {
+			t.Errorf("%s: %d %s, %d store calls; want 200, the item and the one call", op.name, rec.Code, rec.Body, len(store.calls))
+		}
+		if out := logs.String(); out != "" {
+			t.Errorf("%s: a PUT that changed nothing logged %q", op.name, out)
 		}
 	}
 }

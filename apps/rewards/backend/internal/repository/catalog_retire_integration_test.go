@@ -280,7 +280,7 @@ func TestRetireRestoreNoOp(t *testing.T) {
 func TestRetireRestoreDeleteRefusals(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
-	if _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture", Caption: "Care"}); err != nil { // culture is at version 1
+	if _, _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture", Caption: "Care"}); err != nil { // culture is at version 1
 		t.Fatal(err)
 	}
 	auditBefore := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`)

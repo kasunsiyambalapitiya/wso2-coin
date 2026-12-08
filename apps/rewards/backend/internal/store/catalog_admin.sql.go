@@ -95,9 +95,10 @@ type AdminListCategoriesRow struct {
 // specific language governing permissions and limitations
 // under the License.
 // Catalog management: the whole catalog for the manager's screen, and the writes that create, edit, order, retire,
-// restore and delete its items. Every write runs in one transaction in this order: lock the parent's row (and, for
-// a category, the database's category lock, which is not a row), then the item's, count the item's audit rows (its
-// version), write, audit.
+// restore and delete its items. Every write runs in one transaction. Its locks are taken in this order and a write
+// skips a step it has no use for (catalog_admin_lock.go): the database's category lock (a MySQL user lock, not a row;
+// for a write to the set of categories), then the parent's row, then the siblings (a move locks them all), then the
+// item's own row. Then it counts the item's audit rows (its version), writes and audits.
 // Every category, retired ones too, in shelf order.
 func (q *Queries) AdminListCategories(ctx context.Context) ([]AdminListCategoriesRow, error) {
 	rows, err := q.db.QueryContext(ctx, adminListCategories)
@@ -571,12 +572,13 @@ func (q *Queries) LockActivity(ctx context.Context, id string) (LockActivityRow,
 }
 
 const lockActivityOrder = `-- name: LockActivityOrder :many
-SELECT id, sort_order FROM rw_activities WHERE subcategory_id = ? ORDER BY sort_order, id FOR UPDATE
+SELECT id, sort_order, active FROM rw_activities WHERE subcategory_id = ? ORDER BY sort_order, id FOR UPDATE
 `
 
 type LockActivityOrderRow struct {
 	ID        string
 	SortOrder int32
+	Active    bool
 }
 
 func (q *Queries) LockActivityOrder(ctx context.Context, subcategoryID string) ([]LockActivityOrderRow, error) {
@@ -588,7 +590,7 @@ func (q *Queries) LockActivityOrder(ctx context.Context, subcategoryID string) (
 	var items []LockActivityOrderRow
 	for rows.Next() {
 		var i LockActivityOrderRow
-		if err := rows.Scan(&i.ID, &i.SortOrder); err != nil {
+		if err := rows.Scan(&i.ID, &i.SortOrder, &i.Active); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -620,15 +622,17 @@ func (q *Queries) LockCategory(ctx context.Context, id string) (Category, error)
 }
 
 const lockCategoryOrder = `-- name: LockCategoryOrder :many
-SELECT id, sort_order FROM rw_categories ORDER BY sort_order, id FOR UPDATE
+SELECT id, sort_order, active FROM rw_categories ORDER BY sort_order, id FOR UPDATE
 `
 
 type LockCategoryOrderRow struct {
 	ID        string
 	SortOrder int32
+	Active    bool
 }
 
-// Every category, locked, in shelf order (a move's sibling set: categories have no parent).
+// Every category, locked, in shelf order (a move's sibling set: categories have no parent). active tells a move which
+// siblings an active item may swap with.
 func (q *Queries) LockCategoryOrder(ctx context.Context) ([]LockCategoryOrderRow, error) {
 	rows, err := q.db.QueryContext(ctx, lockCategoryOrder)
 	if err != nil {
@@ -638,7 +642,7 @@ func (q *Queries) LockCategoryOrder(ctx context.Context) ([]LockCategoryOrderRow
 	var items []LockCategoryOrderRow
 	for rows.Next() {
 		var i LockCategoryOrderRow
-		if err := rows.Scan(&i.ID, &i.SortOrder); err != nil {
+		if err := rows.Scan(&i.ID, &i.SortOrder, &i.Active); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -670,12 +674,13 @@ func (q *Queries) LockSubcategory(ctx context.Context, id string) (Subcategory, 
 }
 
 const lockSubcategoryOrder = `-- name: LockSubcategoryOrder :many
-SELECT id, sort_order FROM rw_subcategories WHERE category_id = ? ORDER BY sort_order, id FOR UPDATE
+SELECT id, sort_order, active FROM rw_subcategories WHERE category_id = ? ORDER BY sort_order, id FOR UPDATE
 `
 
 type LockSubcategoryOrderRow struct {
 	ID        string
 	SortOrder int32
+	Active    bool
 }
 
 func (q *Queries) LockSubcategoryOrder(ctx context.Context, categoryID string) ([]LockSubcategoryOrderRow, error) {
@@ -687,7 +692,7 @@ func (q *Queries) LockSubcategoryOrder(ctx context.Context, categoryID string) (
 	var items []LockSubcategoryOrderRow
 	for rows.Next() {
 		var i LockSubcategoryOrderRow
-		if err := rows.Scan(&i.ID, &i.SortOrder); err != nil {
+		if err := rows.Scan(&i.ID, &i.SortOrder, &i.Active); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

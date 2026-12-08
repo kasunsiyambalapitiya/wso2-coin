@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
@@ -606,5 +607,49 @@ func TestSeedCatalogRefusesABadSeed(t *testing.T) {
 	}
 	if seeded, err := s.SeedCatalog(ctx, bad); err == nil || seeded {
 		t.Errorf("a bad seed on a non-empty catalog = %v, %v, want false and an error", seeded, err)
+	}
+}
+
+// SeedCatalog takes the database's category lock, as every write to the set of categories does, so it cannot read an
+// empty catalog while a manager's create of the first category is under way and then seed over it. With the lock
+// held elsewhere it waits, and refuses with ErrCategorySetBusy when the wait is over, writing nothing; once the lock
+// is free it seeds. (The wait is shortened to a second; the server's is 10.)
+func TestSeedCatalogTakesTheCategoryLock(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.SetCategoryWait(1)
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	name := catalogSetLock(t, conn)
+	var got sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 0)`, name).Scan(&got); err != nil || got.Int64 != 1 {
+		t.Fatalf("test could not take the lock: %v, %v", got, err)
+	}
+
+	start := time.Now()
+	if seeded, err := s.SeedCatalog(ctx, fullSeed()); !errors.Is(err, repository.ErrCategorySetBusy) || seeded {
+		t.Fatalf("seed under a held category lock = %v, %v, want ErrCategorySetBusy", seeded, err)
+	}
+	if waited := time.Since(start); waited < 900*time.Millisecond || waited > 8*time.Second {
+		t.Errorf("the seed waited %v for the lock, want about the one second asked", waited)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`); n != 0 {
+		t.Errorf("a refused seed left %d categories behind", n)
+	}
+
+	if _, err := conn.ExecContext(ctx, `SELECT RELEASE_LOCK(?)`, name); err != nil {
+		t.Fatal(err)
+	}
+	if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || !seeded {
+		t.Fatalf("seed once the lock is free = %v, %v, want true", seeded, err)
+	}
+	// The lock is let go when the seed is over: a create of a category (which takes it) goes straight through.
+	if _, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "After the seed"}); err != nil {
+		t.Errorf("create after the seed: %v", err)
 	}
 }

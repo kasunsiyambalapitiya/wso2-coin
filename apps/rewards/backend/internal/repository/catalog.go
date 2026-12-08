@@ -200,24 +200,32 @@ func (s *Store) SyncCatalog(ctx context.Context, seed CatalogSeed) error {
 
 // SeedCatalog loads the seed into a catalog that has no category at all, and otherwise does nothing: from the day a
 // manager can edit the catalog, a run of cmd/seed must not undo their work or retire what they added. The check and
-// the writes (those of SyncCatalog) are one transaction. A retired or manager-made category counts as a catalog;
-// only a database with no category row is seeded. No audit row is written: a seeded item starts at version 0.
-// seeded is false when the catalog was not empty. An invalid seed is an error either way.
+// the writes (those of SyncCatalog) are one transaction, run under the database's category lock that every write to
+// the set of categories takes (catalog_admin_lock.go), so a seed cannot read an empty catalog while a manager's
+// create of the first category is under way and then seed over it; ErrCategorySetBusy when the lock is not free in
+// time. A retired or manager-made category counts as a catalog; only a database with no category row is seeded. No
+// audit row is written: a seeded item starts at version 0. seeded is false when the catalog was not empty. An
+// invalid seed is an error either way.
 func (s *Store) SeedCatalog(ctx context.Context, seed CatalogSeed) (seeded bool, err error) {
 	if err := seed.check(); err != nil {
 		return false, err
 	}
-	err = s.inTx(ctx, func(q *store.Queries) error {
-		seeded = false // inTx runs this again after a deadlock
-		notEmpty, err := q.CatalogHasCategories(ctx)
-		if err != nil || notEmpty {
-			return err
-		}
-		if err := syncCatalog(ctx, q, seed); err != nil {
-			return err
-		}
-		seeded = true
-		return nil
+	err = s.withCategoryLock(ctx, func(conn *sql.Conn) error {
+		return s.inTxOn(ctx, conn, func(q *store.Queries) error {
+			seeded = false // inTx runs this again after a deadlock
+			notEmpty, err := q.CatalogHasCategories(ctx)
+			if err != nil {
+				return err
+			}
+			if notEmpty {
+				return nil // not empty: skip
+			}
+			if err := syncCatalog(ctx, q, seed); err != nil {
+				return err
+			}
+			seeded = true
+			return nil
+		})
 	})
 	return seeded && err == nil, err
 }

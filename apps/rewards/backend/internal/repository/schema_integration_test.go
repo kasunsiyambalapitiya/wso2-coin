@@ -19,6 +19,7 @@ package repository_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -253,11 +254,76 @@ func TestCatalogAuditTable(t *testing.T) {
 	}
 	// An action or slug that differs only by case is another one.
 	for _, id := range []string{"act", "Act"} {
-		if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email) VALUES ('ACTIVITY', ?, 'created', 'a@wso2.com')`, id); err != nil {
+		if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json) VALUES ('ACTIVITY', ?, 'created', 'a@wso2.com', '{}')`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit WHERE entity_type = 'ACTIVITY' AND entity_id = 'act'`); n != 1 {
 		t.Errorf("entity_id = 'act' matched %d rows, want 1: the id is not compared byte for byte", n)
+	}
+}
+
+// An audit row names one of the seven actions the code writes, and carries the JSON the action implies: a create has
+// no before and every other action has one, a delete has no after and every other action has one. Each case is a row
+// that breaks one rule or none; the accepted ones are the shapes the writes produce, the refused ones name the
+// constraint (MySQL error 3819). Action is compared byte for byte, so a capital is another word.
+func TestCatalogAuditActionAndJSONChecks(t *testing.T) {
+	db := testdb.Open(t)
+	const doc = `{"name": "x"}`
+	var null any
+	for _, tc := range []struct {
+		action        string
+		before, after any
+		refusedBy     string // "" = accepted
+	}{
+		{"created", null, doc, ""},
+		{"updated", doc, doc, ""},
+		{"moved_up", doc, doc, ""},
+		{"moved_down", doc, doc, ""},
+		{"retired", doc, doc, ""},
+		{"restored", doc, doc, ""},
+		{"deleted", doc, null, ""},
+
+		{"renamed", doc, doc, "ck_catalog_audit_action"},
+		{"Updated", doc, doc, "ck_catalog_audit_action"},
+		{"", doc, doc, "ck_catalog_audit_action"},
+
+		{"created", doc, doc, "ck_catalog_audit_before_json"}, // a create has no before
+		{"created", null, null, "ck_catalog_audit_after_json"},
+		{"updated", null, doc, "ck_catalog_audit_before_json"},
+		{"moved_up", null, doc, "ck_catalog_audit_before_json"},
+		{"moved_down", null, doc, "ck_catalog_audit_before_json"},
+		{"retired", null, doc, "ck_catalog_audit_before_json"},
+		{"restored", null, doc, "ck_catalog_audit_before_json"},
+		{"deleted", null, null, "ck_catalog_audit_before_json"},
+		{"updated", doc, null, "ck_catalog_audit_after_json"},
+		{"moved_up", doc, null, "ck_catalog_audit_after_json"},
+		{"moved_down", doc, null, "ck_catalog_audit_after_json"},
+		{"retired", doc, null, "ck_catalog_audit_after_json"},
+		{"restored", doc, null, "ck_catalog_audit_after_json"},
+		{"deleted", doc, doc, "ck_catalog_audit_after_json"}, // a delete has no after
+	} {
+		_, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, before_json, after_json)
+			VALUES ('ACTIVITY', 'act', ?, 'a@wso2.com', ?, ?)`, tc.action, tc.before, tc.after)
+		label := fmt.Sprintf("%q with before %v, after %v", tc.action, tc.before != nil, tc.after != nil)
+		var me *mysql.MySQLError
+		switch {
+		case tc.refusedBy == "" && err != nil:
+			t.Errorf("%s: refused: %v", label, err)
+		case tc.refusedBy != "" && (!errors.As(err, &me) || me.Number != errCheckViolated || !strings.Contains(me.Message, "'"+tc.refusedBy+"'")):
+			t.Errorf("%s: %v, want error %d for %s", label, err, errCheckViolated, tc.refusedBy)
+		}
+	}
+
+	// The same rules hold for a change to a row that is there (an audit row is never updated, but the table must not
+	// allow it to stray either).
+	for _, update := range []string{
+		`UPDATE rw_catalog_audit SET action = 'renamed' WHERE action = 'updated'`,
+		`UPDATE rw_catalog_audit SET before_json = NULL WHERE action = 'updated'`,
+		`UPDATE rw_catalog_audit SET after_json = NULL WHERE action = 'updated'`,
+	} {
+		if _, err := db.Exec(update); err == nil {
+			t.Errorf("%s was accepted", update)
+		}
 	}
 }

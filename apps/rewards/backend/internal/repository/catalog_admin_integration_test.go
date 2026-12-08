@@ -165,7 +165,7 @@ func TestAdminCatalogListsEverything(t *testing.T) {
 	if _, err := db.Exec(`UPDATE rw_activities SET active = FALSE WHERE id = ?`, extra); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture", Caption: "Care"}); err != nil {
+	if _, _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture", Caption: "Care"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02")); err != nil {

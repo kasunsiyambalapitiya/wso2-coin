@@ -166,7 +166,7 @@ func TestSeedCatalogFirstRunOnly(t *testing.T) {
 	}
 
 	fm := activity(t, "fire-marshal")
-	if _, err := s.UpdateActivity(ctx, repository.Actor{Email: "manager@wso2.com", Name: "Manager"}, "fire-marshal", 0, catalog.ActivityFields{
+	if _, _, err := s.UpdateActivity(ctx, repository.Actor{Email: "manager@wso2.com", Name: "Manager"}, "fire-marshal", 0, catalog.ActivityFields{
 		Name: fm.Name, Hint: fm.Hint, LimitText: fm.LimitText, Coins: 7, MaxPerYear: fm.MaxPerYear, Approver: fm.Approver,
 	}); err != nil {
 		t.Fatal(err)

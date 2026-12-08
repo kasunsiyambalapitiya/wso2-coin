@@ -213,15 +213,15 @@ func TestAlreadyDecidedErrorHasNoName(t *testing.T) {
 	}
 }
 
-// The suffix a create draws for a slug past -20 is what catalog.SlugCandidate takes, which panics on anything but
+// The suffix a create draws for a slug past -20 is what catalog.SlugCandidate takes, which refuses anything but
 // 8 lower-case hex characters: the production caller keeps the precondition.
 func TestRandomHexIsASlugSuffix(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 2000; i++ {
 		h := randomHex()
-		id := catalog.SlugCandidate("fire-marshal", catalog.KindActivity, maxSlugTries, h) // panics on a bad suffix
-		if !catalog.ValidSlug(id) || !strings.HasSuffix(id, "-"+h) {
-			t.Fatalf("suffix %q made the id %q", h, id)
+		id, err := catalog.SlugCandidate("fire-marshal", catalog.KindActivity, maxSlugTries, h) // an error on a bad suffix
+		if err != nil || !catalog.ValidSlug(id) || !strings.HasSuffix(id, "-"+h) {
+			t.Fatalf("suffix %q made the id %q (%v)", h, id, err)
 		}
 		seen[h] = true
 	}

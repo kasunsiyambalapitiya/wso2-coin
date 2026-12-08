@@ -96,6 +96,69 @@ func TestSlugFallbackAfterTwenty(t *testing.T) {
 	}
 }
 
+// A deleted item's slug is never given to another item: its audit rows outlive it, and a new item under the same id
+// would start with the old one's history and a version that is not 1. A create after a delete of the same name takes
+// the next free slug, for each kind; the new item has one row (its own `created`) and is at version 1, and the old
+// slug's history stays as it was.
+func TestDeletedSlugIsNotReused(t *testing.T) {
+	ctx := context.Background()
+	db, s := openAdmin(t)
+	kinds := []struct {
+		kind   catalog.Kind
+		slug   string
+		create func() (id string, version int)
+		del    func(id string, version int) error
+	}{
+		{catalog.KindCategory, "short-lived-category", func() (string, int) {
+			c, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Short-lived category"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.ID, c.Version
+		}, func(id string, v int) error { return s.DeleteCatalogItem(ctx, ada, catalog.KindCategory, id, v) }},
+		{catalog.KindSubcategory, "short-lived-shelf", func() (string, int) {
+			c, err := s.CreateSubcategory(ctx, ada, "culture", catalog.SubcategoryFields{Name: "Short-lived shelf"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.ID, c.Version
+		}, func(id string, v int) error { return s.DeleteCatalogItem(ctx, ada, catalog.KindSubcategory, id, v) }},
+		{catalog.KindActivity, "short-lived-activity", func() (string, int) {
+			a, err := s.CreateActivity(ctx, ada, "safety", fields("Short-lived activity"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a.ID, a.Version
+		}, func(id string, v int) error { return s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, id, v) }},
+	}
+	for _, k := range kinds {
+		t.Run(string(k.kind), func(t *testing.T) {
+			id, v := k.create()
+			if id != k.slug || v != 1 {
+				t.Fatalf("first create = %s v%d, want %s v1", id, v, k.slug)
+			}
+			if err := k.del(id, v); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{k.slug + "-2", k.slug + "-3"} {
+				id, v := k.create()
+				if id != want || v != 1 {
+					t.Fatalf("create after a delete = %s v%d, want %s v1 (the deleted slug is not reused)", id, v, want)
+				}
+				if rows := audit(t, db, k.kind, id); len(rows) != 1 || rows[0].Action != "created" {
+					t.Errorf("history of %s = %+v, want its own created row only", id, rows)
+				}
+				if err := k.del(id, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if rows := audit(t, db, k.kind, k.slug); len(rows) != 2 || rows[0].Action != "created" || rows[1].Action != "deleted" {
+				t.Errorf("history of the deleted %s = %+v, want created and deleted", k.slug, rows)
+			}
+		})
+	}
+}
+
 // A name with no Latin letter or digit has no base, so the id is <kind>-<8 hex>; a long name is cut so the id fits.
 func TestSlugForOddNames(t *testing.T) {
 	ctx := context.Background()
@@ -194,7 +257,7 @@ func TestUpdateVersion(t *testing.T) {
 	}
 	f := fields("Fire Marshal (for the year)")
 	f.Coins, f.MaxPerYear = 7, perYear(1)
-	a, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f)
+	a, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +269,7 @@ func TestUpdateVersion(t *testing.T) {
 	}
 
 	f.Coins = 9
-	if _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f); !errors.Is(err, repository.ErrVersionConflict) {
+	if _, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f); !errors.Is(err, repository.ErrVersionConflict) {
 		t.Fatalf("stale update = %v, want ErrVersionConflict", err)
 	}
 	if got := adminActivity(t, s, "fire-marshal"); got.Version != 1 || got.Fields.Coins != 7 {
@@ -226,8 +289,61 @@ func TestUpdateVersion(t *testing.T) {
 		}
 	}
 
-	if _, err := s.UpdateActivity(ctx, ada, "no-such-activity", 0, f); !errors.Is(err, repository.ErrNotFound) {
+	if _, _, err := s.UpdateActivity(ctx, ada, "no-such-activity", 0, f); !errors.Is(err, repository.ErrNotFound) {
 		t.Errorf("update of an unknown id = %v, want ErrNotFound", err)
+	}
+}
+
+// A PUT whose fields are the ones the item already has changes nothing: the item comes back at its current version,
+// changed is false, and no audit row is written and no version is spent (the next edit still names the same version).
+// A stale version is refused all the same. Each kind; the fields are given with the blanks the store trims.
+func TestUpdateThatChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	db, s := openAdmin(t)
+	rows := func(k catalog.Kind, id string) int { return len(audit(t, db, k, id)) }
+
+	same := fields("  Fire Marshal (for the year) ")
+	same.MaxPerYear = perYear(1) // the seeded row: 5 coins, once a year, People Operations, no hint, no limit wording
+	a, changed, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, same)
+	if err != nil || changed || a.Version != 0 || a.ID != "fire-marshal" || a.Fields.Coins != 5 || !a.Active {
+		t.Fatalf("activity PUT of its own fields = %+v, changed %v, %v; want the item at version 0, unchanged", a, changed, err)
+	}
+	c, changed, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture", Caption: "Onboarding, safety"})
+	if err != nil || changed || c.Version != 0 || c.Name != "Culture" || c.Caption != "Onboarding, safety" {
+		t.Fatalf("category PUT of its own fields = %+v, changed %v, %v; want the item at version 0, unchanged", c, changed, err)
+	}
+	sc, changed, err := s.UpdateSubcategory(ctx, ada, "safety", 0, catalog.SubcategoryFields{Name: "Safety"})
+	if err != nil || changed || sc.Version != 0 || sc.Name != "Safety" || sc.CategoryID != "culture" {
+		t.Fatalf("sub-category PUT of its own fields = %+v, changed %v, %v; want the item at version 0, unchanged", sc, changed, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != 0 {
+		t.Fatalf("%d audit rows after three PUTs that changed nothing", n)
+	}
+
+	// No version was spent: a real change at version 0 is accepted and makes version 1; the same PUT again at version
+	// 1 changes nothing and stays at 1; with the old version it is stale, as any write is.
+	edited := same
+	edited.Coins = 9
+	a, changed, err = s.UpdateActivity(ctx, ada, "fire-marshal", 0, edited)
+	if err != nil || !changed || a.Version != 1 || a.Fields.Coins != 9 {
+		t.Fatalf("a change at version 0 = %+v, changed %v, %v; want version 1", a, changed, err)
+	}
+	a, changed, err = s.UpdateActivity(ctx, ada, "fire-marshal", 1, edited)
+	if err != nil || changed || a.Version != 1 || a.Fields.Coins != 9 {
+		t.Fatalf("a repeat at version 1 = %+v, changed %v, %v; want the item at version 1, unchanged", a, changed, err)
+	}
+	if _, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, edited); !errors.Is(err, repository.ErrVersionConflict) {
+		t.Errorf("a repeat with the stale version = %v, want ErrVersionConflict", err)
+	}
+	if got := rows(catalog.KindActivity, "fire-marshal"); got != 1 {
+		t.Errorf("fire-marshal has %d audit rows, want the one real change", got)
+	}
+	// A change to the claimed flag is not one: the item reports whether a claim used it.
+	if _, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02")); err != nil {
+		t.Fatal(err)
+	}
+	if a, changed, err = s.UpdateActivity(ctx, ada, "fire-marshal", 1, edited); err != nil || changed || !a.Claimed || a.Version != 1 {
+		t.Errorf("a repeat of a claimed activity = %+v, changed %v, %v; want it claimed, at version 1, unchanged", a, changed, err)
 	}
 }
 
@@ -241,7 +357,7 @@ func TestParallelUpdatesOneWins(t *testing.T) {
 		runParallel(len(errs), func(i int) {
 			f := fields("Fire Marshal (for the year)")
 			f.Coins = 100*round + i + 1
-			_, errs[i] = s.UpdateActivity(ctx, ada, "fire-marshal", version, f)
+			_, _, errs[i] = s.UpdateActivity(ctx, ada, "fire-marshal", version, f)
 		})
 		wins := 0
 		for _, err := range errs {
@@ -265,33 +381,33 @@ func TestParallelUpdatesOneWins(t *testing.T) {
 func TestUpdateCategoryAndSubcategory(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
-	c, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: " Culture and care ", Caption: ""})
+	c, _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: " Culture and care ", Caption: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.ID != "culture" || c.Name != "Culture and care" || c.Caption != "" || c.Version != 1 || !c.Active {
 		t.Fatalf("category %+v", c)
 	}
-	if _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Again"}); !errors.Is(err, repository.ErrVersionConflict) {
+	if _, _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Again"}); !errors.Is(err, repository.ErrVersionConflict) {
 		t.Errorf("stale category update = %v, want ErrVersionConflict", err)
 	}
-	sc, err := s.UpdateSubcategory(ctx, ada, "safety", 0, catalog.SubcategoryFields{Name: "Safety first"})
+	sc, _, err := s.UpdateSubcategory(ctx, ada, "safety", 0, catalog.SubcategoryFields{Name: "Safety first"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sc.ID != "safety" || sc.CategoryID != "culture" || sc.Name != "Safety first" || sc.Version != 1 {
 		t.Fatalf("sub-category %+v", sc)
 	}
-	if _, err := s.UpdateSubcategory(ctx, ada, "safety", 0, catalog.SubcategoryFields{Name: "Again"}); !errors.Is(err, repository.ErrVersionConflict) {
+	if _, _, err := s.UpdateSubcategory(ctx, ada, "safety", 0, catalog.SubcategoryFields{Name: "Again"}); !errors.Is(err, repository.ErrVersionConflict) {
 		t.Errorf("stale sub-category update = %v, want ErrVersionConflict", err)
 	}
 	for _, err := range []error{
 		func() error {
-			_, err := s.UpdateCategory(ctx, ada, "nope", 0, catalog.CategoryFields{Name: "x"})
+			_, _, err := s.UpdateCategory(ctx, ada, "nope", 0, catalog.CategoryFields{Name: "x"})
 			return err
 		}(),
 		func() error {
-			_, err := s.UpdateSubcategory(ctx, ada, "nope", 0, catalog.SubcategoryFields{Name: "x"})
+			_, _, err := s.UpdateSubcategory(ctx, ada, "nope", 0, catalog.SubcategoryFields{Name: "x"})
 			return err
 		}(),
 	} {
@@ -321,7 +437,7 @@ func TestWritesRefuseBadFields(t *testing.T) {
 	if _, err := s.CreateActivity(ctx, ada, "safety", bad); !errors.As(err, &fe) || fe.Code != catalog.CodeApproverNotAllowed {
 		t.Errorf("create with AUTOMATIC = %v, want approver_not_allowed", err)
 	}
-	if _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, bad); !errors.As(err, &fe) || fe.Code != catalog.CodeApproverNotAllowed {
+	if _, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, bad); !errors.As(err, &fe) || fe.Code != catalog.CodeApproverNotAllowed {
 		t.Errorf("update with AUTOMATIC = %v, want approver_not_allowed", err)
 	}
 	if _, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "  "}); !errors.As(err, &fe) || fe.Code != catalog.CodeNameRequired {
@@ -363,14 +479,14 @@ func TestBlankTextIsNull(t *testing.T) {
 		t.Fatalf("blank hint NULL = %v, blank limit wording NULL = %v, want both", h, l)
 	}
 	f.Hint, f.LimitText = " Bring a friend ", " Twice "
-	if _, err := s.UpdateActivity(ctx, ada, a.ID, 1, f); err != nil {
+	if _, _, err := s.UpdateActivity(ctx, ada, a.ID, 1, f); err != nil {
 		t.Fatal(err)
 	}
 	if got := scalar[string](t, db, `SELECT CONCAT(hint, '|', limit_text) FROM rw_activities WHERE id = ?`, a.ID); got != "Bring a friend|Twice" {
 		t.Errorf("stored %q", got)
 	}
 	f.Hint, f.LimitText = "", " "
-	if _, err := s.UpdateActivity(ctx, ada, a.ID, 2, f); err != nil {
+	if _, _, err := s.UpdateActivity(ctx, ada, a.ID, 2, f); err != nil {
 		t.Fatal(err)
 	}
 	if h, l := nulls(); !h || !l {
@@ -403,7 +519,7 @@ func TestUpdateKeepsClaimSnapshot(t *testing.T) {
 	}
 	f := fields("Fire Marshal (renamed)")
 	f.Coins, f.MaxPerYear, f.Approver = 12, perYear(1), catalog.ApproverLead
-	a, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f)
+	a, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,10 +574,10 @@ func TestAutomaticActivityReadOnly(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
 	f := fields("Three months")
-	if _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", 0, f); !errors.Is(err, repository.ErrAutomaticActivity) {
+	if _, _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", 0, f); !errors.Is(err, repository.ErrAutomaticActivity) {
 		t.Errorf("update = %v, want ErrAutomaticActivity", err)
 	}
-	if _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", 99, f); !errors.Is(err, repository.ErrAutomaticActivity) {
+	if _, _, err := s.UpdateActivity(ctx, ada, "tenure-3-months", 99, f); !errors.Is(err, repository.ErrAutomaticActivity) {
 		t.Errorf("update with a stale version = %v, want ErrAutomaticActivity", err)
 	}
 	for _, up := range []bool{true, false} {
@@ -526,7 +642,7 @@ func TestHackathonSwitch(t *testing.T) {
 	}
 
 	f.Hackathon = false
-	off, err := s.UpdateActivity(ctx, ada, a.ID, 1, f)
+	off, _, err := s.UpdateActivity(ctx, ada, a.ID, 1, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +675,7 @@ func TestAuditTimeIsTheStoreClock(t *testing.T) {
 		action string
 		do     func() error
 	}{
-		{"updated", func() error { _, err := s.UpdateActivity(ctx, ada, a.ID, 1, fields("Clocked again")); return err }},
+		{"updated", func() error { _, _, err := s.UpdateActivity(ctx, ada, a.ID, 1, fields("Clocked again")); return err }},
 		{"moved_up", func() error { _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, a.ID, true); return err }},
 		{"retired", func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 3); return err }},
 		{"restored", func() error { _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 4); return err }},

@@ -85,7 +85,9 @@ func rowsNotIn(t *testing.T, db *sql.DB, sh shelf) []string {
 }
 
 // A move swaps an item with its neighbour; up then down restores the order. The first item up, and the last down, do
-// nothing, write no audit row and report no change (the handler then logs no catalog_changed line). Rows of other parents keep their numbers, and Catalog() follows the order.
+// nothing, write no audit row and report no change (the handler then logs no catalog_changed line). Rows of other
+// parents keep their numbers, and Catalog() follows the order. Every item here is active; the retired ones are
+// TestMoveSkipsRetiredSiblings's.
 func TestMoveWithinParent(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -184,6 +186,83 @@ func TestMoveWithinParent(t *testing.T) {
 	}
 	if want := []string{"culture", "tenure", "sustainability"}; !slices.Equal(cats, want) {
 		t.Errorf("Catalog() categories %v, want %v", cats, want)
+	}
+}
+
+// setActive sets a row's active flag straight in the table: the test is about how a move treats a retired sibling, not
+// about the rules of a retirement (a category with an active sub-category cannot be retired). The table is the
+// shelf's own, a constant of the test.
+func (sh shelf) setActive(t *testing.T, db *sql.DB, id string, active bool) {
+	t.Helper()
+	if _, err := db.Exec("UPDATE "+sh.table+" SET active = ? WHERE id = ?", active, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An active item swaps with the nearest ACTIVE sibling in the direction of the move; a retired row between them
+// keeps its place in the renumbering (it is only seen with "Show retired", so one click is one visible step). An
+// active item with only retired rows beyond it is at its edge: no change, no audit row. A retired item moves among
+// all its siblings. Each kind, with a retired row between two active ones.
+func TestMoveSkipsRetiredSiblings(t *testing.T) {
+	ctx := context.Background()
+	db, s := openAdmin(t)
+	for _, sh := range shelves(t, s) {
+		t.Run(string(sh.kind), func(t *testing.T) {
+			a, r, b, rest := sh.ids[0], sh.ids[1], sh.ids[2], sh.ids[3:]
+			order := func(ids ...string) []string { return append(ids, rest...) }
+			sh.setActive(t, db, r, false)
+			others := rowsNotIn(t, db, sh)
+			audits := func(ids ...string) (n int) {
+				for _, id := range ids {
+					n += len(audit(t, db, sh.kind, id))
+				}
+				return n
+			}
+			move := func(id string, up, wantChange bool, want []string) {
+				t.Helper()
+				before := audits(sh.ids...)
+				changed, err := s.MoveCatalogItem(ctx, ada, sh.kind, id, up)
+				if err != nil || changed != wantChange {
+					t.Fatalf("move %s up=%v = %v, %v, want changed=%v", id, up, changed, err, wantChange)
+				}
+				if got := sh.order(t, db); !slices.Equal(got, want) {
+					t.Fatalf("after moving %s up=%v: %v, want %v", id, up, got, want)
+				}
+				assertContiguous(t, db, sh.table, sh.where, 1)
+				wantRows := 0
+				if wantChange {
+					wantRows = 1
+				}
+				if got := audits(sh.ids...) - before; got != wantRows {
+					t.Errorf("moving %s wrote %d audit rows, want %d", id, got, wantRows)
+				}
+			}
+
+			// [a, r, b]: b up passes the retired r and swaps with a. r keeps the middle place.
+			move(b, true, true, order(b, r, a))
+			rows := audit(t, db, sh.kind, b)
+			if last := rows[len(rows)-1]; last.Action != "moved_up" ||
+				jsonValue(t, db, last.Before.String, "$.sortOrder") != "3" || jsonValue(t, db, last.After.String, "$.sortOrder") != "1" {
+				t.Errorf("audit of %s = %+v, want a moved_up from place 3 to 1", b, last)
+			}
+			// [b, r, a]: b down passes r the other way.
+			move(b, false, true, order(a, r, b))
+			// The retired row itself moves among all its siblings: up past a.
+			move(r, true, true, order(r, a, b))
+			// [r, a, b]: a is the first active sibling, with only a retired row above it: an edge.
+			move(a, true, false, order(r, a, b))
+			// A retired item at the edge is an edge too.
+			move(r, true, false, order(r, a, b))
+			if got := rowsNotIn(t, db, sh); !slices.Equal(got, others) {
+				t.Errorf("other parents changed:\n got %v\nwant %v", got, others)
+			}
+			// Down from the other side: retire b as well, so a has only retired rows below it as well.
+			if len(rest) == 0 {
+				sh.setActive(t, db, b, false)
+				move(a, false, false, order(r, a, b))
+				sh.setActive(t, db, b, true)
+			}
+		})
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -167,14 +168,26 @@ func snapshotActivity(r store.LockActivityRow) activitySnapshot {
 }
 
 // newSlug inserts a new item under the first free id: the name's slug, then slug-2 … slug-20, then slug-<8 hex>
-// (catalog.SlugCandidate; a name with no Latin letter has <kind>-<8 hex> on every try). insert reports a taken id
-// as a duplicate of the primary key, told apart by index name, and the next candidate is tried; any other error
-// ends it. The failed insert leaves the transaction usable.
-func newSlug(k catalog.Kind, name string, insert func(id string) error) (string, error) {
+// (catalog.SlugCandidate; a name with no Latin letter has <kind>-<8 hex> on every try). An id is taken when a row
+// has it (insert reports that as a duplicate of the primary key, told apart by index name) and also when the audit
+// has any row for it: a deleted item's slug is never given to another, or the new item would start with the old
+// one's history and a version that is not 1. The next candidate is tried for either; any other error ends it. The
+// failed insert leaves the transaction usable.
+func (w catalogWrite) newSlug(k catalog.Kind, name string, insert func(id string) error) (string, error) {
 	base := catalog.Slug(name)
 	for n := 1; n <= maxSlugTries; n++ {
-		id := catalog.SlugCandidate(base, k, n, randomHex())
-		err := insert(id)
+		id, err := catalog.SlugCandidate(base, k, n, randomHex())
+		if err != nil {
+			return "", err
+		}
+		rows, err := w.q.CountAudits(w.ctx, store.CountAuditsParams{EntityType: store.CatalogEntityType(k), EntityID: id})
+		if err != nil {
+			return "", err
+		}
+		if rows > 0 {
+			continue // a deleted item's id
+		}
+		err = insert(id)
 		if duplicateKey(err) == keyPrimary {
 			continue
 		}
@@ -205,7 +218,7 @@ func (s *Store) CreateCategory(ctx context.Context, a Actor, f catalog.CategoryF
 		if err != nil {
 			return err
 		}
-		id, err := newSlug(catalog.KindCategory, f.Name, func(id string) error {
+		id, err := w.newSlug(catalog.KindCategory, f.Name, func(id string) error {
 			return w.q.InsertCategory(w.ctx, store.InsertCategoryParams{
 				ID: id, Name: f.Name, Caption: f.Caption, SortOrder: int32(order), // #nosec G115 -- a shelf has a few dozen rows
 			})
@@ -230,8 +243,9 @@ func (s *Store) CreateCategory(ctx context.Context, a Actor, f catalog.CategoryF
 	return out, nil
 }
 
-// created writes the `created` audit row of a new item and returns its version, which is 1 unless an earlier item
-// of the same slug was deleted and left its rows behind.
+// created writes the `created` audit row of a new item and returns its version, which is 1: newSlug gives out no id
+// that has audit rows. It is a count, not a constant: a delete of the same slug under another parent can commit
+// between newSlug's check and its insert (the locks are per parent), and the version then tells the truth.
 func (w catalogWrite) created(k catalog.Kind, id string, after any) (int, error) {
 	if err := w.audit(k, id, actionCreated, nil, after); err != nil {
 		return 0, err
@@ -241,14 +255,15 @@ func (w catalogWrite) created(k catalog.Kind, id string, after any) (int, error)
 }
 
 // UpdateCategory replaces a category's editable fields. version is the one the caller read (AdminCategory.Version);
-// another write since then is ErrVersionConflict.
-func (s *Store) UpdateCategory(ctx context.Context, a Actor, id string, version int, f catalog.CategoryFields) (*AdminCategory, error) {
-	f, err := catalog.CheckCategory(f)
+// another write since then is ErrVersionConflict. Fields the category already has change nothing: it comes back at its
+// current version with changed false, and no audit row is written and no version is spent (see written).
+func (s *Store) UpdateCategory(ctx context.Context, a Actor, id string, version int, f catalog.CategoryFields) (item *AdminCategory, changed bool, err error) {
+	f, err = catalog.CheckCategory(f)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out *AdminCategory
 	err = s.catalogTx(ctx, a, func(w catalogWrite) error {
+		item, changed = nil, false // a transaction that deadlocks is run again from here
 		row, err := w.q.LockCategory(w.ctx, id)
 		if err != nil {
 			return notFound(err)
@@ -264,16 +279,29 @@ func (s *Store) UpdateCategory(ctx context.Context, a Actor, id string, version 
 		if err != nil {
 			return err
 		}
-		if err := w.audit(catalog.KindCategory, id, actionUpdated, snapshotCategory(row), snapshotCategory(after)); err != nil {
+		item = &AdminCategory{ID: after.ID, Name: after.Name, Caption: after.Caption, Active: after.Active, Version: n}
+		if changed, err = w.written(catalog.KindCategory, id, snapshotCategory(row), snapshotCategory(after)); err != nil || !changed {
 			return err
 		}
-		out = &AdminCategory{ID: after.ID, Name: after.Name, Caption: after.Caption, Active: after.Active, Version: n + 1}
+		item.Version = n + 1
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out, nil
+	return item, changed, nil
+}
+
+// written writes the `updated` audit row of an edit, unless the edit left the row as it was (its snapshots before
+// and after are equal): then nothing is audited, the item stays at its version and changed is false.
+func (w catalogWrite) written(k catalog.Kind, id string, before, after any) (changed bool, err error) {
+	if reflect.DeepEqual(before, after) {
+		return false, nil
+	}
+	if err := w.audit(k, id, actionUpdated, before, after); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CreateSubcategory adds a sub-category at the end of its category. ErrNotFound for an unknown category,
@@ -296,7 +324,7 @@ func (s *Store) CreateSubcategory(ctx context.Context, a Actor, categoryID strin
 		if err != nil {
 			return err
 		}
-		id, err := newSlug(catalog.KindSubcategory, f.Name, func(id string) error {
+		id, err := w.newSlug(catalog.KindSubcategory, f.Name, func(id string) error {
 			return w.q.InsertSubcategory(w.ctx, store.InsertSubcategoryParams{
 				ID: id, CategoryID: categoryID, Name: f.Name, SortOrder: int32(order), // #nosec G115 -- as above
 			})
@@ -321,14 +349,15 @@ func (s *Store) CreateSubcategory(ctx context.Context, a Actor, categoryID strin
 	return out, nil
 }
 
-// UpdateSubcategory replaces a sub-category's name; its category never changes.
-func (s *Store) UpdateSubcategory(ctx context.Context, a Actor, id string, version int, f catalog.SubcategoryFields) (*AdminSubcategory, error) {
-	f, err := catalog.CheckSubcategory(f)
+// UpdateSubcategory replaces a sub-category's name; its category never changes. As for UpdateCategory, a name it
+// already has changes nothing.
+func (s *Store) UpdateSubcategory(ctx context.Context, a Actor, id string, version int, f catalog.SubcategoryFields) (item *AdminSubcategory, changed bool, err error) {
+	f, err = catalog.CheckSubcategory(f)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out *AdminSubcategory
 	err = s.catalogTx(ctx, a, func(w catalogWrite) error {
+		item, changed = nil, false
 		row, err := w.q.LockSubcategory(w.ctx, id)
 		if err != nil {
 			return notFound(err)
@@ -344,16 +373,17 @@ func (s *Store) UpdateSubcategory(ctx context.Context, a Actor, id string, versi
 		if err != nil {
 			return err
 		}
-		if err := w.audit(catalog.KindSubcategory, id, actionUpdated, snapshotSubcategory(row), snapshotSubcategory(after)); err != nil {
+		item = &AdminSubcategory{ID: after.ID, CategoryID: after.CategoryID, Name: after.Name, Active: after.Active, Version: n}
+		if changed, err = w.written(catalog.KindSubcategory, id, snapshotSubcategory(row), snapshotSubcategory(after)); err != nil || !changed {
 			return err
 		}
-		out = &AdminSubcategory{ID: after.ID, CategoryID: after.CategoryID, Name: after.Name, Active: after.Active, Version: n + 1}
+		item.Version = n + 1
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out, nil
+	return item, changed, nil
 }
 
 // CreateActivity adds an activity at the end of its sub-category. ErrNotFound for an unknown sub-category,
@@ -376,7 +406,7 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 		if err != nil {
 			return err
 		}
-		id, err := newSlug(catalog.KindActivity, f.Name, func(id string) error {
+		id, err := w.newSlug(catalog.KindActivity, f.Name, func(id string) error {
 			return w.q.InsertActivity(w.ctx, store.InsertActivityParams{
 				ID: id, SubcategoryID: subcategoryID, Name: f.Name, Hint: nullStr(f.Hint), Coins: int32(f.Coins), // #nosec G115 -- CheckActivity bounds coins
 				MaxPerYear: nullInt16(f.MaxPerYear), LimitText: nullStr(f.LimitText), Approver: store.ActivityApprover(f.Approver),
@@ -404,14 +434,15 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 }
 
 // UpdateActivity replaces an activity's editable fields. ErrAutomaticActivity for an AUTOMATIC one, whatever the
-// version. The claims already sent keep the coins, name and limit they were sent with (M11).
-func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version int, f catalog.ActivityFields) (*AdminActivity, error) {
-	f, err := catalog.CheckActivity(f)
+// version. The claims already sent keep the coins, name and limit they were sent with (M11). As for UpdateCategory,
+// fields it already has change nothing.
+func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version int, f catalog.ActivityFields) (item *AdminActivity, changed bool, err error) {
+	f, err = catalog.CheckActivity(f)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out *AdminActivity
 	err = s.catalogTx(ctx, a, func(w catalogWrite) error {
+		item, changed = nil, false
 		row, err := w.q.LockActivity(w.ctx, id)
 		if err != nil {
 			return notFound(err)
@@ -434,20 +465,23 @@ func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version 
 		if err != nil {
 			return err
 		}
-		if err := w.audit(catalog.KindActivity, id, actionUpdated, snapshotActivity(row), snapshotActivity(after)); err != nil {
+		if changed, err = w.written(catalog.KindActivity, id, snapshotActivity(row), snapshotActivity(after)); err != nil {
 			return err
 		}
 		claimed, err := w.q.IsActivityClaimed(w.ctx, id)
 		if err != nil {
 			return err
 		}
-		out = adminActivityOf(after, claimed, n+1)
+		if changed {
+			n++
+		}
+		item = adminActivityOf(after, claimed, n)
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out, nil
+	return item, changed, nil
 }
 
 func adminActivityOf(r store.LockActivityRow, claimed bool, version int) *AdminActivity {

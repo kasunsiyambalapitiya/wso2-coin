@@ -51,7 +51,7 @@ func TestCatalogAudit(t *testing.T) {
 	if err != nil || cat.ID != "safety" {
 		t.Fatalf("create category: %+v, %v", cat, err)
 	}
-	act, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, catalog.ActivityFields{Name: "Fire Marshal (for the year)", Coins: 7, Approver: catalog.ApproverPeopleOps})
+	act, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, catalog.ActivityFields{Name: "Fire Marshal (for the year)", Coins: 7, Approver: catalog.ApproverPeopleOps})
 	if err != nil || act.Version != 1 {
 		t.Fatalf("update activity: %+v, %v", act, err)
 	}
