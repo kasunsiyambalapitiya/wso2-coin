@@ -39,7 +39,10 @@ var ErrSchemaBehind = errors.New("database schema is behind; run make migrate")
 
 var fileRe = regexp.MustCompile(`^(\d{4})_[a-z0-9_]+\.sql$`)
 
-const trackingTable = `CREATE TABLE IF NOT EXISTS rw_applied_migrations (
+// TrackingTable creates the table that records applied migrations. Apply runs it first, and the SQL scripts for
+// DevOps (cmd/sqlscripts) carry the same statement, so a database made from them is tracked like one made here.
+// It has no trailing semicolon.
+const TrackingTable = `CREATE TABLE IF NOT EXISTS rw_applied_migrations (
     filename   VARCHAR(255) NOT NULL,
     applied_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (filename)
@@ -125,7 +128,7 @@ func Apply(ctx context.Context, db *sql.DB, fsys fs.FS) ([]string, error) {
 }
 
 func apply(ctx context.Context, conn *sql.Conn, fsys fs.FS) ([]string, error) {
-	if _, err := conn.ExecContext(ctx, trackingTable); err != nil {
+	if _, err := conn.ExecContext(ctx, TrackingTable); err != nil {
 		return nil, fmt.Errorf("create tracking table: %w", err)
 	}
 	done, err := appliedSet(ctx, conn)

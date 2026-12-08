@@ -116,6 +116,11 @@ user assertion in the request context so slog and the clients never import Gin.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
   halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
+- DevOps source `resources/*.sql`; they do not run `make migrate` or `make seed`. After a new migration or a change
+  to the starting catalog (`internal/catalogseed`), run `make sql` and commit `resources/` in the same PR:
+  `TestCommittedScriptsMatchTheGenerator` fails while they differ. Never edit those files by hand. A migration must
+  end in a semicolon (the generator refuses one that does not). The catalog goes into the creation script only,
+  into an empty catalog, so a catalog change for a deployed database is a new migration.
 - M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table. An
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.

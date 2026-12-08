@@ -144,9 +144,10 @@ type CatalogSeed struct {
 	Activities    []SeedActivity
 }
 
-// check refuses a seed that is empty, repeats a slug, points at a parent it does not list, or holds a value
-// the schema would refuse, with a message that names the slug.
-func (cs CatalogSeed) check() error {
+// Validate refuses a seed that is empty, repeats a slug, points at a parent it does not list, or holds a value
+// the schema would refuse, with a message that names the slug. SyncCatalog runs it first, and so does the
+// generator of the SQL scripts.
+func (cs CatalogSeed) Validate() error {
 	if len(cs.Categories) == 0 || len(cs.Subcategories) == 0 || len(cs.Activities) == 0 {
 		return fmt.Errorf("catalog seed is empty: %d categories, %d sub-categories, %d activities",
 			len(cs.Categories), len(cs.Subcategories), len(cs.Activities))
@@ -191,7 +192,7 @@ func (cs CatalogSeed) check() error {
 // row is inserted or updated (and set active), every row not listed is set inactive. It never deletes, so
 // claims keep their activity, and a second run with the same seed changes no row.
 func (s *Store) SyncCatalog(ctx context.Context, seed CatalogSeed) error {
-	if err := seed.check(); err != nil {
+	if err := seed.Validate(); err != nil {
 		return err
 	}
 	return s.inTx(ctx, func(q *store.Queries) error {
@@ -218,7 +219,7 @@ func (s *Store) SyncCatalog(ctx context.Context, seed CatalogSeed) error {
 			actIDs = append(actIDs, a.ID)
 			if err := q.UpsertActivity(ctx, store.UpsertActivityParams{
 				ID: a.ID, SubcategoryID: a.SubcategoryID, Name: a.Name, Hint: nullStr(a.Hint),
-				Coins: int32(a.Coins), MaxPerYear: nullInt16(a.MaxPerYear), LimitText: nullStr(a.LimitText), // #nosec G115 -- check() bounds coins
+				Coins: int32(a.Coins), MaxPerYear: nullInt16(a.MaxPerYear), LimitText: nullStr(a.LimitText), // #nosec G115 -- Validate() bounds coins
 				Approver: store.ActivityApprover(a.Approver), EventGroup: nullStr(a.EventGroup),
 				Automatic: a.Approver == catalog.ApproverAutomatic, SortOrder: int32(i + 1), // #nosec G115 -- as above
 			}); err != nil {

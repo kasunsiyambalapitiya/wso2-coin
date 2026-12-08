@@ -20,12 +20,15 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL and a token endpoint, on `127.0.0.1:8081` |
-| `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
+| `cmd/seed` | `make seed`: the 16 activities of design §4 (`internal/catalogseed`), upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
+| `cmd/sqlscripts` | `make sql`: writes the SQL files DevOps run into `resources/` from `migrations/` and the starting catalog (see Database) |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`; `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
 | `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/catalogseed` | The starting catalog (design §4), in shelf order: the one list `make seed` and `make sql` both read |
+| `internal/sqlscripts` | The generator behind `make sql` (`Generate`, `Write`) and the unit test that compares `resources/` with its output |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) and rejects one (`Reject`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
@@ -129,8 +132,9 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `make test` | `go vet` + unit tests with `-race`. No services needed |
 | `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
-| `make migrate` | Applies new migrations. Needs schema-owner rights |
-| `make seed` | Loads or updates the activity catalog. Idempotent. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container |
+| `make sql` | Writes `resources/*.sql` (the scripts DevOps run) from `migrations/` and the starting catalog. Run it with every new migration or catalog edit |
+| `make migrate` | Applies new migrations. Needs schema-owner rights. For local work; DevOps use `resources/` |
+| `make seed` | Loads or updates the activity catalog. Idempotent. For local work. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container |
 | `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
@@ -385,6 +389,45 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
   old blobs of uploads the restore lost (up to 500 an hour, claims' files included if their claims were lost
   too). Blob soft delete is the safety net. See "Evidence storage" below.
 
+## Database
+
+DevOps do not run `make migrate` or `make seed` against a deployed database; they source SQL files from
+`resources/`, as the O2C portal's `resources/` does. Both kinds are generated by `make sql` from `migrations/`
+and the starting catalog (`internal/catalogseed`, the list `make seed` loads), so they cannot say anything
+else. Never edit them by hand: `TestCommittedScriptsMatchTheGenerator` (`make test`) fails when a committed
+file differs from what the generator writes, so a change that adds a migration or edits the catalog runs
+`make sql` and commits `resources/` in the same PR.
+
+| File | For |
+|---|---|
+| `resources/wso2_coin_rewards_table_creation.sql` | A new, empty database: `SET NAMES utf8mb4`, the `rw_applied_migrations` table, every migration in order (each recorded), then the starting catalog |
+| `resources/wso2_coin_rewards_table_update_<NNNN>_<name>.sql` | An existing database: one file per migration after `0001` (none exist yet), holding that migration and its row in `rw_applied_migrations` |
+
+Run each as the schema owner against the Rewards database, before deploying the service version that ships its
+migrations (the service refuses to start until the newest migration is recorded):
+
+```bash
+mysql --host=<host> --user=<schema owner> --password <database> < resources/wso2_coin_rewards_table_creation.sql
+```
+
+- **New environment.** Source the creation script once. It loads the 16 activities only into an empty catalog
+  (`@rw_catalog_empty`, read before the first insert), so running it again never brings back a row that was
+  deleted or changed. The creation script records every migration, so a later `make migrate` finds nothing to do.
+- **Existing environment.** List what is applied, then source, in number order, the update file of each migration
+  that is not listed (`0002_x.sql` is `wso2_coin_rewards_table_update_0002_x.sql`):
+
+  ```sql
+  SELECT filename FROM rw_applied_migrations ORDER BY filename;
+  ```
+
+  An update file is safe to run twice only as far as its migration is (a `CREATE TABLE IF NOT EXISTS` is; an
+  `ALTER TABLE ... ADD COLUMN` is not), so run it only for a migration the query does not list.
+- **The catalog.** The creation script loads it once. A catalog change for an existing environment is a new numbered
+  migration (an update file carries it), not an edit of `internal/catalogseed` alone, which reaches only new
+  databases and `make seed`.
+
+`make migrate` and `make seed` stay for local work.
+
 ## Deployment and open items
 
 Choreo Service `rewards-api`, Go buildpack, port 8080, `schemaFilePath: openapi.yaml`; see `.choreo/`. Before the
@@ -401,8 +444,8 @@ first deploy, and again for each environment:
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
   M1 table. An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
   changed file that was already applied would not run again and nothing would notice.
-- **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
-  has DML only. The service refuses to start unless the newest migration is applied and `rw_install` holds the
+- **Database.** The SQL under `resources/` runs before each deploy with schema-owner rights (see Database); the
+  service's own database user has DML only. The service refuses to start unless the newest migration is applied and `rw_install` holds the
   install id (`0001` makes it). The service user needs `SELECT` on `rw_install`.
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.

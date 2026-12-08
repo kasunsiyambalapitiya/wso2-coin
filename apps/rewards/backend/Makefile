@@ -1,6 +1,6 @@
 BINARY := server
 
-.PHONY: all vet test test-integration build generate migrate seed fakes lint clean
+.PHONY: all vet test test-integration build generate sql migrate seed fakes lint clean
 
 all: build
 
@@ -15,7 +15,7 @@ test: vet
 # whose user may create and drop databases, e.g. root:pw@tcp(127.0.0.1:3306)/
 test-integration:
 	@test -n "$$REWARDS_TEST_DATABASE_URL" || (echo "set REWARDS_TEST_DATABASE_URL"; exit 1)
-	go test -race -count=1 ./internal/migrate/... ./internal/repository/... ./internal/jobs/... ./cmd/seed/...
+	go test -race -count=1 ./internal/migrate/... ./internal/repository/... ./internal/jobs/... ./internal/sqlscripts/... ./cmd/seed/...
 
 build: test
 	go build -o $(BINARY) ./cmd/server
@@ -23,6 +23,11 @@ build: test
 # Regenerates internal/store from migrations/ and queries/. The output is committed.
 generate:
 	sqlc generate
+
+# Writes the SQL files for DevOps into resources/ from migrations/ and the starting catalog. The output is
+# committed; run it in the same change as a new migration or a catalog edit (make test fails while they differ).
+sql:
+	go run ./cmd/sqlscripts
 
 # Applies migrations/*.sql not yet in rw_applied_migrations. Needs schema-owner rights.
 # Reads DATABASE_URL, or DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME (DB_TLS=false locally).

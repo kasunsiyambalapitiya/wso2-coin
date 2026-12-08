@@ -15,7 +15,8 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] New behaviour has a test that failed first.
 - [ ] Config stays flat, single-line env vars.
 - [ ] `go vet`, `gosec -fmt=text ./...` and `govulncheck ./...` are clean. Bump the `go` patch for a stdlib CVE.
-- [ ] `make test-integration` passed on MySQL 8.4 if `repository`, `jobs` or `migrations` changed.
+- [ ] `make test-integration` passed on MySQL 8.4 if `repository`, `jobs`, `migrations` or `sqlscripts` changed.
+- [ ] `make sql` was run and `resources/` committed if `migrations` or `internal/catalogseed` changed.
 - [ ] `CLAUDE.md` updated for a new convention or gotcha.
 
 ## Rewards
