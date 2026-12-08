@@ -48,6 +48,15 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+func assertOmits(t *testing.T, html string, unwanted ...string) {
+	t.Helper()
+	for _, u := range unwanted {
+		if strings.Contains(html, u) {
+			t.Errorf("html contains %q", u)
+		}
+	}
+}
+
 func TestDebugRedirect(t *testing.T) {
 	logs := captureLogs(t)
 	inner := &recordingSender{}
@@ -143,8 +152,9 @@ func TestDebugRedirectReplacesReplyTo(t *testing.T) {
 
 // In debug mode the "Something wrong? Contact" line of a real email names the debug addresses, as a link, like the
 // Reply-To: a tester who follows it writes to the debug addresses and not to the real contact. The notice still
-// names the original address, as the original Reply-To and as the original contact, as text, never as a link. The
-// emails come from Render, so a change to the contact line that the redirect no longer recognises fails here.
+// names the original address, once, as the original Reply-To and contact (they are the same address), as text, never
+// as a link. The emails come from Render, so a change to the contact line that the redirect no longer recognises
+// fails here.
 func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
 	captureLogs(t)
 	for _, tc := range allTemplates {
@@ -162,10 +172,11 @@ func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
 			if strings.Contains(h, "mailto:swag@wso2.com") {
 				t.Errorf("a link still names the real contact address:\n%s", h)
 			}
-			if got := strings.Count(h, "swag@wso2.com"); got != 2 {
-				t.Errorf("the real address appears %d times, want twice (the notice's original Reply-To and contact):\n%s", got, h)
+			if got := strings.Count(h, "swag@wso2.com"); got != 1 {
+				t.Errorf("the real address appears %d times, want once (the notice's original Reply-To and contact):\n%s", got, h)
 			}
-			assertContains(t, h, "Original Reply-To: swag@wso2.com", "Original contact: swag@wso2.com")
+			assertContains(t, h, "Original Reply-To and contact: swag@wso2.com")
+			assertOmits(t, h, "Original Reply-To: ", "Original contact: ")
 			if strings.Count(h, "Something wrong?") != 1 {
 				t.Error("the contact line must stay exactly once")
 			}
@@ -194,6 +205,48 @@ func TestDebugRedirectNoticeNamesTheOriginalContact(t *testing.T) {
 		t.Errorf("the original contact is not escaped, or is still a link:\n%s", h)
 	}
 	assertContains(t, h, `mailto:dev@wso2.com"`)
+}
+
+// When the Reply-To and the contact are the same address the notice names it once, whatever the case of its letters
+// (the Reply-To's spelling is shown); when they differ, or the Reply-To lists more than the contact, it names both.
+func TestDebugRedirectNoticeNamesTheSameAddressOnce(t *testing.T) {
+	captureLogs(t)
+	r := mustRender(t, TemplateOrderConfirmed, orderJSON) // its contact line names swag@wso2.com
+	cases := []struct {
+		name    string
+		replyTo []string
+		want    []string
+		omit    []string
+	}{
+		{"same", []string{"swag@wso2.com"},
+			[]string{"Original Reply-To and contact: swag@wso2.com (a reply goes to the debug addresses instead, and the contact line names them)."},
+			[]string{"Original Reply-To: ", "Original contact: "}},
+		{"same in another case", []string{"SWAG@wso2.com"},
+			[]string{"Original Reply-To and contact: SWAG@wso2.com ("},
+			[]string{"Original Reply-To: ", "Original contact: ", "swag@wso2.com"}},
+		{"different", []string{"ops@wso2.com"},
+			[]string{"Original Reply-To: ops@wso2.com (a reply goes to the debug addresses instead).",
+				"Original contact: swag@wso2.com (the contact line names the debug addresses instead)."},
+			[]string{"Original Reply-To and contact"}},
+		{"the Reply-To lists more", []string{"swag@wso2.com", "ops@wso2.com"},
+			[]string{"Original Reply-To: swag@wso2.com, ops@wso2.com (", "Original contact: swag@wso2.com ("},
+			[]string{"Original Reply-To and contact"}},
+		{"no Reply-To", nil,
+			[]string{"Original contact: swag@wso2.com ("},
+			[]string{"Original Reply-To"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &recordingSender{}
+			s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+			if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, tc.replyTo, r.Subject, r.HTML, nil); err != nil {
+				t.Fatal(err)
+			}
+			h := inner.got[0].html
+			assertContains(t, h, tc.want...)
+			assertOmits(t, h, tc.omit...)
+		})
+	}
 }
 
 // A body with no contact line gets none from the redirect, and its notice names no contact.

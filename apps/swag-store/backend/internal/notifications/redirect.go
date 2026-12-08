@@ -93,7 +93,7 @@ func cleanAddresses(in []string) []string {
 // a full document keeps its head, and at the very start otherwise. It names
 // the original Reply-To, when there was one, and the original contact, when
 // the body had one, since a reply and the contact line now go to the debug
-// addresses.
+// addresses. An address that is both is named once.
 func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact string) string {
 	var parts []string
 	for _, l := range []struct {
@@ -112,13 +112,20 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact 
 		`font-family:Arial, Helvetica, sans-serif; font-size:13px; line-height:18px;">` +
 		`<b>[Test copy]</b> Debug mail mode is on, so this email was not sent to its real recipients. ` +
 		`It was meant for ` + escapeHTML(intended) + `.`
-	if len(replyTo) > 0 {
-		notice += ` Original Reply-To: ` + escapeHTML(strings.Join(replyTo, ", ")) +
-			` (a reply goes to the debug addresses instead).`
-	}
-	if contact != "" {
-		notice += ` Original contact: ` + escapeHTML(contact) +
-			` (the contact line names the debug addresses instead).`
+	switch {
+	case contact != "" && len(replyTo) == 1 && strings.EqualFold(replyTo[0], contact):
+		// One address in both places: name it once, as the Reply-To spelled it.
+		notice += ` Original Reply-To and contact: ` + escapeHTML(replyTo[0]) +
+			` (a reply goes to the debug addresses instead, and the contact line names them).`
+	default:
+		if len(replyTo) > 0 {
+			notice += ` Original Reply-To: ` + escapeHTML(strings.Join(replyTo, ", ")) +
+				` (a reply goes to the debug addresses instead).`
+		}
+		if contact != "" {
+			notice += ` Original contact: ` + escapeHTML(contact) +
+				` (the contact line names the debug addresses instead).`
+		}
 	}
 	notice += "</p>\n"
 	if i := strings.Index(strings.ToLower(htmlBody), "<body"); i >= 0 {
