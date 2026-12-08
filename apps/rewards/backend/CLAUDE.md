@@ -109,12 +109,16 @@ user assertion in the request context so slog and the clients never import Gin.
   holds the activity's row, and a claim insert holds that row shared (its foreign key), so a delete and a first
   claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. A retire or an edit and a
   send are serial too: `InsertClaim` starts with `lockActivity`, which reads the activity again under `FOR SHARE`
-  (`LockActivityForClaim`; a retire, an edit and a delete take the row exclusively), and refuses a retired or missing
-  one (`ErrActivityInactive`) and one whose yearly limit or hackathon group is no longer the one the claim was checked
-  under (`ErrActivityChanged`, 409 `activity_changed`); a name, coins, hint or approver change is not refused (the claim
-  keeps its snapshot). `submit.afterRefusal` replays a claim this request already stored before it reports either. The
-  yearly limit added to an activity, or the hackathon switch turned on, counts claims from that day on: claims already
-  sent that year are not counted (decided: not backfilled, not refused). The foreign-key answer is told by the
+  (`LockActivityForClaim`; a retire, an edit and a delete take the row exclusively) and returns the claim as the activity
+  is now, with the rules the service applies and so with no new answer: a retired or missing activity is
+  `ErrActivityInactive`; the yearly limit as it is now is the one `takeSlot` counts under (`ErrLimitReached`, no slot and
+  no `counts_toward_limit` when there is none); a changed hackathon group gets `claims.CheckEventName` applied to
+  `NewClaim.EventNameAsSent`, the name the request carried (`event_name_required` for a group switched on with no name,
+  `event_name_not_allowed` for a group switched off with one, `ErrEventClaimed` for a name that is held). A name, coins,
+  hint or approver change is not applied (the claim keeps its snapshot). `submit.afterRefusal` replays a claim this
+  request already stored before it reports any of these. The yearly limit added to an activity, or the hackathon switch
+  turned on, counts claims from that day on: claims already sent that year are not counted (decided: not backfilled, not
+  refused). The foreign-key answer is told by the
   foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
   1452 alone, so any other foreign key violation stays a logged 500. `MoveCatalogItem`, `RetireCatalogItem`,
   `RestoreCatalogItem` and the three `Update*` return `changed`, and the handler logs `catalog_changed` only for a

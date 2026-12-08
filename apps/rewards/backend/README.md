@@ -509,11 +509,13 @@ lock belongs to the connection, which is dropped, not pooled, if its release fai
 **A delete, a retire or an edit and a claim at the same moment.** The service reads the activity before it stores a
 claim, so a write to the activity can commit in between. The send's transaction therefore reads the activity again, first
 of all, under a shared lock (`SELECT ... FOR SHARE`), and a retire, an edit and a delete hold the row exclusively, so
-each is either before the send, which sees it, or waits until the send has committed. A send that finds the activity
-retired or gone is 409 `activity_inactive`; one that finds its yearly limit or its hackathon switch no longer the one the
-claim was checked under is 409 `activity_changed` (nothing is stored, and the same claim sent again is checked under the
-new rules). A change to the name, coins, hint or approver is not one of these: the claim keeps the snapshot it was sent
-with. A delete looks for claims while it holds the row exclusively, and the claim's foreign key holds it shared, so the
+each is either before the send, which sees it, or waits until the send has committed. The send then applies the
+activity as it is now, with the rules a send made just after the change would meet and so with the answers they already
+have: a retired or deleted activity is 409 `activity_inactive`; a yearly limit that was added, changed or removed is the
+one the claim is counted under (409 `limit_reached` when it is used up, no slot when there is none any more); a hackathon
+switch turned on needs an event name (400 `event_name_required`; 409 `event_already_claimed` when the name is held), and
+one turned off takes none (400 `event_name_not_allowed`). Nothing is stored for a refusal, and the same claim can be sent
+again. A change to the name, coins, hint or approver is not applied: the claim keeps the snapshot it was sent with. A delete looks for claims while it holds the row exclusively, and the claim's foreign key holds it shared, so the
 two are serial too: either the claim got there first and the delete is 409 `in_use`, or the row is gone and the send is
 409 `activity_inactive`. None is a 500, and nothing is left behind. An activity a claim used can only be retired, which
 leaves its claims in the queues and decidable.
