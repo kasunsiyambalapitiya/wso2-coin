@@ -18,16 +18,21 @@ package notifications
 
 import (
 	"context"
+	"html"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 )
 
 // WithDebugRedirect returns s unchanged when debug holds no address. Otherwise
 // it returns debug mail mode (EMAIL_DEBUG_RECIPIENTS): every email goes only
-// to the debug addresses, Cc and Bcc are dropped, the subject gets "[Test
-// copy] " in front, and the body gets a notice at the top naming whom it was
-// meant for. Set it in every non-production environment so real data can be
+// to the debug addresses, Cc and Bcc are dropped, the Reply-To is replaced by
+// the debug addresses (a reply to a test copy must not reach the real
+// contact), the "Something wrong? Contact" line of the body names the debug
+// addresses too, the subject gets "[Test copy] " in front, and the body gets a
+// notice at the top naming whom it was meant for and the Reply-To and contact
+// it had. Set it in every non-production environment so real data can be
 // exercised without reaching real people.
 func WithDebugRedirect(s Sender, debug []string) Sender {
 	d := cleanAddresses(debug)
@@ -47,8 +52,29 @@ func (r *redirected) SendEmail(ctx context.Context, to, cc, bcc, replyTo []strin
 	// notice and out of the logs.
 	slog.InfoContext(ctx, "email redirected",
 		"originalRecipients", len(to)+len(cc)+len(bcc), "debugRecipients", len(r.debug))
-	return r.inner.SendEmail(ctx, slices.Clone(r.debug), nil, nil, replyTo,
-		"[Test copy] "+subject, withTestCopyNotice(htmlBody, to, cc, bcc), attachments)
+	body, contact := pointContactAt(htmlBody, r.debug)
+	return r.inner.SendEmail(ctx, slices.Clone(r.debug), nil, nil, slices.Clone(r.debug),
+		"[Test copy] "+subject, withTestCopyNotice(body, to, cc, bcc, replyTo, contact), attachments)
+}
+
+// contactLineRE finds the "Something wrong? Contact" sentence of layout.html
+// once its address is filled in, and captures the address as the layout's
+// href holds it (HTML-escaped). The redirect's test renders every real email
+// through it, so a change to the layout that it no longer matches fails there.
+var contactLineRE = regexp.MustCompile(`Something wrong\? Contact <a href="mailto:([^"]*)" style="color:#ff7300;">[^<]*</a>\.`)
+
+// pointContactAt replaces the contact sentence of an email body, when it has
+// one, by one naming addrs, as a link and a list. It returns the body and the
+// address the sentence named (as plain text), or "" when the body has no such
+// sentence, which is then returned as it is.
+func pointContactAt(htmlBody string, addrs []string) (body, original string) {
+	m := contactLineRE.FindStringSubmatch(htmlBody)
+	if m == nil {
+		return htmlBody, ""
+	}
+	line := `Something wrong? Contact <a href="mailto:` + escapeHTML(strings.Join(addrs, ",")) +
+		`" style="color:#ff7300;">` + escapeHTML(strings.Join(addrs, ", ")) + `</a>.`
+	return contactLineRE.ReplaceAllLiteralString(htmlBody, line), html.UnescapeString(m[1])
 }
 
 // cleanAddresses trims the addresses and drops blanks, so a trailing comma in
@@ -64,8 +90,11 @@ func cleanAddresses(in []string) []string {
 }
 
 // withTestCopyNotice puts the notice just inside <body> when there is one, so
-// a full document keeps its head, and at the very start otherwise.
-func withTestCopyNotice(htmlBody string, to, cc, bcc []string) string {
+// a full document keeps its head, and at the very start otherwise. It names
+// the original Reply-To, when there was one, and the original contact, when
+// the body had one, since a reply and the contact line now go to the debug
+// addresses.
+func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact string) string {
 	var parts []string
 	for _, l := range []struct {
 		label string
@@ -82,7 +111,16 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc []string) string {
 	notice := `<p style="margin:0; padding:12px 16px; background-color:#fff4e5; color:#7a4100; ` +
 		`font-family:Arial, Helvetica, sans-serif; font-size:13px; line-height:18px;">` +
 		`<b>[Test copy]</b> Debug mail mode is on, so this email was not sent to its real recipients. ` +
-		`It was meant for ` + escapeHTML(intended) + `.</p>` + "\n"
+		`It was meant for ` + escapeHTML(intended) + `.`
+	if len(replyTo) > 0 {
+		notice += ` Original Reply-To: ` + escapeHTML(strings.Join(replyTo, ", ")) +
+			` (a reply goes to the debug addresses instead).`
+	}
+	if contact != "" {
+		notice += ` Original contact: ` + escapeHTML(contact) +
+			` (the contact line names the debug addresses instead).`
+	}
+	notice += "</p>\n"
 	if i := strings.Index(strings.ToLower(htmlBody), "<body"); i >= 0 {
 		if j := strings.Index(htmlBody[i:], ">"); j >= 0 {
 			at := i + j + 1

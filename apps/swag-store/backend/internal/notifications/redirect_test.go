@@ -70,8 +70,8 @@ func TestDebugRedirect(t *testing.T) {
 	if len(got.cc) != 0 || len(got.bcc) != 0 {
 		t.Errorf("cc/bcc = %v / %v, want dropped", got.cc, got.bcc)
 	}
-	if strings.Join(got.replyTo, ",") != "contact@wso2.com" {
-		t.Errorf("replyTo = %v, want kept", got.replyTo)
+	if strings.Join(got.replyTo, ",") != "dev1@wso2.com,dev2@wso2.com" {
+		t.Errorf("replyTo = %v, want the debug addresses: a reply to a test copy must not reach the real contact", got.replyTo)
 	}
 	if got.subject != "[Test copy] Your order" {
 		t.Errorf("subject = %q", got.subject)
@@ -85,7 +85,7 @@ func TestDebugRedirect(t *testing.T) {
 	if bodyAt < 0 || noticeAt < bodyAt || helloAt < noticeAt {
 		t.Errorf("notice must sit just inside <body>, before the content:\n%s", got.html)
 	}
-	for _, want := range []string{"buyer@wso2.com", "cc.person@wso2.com", "&lt;evil&gt;@wso2.com"} {
+	for _, want := range []string{"buyer@wso2.com", "cc.person@wso2.com", "&lt;evil&gt;@wso2.com", "Reply-To", "contact@wso2.com"} {
 		if !strings.Contains(got.html, want) {
 			t.Errorf("notice does not name %q:\n%s", want, got.html)
 		}
@@ -104,6 +104,126 @@ func TestDebugRedirect(t *testing.T) {
 	if n := strings.Count(line, "\n"); n != 1 {
 		t.Errorf("log lines = %d, want 1", n)
 	}
+}
+
+// The Reply-To is replaced in debug mode, whatever it was: with the debug addresses, so a tester who replies to a
+// "[Test copy]" email writes to the debug addresses and not to the real contact the email would have named. The
+// notice names the original Reply-To, as it names the recipients, so the tester can see where a reply would have
+// gone, and it is escaped like them. With no Reply-To the email still gets the debug addresses and the notice says
+// nothing of one.
+func TestDebugRedirectReplacesReplyTo(t *testing.T) {
+	captureLogs(t)
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+
+	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil,
+		[]string{"swag@wso2.com", "<evil>@wso2.com"}, "S", "<p>Hi</p>", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, nil, "S", "<p>Hi</p>", nil); err != nil {
+		t.Fatal(err)
+	}
+	with, without := inner.got[0], inner.got[1]
+	if strings.Join(with.replyTo, ",") != "dev@wso2.com" {
+		t.Errorf("replyTo = %v, want only the debug address", with.replyTo)
+	}
+	if !strings.Contains(with.html, "Original Reply-To: swag@wso2.com, &lt;evil&gt;@wso2.com") || strings.Contains(with.html, "<evil>") {
+		t.Errorf("the notice does not name the original Reply-To, escaped:\n%s", with.html)
+	}
+	if !strings.Contains(with.html, "a reply goes to the debug addresses instead") {
+		t.Errorf("the notice does not say where a reply goes:\n%s", with.html)
+	}
+	if strings.Join(without.replyTo, ",") != "dev@wso2.com" {
+		t.Errorf("replyTo = %v, want the debug address although the email had none", without.replyTo)
+	}
+	if strings.Contains(without.html, "Reply-To") {
+		t.Errorf("the email had no Reply-To, yet the notice names one:\n%s", without.html)
+	}
+}
+
+// In debug mode the "Something wrong? Contact" line of a real email names the debug addresses, as a link, like the
+// Reply-To: a tester who follows it writes to the debug addresses and not to the real contact. The notice still
+// names the original address, as the original Reply-To and as the original contact, as text, never as a link. The
+// emails come from Render, so a change to the contact line that the redirect no longer recognises fails here.
+func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
+	captureLogs(t)
+	for _, tc := range allTemplates {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &recordingSender{}
+			s := WithDebugRedirect(inner, []string{" dev1@wso2.com", "", "dev<2>@wso2.com "})
+			r := mustRender(t, tc.name, tc.payload)
+			if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil,
+				[]string{"swag@wso2.com"}, r.Subject, r.HTML, nil); err != nil {
+				t.Fatal(err)
+			}
+			h := inner.got[0].html
+			assertContains(t, h, `Something wrong? Contact <a href="mailto:dev1@wso2.com,dev&lt;2&gt;@wso2.com"`,
+				`>dev1@wso2.com, dev&lt;2&gt;@wso2.com</a>.`)
+			if strings.Contains(h, "mailto:swag@wso2.com") {
+				t.Errorf("a link still names the real contact address:\n%s", h)
+			}
+			if got := strings.Count(h, "swag@wso2.com"); got != 2 {
+				t.Errorf("the real address appears %d times, want twice (the notice's original Reply-To and contact):\n%s", got, h)
+			}
+			assertContains(t, h, "Original Reply-To: swag@wso2.com", "Original contact: swag@wso2.com")
+			if strings.Count(h, "Something wrong?") != 1 {
+				t.Error("the contact line must stay exactly once")
+			}
+		})
+	}
+}
+
+// The notice names the contact the line had, escaped, as text, whatever the Reply-To was (here, none). The contact
+// comes out of the rendered line, so the notice never depends on how the caller built the Reply-To.
+func TestDebugRedirectNoticeNamesTheOriginalContact(t *testing.T) {
+	captureLogs(t)
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+	c := testCommon
+	c.ContactEmail = `a&b<c>@wso2.com`
+	r, err := Render(TemplateOrderConfirmed, []byte(orderJSON), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, nil, r.Subject, r.HTML, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := inner.got[0].html
+	assertContains(t, h, "Original contact: a&amp;b&lt;c&gt;@wso2.com", "the contact line names the debug addresses instead")
+	if strings.Contains(h, "a&b") || strings.Contains(h, "<c>") || strings.Contains(h, "mailto:a") {
+		t.Errorf("the original contact is not escaped, or is still a link:\n%s", h)
+	}
+	assertContains(t, h, `mailto:dev@wso2.com"`)
+}
+
+// A body with no contact line gets none from the redirect, and its notice names no contact.
+func TestDebugRedirectAddsNoContactLine(t *testing.T) {
+	captureLogs(t)
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, nil, "S", "<html><body><p>Hi</p></body></html>", nil); err != nil {
+		t.Fatal(err)
+	}
+	h := inner.got[0].html
+	if strings.Contains(h, "Something wrong?") || strings.Contains(h, "mailto:") || strings.Contains(h, "contact") {
+		t.Errorf("a body without a contact line got one, or the notice names a contact:\n%s", h)
+	}
+}
+
+// Without debug mode the sender is the one given, so an email is sent exactly as it was built: the Reply-To and the
+// contact line of a production email are the real ones.
+func TestProductionEmailKeepsReplyToAndContactLine(t *testing.T) {
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, nil)
+	r := mustRender(t, TemplateOrderConfirmed, orderJSON)
+	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, []string{"swag@wso2.com"}, r.Subject, r.HTML, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := inner.got[0]
+	if strings.Join(got.to, ",") != "buyer@wso2.com" || strings.Join(got.replyTo, ",") != "swag@wso2.com" || got.html != r.HTML || got.subject != r.Subject {
+		t.Errorf("a production email was changed: %+v", got)
+	}
+	assertContains(t, got.html, `Contact <a href="mailto:swag@wso2.com"`)
 }
 
 func TestDebugRedirectWithoutBodyTag(t *testing.T) {
