@@ -124,7 +124,9 @@ user assertion in the request context so slog and the clients never import Gin.
   cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
   sends). The lease counts an attempt for every row it takes, so a run that ends early (the lease nearly over, the
   run's context cancelled at a shutdown, a store error) hands the rows it never tried back in one statement
-  (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once); only a made send uses a
+  (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once, and only for a row that still
+  holds the run's lease, `next_attempt_at = OutboxEmail.LeasedUntil`, so a hand-back that arrives after the lease ran
+  out leaves a row another run has claimed since alone); only a made send uses a
   try, and a send that failed because the run's context is done was cut off, so it goes back too. The outcome writes
   (SENT, retry, FAILED) and the hand-back run on a context of their own (`WithoutCancel` + `markTimeout`), so a
   cancelled run still lands them. The email client's timeout is `min(UPSTREAM_TIMEOUT, 30 s)` (`emailTimeout` in

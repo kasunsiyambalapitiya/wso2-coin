@@ -61,6 +61,7 @@ type fakeOutbox struct {
 
 	// ReleaseEmails: the rows the run handed back, in call order, and what it answers.
 	released    [][]int64
+	releasedAt  []time.Time // the lease each hand-back named
 	releaseErr  error
 	releaseDone time.Duration // the time the last release had left, when it had a deadline
 }
@@ -134,7 +135,7 @@ func (f *fakeOutbox) SkipStaleEmail(ctx context.Context, id int64) (bool, error)
 	return f.stale[id], nil
 }
 
-func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
+func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -142,6 +143,7 @@ func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
 		f.releaseDone = time.Until(d)
 	}
 	f.released = append(f.released, slices.Clone(ids))
+	f.releasedAt = append(f.releasedAt, leasedUntil)
 	return f.releaseErr
 }
 
@@ -553,6 +555,30 @@ func TestOutboxRunCancelledHandsBackTheRowsItDidNotTry(t *testing.T) {
 	}
 	if len(stop) != 1 || stop[0]["level"] != "WARN" || stop[0]["left"] != float64(4) || len(stop[0]) != 4 {
 		t.Fatalf("log = %v, want one WARN outbox_run_cancelled with the count left (4) and nothing else", stop)
+	}
+}
+
+// The hand-back names the lease the claim took (OutboxEmail.LeasedUntil): the store gives a row back only while it still
+// holds that lease, so a run that resumes after its lease ran out cannot return another run's attempt.
+func TestOutboxRunHandsBackNamingTheLeaseItTook(t *testing.T) {
+	captureLogs(t)
+	leasedUntil := time.Unix(1_800_000_300, 0).UTC()
+	batch := batchOf(3)
+	for i := range batch {
+		batch[i].LeasedUntil = leasedUntil
+	}
+	store := newFakeOutbox(batch...)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sender := &mailSender{onSend: cancel} // the shutdown comes after the first send
+	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]int64{{2, 3}}; !slices.EqualFunc(store.released, want, slices.Equal[[]int64]) {
+		t.Fatalf("released %v, want one hand-back of %v", store.released, want[0])
+	}
+	if len(store.releasedAt) != 1 || !store.releasedAt[0].Equal(leasedUntil) {
+		t.Fatalf("the hand-back named the lease %v, want the claim's %v", store.releasedAt, leasedUntil)
 	}
 }
 

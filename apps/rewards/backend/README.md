@@ -496,7 +496,9 @@ unknown template, a payload that is not JSON) is `FAILED` at once, and so, witho
 whose claim is no longer waiting (see Delivery). No send starts in the last minute of a lease, so a batch that runs
 long (a slow email service) does not reach the time its rows can be claimed again. A run that ends early, for that
 reason, because the server is shutting down or because the database fails, hands back every row it did not try, in one
-statement, with the attempt the lease counted returned, and they come due at once. A send that the shutdown cut off
+statement, with the attempt the lease counted returned, and they come due at once. A row goes back only while it
+still holds the lease that run took, so a run that resumes after its lease ran out, when another run has claimed the
+row, changes nothing. A send that the shutdown cut off
 was not refused by the email service, so it is not a try either and goes back with them. The email client's own
 timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
 `UPSTREAM_TIMEOUT` says, and it covers the call for the client-credentials token too; that call also stops when the

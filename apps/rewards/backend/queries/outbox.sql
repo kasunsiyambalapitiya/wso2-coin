@@ -37,9 +37,12 @@ UPDATE rw_email_outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id
 -- name: ReleaseEmails :exec
 -- Hands back rows a run claimed and never tried (it stopped before the lease ended): returns the attempt the lease
 -- counted, so the retry budget counts real sends only, and makes them due at once. Only a PENDING row with an
--- attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero.
+-- attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero. And only
+-- a row that still holds the lease this run took (next_attempt_at is the lease end it wrote): a run that comes back
+-- late, after its lease ran out, finds the rows another run has leased since, with their own lease or backoff, and
+-- leaves them alone.
 UPDATE rw_email_outbox SET attempts = attempts - 1, next_attempt_at = ?
-WHERE id IN (sqlc.slice('ids')) AND status = 'PENDING' AND attempts > 0;
+WHERE id IN (sqlc.slice('ids')) AND status = 'PENDING' AND attempts > 0 AND next_attempt_at = sqlc.arg(leased_until);
 
 -- name: SkipStaleWaitingEmail :execrows
 -- Settles a PENDING claim_waiting row whose claim is no longer WAITING (withdrawn, rejected or, once payouts exist,
