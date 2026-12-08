@@ -440,21 +440,25 @@ address and a name), whether email is on or not. No log line holds an address, a
 outbox id and the template, or a count.
 
 **After a long email outage.** The backoff covers about 15 hours, so an outage longer than that leaves its emails
-`FAILED` and they are not tried again. Once the email service is back, queue them again by hand, with a database
-user that may `UPDATE` the table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the
-start of the outage, in UTC:
+`FAILED` and they are not tried again. That includes an email queued shortly before the outage that used up its six
+tries during it. Once the email service is back, queue them again by hand, with a database user that may `UPDATE` the
+table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the start of the outage, in UTC:
 
 ```sql
 UPDATE rw_email_outbox
 SET status = 'PENDING', attempts = 0, next_attempt_at = UTC_TIMESTAMP(6)
-WHERE status = 'FAILED' AND created_at >= '2026-12-10 00:00:00'
+WHERE status = 'FAILED' AND next_attempt_at >= '2026-12-10 00:00:00'
   AND (last_error IS NULL OR (last_error NOT LIKE 'render:%' AND last_error NOT LIKE 'skipped:%'));
 ```
 
-The `render:` rows are left out: an email that cannot be rendered fails again whatever the service does. So are the
-`skipped:` rows, the "waiting for your decision" emails that were not sent because their claim had been decided
-meanwhile (see Delivery): they would be skipped again. Do this within 30 days of the outage: the retention deletes a
-`FAILED` row 30 days after it was created, and it is gone then.
+The rows are picked by their last attempt, not by when they were queued (`created_at` does not change while an email
+is retried, so it would leave out an email queued before the outage). A `FAILED` row keeps in `next_attempt_at` the
+end of the lease its last attempt took, five minutes after that attempt began, so the statement takes every email
+whose last attempt began at the start of the outage or later, and, because of the five minutes, one whose last attempt
+began just before it. The `render:` rows are left out: an email that cannot be rendered fails again whatever the
+service does. So are the `skipped:` rows, the "waiting for your decision" emails that were not sent because their
+claim had been decided meanwhile (see Delivery): they would be skipped again. Do this within 30 days of the outage:
+the retention deletes a `FAILED` row 30 days after it was created, and it is gone then.
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
 "[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
