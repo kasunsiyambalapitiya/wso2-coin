@@ -20,6 +20,8 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"regexp"
@@ -34,6 +36,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/httpsec"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 // upstreamConfig is one upstream service: its base URL and the OAuth2
@@ -88,6 +91,19 @@ type Config struct {
 	ClaimWindowDays int
 
 	Evidence EvidenceConfig
+
+	// Email is the email-service app; an empty BaseURL means email is not configured, and then nothing is queued
+	// (plan's call 21). EmailFromAddress is the one From address; EmailDebug, when set, replaces every recipient.
+	Email            upstreamConfig
+	EmailFromAddress string
+	EmailDebug       []string
+	// WebURL is One WSO2's address, the base of the links in emails (REWARDS_WEB_URL).
+	WebURL string
+	// PeopleOpsEmail is People Operations' mailing list: it gets the claims routed to People Operations, and is
+	// the reply-to and the contact line of every email. HouseApproverEmails has one address per House. Both are
+	// lower-cased; "" and a missing House mean no address.
+	PeopleOpsEmail      string
+	HouseApproverEmails map[int]string
 }
 
 // containerNameRe is Azure's container naming rule, without the length.
@@ -233,6 +249,16 @@ func splitComma(s string) []string {
 	return out
 }
 
+// houseID reads a House id: a whole number of at least 1. Atoi would accept a sign, so the text must also be all
+// digits; Atoi still catches an overflow.
+func houseID(text string) (int, bool) {
+	id, err := strconv.Atoi(text)
+	if text == "" || strings.Trim(text, "0123456789") != "" || err != nil || id < 1 {
+		return 0, false
+	}
+	return id, true
+}
+
 // parseHouseGroups reads REWARDS_HOUSE_APPROVER_GROUPS: comma-separated houseId:group pairs, where the House id is
 // a whole number of at least 1 and a House id may repeat to give that House several groups. Empty items are
 // skipped, and an unset variable is an empty map. The error names the variable and the first bad pair.
@@ -242,9 +268,8 @@ func parseHouseGroups(raw string) (map[int][]string, error) {
 	for _, pair := range splitComma(raw) {
 		idText, group, found := strings.Cut(pair, ":")
 		idText, group = strings.TrimSpace(idText), strings.TrimSpace(group)
-		// Atoi would accept a sign, so the text must also be all digits; Atoi still catches an overflow.
-		id, err := strconv.Atoi(idText)
-		if !found || group == "" || idText == "" || strings.Trim(idText, "0123456789") != "" || err != nil || id < 1 {
+		id, ok := houseID(idText)
+		if !found || group == "" || !ok {
 			return nil, fmt.Errorf("%s must be comma-separated houseId:group pairs with a House id of 1 or more, got %q", name, pair)
 		}
 		if !slices.Contains(out[id], group) {
@@ -252,6 +277,73 @@ func parseHouseGroups(raw string) (map[int][]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// mailAddress trims and lower-cases an email address and reports whether the outbox takes it
+// (repository.UsableAddress, the rule enqueue skips by): a setting it accepts is never skipped on every event.
+// Mail goes out in lower case only (the stored column compares byte for byte and refuses a capital).
+func mailAddress(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return s, repository.UsableAddress(s)
+}
+
+// parseHouseEmails reads REWARDS_HOUSE_APPROVER_EMAILS: comma-separated houseId:address pairs, one address per
+// House (a House named twice is an error, even with the same address), the House id a whole number of at least 1
+// and an address the outbox takes (repository.UsableAddress). Addresses are lower-cased. Empty items are skipped,
+// and an unset variable is an empty map. An error names the variable and the pair's position or the House, never
+// the address: it is logged at startup.
+func parseHouseEmails(raw string) (map[int]string, error) {
+	const name = "REWARDS_HOUSE_APPROVER_EMAILS"
+	out := map[int]string{}
+	for i, pair := range splitComma(raw) {
+		idText, addrText, found := strings.Cut(pair, ":")
+		id, idOK := houseID(strings.TrimSpace(idText))
+		addr, addrOK := mailAddress(addrText)
+		if !found || !idOK || !addrOK {
+			return nil, fmt.Errorf("%s must be comma-separated houseId:address pairs, each with a House id of 1 or more and one plain ASCII email address; pair %d is not", name, i+1)
+		}
+		if _, taken := out[id]; taken {
+			return nil, fmt.Errorf("%s gives House %d more than one address", name, id)
+		}
+		out[id] = addr
+	}
+	return out, nil
+}
+
+// optionalAddress checks an email address setting that may be unset (REWARDS_PEOPLE_OPS_EMAIL) and returns it
+// lower-cased. An error does not echo the value.
+func (e *envReader) optionalAddress(name, value string) string {
+	if value == "" {
+		return ""
+	}
+	addr, ok := mailAddress(value)
+	if !ok {
+		e.errs = append(e.errs, badAddress(name))
+	}
+	return addr
+}
+
+// badAddress is the error for a setting that is not one address the outbox takes. It names the variable and never
+// echoes the value, which is logged at startup.
+func badAddress(name string) error {
+	return fmt.Errorf("%s must be one plain ASCII email address, with no space, list, bracket, quote or colon characters", name)
+}
+
+// addressList checks a comma-separated list of email addresses (EMAIL_DEBUG_RECIPIENTS) and returns them
+// lower-cased, empty items dropped. Each goes through the same rule as the other recipient settings, so a debug
+// address the mail service would refuse stops startup instead of losing every email in a debug run. The error
+// names the variable and the item's position, never the address.
+func (e *envReader) addressList(name, value string) []string {
+	var out []string
+	for i, item := range splitComma(value) {
+		addr, ok := mailAddress(item)
+		if !ok {
+			e.errs = append(e.errs, fmt.Errorf("%s must be comma-separated plain ASCII email addresses, one each; item %d is not", name, i+1))
+			continue
+		}
+		out = append(out, addr)
+	}
+	return out
 }
 
 // loadConfig reads and checks every setting. The error names each variable
@@ -284,6 +376,12 @@ func loadConfig(get func(string) string) (*Config, error) {
 		e.errs = append(e.errs, err)
 	}
 	c.Access.HouseGroups = houseGroups
+	houseEmails, err := parseHouseEmails(e.str("REWARDS_HOUSE_APPROVER_EMAILS"))
+	if err != nil {
+		e.errs = append(e.errs, err)
+	}
+	c.HouseApproverEmails = houseEmails
+	c.PeopleOpsEmail = e.optionalAddress("REWARDS_PEOPLE_OPS_EMAIL", e.str("REWARDS_PEOPLE_OPS_EMAIL"))
 
 	c.DatabaseDSN = databaseDSN(e)
 	c.DBMaxOpenConns = e.count("DB_MAX_OPEN_CONNS", 10, 1)
@@ -325,6 +423,28 @@ func loadConfig(get func(string) string) (*Config, error) {
 	}
 	e.evidenceStorage(&c.Evidence)
 
+	// Email is optional: without EMAIL_BASE_URL nothing is queued or sent. With it, the From address and the
+	// base of the links are required.
+	c.Email = shared(e.str("EMAIL_BASE_URL"), e.str("EMAIL_SCOPES"))
+	e.secureURL("EMAIL_BASE_URL", c.Email.BaseURL)
+	if c.Email.BaseURL != "" {
+		// The From address is kept as written (the email service matches its pre-approved sender); it only has to
+		// pass the rule of every other address.
+		c.EmailFromAddress = e.must("EMAIL_FROM_ADDRESS")
+		if _, ok := mailAddress(c.EmailFromAddress); c.EmailFromAddress != "" && !ok {
+			e.errs = append(e.errs, badAddress("EMAIL_FROM_ADDRESS"))
+		}
+		c.WebURL = e.must("REWARDS_WEB_URL")
+	} else {
+		c.WebURL = e.str("REWARDS_WEB_URL")
+	}
+	e.secureURL("REWARDS_WEB_URL", c.WebURL)
+	if strings.ContainsAny(c.WebURL, "?#") {
+		// A link is this base plus a path, so a query or a fragment would swallow the path.
+		e.errs = append(e.errs, errors.New("REWARDS_WEB_URL must not carry a query or a fragment"))
+	}
+	c.EmailDebug = e.addressList("EMAIL_DEBUG_RECIPIENTS", e.str("EMAIL_DEBUG_RECIPIENTS"))
+
 	// Decode-only tokens are for local runs: every upstream must be loopback.
 	if !c.Auth.ValidatorEnabled {
 		for name, u := range map[string]string{
@@ -332,6 +452,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 			"HR_ENTITY_BASE_URL":           c.HR.BaseURL,
 			"OAUTH2_TOKEN_URL":             c.OAuth2TokenURL,
 			"HR_ENTITY_TOKEN_URL":          c.HR.TokenURL,
+			"EMAIL_BASE_URL":               c.Email.BaseURL,
 		} {
 			if u != "" && !httpsec.IsLoopbackURL(u) {
 				e.errs = append(e.errs, fmt.Errorf("AUTH_TOKEN_VALIDATOR_ENABLED=false is allowed only when every upstream is loopback; %s is not", name))
@@ -342,6 +463,35 @@ func loadConfig(get func(string) string) (*Config, error) {
 		return nil, errors.Join(e.errs...)
 	}
 	return c, nil
+}
+
+// warnMissingRecipients says at startup what the recipient settings leave without a mailbox: People Operations
+// with no address, and each House that has an approver group but no address (its claims then go to the People
+// Operations address, and to nobody when that is unset too). It also names each House that has an address but no
+// approver group: People Operations decides that House's claims, so the address is never used. It says nothing
+// while email is off: nothing is queued then, and newEmail has said so once. None of it stops startup.
+func warnMissingRecipients(cfg *Config) {
+	if cfg.Email.BaseURL == "" {
+		return
+	}
+	if cfg.PeopleOpsEmail == "" {
+		slog.Warn("REWARDS_PEOPLE_OPS_EMAIL is not set: no email reaches People Operations, and emails name no contact")
+	}
+	for _, id := range slices.Sorted(maps.Keys(cfg.Access.HouseGroups)) {
+		if cfg.HouseApproverEmails[id] != "" {
+			continue
+		}
+		if cfg.PeopleOpsEmail == "" {
+			slog.Warn("a House has an approver group but no address in REWARDS_HOUSE_APPROVER_EMAILS, and REWARDS_PEOPLE_OPS_EMAIL is not set either: nobody is emailed about its claims", "houseId", id)
+		} else {
+			slog.Warn("a House has an approver group but no address in REWARDS_HOUSE_APPROVER_EMAILS: its claims go to the People Operations address", "houseId", id)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(cfg.HouseApproverEmails)) {
+		if _, grouped := cfg.Access.HouseGroups[id]; !grouped {
+			slog.Warn("REWARDS_HOUSE_APPROVER_EMAILS has an address for a House with no approver group in REWARDS_HOUSE_APPROVER_GROUPS: it is never used", "houseId", id)
+		}
+	}
 }
 
 // databaseDSN builds the go-sql-driver DSN from DATABASE_URL, or from the

@@ -1389,7 +1389,7 @@ components:
         - "reason"
     DependencyHealth:
       type: "object"
-      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"
+      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable). email is not_configured while EMAIL_BASE_URL is unset"
       properties:
         database:
           type: "string"
@@ -1400,6 +1400,9 @@ components:
         evidence:
           type: "string"
           description: "ok, not_configured, or key_unavailable when read URLs cannot be signed (no delegation key)"
+        email:
+          type: "string"
+          description: "ok or error, or not_configured when EMAIL_BASE_URL is unset (no email is queued then)"
     EvidenceUpload:
       type: "object"
       properties:

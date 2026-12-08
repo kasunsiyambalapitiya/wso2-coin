@@ -190,6 +190,49 @@ func (ns NullClaimStatus) Value() (driver.Value, error) {
 	return string(ns.ClaimStatus), nil
 }
 
+type EmailStatus string
+
+const (
+	RwEmailOutboxStatusPENDING EmailStatus = "PENDING"
+	RwEmailOutboxStatusSENT    EmailStatus = "SENT"
+	RwEmailOutboxStatusFAILED  EmailStatus = "FAILED"
+)
+
+func (e *EmailStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailStatus(s)
+	case string:
+		*e = EmailStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailStatus: %T", src)
+	}
+	return nil
+}
+
+type NullEmailStatus struct {
+	EmailStatus EmailStatus
+	Valid       bool // Valid is true if EmailStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailStatus), nil
+}
+
 type Activity struct {
 	ID            string
 	SubcategoryID string
@@ -279,6 +322,20 @@ type ClaimQuota struct {
 	ActivityID string
 	Year       int16
 	Used       int8
+}
+
+type EmailOutbox struct {
+	ID            int64
+	Template      string
+	ToEmail       string
+	PayloadJson   json.RawMessage
+	Status        EmailStatus
+	Attempts      int32
+	NextAttemptAt time.Time
+	LastError     sql.NullString
+	DedupeKey     string
+	CreatedAt     time.Time
+	SentAt        sql.NullTime
 }
 
 type EvidenceFile struct {

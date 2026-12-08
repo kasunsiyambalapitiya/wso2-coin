@@ -27,6 +27,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
@@ -85,6 +86,8 @@ type Event struct {
 // the activity's names and coins, and the resolved approver. MaxPerYear and EventGroup are the activity's limit
 // and hackathon group at send time; they decide the quota and the name-key steps. EventName and EventKey are
 // set exactly when EventGroup is. Emails are trimmed and lower-cased; the dates are civil dates as midnight UTC.
+// NotifyTo is the address the approver is emailed at ("" for none: nothing is queued, and the send is unaffected);
+// it is not stored on the claim.
 type NewClaim struct {
 	UserEmail       string
 	UserID          string
@@ -110,6 +113,8 @@ type NewClaim struct {
 	Note           string
 	WalletAddress  string
 	OrganizerEmail string // "" when none was named
+
+	NotifyTo string
 }
 
 // Claim is a stored claim: the fields of the API's Claim (backend-spec §6.3) and the internal ones a handler
@@ -163,19 +168,24 @@ type Claim struct {
 //  2. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
 //  3. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
 //     ErrDuplicateRequest;
-//  4. insert the links, attach the uploads and write the SUBMITTED event;
-//  5. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
+//  4. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
+//     address is skipped, with a warning once the claim is stored, so the email can never fail the send);
+//  5. insert the links, attach the uploads and write the SUBMITTED event;
+//  6. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
 //     number of the claim that holds the name.
 //
-// Any refusal rolls everything back, so the uploads stay usable for a corrected send. The claim is read back in
-// the same transaction, with its links, files and history.
+// Any refusal rolls everything back, the queued email included, so the uploads stay usable for a corrected send
+// and nobody is emailed about a claim that does not exist. The claim is read back in the same transaction, with
+// its links, files and history.
 func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
 	if (n.EventGroup == "") != (n.EventKey == "") {
 		return nil, errors.New("repository: a claim has an event key exactly when its activity has an event group")
 	}
 	year := int16(n.DateCompleted.Year()) // #nosec G115 -- the date checks keep it between the launch and today
 	var out *Claim
+	var skipped string // the problem with the approver's address, when the email was skipped
 	err := s.inTx(ctx, func(q *store.Queries) error {
+		skipped = "" // a deadlock retry starts again
 		now := s.now().UTC()
 		if err := lockUploads(ctx, q, n.UserEmail, evidenceIDs, now.Add(-orphanTTL)); err != nil {
 			return err
@@ -193,7 +203,11 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		if err != nil {
 			return err
 		}
-		if err := q.SetClaimNo(ctx, store.SetClaimNoParams{ClaimNo: nullStr(claims.FormatClaimNo(uint64(seq))), ID: id}); err != nil { // #nosec G115 -- an AUTO_INCREMENT value is positive
+		claimNo := claims.FormatClaimNo(uint64(seq)) // #nosec G115 -- an AUTO_INCREMENT value is positive
+		if err := q.SetClaimNo(ctx, store.SetClaimNoParams{ClaimNo: nullStr(claimNo), ID: id}); err != nil {
+			return err
+		}
+		if skipped, err = s.enqueue(ctx, q, notifications.TemplateClaimWaiting, n.NotifyTo, waitingEmail(n, claimNo), notifications.TemplateClaimWaiting+":"+id); err != nil {
 			return err
 		}
 		for i, l := range links {
@@ -224,7 +238,25 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 	if err != nil {
 		return nil, err
 	}
+	logSkipped(ctx, notifications.TemplateClaimWaiting, skipped) // only now that the claim is stored
 	return out, nil
+}
+
+// emailDate is how a date reads in an email: "2 Jan 2006".
+const emailDate = "2 Jan 2006"
+
+// waitingEmail is the payload of the claim_waiting email for the claim n just stored under claimNo. It names the
+// claim, the employee and the activity, and carries no note, link, file or wallet. The approver kind is the
+// catalog's own value (catalog.Approver*), which the template matches; the House's name is there for a House claim.
+func waitingEmail(n NewClaim, claimNo string) notifications.ClaimWaitingEmail {
+	e := notifications.ClaimWaitingEmail{
+		ClaimNo: claimNo, EmployeeName: n.UserName, ActivityName: n.ActivityName, Coins: n.Coins,
+		DateCompleted: n.DateCompleted.UTC().Format(emailDate), ApproverKind: string(n.Approver.Kind),
+	}
+	if h := n.Approver.House; h != nil {
+		e.HouseName = h.Name
+	}
+	return e
 }
 
 // WithdrawClaim withdraws email's claim claimNo (backend-spec §8.2) in one transaction, in this order:

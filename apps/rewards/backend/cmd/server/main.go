@@ -44,6 +44,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/jobs"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/submit"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
@@ -68,6 +69,7 @@ func run() error {
 	if !cfg.Auth.ValidatorEnabled {
 		slog.Warn("AUTH_TOKEN_VALIDATOR_ENABLED=false: tokens are decoded without a signature check (local only)")
 	}
+	warnMissingRecipients(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -119,10 +121,13 @@ func run() error {
 		return err
 	}
 
+	// Email is optional: without EMAIL_BASE_URL nothing is queued and the outbox job does not run.
+	mailer, emailProbe := newEmail(cfg, repo)
+
 	guard := handler.NewAccessGuard(cfg.Access)
 	sender := submit.New(submit.Deps{
 		Activities: repo, Employees: employees, Directory: directory, Wallets: coinsClient, Claims: repo,
-		OrphanTTL: cfg.Evidence.OrphanTTL,
+		Recipients: newRecipients(cfg, guard), OrphanTTL: cfg.Evidence.OrphanTTL,
 	}, cfg.LaunchDate, cfg.ClaimWindowDays, time.Now)
 	a := &app{
 		health: handler.NewHealthHandler([]handler.Probe{
@@ -130,6 +135,7 @@ func run() error {
 			handler.ErrProbe("transactionService", coinsClient.Health),
 			handler.ErrProbe("hrEntity", hrClient.Health),
 			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
+			emailProbe,
 		}),
 		catalog:   handler.NewCatalogHandler(repo, cfg.LaunchDate, cfg.ClaimWindowDays),
 		users:     handler.NewUsersHandler(guard, employees, repo),
@@ -145,23 +151,24 @@ func run() error {
 	blobs.Start(jobsCtx) // fetches and renews the evidence-signing key in the background
 	var runner *jobs.Runner
 	if cfg.JobsEnabled {
-		if jobList := backgroundJobs(cfg, repo, blobs, installID); len(jobList) > 0 {
-			// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
-			// which may be as small as one connection.
-			lockDB, err := openDB(ctx, cfg)
-			if err != nil {
-				return err
-			}
-			defer lockDB.Close()
-			lockDB.SetMaxOpenConns(len(jobList))
-			repo.UseLockPool(lockDB)
-			runner = jobs.NewRunner(repo)
-			runner.Start(jobsCtx, jobList)
-		} else {
-			slog.Info("no background jobs: evidence storage is not configured")
+		common := notifications.Common{WebURL: cfg.WebURL, ContactEmail: cfg.PeopleOpsEmail}
+		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common}
+		// There is always a job (the outbox retention), so there is always a runner.
+		jobList := backgroundJobs(cfg, deps)
+		// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
+		// which may be as small as one connection.
+		lockDB, err := openDB(ctx, cfg)
+		if err != nil {
+			return err
 		}
+		defer lockDB.Close()
+		lockDB.SetMaxOpenConns(len(jobList))
+		repo.UseLockPool(lockDB)
+		runner = jobs.NewRunner(repo)
+		runner.Start(jobsCtx, jobList)
 	} else {
 		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
+		warnEmailJobsDisabled(mailer)
 	}
 
 	gin.SetMode(gin.ReleaseMode)
@@ -205,6 +212,47 @@ func run() error {
 		runner.Stop(shutdownCtx) // within the same deadline
 	}
 	return err
+}
+
+// newRecipients is where the email about a new claim goes: the lead or the organizer by name, a House's address
+// when the House has an approver group (the guard's list, so the email and the approver queue agree on who decides
+// a House's claims), and the People Operations address otherwise.
+func newRecipients(cfg *Config, guard *handler.AccessGuard) approvals.Recipients {
+	grouped := map[int]bool{}
+	for _, id := range guard.GroupedHouses() {
+		grouped[id] = true
+	}
+	return approvals.Recipients{PeopleOps: cfg.PeopleOpsEmail, HouseEmails: cfg.HouseApproverEmails, GroupedHouses: grouped}
+}
+
+// emailTimeoutCap is the longest the email client waits for one send, whatever UPSTREAM_TIMEOUT says. The outbox
+// stops starting sends a minute before its batch's lease ends (jobs.outboxLeaseMargin), so the send in flight at
+// that cut must end inside the minute, or it can still be going when another replica takes the row. UPSTREAM_TIMEOUT
+// has no upper bound, so the client does not take it as it is. A variable only so a test can lower it.
+var emailTimeoutCap = 30 * time.Second
+
+// emailTimeout is the email client's timeout: UPSTREAM_TIMEOUT, but at most emailTimeoutCap.
+func emailTimeout(upstream time.Duration) time.Duration { return min(upstream, emailTimeoutCap) }
+
+// emailSwitch turns email queueing on (repository.Store).
+type emailSwitch interface{ EnableEmail() }
+
+// newEmail sets up email from the settings. With EMAIL_BASE_URL it turns queueing on in the repository and returns
+// the sender (the debug redirect around the email-service client when EMAIL_DEBUG_RECIPIENTS is set) and a health
+// probe that asks the service. Without it nothing is queued and there is no sender, so the outbox job is not built:
+// the probe says not_configured and startup logs that once. It calls nothing.
+func newEmail(cfg *Config, queue emailSwitch) (notifications.Sender, handler.Probe) {
+	if cfg.Email.BaseURL == "" {
+		slog.Warn("email is not configured: no email is queued")
+		return nil, handler.Probe{Name: "email", Check: func(context.Context) string { return handler.StatusNotConfigured }}
+	}
+	client := notifications.NewEmailClient(notifications.EmailConfig{
+		BaseURL: cfg.Email.BaseURL, TokenURL: cfg.Email.TokenURL, ClientID: cfg.Email.ClientID,
+		ClientSecret: cfg.Email.ClientSecret, Scopes: cfg.Email.Scopes, FromAddress: cfg.EmailFromAddress,
+		Timeout: emailTimeout(cfg.UpstreamTimeout),
+	})
+	queue.EnableEmail()
+	return notifications.WithDebugRedirect(client, cfg.EmailDebug), handler.ErrProbe("email", client.Health)
 }
 
 // newEvidenceClient builds the Blob client from the settings: the disabled client when EVIDENCE_ACCOUNT_URL

@@ -32,6 +32,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
@@ -345,5 +346,229 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	st, err := s.GetJobState(ctx, "evidence_cleanup")
 	if err != nil || st.Status != "failed" {
 		t.Fatalf("job state = %+v, %v; want failed", st, err)
+	}
+}
+
+// The outbox and its retention on MySQL. The sender job sends what is due and deletes nothing. The retention job,
+// run through the runner and its MySQL lock, deletes the SENT and FAILED rows created more than 30 days ago (500 a
+// run). A row that is PENDING stays however old, and so does a settled row of 29 days.
+func TestOutboxRetentionOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	s.UseLockPool(testdb.SecondPool(t, db))
+	ctx := context.Background()
+
+	queue := func(key string) int64 {
+		t.Helper()
+		if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, key+"@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+			t.Fatal(err)
+		}
+		var id int64
+		if err := db.QueryRow(`SELECT id FROM rw_email_outbox WHERE dedupe_key = ?`, key).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	day := 24 * time.Hour
+	settle := func(id int64, status string, age time.Duration) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE rw_email_outbox SET status = ?, created_at = ?, next_attempt_at = ? WHERE id = ?`,
+			status, time.Now().UTC().Add(-age), time.Now().UTC().Add(-age), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldSent, oldFailed, recentSent, recentFailed := queue("old-sent"), queue("old-failed"), queue("recent-sent"), queue("recent-failed")
+	oldPending := queue("old-pending")
+	settle(oldSent, "SENT", 31*day)
+	settle(oldFailed, "FAILED", 40*day)
+	settle(recentSent, "SENT", 29*day)
+	settle(recentFailed, "FAILED", 29*day)
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET created_at = ?, next_attempt_at = ? WHERE id = ?`,
+		time.Now().UTC().Add(-60*day), time.Now().UTC().Add(time.Hour), oldPending); err != nil { // old, but not due yet
+		t.Fatal(err)
+	}
+	due := queue("due")
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00' WHERE id = ?`, due); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	left := func() []int64 {
+		t.Helper()
+		var ids []int64
+		rows, err := db.Query(`SELECT id FROM rw_email_outbox ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	captureLogs(t)
+
+	// The sender job sends the due email and deletes nothing, however old a settled row is.
+	sender := &sentTo{}
+	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.to) != 1 || sender.to[0] != "due@example.com" {
+		t.Fatalf("sent to %v, want only the due email", sender.to)
+	}
+	var status string
+	if err := db.QueryRow(`SELECT status FROM rw_email_outbox WHERE id = ?`, due).Scan(&status); err != nil || status != "SENT" {
+		t.Fatalf("the due email is %q, %v; want SENT", status, err)
+	}
+	if want := []int64{oldSent, oldFailed, recentSent, recentFailed, oldPending, due}; !slices.Equal(left(), want) {
+		t.Fatalf("after the sender job: rows %v, want all of %v: it deletes nothing", left(), want)
+	}
+
+	// The retention job, through the runner under its own lock, deletes the two old settled rows.
+	job := Job{Name: "email_outbox_retention", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+		return "", OutboxRetention(s, time.Now)(ctx)
+	}}
+	NewRunner(s).tick(ctx, job)
+	if want := []int64{recentSent, recentFailed, oldPending, due}; !slices.Equal(left(), want) {
+		t.Fatalf("rows left %v, want %v: the two old settled rows are gone", left(), want)
+	}
+	if st, err := s.GetJobState(ctx, "email_outbox_retention"); err != nil || st.Status != "ok" || st.LastRunAt == nil {
+		t.Fatalf("job state = %+v, %v; want ok with a run time", st, err)
+	}
+}
+
+// A run that stops before the lease ends hands the rows it never tried back with the attempt the lease counted,
+// so they keep their retry budget and are due at once; the rows it did send are SENT. (Without the hand-back a
+// service that hangs would use up the six tries of emails that were never sent.)
+func TestOutboxJobHandsBackRowsItNeverTriedOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	ctx := context.Background()
+	for i := range 5 {
+		key := "claim_waiting:" + string(rune('a'+i))
+		if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	captureLogs(t)
+
+	clock := time.Now()
+	sender := &slowSender{onSend: func() { clock = clock.Add(90 * time.Second) }} // a slow email service
+	job := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "")
+	job.now = func() time.Time { return clock }
+	if err := job.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Sends start at 0, 90 and 180 s; the cut is at 4 minutes, so the 4th and 5th rows are left.
+	if sender.n != 3 {
+		t.Fatalf("%d sends, want 3 before the cut", sender.n)
+	}
+	// Due by the clock of the process that claims (the store's), not the database server's, as the claim compares them.
+	rows, err := db.Query(`SELECT status, attempts, next_attempt_at <= ? FROM rw_email_outbox ORDER BY id`, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type row struct {
+		status   string
+		attempts int
+		due      bool
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.status, &r.attempts, &r.due); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r)
+	}
+	// The three sent rows keep the attempt their send used; the two never tried have none, and are due now.
+	want := []row{{"SENT", 1, false}, {"SENT", 1, false}, {"SENT", 1, false}, {"PENDING", 0, true}, {"PENDING", 0, true}}
+	for i := range want {
+		if i >= len(got) || got[i].status != want[i].status || got[i].attempts != want[i].attempts || (want[i].status == "PENDING" && !got[i].due) {
+			t.Fatalf("rows = %+v, want %+v", got, want)
+		}
+	}
+}
+
+// slowSender is an email service that counts its sends and runs onSend after each.
+type slowSender struct {
+	n      int
+	onSend func()
+}
+
+func (m *slowSender) SendEmail(context.Context, []string, []string, []string, []string, string, string, []notifications.EmailAttachment) error {
+	m.n++
+	m.onSend()
+	return nil
+}
+
+// sentTo is a sender that keeps the recipients of what it was asked to send.
+type sentTo struct{ to []string }
+
+func (m *sentTo) SendEmail(_ context.Context, to, _, _, _ []string, _, _ string, _ []notifications.EmailAttachment) error {
+	m.to = append(m.to, to...)
+	return nil
+}
+
+// The same, end to end on MySQL: a claim that was withdrawn while its email waited (an outage) gets no email, its row
+// is settled FAILED with the reason, and the email of a claim that still waits goes out as usual.
+func TestOutboxJobSkipsTheWaitingEmailOfAWithdrawnClaimOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	ctx := context.Background()
+	if err := s.SyncCatalog(ctx, fireMarshal); err != nil {
+		t.Fatal(err)
+	}
+	send := func(email string) *repository.Claim {
+		t.Helper()
+		c, err := s.InsertClaim(ctx, repository.NewClaim{
+			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	withdrawn, waiting := send("sam@example.com"), send("kim@example.com")
+	if _, err := s.WithdrawClaim(ctx, "sam@example.com", withdrawn.ClaimNo, "Sam Fernando"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	captureLogs(t)
+
+	sender := &sentTo{}
+	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.to) != 1 {
+		t.Fatalf("%d emails sent, want 1: the withdrawn claim's is skipped", len(sender.to))
+	}
+	state := func(c *repository.Claim) (status, reason string) {
+		t.Helper()
+		var r sql.NullString
+		if err := db.QueryRow(`SELECT status, last_error FROM rw_email_outbox WHERE dedupe_key = ?`, "claim_waiting:"+c.ID).Scan(&status, &r); err != nil {
+			t.Fatal(err)
+		}
+		return status, r.String
+	}
+	if st, reason := state(withdrawn); st != "FAILED" || reason != repository.StaleWaitingReason {
+		t.Errorf("the withdrawn claim's row is %s with %q, want FAILED with %q", st, reason, repository.StaleWaitingReason)
+	}
+	if st, _ := state(waiting); st != "SENT" {
+		t.Errorf("the waiting claim's row is %s, want SENT", st)
 	}
 }

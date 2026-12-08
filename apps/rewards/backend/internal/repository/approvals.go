@@ -21,9 +21,11 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
@@ -232,14 +234,18 @@ func decide(ctx context.Context, q *store.Queries, claimID string, version int, 
 // and trimmed) in one transaction, in this order:
 //
 //  1. decide it REJECTED (decide: the refusals, the one conditional UPDATE, the REJECTED event by d);
-//  2. give back what it held (releaseHolds): its yearly slot and its hackathon name, as a withdrawal does.
+//  2. give back what it held (releaseHolds): its yearly slot and its hackathon name, as a withdrawal does;
+//  3. queue the claim_rejected email to the claimant (enqueue: nothing while email is off, and an unusable
+//     address is skipped, with a warning once the rejection is stored, so the email can never fail it).
 //
 // A claim somebody else decided is ErrAlreadyDecided (with who and how), a withdrawn one ErrClaimWithdrawn, a
 // waiting one at another version ErrStateConflict, an unknown id ErrNotFound; each leaves nothing behind. Two
 // rejections at once: one succeeds. The claim is read back in the same transaction, as an approver sees it.
 func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d Decider, reason string) (*Claim, error) {
 	var out *Claim
+	var skipped string // the problem with the claimant's address, when the email was skipped
 	err := s.inTx(ctx, func(q *store.Queries) error {
+		skipped = "" // a deadlock retry starts again
 		row, err := decide(ctx, q, claimID, version, claims.StatusRejected, d, reason, s.now().UTC())
 		if err != nil {
 			return err
@@ -248,10 +254,29 @@ func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d 
 			return err
 		}
 		out, err = readClaim(ctx, q, row.ID)
+		if err != nil {
+			return err
+		}
+		skipped, err = s.enqueue(ctx, q, notifications.TemplateClaimRejected, out.UserEmail, rejectedEmail(out, d), notifications.TemplateClaimRejected+":"+out.ID)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	logSkipped(ctx, notifications.TemplateClaimRejected, skipped) // only now that the rejection is stored
 	return out, nil
+}
+
+// rejectedEmail is the payload of the claim_rejected email for the claim c as it reads after the rejection by d:
+// the reason and who decided, and the claimant's first name (the first word of the name their SUBMITTED event
+// holds). It carries no note, link, file or wallet.
+func rejectedEmail(c *Claim, d Decider) notifications.ClaimDecisionEmail {
+	first := ""
+	if words := strings.Fields(c.UserName); len(words) > 0 {
+		first = words[0]
+	}
+	return notifications.ClaimDecisionEmail{
+		ClaimNo: c.ClaimNo, FirstName: first, ActivityName: c.ActivityName, Coins: c.Coins,
+		Reason: c.DecisionReason, DeciderName: d.Name,
+	}
 }

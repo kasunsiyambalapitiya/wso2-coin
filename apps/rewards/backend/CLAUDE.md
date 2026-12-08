@@ -6,9 +6,18 @@ backend's (`apps/swag-store/backend`); they live in another module's `internal/`
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
 `Wallets` and the employee queries only); a fix to their shared code (token, GraphQL, cache) goes in both. The
 organizer search's `hr.Directory` is ported from the wallet backend's `internal/people`.
-Rewards-only so far, to carry over when the copies are next synced: `apierror.LogSafe`, `httpsec.RefuseRedirects`
-(both upstream clients refuse redirects, on the token client too), the `hr.Cache` shared fetch that outlives its
-first caller, and the health probe deadline that holds when a probe ignores its context.
+`notifications` (the email client and the debug redirect) is a copy of the Swag Store's too; its templates and the
+outbox job are Rewards' own. Rewards-only so far, to carry over when the copies are next synced: `apierror.LogSafe`,
+`httpsec.RefuseRedirects` (both upstream clients refuse redirects, on the token client too; the email client's two
+included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
+probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
+email is off (`repository.enqueue`), the debug redirect's replacement of the Reply-To, and of the body's
+"Something wrong? Contact" line, by the debug addresses, and `httpsec.NewBearerClient`, the client the email, HR and
+transaction-service clients are built on: the client-credentials token is kept while valid and fetched on the context of
+the call that needs it, inside the call's timeout, so a cancelled call (a request that went away, a job run cancelled at
+a shutdown) does not wait for a token endpoint that does not answer. x/oauth2's own token source keeps the context it
+was built with (Background), and retries a failed call with the other auth style, so it is not used; the copies of these
+clients in the other apps still use it.
 
 ## Layout and layering
 
@@ -73,20 +82,68 @@ user assertion in the request context so slog and the clients never import Gin.
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
-- **Jobs.** The one job, `evidence_cleanup` (hourly, `internal/jobs`; its first run is 2 minutes after the start,
-  `Job.FirstAfter`, because Stage redeploys more often than hourly), runs through the runner: a MySQL `GET_LOCK`
-  per job on its own small pool, one replica at a time. User locks are server-wide, so the lock name carries the
-  database (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the
-  migrate lock `rewards_migrate` stays server-wide. It deletes only what is older than `EVIDENCE_ORPHAN_TTL`
+- **Jobs.** Three jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
+  MySQL `GET_LOCK` per job on its own small pool, one replica at a time. `email_outbox` (every 15 seconds) is built
+  only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `email_outbox_retention` (hourly) is built
+  whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
+  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. The two hourly jobs make their first
+  run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
+  always at least one job, and `JOBS_ENABLED=false` turns them all off. Queueing does not follow the jobs (they can be
+  on for one replica only), so email on with jobs off logs one `email_jobs_disabled` WARN at startup
+  (`warnEmailJobsDisabled`): the emails wait, and go out together when a replica runs the jobs. A new job goes in
+  `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
+  the runner does.
+  `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
+  `stopGrace` (`2*markTimeout + 1 s` = 11 s: a cancelled outbox run can still write twice in a row, the mark of an
+  email it had just delivered and the hand-back of the rows it did not try, each up to `markTimeout`) before `main`
+  closes the database. User
+  locks are server-wide, so the lock name carries the database
+  (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the migrate lock
+  `rewards_migrate` stays server-wide.
+  `evidence_cleanup` deletes only what is older than `EVIDENCE_ORPHAN_TTL`
   plus the 1 h margin (`jobs.CleanupMargin`), because a send refuses uploads older than the TTL and so cannot
   attach them. The row goes before its blob, and only `WHERE claim_id IS NULL`; a blob error leaves a blob with
   no row for the sweep. The sweep lists only this database's `claims/{installId}/` and touches only blobs of an
   upload's name that have no row. Both steps stop at 500 a run. Its log carries counts only (`evidence_cleanup`).
-  `cmd/server/jobs.go` builds the job only when evidence storage is set up; `JOBS_ENABLED=false` turns it off. A
-  new job goes in `backgroundJobs` and logs failures through `apierror.LogSafe`, as the runner does.
   `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after the job chose it: the job keeps the
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
+  `email_outbox` (`jobs.Outbox`) sends what the outbox holds. `email_outbox_retention` (`jobs.OutboxRetention`)
+  deletes SENT and FAILED rows created more than 30 days ago (500 a run; they hold an address and a name, and the
+  claim's history is the record); the hourly scan needs no index. Their logs carry the outbox id and the template,
+  or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_run_cancelled`,
+  `outbox_skipped`, `outbox_pruned`), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
+  subject or a body.
+- **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
+  `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
+  change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
+  only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
+  turned off. A dedupe key (`<template>:<claim id>`) is required, so a replayed step never queues twice. A
+  recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
+  rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
+  address) and never fails the change. A payload holds what the template needs and never evidence content: no
+  note, link, file or wallet. Payloads and addresses are never logged; the job logs the id and the template. The
+  outbox is at-least-once: `jobs.Outbox` leases a batch, marks a delivered row SENT on a context that outlives a
+  cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
+  sends). The lease counts an attempt for every row it takes, so a run that ends early (the lease nearly over, the
+  run's context cancelled at a shutdown, a store error) hands the rows it never tried back in one statement
+  (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once, and only for a row that still
+  holds the run's lease, `next_attempt_at = OutboxEmail.LeasedUntil`, so a hand-back that arrives after the lease ran
+  out leaves a row another run has claimed since alone); only a made send uses a
+  try, and a send that failed because the run's context is done was cut off, so it goes back too. The outcome writes
+  (SENT, retry, FAILED) and the hand-back run on a context of their own (`WithoutCancel` + `markTimeout`), so a
+  cancelled run still lands them. The email client's timeout is `min(UPSTREAM_TIMEOUT, 30 s)` (`emailTimeout` in
+  `cmd/server`), under `outboxLeaseMargin`, so the send in flight at the lease cut has ended by the end of the
+  lease. A claim_waiting row is checked just before its send (`Store.SkipStaleEmail`, one statement: the claim's id
+  is the dedupe key after `claim_waiting:`, so a change to that key breaks it, and an integration test pins it):
+  when the claim is no longer WAITING (withdrawn, rejected, approved) the row is settled FAILED with
+  `StaleWaitingReason` (`skipped: ...`, which the README's re-queue statement leaves out) and not sent; a row whose
+  claim is not found is sent. The three outcome queries change a PENDING row only, so a late outcome never moves a
+  SENT or FAILED row. A FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member
+  who sends a People Operations or House claim that is routed to their own list gets its `claim_waiting` email: the
+  backend cannot list a group's members, so it cannot leave them out. M8 still holds, since the queues and the
+  decisions exclude a person's own claim. A new template is a file in `internal/notifications/templates`, a name in
+  `loadTemplates`, a payload type and a case in `notifications.Render`.
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`
@@ -119,6 +176,26 @@ user assertion in the request context so slog and the clients never import Gin.
 - M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table. An
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.
+- A PR that changes the database also updates `resources/dbscripts/schema.sql` and adds
+  `resources/dbscripts/migrations/NNNN_<short-feature-description>_<YYYYMMDD>.sql`, besides the Go migration. The
+  first `schema.sql` (the emails PR) already holds `0001` and `0002` and came with no file in `dbscripts/migrations`;
+  every later database PR adds one file there, numbered by that folder (from `0001`), not by the Go migration, and
+  dated by the feature. DevOps run these by hand with the `mysql` client (README, "Database scripts for DevOps"):
+  `schema.sql` into an empty database, or only the new `dbscripts/migrations` files into one made from an earlier
+  `schema.sql`. `schema.sql` gets the migration's body appended (without its licence comment), then its
+  `INSERT IGNORE INTO rw_applied_migrations` row. A new file holds, in this order: the licence comment, a header
+  comment (the feature, the PR, the Go migration; start from the last file in the folder), the two `SET` lines, the
+  same body and the same row. Both start with `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;` and
+  `SET time_zone = '+00:00';` (a latin1 client would store a CHECK's text as latin1), hold no `DELIMITER` and no stored
+  program, and record the Go migration's file name, because the service refuses to start unless the newest one is
+  recorded (and checks nothing older). Every statement must be safe to run again (`CREATE TABLE IF NOT EXISTS`,
+  `INSERT IGNORE`): a migration file that failed halfway is run again. A migration that cannot be (an `ALTER TABLE`)
+  says so, and how to run it again, in the file's header and in the README. The starting catalog in `schema.sql`
+  (right after `0001`) is a copy of what `cmd/seed` writes, so a change to the seed changes it too. Check with the
+  real `mysql` client in a latin1 session: `schema.sql` into an empty database must give the same
+  `SHOW CREATE TABLE` for every table and the same catalog rows as `make migrate` and `make seed`, a second run must
+  change nothing, and the previous `schema.sql` followed by the new file must give the same schema as the new
+  `schema.sql`.
 - `rw_claims.decided_at` is set exactly when the status is APPROVED or REJECTED (`ck_claims_decided`). A decision
   sets the status and `decided_at` in one statement; a withdrawal leaves it NULL. A test that fakes a decision
   sets `decided_at = UTC_TIMESTAMP(6)` too.

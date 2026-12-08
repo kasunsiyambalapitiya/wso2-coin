@@ -96,16 +96,25 @@ type LockStore interface {
 	SaveJobState(ctx context.Context, job string, st repository.JobState) error
 }
 
+// stopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
+// still have writes to land, each on a context of its own: the outbox marks a delivered email SENT (markTimeout) and
+// then hands back the rows it did not try (markTimeout again), two writes one after the other. The grace covers both,
+// and a second more so that a pair that takes all of its time still finishes inside it.
+const stopGrace = 2*markTimeout + time.Second
+
 // Runner starts and ticks the jobs.
 type Runner struct {
 	store      LockStore
 	now        func() time.Time
+	grace      time.Duration      // how long Stop waits for the runs after cancelling them
 	running    sync.WaitGroup     // one per job goroutine
 	cancelRuns context.CancelFunc // cancels the runs in progress
 }
 
 // NewRunner builds a runner.
-func NewRunner(s LockStore) *Runner { return &Runner{store: s, now: time.Now, cancelRuns: func() {}} }
+func NewRunner(s LockStore) *Runner {
+	return &Runner{store: s, now: time.Now, grace: stopGrace, cancelRuns: func() {}}
+}
 
 // Start runs every job on its own goroutine until ctx is cancelled. A run in
 // progress when ctx is cancelled is not cut short; Stop waits for it.
@@ -149,7 +158,10 @@ func (r *Runner) Start(ctx context.Context, jobs []Job) {
 
 // Stop is called after Start's ctx is cancelled. It waits for the runs in
 // progress to finish, so a cleanup run is not left halfway. When ctx ends
-// first, it cancels those runs and returns.
+// first, it cancels those runs and waits once more, for at most stopGrace: a
+// cancelled run still has to finish what it was in the middle of (the outbox
+// marks a delivered email sent), and the caller closes the database as soon as
+// Stop returns. A run still going after that is given up on and logged.
 func (r *Runner) Stop(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {
@@ -158,10 +170,19 @@ func (r *Runner) Stop(ctx context.Context) {
 	}()
 	select {
 	case <-done:
+		r.cancelRuns()
+		return
 	case <-ctx.Done():
 		slog.WarnContext(ctx, "jobs still running at the shutdown deadline; cancelling them")
 	}
 	r.cancelRuns()
+	grace := time.NewTimer(r.grace)
+	defer grace.Stop()
+	select {
+	case <-done:
+	case <-grace.C:
+		slog.Warn("jobs still running after being cancelled; giving up on them")
+	}
 }
 
 // tick runs j once if this replica holds its lock and, for a daily job, a run
