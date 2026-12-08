@@ -1,0 +1,14 @@
+$kind: http-request
+description: 'The claim is no longer WAITING: 409 state_conflict.'
+method: POST
+url: '{{baseUrl}}/claims/:claimNo/withdrawal'
+pathVariables:
+- key: claimNo
+  value: '{{claimNo}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 409', () => pm.response.to.have.status(409));
+    pm.test('errorCode is state_conflict', () => pm.expect(pm.response.json().errorCode).to.equal('state_conflict'));
+  language: text/javascript
+order: 6000

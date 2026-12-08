@@ -1,0 +1,37 @@
+name: Rewards local
+values:
+- key: baseUrl
+  value: http://localhost:8080
+  enabled: true
+  type: default
+  description: go run ./cmd/server
+- key: jwtAssertion
+  value: ''
+  enabled: true
+  type: secret
+  description: A real x-jwt-assertion, for a service reached directly (not through the Choreo gateway). Leave empty locally to use the minted token
+- key: mintLocalToken
+  value: 'true'
+  enabled: true
+  type: default
+  description: true = build an unsigned token, only when baseUrl is localhost, 127.0.0.1 or [::1] (the service must run with AUTH_TOKEN_VALIDATOR_ENABLED=false)
+- key: userEmail
+  value: you@wso2.com
+  enabled: true
+  type: default
+  description: email claim. With the fakes, any @wso2.com address is an active employee; leaver.* is a marked leaver, left.* has left, nowallet.* has no wallet, nolead.* has no lead (a Lead activity gets 409 no_lead), nohouse.* has no House (a House activity goes to People Operations)
+- key: userId
+  value: 00000000-0000-4000-8000-000000000001
+  enabled: true
+  type: default
+  description: userid claim
+- key: userFirstName
+  value: Ada
+  enabled: true
+  type: default
+  description: given_name claim
+- key: userLastName
+  value: Lovelace
+  enabled: true
+  type: default
+  description: family_name claim

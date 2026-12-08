@@ -1,0 +1,27 @@
+$kind: http-request
+description: 'Every active activity with a yearly limit, in shelf order, with how many of its slots the caller''s waiting and approved claims hold in the year (the current UTC year without ?year=). Rejected and withdrawn claims do not count, so the claims of this run hold nothing.'
+method: GET
+url: '{{baseUrl}}/users/me/limits'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    const limits = pm.response.json();
+    pm.test('Every entry has activityId, maxPerYear and used', () => {
+      pm.expect(limits).to.be.an('array');
+      limits.forEach((l) => {
+        pm.expect(l).to.have.all.keys('activityId', 'maxPerYear', 'used');
+        pm.expect(l.maxPerYear).to.be.a('number').above(0);
+        pm.expect(l.used).to.be.a('number').within(0, l.maxPerYear);
+      });
+    });
+    pm.test('The seeded activities with a yearly limit are listed', () => {
+      // house-role, onboarding-buddy and fire-marshal are the only seeded activities with a maxPerYear.
+      pm.expect(limits.map((l) => l.activityId)).to.include.members(['house-role', 'onboarding-buddy', 'fire-marshal']);
+    });
+    pm.test('Activities without a yearly limit are not listed', () => {
+      // One check each: not.include.members passes as soon as one of the ids is missing.
+      ['external-certification', 'hackathon-take-part'].forEach((id) => pm.expect(limits.map((l) => l.activityId), id).to.not.include(id));
+    });
+  language: text/javascript
+order: 1000
