@@ -516,8 +516,10 @@ sent. The lease is its own column: `next_attempt_at` is only the back-off, so a 
 holds, is queued by a retry, and one the job is sending is not. An outcome ends the lease; a job that died leaves it to lapse.
 `GET /admin/treasury` shows the pinned wallet, its balance and `low` (the balance is under
 `REWARDS_TREASURY_LOW_BALANCE`; always false for 0), and `pinState` (the guard's state). The balance is returned only while the guard is `ok`
-and transaction-service reports the pinned wallet; if it reports another one, `pinState` is `mismatch` and there is no balance. The page's
-routes are `permPeopleOps`; the retry shares the `admin` bucket. The email link to the page is `/people-ops/rewards/payments`.
+and transaction-service reports the pinned wallet; if it reports another one, `pinState` is `mismatch` and there is no balance. The page
+reads the wallet itself, so when what it sees disagrees with the guard (another wallet while the guard was `ok`, or the pinned wallet
+while it was `mismatch`, `error` or `unknown`) it makes the guard check again at once (`TreasuryGuard.Refresh`): the payments stop, or go
+on, then and not at the guard's next check, up to 10 minutes later. The page's routes are `permPeopleOps`; the retry shares the `admin` bucket. The email link to the page is `/people-ops/rewards/payments`.
 
 **Locally.** Run `make fakes` and the server with the treasury pin of the fakes (`.env.example` sets it), as in the Developer
 guide. Send a claim as `you@wso2.com`, approve it as `lead.manager@wso2.com` (Roles section): the answer's `payment` is `PENDING` at

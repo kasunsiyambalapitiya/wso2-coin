@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,9 +85,10 @@ func (f *fakeTreasuryReader) MasterBalance(context.Context) (*coins.MasterBalanc
 
 // fakePin is the treasury guard: its state is set by the test, and it counts its calls in order.
 type fakePin struct {
-	pin   string
-	state payout.TreasuryState
-	log   []string
+	pin       string
+	state     payout.TreasuryState
+	refreshTo payout.TreasuryState // the state a Refresh settles on
+	log       []string
 }
 
 func (f *fakePin) Allow(context.Context) bool {
@@ -93,8 +96,15 @@ func (f *fakePin) Allow(context.Context) bool {
 	return f.state == payout.TreasuryOK
 }
 func (f *fakePin) State() payout.TreasuryState { f.log = append(f.log, "State"); return f.state }
-func (f *fakePin) Pin() string                 { return f.pin }
-func (f *fakePin) IsPin(addr string) bool      { return strings.EqualFold(strings.TrimSpace(addr), f.pin) }
+
+// Refresh is the guard's forced check; it settles on refreshTo.
+func (f *fakePin) Refresh(context.Context) payout.TreasuryState {
+	f.log = append(f.log, "Refresh")
+	f.state = f.refreshTo
+	return f.state
+}
+func (f *fakePin) Pin() string            { return f.pin }
+func (f *fakePin) IsPin(addr string) bool { return strings.EqualFold(strings.TrimSpace(addr), f.pin) }
 
 const treasuryPin = "0xAbC0000000000000000000000000000000000001"
 
@@ -423,6 +433,7 @@ func TestTreasuryWithoutAConfirmedPin(t *testing.T) {
 	} {
 		r := newPaymentsRig(1000)
 		r.pin.state = tc.state
+		r.pin.refreshTo = tc.state // the page may make the guard check again; here the check settles on the same state
 		r.reader.balance = &coins.MasterBalance{WalletAddress: tc.reported, Balance: "1"}
 		rec := r.get("/admin/treasury")
 		got := treasuryOf(t, rec)
@@ -435,6 +446,98 @@ func TestTreasuryWithoutAConfirmedPin(t *testing.T) {
 		if strings.Contains(rec.Body.String(), other) || strings.Contains(rec.Body.String(), `"1"`) {
 			t.Errorf("%s: the other wallet or its balance is in the answer: %s", name, rec.Body)
 		}
+	}
+}
+
+// The page reads the master wallet itself, so when what it sees disagrees with the guard's state it makes the guard
+// check again (Refresh), and the payments stop, or go on, at once and not at the guard's next check: a wallet that is
+// not the pin means the guard must not be ok, and the pin again means it must not stay in mismatch, error or unknown.
+// When the page and the guard agree nothing is refreshed, so a page that is read often calls transaction-service once.
+func TestTreasuryRefreshesTheGuardWhenItDisagrees(t *testing.T) {
+	const other = "0xDeAd000000000000000000000000000000000002"
+	for name, tc := range map[string]struct {
+		state    payout.TreasuryState
+		reported string
+		refresh  bool
+	}{
+		"ok, the pin reported":              {payout.TreasuryOK, treasuryPin, false},
+		"ok, another wallet reported":       {payout.TreasuryOK, other, true},
+		"mismatch, another wallet reported": {payout.TreasuryMismatch, other, false},
+		"mismatch, the pin reported":        {payout.TreasuryMismatch, treasuryPin, true},
+		"error, the pin reported":           {payout.TreasuryError, treasuryPin, true},
+		"error, another wallet reported":    {payout.TreasuryError, other, true},
+		"unknown, the pin reported":         {payout.TreasuryUnknown, treasuryPin, true},
+		"unknown, another wallet reported":  {payout.TreasuryUnknown, other, true},
+	} {
+		r := newPaymentsRig(1000)
+		r.pin.state = tc.state
+		r.pin.refreshTo = payout.TreasuryMismatch
+		if strings.EqualFold(tc.reported, treasuryPin) {
+			r.pin.refreshTo = payout.TreasuryOK
+		}
+		r.reader.balance = &coins.MasterBalance{WalletAddress: tc.reported, Balance: "1"}
+		r.get("/admin/treasury")
+		refreshed := slices.Contains(r.pin.log, "Refresh")
+		if refreshed != tc.refresh {
+			t.Errorf("%s: guard calls %v, refreshed %v, want %v", name, r.pin.log, refreshed, tc.refresh)
+		}
+		if refreshed && r.pin.state != r.pin.refreshTo {
+			t.Errorf("%s: the guard is %s after the page, want %s", name, r.pin.state, r.pin.refreshTo)
+		}
+	}
+}
+
+// remapped is transaction-service's master wallet, which a test can remap: the guard's lookup and the page's balance
+// read both answer with it.
+type remapped struct {
+	mu     sync.Mutex
+	wallet string
+}
+
+func (r *remapped) set(w string) { r.mu.Lock(); r.wallet = w; r.mu.Unlock() }
+
+func (r *remapped) get() string { r.mu.Lock(); defer r.mu.Unlock(); return r.wallet }
+
+func (r *remapped) Treasury(context.Context) (string, error) { return r.get(), nil }
+
+func (r *remapped) MasterBalance(context.Context) (*coins.MasterBalance, error) {
+	return &coins.MasterBalance{WalletAddress: r.get(), Balance: "5000"}, nil
+}
+
+// With the real guard: after Rewards' client is remapped to a wallet that is not the pin, the first read of the
+// treasury page stops the payments (the guard's Allow, which RunDue asks before every payment, is false at once), not
+// ten minutes later at the guard's next check; and when the mapping is fixed the next read of the page lets them go
+// on at once, and shows the balance again.
+func TestTreasuryPageStopsAndResumesPayments(t *testing.T) {
+	captureLogs(t)
+	const other = "0xDeAd000000000000000000000000000000000002"
+	ctx := context.Background()
+	wallet := &remapped{wallet: treasuryPin}
+	guard := payout.NewTreasuryGuard(treasuryPin, wallet)
+	h := NewPaymentsHandler(&fakePayments{}, wallet, guard, 1000)
+	page := func() map[string]any {
+		t.Helper()
+		return treasuryOf(t, do(testRouter(poUser, http.MethodGet, "/admin/treasury", h.Treasury), http.MethodGet, "/admin/treasury", ""))
+	}
+
+	if got := page(); got["pinState"] != "ok" || got["balance"] != "5000" || !guard.Allow(ctx) {
+		t.Fatalf("before the remap: %v, allowed %v; want ok and payments allowed", got, guard.Allow(ctx))
+	}
+
+	wallet.set(other) // ops remap Rewards' client to a wallet that is not the pin, two minutes after the last check
+	if got := page(); got["pinState"] != "mismatch" || got["balance"] != nil {
+		t.Fatalf("after the remap: %v, want mismatch and no balance", got)
+	}
+	if guard.Allow(ctx) || guard.State() != payout.TreasuryMismatch {
+		t.Fatalf("after the page saw the other wallet the guard is %s and allows %v; want mismatch and no payment", guard.State(), guard.Allow(ctx))
+	}
+
+	wallet.set(treasuryPin) // the mapping is fixed
+	if got := page(); got["pinState"] != "ok" || got["balance"] != "5000" {
+		t.Fatalf("after the fix: %v, want ok and the balance", got)
+	}
+	if !guard.Allow(ctx) || guard.State() != payout.TreasuryOK {
+		t.Fatalf("after the page saw the pin again the guard is %s and allows %v; want ok and payments allowed", guard.State(), guard.Allow(ctx))
 	}
 }
 

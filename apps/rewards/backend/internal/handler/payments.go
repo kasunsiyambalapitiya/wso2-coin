@@ -61,10 +61,12 @@ type TreasuryReader interface {
 }
 
 // TreasuryPin is the treasury guard (payout.TreasuryGuard): Allow runs its check when it is due, State is the result
-// of the last one, Pin is the wallet Rewards pays from and IsPin says whether an address is that wallet.
+// of the last one, Refresh runs it now and returns the new state, Pin is the wallet Rewards pays from and IsPin says
+// whether an address is that wallet.
 type TreasuryPin interface {
 	Allow(ctx context.Context) bool
 	State() payout.TreasuryState
+	Refresh(ctx context.Context) payout.TreasuryState
 	Pin() string
 	IsPin(addr string) bool
 }
@@ -208,10 +210,13 @@ type treasuryJSON struct {
 }
 
 // Treasury answers GET /admin/treasury. It lets the guard run its check if one is due (one call) and reads its state,
-// then reads the master wallet. The balance is shown only when the state is ok and the wallet reported is the pinned
-// one; a reported wallet that is not the pinned one answers pinState mismatch, whatever the guard last saw, and no
-// balance. transaction-service failing, or answering a balance that is no decimal, is 503 coins_unavailable; the log
-// holds the status and never the body or the balance.
+// then reads the master wallet. When what the wallet shows disagrees with the state (a wallet that is not the pin
+// while the guard is not in mismatch, or the pin while the guard is not ok) it makes the guard check again (Refresh),
+// so the payments stop, or go on, at once and not at the guard's next check: the page must not say mismatch while
+// the retry job keeps paying from the wrong wallet, or say it long after the mapping is fixed. The balance is shown
+// only when the state is ok and the wallet reported is the pinned one; a reported wallet that is not the pinned one
+// answers pinState mismatch, whatever the guard last saw, and no balance. transaction-service failing, or answering a
+// balance that is no decimal, is 503 coins_unavailable; the log holds the status and never the body or the balance.
 func (h *PaymentsHandler) Treasury(c *gin.Context) {
 	ctx := c.Request.Context()
 	h.pin.Allow(ctx)
@@ -222,9 +227,17 @@ func (h *PaymentsHandler) Treasury(c *gin.Context) {
 		writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgTreasuryDown, CodeCoinsUnavailable)
 		return
 	}
+	seenPin := h.pin.IsPin(master.WalletAddress)
+	agreed := payout.TreasuryMismatch // the state a guard that saw this wallet would be in
+	if seenPin {
+		agreed = payout.TreasuryOK
+	}
+	if state != agreed {
+		state = h.pin.Refresh(ctx)
+	}
 	out := treasuryJSON{WalletAddress: h.pin.Pin(), LowBalanceThreshold: h.lowBalance, PinState: string(state)}
 	switch {
-	case !h.pin.IsPin(master.WalletAddress):
+	case !seenPin:
 		out.PinState = string(payout.TreasuryMismatch)
 	case state == payout.TreasuryOK:
 		balance, ok := new(big.Rat).SetString(master.Balance)
