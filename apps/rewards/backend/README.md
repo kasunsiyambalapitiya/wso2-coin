@@ -20,7 +20,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL, email-service (`POST /send-email`, and `GET /sent` for the last 50 emails it was given) and a token endpoint, on `127.0.0.1:8081` |
-| `cmd/seed` | `make seed`: loads the 16 activities of design §4 into an empty catalog, and does nothing to a catalog that has any category row, a retired one included (it prints `catalog: not empty, seed skipped`), so it never undoes a manager's edit; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
+| `cmd/seed` | `make seed`: loads the 16 activities of design §4 into a catalog that never had an item, and does nothing to a catalog that has any category row, a retired one included, or any catalog audit row (it prints `catalog: has or had items, seed skipped`), so it never undoes a manager's edit or gives a new item a deleted one's slug; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, and the catalog management routes under `/admin` (`AdminCatalogHandler`); `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
@@ -44,7 +44,7 @@ cp .env.example .env
 docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
   -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
-DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills an empty catalog; a catalog that has any category is left as it is
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills a catalog that never had an item; one with a category or an audit row is left as it is
 make fakes            # in another terminal: fakes on 127.0.0.1:8081
 go run ./cmd/server   # or: make build && ./server
 curl http://localhost:8080/health/dependencies
@@ -133,7 +133,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
 | `make migrate` | Applies new migrations. Needs schema-owner rights |
-| `make seed` | Fills an empty activity catalog only: a catalog that has any category is left as it is. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container, whether or not it seeded |
+| `make seed` | Fills an activity catalog that never had an item only: a catalog that has any category, or any catalog audit row, is left as it is. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container, whether or not it seeded |
 | `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
@@ -149,8 +149,9 @@ matter.
 
 - **New environment (an empty database):** run `resources/dbscripts/schema.sql` once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql`. It creates every table, records each
-  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only into
-  an empty catalog). A second run changes nothing.
+  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only when the database has no category yet; it
+  reads the categories only, where `make seed` also reads the catalog audit, which a new database has none of). Run
+  it on a new database only: a second run changes nothing while the catalog still has a category.
 - **Existing environment (made from an earlier `schema.sql`):** run the files of `resources/dbscripts/migrations/` that
   are not applied yet, in the order of their numbers, each once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/migrations/<file>.sql`. A file is
@@ -435,9 +436,11 @@ The email fake (set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS`
 ## Catalog management
 
 Catalog Managers (`AUTH_CATALOG_MANAGER_GROUPS`) change the catalog through the `/admin` routes above; nothing else
-writes it after the first seed. `make seed` fills an **empty** catalog only: a database with any category row, a retired
-one included, is left exactly as it is and the run prints `catalog: not empty, seed skipped`, so it can never undo a
-manager's edit or retire what they added. A change to the seed in `cmd/seed` therefore does not reach a catalog that
+writes it after the first seed. `make seed` fills a catalog that **never had an item** only: a database with any category
+row, a retired one included, or any row in the catalog audit, is left exactly as it is and the run prints
+`catalog: has or had items, seed skipped`, so it can never undo a manager's edit, retire what they added, or give a new
+item the slug of one a manager deleted (it would start with that item's history, at its version). A catalog whose items
+were all deleted has no category but still has its audit rows, so it is not seeded again. A change to the seed in `cmd/seed` therefore does not reach a catalog that
 already has rows; the manager makes it.
 
 **Items.** A category holds sub-categories and a sub-category holds activities, each in a shelf order that the claim
@@ -686,7 +689,7 @@ first deploy, and again for each environment:
   key failure: without it MySQL leaves the constraint name out of the error, the send cannot recognise the foreign key
   and the answer is a 500. The grants of each environment have not been checked: confirm them (`SHOW GRANTS`) before the
   first catalog write or send there. The email outbox's grants are under Email. `make seed` is for a new, empty
-  database only; on one that already has a catalog it does nothing. The category lock needs no privilege (see Catalog
+  database only; on one that has, or had, a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.

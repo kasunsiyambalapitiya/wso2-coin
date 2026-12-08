@@ -58,7 +58,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       `catalog_changed` only for a change; such a `PUT` writes no audit row and spends no version.
 - [ ] A move of an active item passes over retired siblings (`moveTarget`), and a create never reuses the slug of a
       deleted item (`newSlug` counts its audit rows).
-- [ ] `make seed` still fills an empty catalog only: nothing in `cmd/seed` upserts over, retires or deletes a row of
-      a catalog that has any category, and `SeedCatalog` runs under the category lock.
+- [ ] `make seed` still fills a catalog that never had an item only: nothing in `cmd/seed` upserts over, retires or
+      deletes a row of a catalog that has any category or any audit row, and `SeedCatalog` runs under the category lock.
 - [ ] A new catalog field is required in the create and `PUT` bodies (`nullableField` or a pointer, with a `validate`
       message) and in the `openapi.yaml` schema's `required`.

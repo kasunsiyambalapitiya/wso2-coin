@@ -11,16 +11,19 @@ import (
 	"strings"
 )
 
-const catalogHasCategories = `-- name: CatalogHasCategories :one
-SELECT EXISTS (SELECT 1 FROM rw_categories) AS not_empty
+const catalogEverHadItems = `-- name: CatalogEverHadItems :one
+SELECT EXISTS (SELECT 1 FROM rw_categories) OR EXISTS (SELECT 1 FROM rw_catalog_audit) AS used
 `
 
-// Whether the catalog has any category, a retired one included: the seed fills an empty catalog only.
-func (q *Queries) CatalogHasCategories(ctx context.Context) (bool, error) {
-	row := q.db.QueryRowContext(ctx, catalogHasCategories)
-	var not_empty bool
-	err := row.Scan(&not_empty)
-	return not_empty, err
+// Whether the catalog has, or ever had, an item: a category row, a retired one included, or a row of the catalog
+// audit, which outlives the item it describes (a delete leaves its rows). The seed fills only a catalog that never
+// had one: a seed over a catalog whose items were all deleted would give a new item the slug of a deleted one, and so
+// its history and a version above 0.
+func (q *Queries) CatalogEverHadItems(ctx context.Context) (sql.NullBool, error) {
+	row := q.db.QueryRowContext(ctx, catalogEverHadItems)
+	var used sql.NullBool
+	err := row.Scan(&used)
+	return used, err
 }
 
 const getActivity = `-- name: GetActivity :one

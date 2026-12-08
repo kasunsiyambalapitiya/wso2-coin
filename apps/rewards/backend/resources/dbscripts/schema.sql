@@ -24,9 +24,11 @@
 -- every migration it contains, and 0001 makes the install id.
 --
 -- It creates rw_applied_migrations, applies each migration in order and records it, and loads the starting
--- activity catalog right after 0001. A second run changes nothing: every table is CREATE TABLE IF NOT EXISTS, the
--- install id is kept, and the catalog is loaded only into an empty one, so a row that was deleted or changed stays
--- that way.
+-- activity catalog right after 0001. A second run changes nothing while the catalog still has a category: every
+-- table is CREATE TABLE IF NOT EXISTS, the install id is kept, and the catalog is loaded only when there is no
+-- category row, so a row that was deleted or changed stays that way. The guard reads the categories only, which is
+-- enough on the new database this script is for (no catalog audit rows can exist yet); make seed also reads the audit
+-- and so never seeds a catalog whose items were all deleted.
 --
 -- A database that already exists is not created again: run the files of dbscripts/migrations that
 -- rw_applied_migrations does not list yet, in order (README, "Database scripts for DevOps"). Afterwards
@@ -285,7 +287,8 @@ INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0001_rewards_schema
 -- Starting activity catalog (design section 4): exactly what make seed writes into an empty database, for the
 -- schema of the first migration, so a later migration that touches the catalog runs on top of it. One
 -- transaction, loaded only when rw_categories is empty, which is read once before the first insert: a run that
--- stops inside it loads nothing, and a second run never brings back a row that was deleted or changed.
+-- stops inside it loads nothing, and a second run never brings back a row that was deleted or changed while a
+-- category is left (see the header).
 START TRANSACTION;
 SET @rw_catalog_empty = (SELECT COUNT(*) = 0 FROM rw_categories);
 INSERT INTO rw_categories (id, name, caption, sort_order, active)

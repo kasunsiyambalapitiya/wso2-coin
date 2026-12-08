@@ -14,11 +14,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Command seed loads the activity catalog of design §4 (make seed) into a database that has none: it fills an
-// empty catalog and nothing else. A catalog that has any category, a retired one included, is left exactly as it
-// is and the run says so, because from the day a catalog manager can edit the catalog a second run would undo
-// their edits (a name or a coin value) and retire what they added. Nothing is upserted, retired or deleted after
-// the first run; the catalog changes through the admin API. Run it after make migrate, with the same database
+// Command seed loads the activity catalog of design §4 (make seed) into a database that has none: it fills a
+// catalog that never had an item and nothing else. A catalog that has any category, a retired one included, or any
+// catalog audit row (a manager deleted every item, but the audit stays) is left exactly as it is and the run says
+// so, because from the day a catalog manager can edit the catalog a second run would undo their edits (a name or a
+// coin value), retire what they added and give a new item the slug, history and version of a deleted one. Nothing
+// is upserted, retired or deleted after the first run; the catalog changes through the admin API. Run it after make migrate, with the same database
 // settings. With a local Azurite (EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY) it also creates the evidence
 // container, which it does on every run.
 package main
@@ -150,15 +151,15 @@ func run() error {
 	return evidenceContainer(ctx, os.Getenv)
 }
 
-// seed fills an empty catalog and says what it did on w: what it loaded, or that the catalog was not empty. It
-// reports whether it loaded anything.
+// seed fills a catalog that never had an item and says what it did on w: what it loaded, or that the catalog has or
+// had items. It reports whether it loaded anything.
 func seed(ctx context.Context, s *repository.Store, w io.Writer) (seeded bool, err error) {
 	seeded, err = s.SeedCatalog(ctx, repository.CatalogSeed{Categories: categories, Subcategories: subcategories, Activities: activities})
 	switch {
 	case err != nil:
 		return false, err
 	case !seeded:
-		_, err = fmt.Fprintln(w, "catalog: not empty, seed skipped")
+		_, err = fmt.Fprintln(w, "catalog: has or had items, seed skipped")
 	default:
 		_, err = fmt.Fprintf(w, "catalog: seeded %d categories, %d sub-categories, %d activities\n", len(categories), len(subcategories), len(activities))
 	}

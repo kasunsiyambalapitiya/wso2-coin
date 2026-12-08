@@ -116,11 +116,13 @@ user assertion in the request context so slog and the clients never import Gin.
   `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
   table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed
   (`ck_catalog_audit_*`, in `0003`): a new action needs a new migration.
-- **Catalog seed.** `make seed` (`cmd/seed`, `Store.SeedCatalog`) fills an **empty** catalog and does nothing to one
-  that has any category row, a retired or manager-made one included. The check and the writes run under the category
-  lock, so a seed cannot overtake a create of the first category. It never upserts over a manager's edit, never
-  retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the seed does
-  not reach a catalog that already has rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
+- **Catalog seed.** `make seed` (`cmd/seed`, `Store.SeedCatalog`) fills a catalog that **never had an item** and does
+  nothing to one that has any category row, a retired or manager-made one included, or any `rw_catalog_audit` row
+  (`CatalogEverHadItems`: the audit outlives the items it describes, so a catalog a manager emptied is not seeded, or
+  a seeded item would take a deleted item's slug, its history and its version). The check and the writes run under
+  the category lock, so a seed cannot overtake a create of the first category. It never upserts over a manager's
+  edit, never retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the
+  seed does not reach a catalog that already has, or had, rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).

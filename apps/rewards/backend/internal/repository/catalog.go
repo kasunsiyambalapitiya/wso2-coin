@@ -198,14 +198,16 @@ func (s *Store) SyncCatalog(ctx context.Context, seed CatalogSeed) error {
 	return s.inTx(ctx, func(q *store.Queries) error { return syncCatalog(ctx, q, seed) })
 }
 
-// SeedCatalog loads the seed into a catalog that has no category at all, and otherwise does nothing: from the day a
-// manager can edit the catalog, a run of cmd/seed must not undo their work or retire what they added. The check and
-// the writes (those of SyncCatalog) are one transaction, run under the database's category lock that every write to
-// the set of categories takes (catalog_admin_lock.go), so a seed cannot read an empty catalog while a manager's
-// create of the first category is under way and then seed over it; ErrCategorySetBusy when the lock is not free in
-// time. A retired or manager-made category counts as a catalog; only a database with no category row is seeded. No
-// audit row is written: a seeded item starts at version 0. seeded is false when the catalog was not empty. An
-// invalid seed is an error either way.
+// SeedCatalog loads the seed into a catalog that never had an item, and otherwise does nothing: from the day a
+// manager can edit the catalog, a run of cmd/seed must not undo their work or retire what they added, and must not
+// give a new item the slug of one a manager deleted (it would start with that item's audit history, at its
+// version). The check and the writes (those of SyncCatalog) are one transaction, run under the database's category
+// lock that every write to the set of categories takes (catalog_admin_lock.go), so a seed cannot read an empty
+// catalog while a manager's create of the first category is under way and then seed over it; ErrCategorySetBusy when
+// the lock is not free in time. A retired or manager-made category counts as a catalog, and so does an audit row,
+// which outlives the item it describes: only a database with no category row and no catalog audit row is seeded. No
+// audit row is written: a seeded item starts at version 0. seeded is false when the catalog was not new. An invalid
+// seed is an error either way.
 func (s *Store) SeedCatalog(ctx context.Context, seed CatalogSeed) (seeded bool, err error) {
 	if err := seed.check(); err != nil {
 		return false, err
@@ -213,12 +215,12 @@ func (s *Store) SeedCatalog(ctx context.Context, seed CatalogSeed) (seeded bool,
 	err = s.withCategoryLock(ctx, func(conn *sql.Conn) error {
 		return s.inTxOn(ctx, conn, func(q *store.Queries) error {
 			seeded = false // inTx runs this again after a deadlock
-			notEmpty, err := q.CatalogHasCategories(ctx)
+			used, err := q.CatalogEverHadItems(ctx)
 			if err != nil {
 				return err
 			}
-			if notEmpty {
-				return nil // not empty: skip
+			if used.Bool {
+				return nil // it has, or had, an item: skip
 			}
 			if err := syncCatalog(ctx, q, seed); err != nil {
 				return err
