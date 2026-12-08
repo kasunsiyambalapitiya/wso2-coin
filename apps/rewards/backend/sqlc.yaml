@@ -29,3 +29,5 @@ sql:
           rw_claim_events_type: ClaimEventType
           rw_email_outbox: EmailOutbox
           rw_email_outbox_status: EmailStatus
+          rw_catalog_audit: CatalogAudit
+          rw_catalog_audit_entity_type: CatalogEntityType

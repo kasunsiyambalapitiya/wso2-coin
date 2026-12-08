@@ -151,6 +151,8 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 			VALUES ('e-1', 'you@wso2.com', 'blob/e-1', 'f.pdf', 'application/pdf', 10)`,
 		`INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key)
 			VALUES ('claim_waiting', 'you@wso2.com', '{}', 'claim_waiting:c-1')`,
+		`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json)
+			VALUES ('ACTIVITY', 'act', 'created', 'you@wso2.com', '{}')`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -175,9 +177,10 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	// Eight at milestone 1, and the outbox's to_email; a lower bound keeps a query that matches nothing from passing.
-	if len(cols) < 9 {
-		t.Fatalf("found %d email columns, want at least 9", len(cols))
+	// Eight at milestone 1, the outbox's to_email and the catalog audit's actor_email; a lower bound keeps a query that
+	// matches nothing from passing.
+	if len(cols) < 10 {
+		t.Fatalf("found %d email columns, want at least 10", len(cols))
 	}
 
 	for _, c := range cols {
@@ -220,5 +223,42 @@ func TestApproverQueueIndexes(t *testing.T) {
 			}
 			t.Errorf("index %s covers %s, want %s", index, got, want)
 		}
+	}
+}
+
+// The catalog audit's slug and action compare byte for byte (ascii_bin, as every id does), its actor's email like
+// every stored email, and it has no foreign key: a row outlives the item it describes. Its two indexes serve an
+// item's version and history, and the list of changes by time.
+func TestCatalogAuditTable(t *testing.T) {
+	db := testdb.Open(t)
+	for column, want := range map[string]string{"entity_id": "ascii_bin", "action": "ascii_bin", "actor_email": "utf8mb4_0900_bin"} {
+		got := scalar[string](t, db, `SELECT collation_name FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit' AND column_name = ?`, column)
+		if got != want {
+			t.Errorf("rw_catalog_audit.%s is %s, want %s", column, got, want)
+		}
+	}
+	for index, want := range map[string]string{
+		"idx_catalog_audit_entity": "entity_type,entity_id,id",
+		"idx_catalog_audit_at":     "at",
+	} {
+		got := scalar[string](t, db, `SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
+			WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit' AND index_name = ? AND non_unique = 1`, index)
+		if got != want {
+			t.Errorf("index %s covers %s, want %s", index, got, want)
+		}
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM information_schema.table_constraints
+		WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit' AND constraint_type = 'FOREIGN KEY'`); n != 0 {
+		t.Errorf("rw_catalog_audit has %d foreign keys, want none", n)
+	}
+	// An action or slug that differs only by case is another one.
+	for _, id := range []string{"act", "Act"} {
+		if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email) VALUES ('ACTIVITY', ?, 'created', 'a@wso2.com')`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit WHERE entity_type = 'ACTIVITY' AND entity_id = 'act'`); n != 1 {
+		t.Errorf("entity_id = 'act' matched %d rows, want 1: the id is not compared byte for byte", n)
 	}
 }

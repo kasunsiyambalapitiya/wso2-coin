@@ -72,7 +72,7 @@ func nullInt16(p *int) sql.NullInt16 {
 	if p == nil {
 		return sql.NullInt16{}
 	}
-	return sql.NullInt16{Int16: int16(*p), Valid: true} // #nosec G115 -- SyncCatalog checks 1..127 first
+	return sql.NullInt16{Int16: int16(*p), Valid: true} // #nosec G115 -- SyncCatalog and CheckActivity check 1..127 first
 }
 
 // Catalog returns every active category with its active sub-categories and activities, in shelf order
