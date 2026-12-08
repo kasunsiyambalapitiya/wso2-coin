@@ -85,8 +85,12 @@ user assertion in the request context so slog and the clients never import Gin.
   apart, below), and never edit or delete an audit row. The locks are taken in this order and a write skips a
   step it has no use for, never reorders: (1) the category lock, a MySQL user lock named
   `rewards:<16 hex of SHA2(DATABASE())>:catalog-categories` (43 characters; per database, as the job locks are), for
-  a create, move, retire, restore or delete of a **category** (it waits 10 s, then `ErrCategorySetBusy`, 503
-  `catalog_busy`; `UpdateCategory` takes none, by design), and for the seed (`SeedCatalog`, which is no catalog write
+  a move, retire or restore of a **category** and for every **create and every delete of an item of any kind** (it
+  waits 10 s, then `ErrCategorySetBusy`, 503 `catalog_busy`; an edit takes none, by design, and nor does a move,
+  retire or restore of a sub-category or an activity). The creates and deletes take it so that a create never takes the
+  slug of an item whose delete is uncommitted: the two lock different parent rows and share no row, so without it the
+  create counts no audit row, waits on the deleted row, succeeds when the delete commits and starts at a version
+  above 1 with the old item's history (`newSlug`). The seed takes it too (`SeedCatalog`, which is no catalog write
   but must not read an empty catalog while a first category is being made); (2) the parent's row `FOR UPDATE`; (3) the
   siblings (a move locks the whole set, renumbers 1…N and swaps, not just the pair: an **active** item swaps with the
   nearest active sibling, passing over retired ones, which keep their place in the numbering, and a retired item with
@@ -104,7 +108,8 @@ user assertion in the request context so slog and the clients never import Gin.
   after, is the same 200 with the item at its current version, no audit row and no version spent). A create or
   `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
   (`nullableField` tells a field left out from a null). A deleted item's slug is never given to another: `newSlug`
-  treats an id that has any audit row as taken, so a new item is always at version 1. `SlugCandidate` returns
+  treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
+  always at version 1. `SlugCandidate` returns
   `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
   table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed
   (`ck_catalog_audit_*`, in `0003`): a new action needs a new migration.

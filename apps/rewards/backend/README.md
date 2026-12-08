@@ -414,9 +414,9 @@ A create or `PUT` that leaves out a field the contract requires (an activity's `
 field a rule refuses is 400 with its own code (`name_required`, `name_too_long`, `caption_too_long`,
 `hint_too_long`, `limit_text_too_long`, `coins_out_of_range`, `max_per_year_out_of_range`, `approver_not_allowed`); an
 unknown item or parent is 404; a stale version is 409 `version_conflict`, and the other refusals are 409 with their codes
-(`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write to the set of
-categories that cannot get the database's category lock within 10 seconds is 503 `catalog_busy` ("The catalog is busy.
-Try again in a moment."); nothing was written. Each write that changes something logs `catalog_changed` with the item's
+(`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write that takes the
+database's category lock (a create or a delete of any item, or a move, retire or restore of a category) and cannot
+get it within 10 seconds is 503 `catalog_busy` ("The catalog is busy. Try again in a moment."); nothing was written. Each write that changes something logs `catalog_changed` with the item's
 `kind`, `id` and the audit `action`, never a name or an address; a write that changed nothing logs none (see Catalog
 management).
 
@@ -479,8 +479,12 @@ version. Retire from the bottom up and restore from the top down; delete only wh
 named lock, then the parent's row (`FOR UPDATE`), then the siblings (a move), then the item's own row. A write skips a
 step it has no use for and never reorders them. The named lock is a MySQL user lock,
 `rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:catalog-categories` (43 characters, so one database does
-not hold up another on the same server), taken only by a create, move, retire, restore or delete of a **category**:
-categories have no parent row to lock, so it serialises the set. An edit of one category's fields does not take it. A
+not hold up another on the same server), taken by a move, retire or restore of a **category** (categories have no parent
+row to lock, so it serialises the set) and by every **create and every delete, of any kind**. The creates and deletes
+take it because a new item's id is checked against the audit (a deleted item's id is never given to another) and a
+create and a delete of the same id under two parents lock different rows: without the lock the create could count no
+audit row, wait for the delete, succeed when it commits and start above version 1 with the old item's history. An edit
+of any item's fields, and the move, retire and restore of a sub-category or an activity, do not take it. A
 write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothing; the caller tries again. `make seed`
 takes it too, so it cannot read an empty catalog while a manager creates the first category and then seed over it. The
 lock belongs to the connection, which is dropped, not pooled, if its release fails.

@@ -767,7 +767,7 @@ paths:
   /admin/categories:
     post:
       summary: "Add a category"
-      description: "Adds a category at the end of the shelf. Its id is the slug of its name (lower-case ASCII, accents dropped, other characters as hyphens; a slug that is taken, or that a deleted item had, gets -2 up to -20, then eight hex digits, so an id is never given to a second item; a name with no Latin letter gets category- and eight hex digits). The name is trimmed and must be 1 to 120 characters, the caption at most 200. The answer is the new category with no sub-categories. A write to the set of categories takes the database's category lock; one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Adds a category at the end of the shelf. Its id is the slug of its name (lower-case ASCII, accents dropped, other characters as hyphens; a slug that is taken, or that a deleted item had, gets -2 up to -20, then eight hex digits, so an id is never given to a second item; a name with no Latin letter gets category- and eight hex digits). The name is trimmed and must be 1 to 120 characters, the caption at most 200. The answer is the new category with no sub-categories. A write to the set of categories takes the database's category lock, as does every create and delete of any kind; one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       requestBody:
         required: true
         content:
@@ -864,7 +864,7 @@ paths:
           "$ref": "#/components/responses/Error"
     delete:
       summary: "Delete a category"
-      description: "Removes the category for good, only when it has no sub-category at all, a retired one included (409 has_children). Delete the items under it first. The change history of the item stays. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Removes the category for good, only when it has no sub-category at all, a retired one included (409 has_children). Delete the items under it first. The change history of the item stays. A delete of any kind takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       parameters:
         - "$ref": "#/components/parameters/CatalogId"
         - "$ref": "#/components/parameters/CatalogVersionQuery"
@@ -1027,7 +1027,7 @@ paths:
   /admin/subcategories:
     post:
       summary: "Add a sub-category"
-      description: "Adds a sub-category at the end of its category. Its id is the slug of its name, as for a category (an id a deleted sub-category had is not given again). The name is trimmed and must be 1 to 120 characters. The answer is the new sub-category with no activities. An unknown category is 404, a retired one 409 parent_retired. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Adds a sub-category at the end of its category. Its id is the slug of its name, as for a category (an id a deleted sub-category had is not given again). The name is trimmed and must be 1 to 120 characters. The answer is the new sub-category with no activities. An unknown category is 404, a retired one 409 parent_retired. A create, and a delete of any kind, takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       requestBody:
         required: true
         content:
@@ -1079,6 +1079,8 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
   /admin/subcategories/{id}:
     put:
       summary: "Edit a sub-category"
@@ -1134,7 +1136,7 @@ paths:
           "$ref": "#/components/responses/Error"
     delete:
       summary: "Delete a sub-category"
-      description: "Removes the sub-category for good, only when it has no activity at all, a retired one included (409 has_children). Delete the items under it first. The change history of the item stays. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Removes the sub-category for good, only when it has no activity at all, a retired one included (409 has_children). Delete the items under it first. The change history of the item stays. A delete of any kind takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       parameters:
         - "$ref": "#/components/parameters/CatalogId"
         - "$ref": "#/components/parameters/CatalogVersionQuery"
@@ -1163,6 +1165,8 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
   /admin/subcategories/{id}/move:
     post:
       summary: "Move a sub-category up or down"
@@ -1289,7 +1293,7 @@ paths:
   /admin/activities:
     post:
       summary: "Add an activity"
-      description: "Adds an activity at the end of its sub-category. Its id is the slug of its name, as for a category (an id a deleted activity had is not given again). The texts are trimmed; the name is 1 to 200 characters, the hint at most 300 and the limit wording at most 60 (a blank hint or limit wording is stored as none), coins 1 to 10,000, maxPerYear 1 to 127 or null for no yearly limit. approver is any kind but AUTOMATIC, which the system adds (tenure) and no write can set. hackathon puts the activity in the hackathon group, where a claim counts once per hackathon. The answer is the new activity. An unknown sub-category is 404, a retired one 409 parent_retired. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Adds an activity at the end of its sub-category. Its id is the slug of its name, as for a category (an id a deleted activity had is not given again). The texts are trimmed; the name is 1 to 200 characters, the hint at most 300 and the limit wording at most 60 (a blank hint or limit wording is stored as none), coins 1 to 10,000, maxPerYear 1 to 127 or null for no yearly limit. approver is any kind but AUTOMATIC, which the system adds (tenure) and no write can set. hackathon puts the activity in the hackathon group, where a claim counts once per hackathon. The answer is the new activity. An unknown sub-category is 404, a retired one 409 parent_retired. A create, and a delete of any kind, takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       requestBody:
         required: true
         content:
@@ -1341,6 +1345,8 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
   /admin/activities/{id}:
     put:
       summary: "Edit an activity"
@@ -1396,7 +1402,7 @@ paths:
           "$ref": "#/components/responses/Error"
     delete:
       summary: "Delete an activity"
-      description: "Removes the activity for good, only when no claim ever used it; one that was used can only be retired (409 in_use). The change history of the item stays. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Removes the activity for good, only when no claim ever used it; one that was used can only be retired (409 in_use). The change history of the item stays. The version is in the query, since a DELETE has no body. A delete of any kind takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       parameters:
         - "$ref": "#/components/parameters/CatalogId"
         - "$ref": "#/components/parameters/CatalogVersionQuery"
@@ -1425,6 +1431,8 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
   /admin/activities/{id}/move:
     post:
       summary: "Move an activity up or down"
@@ -1631,7 +1639,7 @@ components:
             enum:
               - "no-store"
     CatalogBusy:
-      description: "catalog_busy: another write to the set of categories held the database's category lock for 10 seconds (\"The catalog is busy. Try again in a moment.\"). Nothing was written; try again"
+      description: "catalog_busy: another write that takes the database's category lock (a create or a delete of any item, or a move, retire or restore of a category) held it for 10 seconds (\"The catalog is busy. Try again in a moment.\"). Nothing was written; try again"
       headers:
         Cache-Control:
           schema:

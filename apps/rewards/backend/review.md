@@ -47,8 +47,9 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] Every new email column has its lower-case CHECK (`ck_<table>_<column>_lower`) and a row in
       `TestStoredEmailsAreLowerCase`.
 - [ ] Every catalog write (create, edit, move, retire, restore, delete) goes through `catalogTx` or `categorySetTx`: it
-      takes its locks in the order of `catalog_admin_lock.go` (category lock, parent row, siblings, item row), checks
-      the version, writes and audits in one transaction. A write that skips the audit, edits or deletes an audit row,
+      takes its locks in the order of `catalog_admin_lock.go` (category lock, parent row, siblings, item row; every
+      create and every delete takes the category lock, so a create never takes the slug of an item whose delete is under
+      way), checks the version, writes and audits in one transaction. A write that skips the audit, edits or deletes an audit row,
       or takes the locks in another order fails this item.
 - [ ] A catalog delete checks for claims (an activity) or children (a category, a sub-category) under the item's row
       lock, never before it, so a delete and a first claim cannot both succeed.
