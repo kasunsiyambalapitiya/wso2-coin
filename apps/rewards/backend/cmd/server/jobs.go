@@ -58,6 +58,19 @@ func warnJobsDisabled() {
 		"and a retry by hand only queues, until jobs run on a replica again")
 }
 
+// warnEmailJobsDisabled is the startup WARN for email on while JOBS_ENABLED=false. Queueing does not depend on the
+// jobs (they can be on for one replica only, and that replica sends what every replica queued), so a replica with
+// them off still queues, and when no replica has them on nothing is sent and the emails wait; turning jobs on later
+// sends all that waited at once. mailer is the email sender, nil when email is off, and then nothing is queued and
+// nothing is said. The line holds no address.
+func warnEmailJobsDisabled(mailer notifications.Sender) {
+	if mailer == nil {
+		return
+	}
+	slog.Warn("email_jobs_disabled", "detail", "email is on but background jobs are off on this replica: emails are queued and "+
+		"this replica sends none; they wait until a replica runs the jobs (JOBS_ENABLED), and then all of them go out at once")
+}
+
 // jobStore is what the jobs read and write: the evidence cleanup's rows, the email outbox, to send from and to
 // delete from, and the failing payments the digest reads (repository.Store).
 type jobStore interface {

@@ -46,7 +46,10 @@ type fakeOutbox struct {
 	reasons []string // EmailRetry's and EmailFailed's, in call order
 
 	// EmailSent, like a database, refuses a context that is done; sentTimeout is the time the last one had left.
-	sentTimeout time.Duration
+	// EmailRetry and EmailFailed do the same; outcomeTimeout is the time the last of either had left.
+	sentTimeout    time.Duration
+	outcomeTimeout time.Duration
+	beforeWrite    func() // runs as EmailSent, EmailRetry or EmailFailed starts: a test's way to cancel the run just then
 
 	// ReleaseEmails: the rows the run handed back, in call order, and what it answers.
 	released    [][]int64
@@ -62,6 +65,9 @@ func (f *fakeOutbox) ClaimDueEmails(context.Context) ([]repository.OutboxEmail, 
 	return f.emails, f.claimed
 }
 func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
+	if f.beforeWrite != nil {
+		f.beforeWrite()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -71,15 +77,36 @@ func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
 	f.sent = append(f.sent, id)
 	return f.marked
 }
-func (f *fakeOutbox) EmailRetry(_ context.Context, id int64, next time.Time, reason string) error {
+func (f *fakeOutbox) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
+	if err := f.outcomeContext(ctx); err != nil {
+		return err
+	}
 	f.retry[id] = next
 	f.reasons = append(f.reasons, reason)
 	return f.marked
 }
-func (f *fakeOutbox) EmailFailed(_ context.Context, id int64, reason string) error {
+func (f *fakeOutbox) EmailFailed(ctx context.Context, id int64, reason string) error {
+	if err := f.outcomeContext(ctx); err != nil {
+		return err
+	}
 	f.failed = append(f.failed, id)
 	f.reasons = append(f.reasons, reason)
 	return f.marked
+}
+
+// outcomeContext is a retry or a failure write meeting its context: refused when it is done, else its time left is
+// kept.
+func (f *fakeOutbox) outcomeContext(ctx context.Context) error {
+	if f.beforeWrite != nil {
+		f.beforeWrite()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		f.outcomeTimeout = time.Until(d)
+	}
+	return nil
 }
 
 func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
@@ -97,6 +124,7 @@ func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
 // after each send is taken (a test's way to cancel the run or move a clock).
 type mailSender struct {
 	err      error
+	failWith func(n int) error // the error of the nth send (counting from 1), when it is not nil; err otherwise
 	onSend   func()
 	subjects []string
 	to       [][]string
@@ -110,6 +138,11 @@ func (m *mailSender) SendEmail(_ context.Context, to, _, _, replyTo []string, su
 	m.subjects = append(m.subjects, subject)
 	m.to = append(m.to, to)
 	m.replyTo = append(m.replyTo, replyTo)
+	if m.failWith != nil {
+		if err := m.failWith(len(m.subjects)); err != nil {
+			return err
+		}
+	}
 	return m.err
 }
 
@@ -433,5 +466,165 @@ func TestOutboxRunReleasesNothingWhenEveryRowWasTried(t *testing.T) {
 	o.now = func() time.Time { return clock }
 	if err := o.Run(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("Run = %v, want the failed hand-back as its error", err)
+	}
+}
+
+// batchOf is n due emails with ids 1..n, none tried before.
+func batchOf(n int) []repository.OutboxEmail {
+	var list []repository.OutboxEmail
+	for i := range n {
+		list = append(list, waitingEmail(int64(i+1), "lead@wso2.com", 0))
+	}
+	return list
+}
+
+// The lease counted a try for every row of the batch, so a run that ends early, whatever the reason, hands back each
+// row it did not try, or the row loses a try (and waits out the lease) without a send. A shutdown that cancels the
+// run during a send is the case: the send in flight was cut off, so it was not tried either (a send that fails
+// because the run's context is done is not a failed send), and it goes back with the rest, tries unchanged.
+func TestOutboxRunCancelledHandsBackTheRowsItDidNotTry(t *testing.T) {
+	lines := logLines(t)
+	store := newFakeOutbox(batchOf(5)...)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The first send goes through; the shutdown deadline comes during the second, which then fails as cancelled.
+	sends := 0
+	sender := &mailSender{onSend: func() {
+		if sends++; sends == 2 {
+			cancel()
+		}
+	}, failWith: func(n int) error {
+		if n == 2 {
+			return fmt.Errorf("send: %w", context.Canceled)
+		}
+		return nil
+	}}
+	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(ctx); err != nil {
+		t.Fatalf("Run = %v, want a clean stop: the rows are safe", err)
+	}
+	if !slices.Equal(store.sent, []int64{1}) {
+		t.Fatalf("sent %v, want only row 1 marked SENT", store.sent)
+	}
+	if want := [][]int64{{2, 3, 4, 5}}; !slices.EqualFunc(store.released, want, slices.Equal[[]int64]) {
+		t.Fatalf("released %v, want one hand-back of %v: the cut-off send and the three after it", store.released, want[0])
+	}
+	if len(store.retry) != 0 || len(store.failed) != 0 || len(store.reasons) != 0 {
+		t.Fatalf("retry %v, failed %v: a send cut off by the shutdown is neither", store.retry, store.failed)
+	}
+	if len(sender.subjects) != 2 {
+		t.Fatalf("%d sends, want 2: nothing starts after the cancellation", len(sender.subjects))
+	}
+	if store.releaseDone <= 0 || store.releaseDone > markTimeout {
+		t.Fatalf("the hand-back had %v left, want a timeout of its own of at most %v", store.releaseDone, markTimeout)
+	}
+	var stop []map[string]any
+	for _, l := range lines() {
+		if l["msg"] == "outbox_send_retry" || l["msg"] == "outbox_failed" {
+			t.Errorf("logged %v, want no retry or failure for a send the shutdown cut off", l)
+		}
+		if l["msg"] == "outbox_run_cancelled" {
+			stop = append(stop, l)
+		}
+	}
+	if len(stop) != 1 || stop[0]["level"] != "WARN" || stop[0]["left"] != float64(4) || len(stop[0]) != 4 {
+		t.Fatalf("log = %v, want one WARN outbox_run_cancelled with the count left (4) and nothing else", stop)
+	}
+}
+
+// A run cancelled before its first send hands back the whole batch and sends nothing.
+func TestOutboxRunCancelledBeforeTheFirstSend(t *testing.T) {
+	captureLogs(t)
+	store := newFakeOutbox(batchOf(3)...)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sender := &mailSender{}
+	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.subjects) != 0 || !slices.EqualFunc(store.released, [][]int64{{1, 2, 3}}, slices.Equal[[]int64]) {
+		t.Fatalf("%d sends, released %v; want none sent and all 3 handed back", len(sender.subjects), store.released)
+	}
+}
+
+// A store error ends the run and is returned, and the rows after the one it failed on go back too: they were
+// leased and counted a try each, and the run will not get to them. The row it failed on was tried (its send went
+// out, or it could not be rendered), so it is left to the lease, as before.
+func TestOutboxRunStoreErrorHandsBackTheRowsLeft(t *testing.T) {
+	captureLogs(t)
+	boom := errors.New("db down")
+	for name, tc := range map[string]struct {
+		sendErr error // the email service's answer
+		emails  func() []repository.OutboxEmail
+		want    string // the write that fails
+	}{
+		"the mark of a delivered email": {nil, func() []repository.OutboxEmail { return batchOf(4) }, "EmailSent"},
+		"the retry of a failed send":    {errors.New("email service is down"), func() []repository.OutboxEmail { return batchOf(4) }, "EmailRetry"},
+		"the final failure of a send": {errors.New("email service is down"), func() []repository.OutboxEmail {
+			list := batchOf(4)
+			for i := range list {
+				list[i].Attempts = 5
+			}
+			return list
+		}, "EmailFailed"},
+		"the failure of a row that cannot be rendered": {nil, func() []repository.OutboxEmail {
+			list := batchOf(4)
+			list[0].Template = "nope"
+			return list
+		}, "EmailFailed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeOutbox(tc.emails()...)
+			store.marked = boom
+			sender := &mailSender{err: tc.sendErr}
+			err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background())
+			if !errors.Is(err, boom) {
+				t.Fatalf("%s failed: Run = %v, want the store's error", tc.want, err)
+			}
+			if want := [][]int64{{2, 3, 4}}; !slices.EqualFunc(store.released, want, slices.Equal[[]int64]) {
+				t.Fatalf("released %v, want one hand-back of %v: row 1 was tried, the rest were not", store.released, want[0])
+			}
+		})
+	}
+}
+
+// A hand-back that fails after a store error does not hide it: the run's error holds both.
+func TestOutboxRunStoreErrorAndAFailedHandBack(t *testing.T) {
+	captureLogs(t)
+	boom, cut := errors.New("db down"), errors.New("db still down")
+	store := newFakeOutbox(batchOf(3)...)
+	store.marked, store.releaseErr = boom, cut
+	err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(context.Background())
+	if !errors.Is(err, boom) || !errors.Is(err, cut) {
+		t.Fatalf("Run = %v, want the mark's error and the hand-back's", err)
+	}
+}
+
+// The retry and the failure of a send are written on a context of their own, as the mark of a delivered email is: the
+// shutdown deadline can come just as the write starts (here, the fake cancels the run as the write begins), and the
+// outcome of a send that really happened must still land. A send that failed because of the cancellation is a
+// different case (above).
+func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
+	captureLogs(t)
+	for name, attempts := range map[string]int{"retry": 0, "failure": 5} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", attempts), waitingEmail(2, "lead@wso2.com", attempts))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store.beforeWrite = cancel
+			sender := &mailSender{err: apierror.New(500, nil)}
+			if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(ctx); err != nil {
+				t.Fatalf("Run = %v, want the outcome written", err)
+			}
+			if len(store.retry)+len(store.failed) != 1 {
+				t.Fatalf("retry %v, failed %v; want the outcome of row 1", store.retry, store.failed)
+			}
+			if store.outcomeTimeout <= 0 || store.outcomeTimeout > markTimeout {
+				t.Fatalf("the write had %v left, want a timeout of its own of at most %v", store.outcomeTimeout, markTimeout)
+			}
+			// Row 2 was not tried: the cancellation came after row 1's send, so the run stops and hands it back.
+			if !slices.EqualFunc(store.released, [][]int64{{2}}, slices.Equal[[]int64]) {
+				t.Fatalf("released %v, want row 2 handed back", store.released)
+			}
+		})
 	}
 }

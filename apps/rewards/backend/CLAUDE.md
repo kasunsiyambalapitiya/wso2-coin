@@ -14,7 +14,7 @@ outbox job are Rewards' own. Rewards-only so far, to carry over when the copies 
 `httpsec.RefuseRedirects` (both upstream clients refuse redirects, on the token client too; the email client's two
 included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
 probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
-email is off (`repository.enqueue`).
+email is off (`repository.enqueue`), and the debug redirect's replacement of the Reply-To by the debug addresses.
 
 ## Layout and layering
 
@@ -159,10 +159,13 @@ user assertion in the request context so slog and the clients never import Gin.
   30 seconds after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
   date>` key) are built whenever jobs are on. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
-  always at least one job, and `JOBS_ENABLED=false` turns them all off, `payment_retry` too: it is the only payer, so with jobs
+   always at least one job, and `JOBS_ENABLED=false` turns them all off, `payment_retry` too: it is the only payer, so with jobs
   off on every replica no payment is made (approvals stay PENDING, a retry by hand only queues) until a replica runs the jobs
-  again, and `main` logs one `jobs_disabled` WARN (`warnJobsDisabled`) when it happens. A new job goes in `backgroundJobs`, uses the
-  per-database lock through the runner and logs failures through `apierror.LogSafe`, as the runner does.
+  again, and `main` logs one `jobs_disabled` WARN (`warnJobsDisabled`) when it happens. Queueing does not follow the jobs
+  (they can be on for one replica only), so email on with jobs off also logs one `email_jobs_disabled` WARN
+  (`warnEmailJobsDisabled`): the emails wait, and go out together when a replica runs the jobs. A new job goes in
+  `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
+  the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
   `stopGrace` (6 s, longer than the 5 s `markTimeout` of the outbox's mark) before `main` closes the database. User
   locks are server-wide, so the lock name carries the database
@@ -179,8 +182,8 @@ user assertion in the request context so slog and the clients never import Gin.
   `email_outbox` (`jobs.Outbox`) sends what the outbox holds. `email_outbox_retention` (`jobs.OutboxRetention`)
   deletes SENT and FAILED rows created more than 30 days ago (500 a run; they hold an address and a name, and the
   claim's history is the record); the hourly scan needs no index. Their logs carry the outbox id and the template,
-  or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_pruned`), and
-  `err` (a `LogSafe` reason) on a retry or a failure; never an address, a subject or a body.
+  or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_run_cancelled`,
+  `outbox_pruned`), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
@@ -192,10 +195,15 @@ user assertion in the request context so slog and the clients never import Gin.
   note, link, file or wallet. Payloads and addresses are never logged; the job logs the id and the template. The
   outbox is at-least-once: `jobs.Outbox` leases a batch, marks a delivered row SENT on a context that outlives a
   cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
-  sends). The lease counts an attempt for every row it takes, so a run that stops before the lease ends hands the
-  rows it never tried back in one statement (`ReleaseEmails`: attempt returned, due at once); only a made send uses
-  a try. The three outcome queries change a PENDING row only, so a late outcome never moves a SENT or FAILED row.
-  A FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member who sends a People
+  sends). The lease counts an attempt for every row it takes, so a run that ends early (the lease nearly over, the
+  run's context cancelled at a shutdown, a store error) hands the rows it never tried back in one statement
+  (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once); only a made send uses a
+  try, and a send that failed because the run's context is done was cut off, so it goes back too. The outcome writes
+  (SENT, retry, FAILED) and the hand-back run on a context of their own (`WithoutCancel` + `markTimeout`), so a
+  cancelled run still lands them. The email client's timeout is `min(UPSTREAM_TIMEOUT, 30 s)` (`emailTimeout` in
+  `cmd/server`), under `outboxLeaseMargin`, so the send in flight at the lease cut has ended by the end of the
+  lease. The three outcome queries change a PENDING row only, so a late outcome never moves a SENT or FAILED row. A
+  FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member who sends a People
   Operations or House claim that is routed to their own list gets its `claim_waiting` email: the backend cannot list
   a group's members, so it cannot leave them out. M8 still holds, since the queues and the decisions exclude a
   person's own claim. A new template is a file in `internal/notifications/templates`, a name in `loadTemplates`, a
