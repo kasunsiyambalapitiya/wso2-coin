@@ -657,3 +657,115 @@ func TestFailedDigest(t *testing.T) {
 		t.Fatalf("digests = %+v, want a second for the next day with all four failing payments (oldest first)", got)
 	}
 }
+
+// The same, end to end on MySQL: a claim that was withdrawn while its email waited (an outage) gets no email, its row
+// is settled FAILED with the reason, and the email of a claim that still waits goes out as usual.
+func TestOutboxJobSkipsTheWaitingEmailOfAWithdrawnClaimOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	ctx := context.Background()
+	if err := s.SyncCatalog(ctx, fireMarshal); err != nil {
+		t.Fatal(err)
+	}
+	send := func(email string) *repository.Claim {
+		t.Helper()
+		c, err := s.InsertClaim(ctx, repository.NewClaim{
+			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@wso2.com",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	withdrawn, waiting := send("sam@wso2.com"), send("kim@wso2.com")
+	if _, err := s.WithdrawClaim(ctx, "sam@wso2.com", withdrawn.ClaimNo, "Sam Fernando"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	captureLogs(t)
+
+	sender := &sentTo{}
+	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.to) != 1 {
+		t.Fatalf("%d emails sent, want 1: the withdrawn claim's is skipped", len(sender.to))
+	}
+	state := func(c *repository.Claim) (status, reason string) {
+		t.Helper()
+		var r sql.NullString
+		if err := db.QueryRow(`SELECT status, last_error FROM rw_email_outbox WHERE dedupe_key = ?`, "claim_waiting:"+c.ID).Scan(&status, &r); err != nil {
+			t.Fatal(err)
+		}
+		return status, r.String
+	}
+	if st, reason := state(withdrawn); st != "FAILED" || reason != repository.StaleWaitingReason {
+		t.Errorf("the withdrawn claim's row is %s with %q, want FAILED with %q", st, reason, repository.StaleWaitingReason)
+	}
+	if st, _ := state(waiting); st != "SENT" {
+		t.Errorf("the waiting claim's row is %s, want SENT", st)
+	}
+}
+
+// The same for an approved claim, which exists once payouts do (the approval queues the payment, and its own email
+// comes only with the payment): the waiting email that sat in the outbox while the claim was approved is not sent, its
+// row is settled FAILED with the reason, and the email of a claim that still waits goes out as usual.
+func TestOutboxJobSkipsTheWaitingEmailOfAnApprovedClaimOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	ctx := context.Background()
+	if err := s.SyncCatalog(ctx, fireMarshal); err != nil {
+		t.Fatal(err)
+	}
+	send := func(email string) *repository.Claim {
+		t.Helper()
+		c, err := s.InsertClaim(ctx, repository.NewClaim{
+			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@wso2.com",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	approved, waiting := send("sam@wso2.com"), send("kim@wso2.com")
+	got, err := s.ApproveClaim(ctx, approved.ID, approved.Version, repository.Decider{Email: "po@wso2.com", Name: "Pat Ops"}, "rewards:claim:"+approved.ID)
+	if err != nil || got.Status != "APPROVED" {
+		t.Fatalf("approve = %+v, %v", got, err)
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	captureLogs(t)
+
+	sender := &sentTo{}
+	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.to) != 1 {
+		t.Fatalf("%d emails sent, want 1: the approved claim's waiting email is skipped", len(sender.to))
+	}
+	state := func(c *repository.Claim) (status, reason string) {
+		t.Helper()
+		var r sql.NullString
+		if err := db.QueryRow(`SELECT status, last_error FROM rw_email_outbox WHERE dedupe_key = ?`, "claim_waiting:"+c.ID).Scan(&status, &r); err != nil {
+			t.Fatal(err)
+		}
+		return status, r.String
+	}
+	if st, reason := state(approved); st != "FAILED" || reason != repository.StaleWaitingReason {
+		t.Errorf("the approved claim's row is %s with %q, want FAILED with %q", st, reason, repository.StaleWaitingReason)
+	}
+	if st, _ := state(waiting); st != "SENT" {
+		t.Errorf("the waiting claim's row is %s, want SENT", st)
+	}
+}

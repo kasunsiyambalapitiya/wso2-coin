@@ -195,7 +195,8 @@ user assertion in the request context so slog and the clients never import Gin.
   deletes SENT and FAILED rows created more than 30 days ago (500 a run; they hold an address and a name, and the
   claim's history is the record); the hourly scan needs no index. Their logs carry the outbox id and the template,
   or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_run_cancelled`,
-  `outbox_pruned`), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a subject or a body.
+  `outbox_skipped`, `outbox_pruned`), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
+  subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
@@ -215,12 +216,16 @@ user assertion in the request context so slog and the clients never import Gin.
   (SENT, retry, FAILED) and the hand-back run on a context of their own (`WithoutCancel` + `markTimeout`), so a
   cancelled run still lands them. The email client's timeout is `min(UPSTREAM_TIMEOUT, 30 s)` (`emailTimeout` in
   `cmd/server`), under `outboxLeaseMargin`, so the send in flight at the lease cut has ended by the end of the
-  lease. The three outcome queries change a PENDING row only, so a late outcome never moves a SENT or FAILED row. A
-  FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member who sends a People
-  Operations or House claim that is routed to their own list gets its `claim_waiting` email: the backend cannot list
-  a group's members, so it cannot leave them out. M8 still holds, since the queues and the decisions exclude a
-  person's own claim. A new template is a file in `internal/notifications/templates`, a name in `loadTemplates`, a
-  payload type and a case in `notifications.Render`.
+  lease. A claim_waiting row is checked just before its send (`Store.SkipStaleEmail`, one statement: the claim's id
+  is the dedupe key after `claim_waiting:`, so a change to that key breaks it, and an integration test pins it):
+  when the claim is no longer WAITING (withdrawn, rejected, approved) the row is settled FAILED with
+  `StaleWaitingReason` (`skipped: ...`, which the README's re-queue statement leaves out) and not sent; a row whose
+  claim is not found is sent. The three outcome queries change a PENDING row only, so a late outcome never moves a
+  SENT or FAILED row. A FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member
+  who sends a People Operations or House claim that is routed to their own list gets its `claim_waiting` email: the
+  backend cannot list a group's members, so it cannot leave them out. M8 still holds, since the queues and the
+  decisions exclude a person's own claim. A new template is a file in `internal/notifications/templates`, a name in
+  `loadTemplates`, a payload type and a case in `notifications.Render`.
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`

@@ -571,3 +571,88 @@ func TestEmailOffQueuesNothing(t *testing.T) {
 		t.Errorf("a store with email off logged a skip: %s", logs.String())
 	}
 }
+
+// SkipStaleEmail settles the claim_waiting email of a claim that is no longer WAITING, in one statement: the
+// withdrawn claim's, the rejected one's and an approved one's, and nothing else. The row is FAILED
+// with its reason; a waiting claim's row, a row whose claim cannot be found, a row of another template and a row
+// that is not PENDING any more are left alone; and asking twice settles once.
+func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
+	db, s := openEmailClaims(t)
+	ctx := context.Background()
+	waiting, err := send(s, notified(t, s, claimant, "external-certification", "2027-03-02", "lead@wso2.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withdrawn, err := send(s, notified(t, s, claimant, "fire-marshal", "2027-03-02", "people-ops@wso2.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := send(s, notified(t, s, "kim@wso2.com", "external-certification", "2027-03-02", "lead@wso2.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := send(s, notified(t, s, "lee@wso2.com", "external-certification", "2027-03-02", "lead@wso2.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := withdraw(s, claimant, withdrawn.ClaimNo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reject(s, rejected, nimal); err != nil {
+		t.Fatal(err)
+	}
+	// The approval is the real one (ApproveClaim, which also queues the payment); TestSkipStaleEmailOfAnApprovedClaim
+	// follows it through the outbox job.
+	if _, err := s.ApproveClaim(ctx, approved.ID, approved.Version, repository.Decider{Email: "kamal@wso2.com", Name: "Kamal Dias"}, "rewards:claim:"+approved.ID); err != nil {
+		t.Fatal(err)
+	}
+	rowID := func(key string) int64 {
+		return scalar[int64](t, db, `SELECT id FROM rw_email_outbox WHERE dedupe_key = ?`, key)
+	}
+	status := func(id int64) string {
+		return scalar[string](t, db, `SELECT status FROM rw_email_outbox WHERE id = ?`, id)
+	}
+
+	for name, c := range map[string]*repository.Claim{"withdrawn": withdrawn, "rejected": rejected, "approved": approved} {
+		id := rowID("claim_waiting:" + c.ID)
+		if skipped, err := s.SkipStaleEmail(ctx, id); err != nil || !skipped {
+			t.Fatalf("%s claim: SkipStaleEmail = %v, %v; want it settled", name, skipped, err)
+		}
+		if st, reason := status(id), scalar[string](t, db, `SELECT last_error FROM rw_email_outbox WHERE id = ?`, id); st != "FAILED" || reason != repository.StaleWaitingReason {
+			t.Errorf("%s claim: row is %s with %q, want FAILED with %q", name, st, reason, repository.StaleWaitingReason)
+		}
+		if skipped, err := s.SkipStaleEmail(ctx, id); err != nil || skipped {
+			t.Errorf("%s claim: asked again, SkipStaleEmail = %v, %v; want false, the row is settled", name, skipped, err)
+		}
+	}
+
+	// A claim that still waits keeps its email.
+	id := rowID("claim_waiting:" + waiting.ID)
+	if skipped, err := s.SkipStaleEmail(ctx, id); err != nil || skipped || status(id) != "PENDING" {
+		t.Fatalf("waiting claim: SkipStaleEmail = %v, %v, row %s; want false and PENDING", skipped, err, status(id))
+	}
+	// The email about a rejection is not the waiting email: it is not touched, whatever the claim's state.
+	id = rowID("claim_rejected:" + rejected.ID)
+	if skipped, err := s.SkipStaleEmail(ctx, id); err != nil || skipped || status(id) != "PENDING" {
+		t.Fatalf("claim_rejected row: SkipStaleEmail = %v, %v, row %s; want false and PENDING", skipped, err, status(id))
+	}
+	// A waiting email whose claim cannot be found is sent as it is, and an unknown row is nothing.
+	if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-9999"}, "claim_waiting:no-such-claim"); err != nil {
+		t.Fatal(err)
+	}
+	id = rowID("claim_waiting:no-such-claim")
+	if skipped, err := s.SkipStaleEmail(ctx, id); err != nil || skipped || status(id) != "PENDING" {
+		t.Fatalf("no such claim: SkipStaleEmail = %v, %v, row %s; want false and PENDING", skipped, err, status(id))
+	}
+	if skipped, err := s.SkipStaleEmail(ctx, 987654); err != nil || skipped {
+		t.Fatalf("no such row: SkipStaleEmail = %v, %v; want false", skipped, err)
+	}
+	// A SENT row of a withdrawn claim is not moved either.
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET status = 'SENT', sent_at = NOW(6) WHERE dedupe_key = ?`, "claim_waiting:"+withdrawn.ID); err != nil {
+		t.Fatal(err)
+	}
+	id = rowID("claim_waiting:" + withdrawn.ID)
+	if skipped, err := s.SkipStaleEmail(ctx, id); err != nil || skipped || status(id) != "SENT" {
+		t.Fatalf("SENT row: SkipStaleEmail = %v, %v, row %s; want false and SENT", skipped, err, status(id))
+	}
+}
