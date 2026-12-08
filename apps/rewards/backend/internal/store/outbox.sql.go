@@ -216,3 +216,27 @@ func (q *Queries) ReleaseEmails(ctx context.Context, arg ReleaseEmailsParams) er
 	_, err := q.db.ExecContext(ctx, query, queryParams...)
 	return err
 }
+
+const skipStaleWaitingEmail = `-- name: SkipStaleWaitingEmail :execrows
+UPDATE rw_email_outbox SET status = 'FAILED', last_error = ?
+WHERE rw_email_outbox.id = ? AND rw_email_outbox.status = 'PENDING' AND rw_email_outbox.template = 'claim_waiting' AND LEFT(rw_email_outbox.dedupe_key, 14) = 'claim_waiting:'
+  AND EXISTS (SELECT 1 FROM rw_claims WHERE rw_claims.id = SUBSTRING(rw_email_outbox.dedupe_key, 15) AND rw_claims.status <> 'WAITING')
+`
+
+type SkipStaleWaitingEmailParams struct {
+	LastError sql.NullString
+	ID        int64
+}
+
+// Settles a PENDING claim_waiting row whose claim is no longer WAITING (withdrawn, rejected or, once payouts exist,
+// approved) as FAILED with the caller's reason, in one statement, so the email that says the claim waits for a
+// decision is not sent after the decision. It touches nothing else: not a row of another template, not a settled
+// row, and not a row whose claim cannot be found (it is sent as it is). The claim's id is the dedupe key after its
+// 'claim_waiting:' prefix (14 characters; the key is made in repository/claims.go).
+func (q *Queries) SkipStaleWaitingEmail(ctx context.Context, arg SkipStaleWaitingEmailParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, skipStaleWaitingEmail, arg.LastError, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

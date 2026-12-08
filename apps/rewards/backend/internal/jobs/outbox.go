@@ -44,13 +44,15 @@ const (
 
 // OutboxStore is the outbox persistence (repository.Store). ClaimDueEmails leases the rows it returns, counting
 // the attempt, so a row that is sent, retried or failed here is not claimed again meanwhile. ReleaseEmails hands
-// back rows the run never tried: it returns the attempt the lease counted and makes them due at once.
+// back rows the run never tried: it returns the attempt the lease counted and makes them due at once. SkipStaleEmail
+// settles a claim_waiting row whose claim is no longer WAITING, without a send, and says whether it did.
 type OutboxStore interface {
 	ClaimDueEmails(ctx context.Context) ([]repository.OutboxEmail, error)
 	EmailSent(ctx context.Context, id int64) error
 	EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error
 	EmailFailed(ctx context.Context, id int64, reason string) error
 	ReleaseEmails(ctx context.Context, ids []int64) error
+	SkipStaleEmail(ctx context.Context, id int64) (bool, error)
 }
 
 // Outbox renders and sends the emails queued in rw_email_outbox (backend-spec §9). It logs the outbox id and the
@@ -81,6 +83,11 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // the mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
 // email arrives twice; one is never lost without a trace (a FAILED row keeps its reason). The retry and the failure
 // of a send are written the same way, on a context of their own.
+//
+// A claim_waiting email says the claim waits for a decision, so just before it is sent the store is asked to settle
+// it instead when the claim is no longer WAITING (withdrawn, rejected, approved): during an outage, which can last
+// hours, or when email is switched back on over queued rows, a claim can be decided before its email goes out. Such
+// a row is FAILED with a reason of its own and not sent (outbox_skipped).
 //
 // The batch is leased for repository.OutboxLease from its claim, and no send starts in the last outboxLeaseMargin
 // of it. The job lock lets one replica run the job at a time; this is the guard for a run that would outlast its
@@ -121,6 +128,18 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 		if !o.now().Before(stopAt) {
 			slog.WarnContext(ctx, "outbox_lease_nearly_over", "left", len(emails)-i)
 			return nil
+		}
+		if e.Template == notifications.TemplateClaimWaiting {
+			// The email says the claim waits for a decision: not after it was withdrawn, rejected or decided.
+			skipped, err := o.skipStale(ctx, e.ID)
+			if err != nil {
+				return err
+			}
+			if skipped {
+				next = i + 1
+				slog.InfoContext(ctx, "outbox_skipped", "id", e.ID, "template", e.Template, "reason", "claim_not_waiting")
+				continue
+			}
 		}
 		r, err := notifications.Render(e.Template, e.Payload, o.common)
 		if err != nil {
@@ -172,6 +191,16 @@ func (o *Outbox) write(ctx context.Context, fn func(context.Context) error) erro
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
 	defer cancel()
 	return fn(writeCtx)
+}
+
+// skipStale has the store settle a claim_waiting row whose claim is no longer WAITING, and says whether it did (see
+// Run). It is a write, so it has a context of its own like the others.
+func (o *Outbox) skipStale(ctx context.Context, id int64) (skipped bool, err error) {
+	err = o.write(ctx, func(c context.Context) (err error) {
+		skipped, err = o.store.SkipStaleEmail(c, id)
+		return err
+	})
+	return skipped, err
 }
 
 // release hands back the rows the run did not try (see Run).
