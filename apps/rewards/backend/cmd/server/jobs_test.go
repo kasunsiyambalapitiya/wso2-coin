@@ -29,11 +29,13 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/jobs"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 // jobStub is the repository the jobs run against: upload rows with a listing that fails (noting the cutoff it
-// was asked for), and an outbox that holds one email and notes the cutoff and limit of its retention delete.
+// was asked for), an outbox that holds one email and notes the cutoff and limit of its retention delete, and the
+// failing payments the digest reads, with the emails it queues.
 type jobStub struct {
 	cutoff      time.Time
 	emails      []repository.OutboxEmail
@@ -42,6 +44,41 @@ type jobStub struct {
 	pruneBefore time.Time
 	pruneLimit  int
 	prunes      int
+	failing     []repository.Payment
+	failedAsked []time.Time
+	queued      []queuedEmail
+}
+
+type queuedEmail struct{ template, to, dedupe string }
+
+func (f *jobStub) FailedPaymentsSince(_ context.Context, before time.Time) ([]repository.Payment, error) {
+	f.failedAsked = append(f.failedAsked, before)
+	return f.failing, nil
+}
+func (f *jobStub) QueueEmail(_ context.Context, template, to string, _ any, dedupe string) (bool, error) {
+	f.queued = append(f.queued, queuedEmail{template, to, dedupe})
+	return true, nil
+}
+
+// payStub is the payments store of the payout service: no payment is due, and it notes how many each of the retry
+// job's claims asked for and the lease it asked them under.
+type payStub struct {
+	asked []int
+	lease time.Duration
+}
+
+func (p *payStub) MarkPaid(context.Context, string, string) (*repository.Payment, error) {
+	return nil, nil
+}
+func (p *payStub) MarkFailed(context.Context, string, string, *time.Time) (*repository.Payment, error) {
+	return nil, nil
+}
+func (p *payStub) MarkHeld(context.Context, string, string, time.Time) (*repository.Payment, error) {
+	return nil, nil
+}
+func (p *payStub) DuePayments(_ context.Context, _ time.Time, limit int, lease time.Duration) ([]repository.Payment, error) {
+	p.asked, p.lease = append(p.asked, limit), lease
+	return nil, nil
 }
 
 func (f *jobStub) OrphanUploads(_ context.Context, cutoff time.Time, _ int) ([]repository.Upload, error) {
@@ -126,7 +163,8 @@ func jobNames(list []jobs.Job) []string {
 // The job table (backend-spec §9): email_outbox every 15 seconds, only when there is a sender (email is set up);
 // email_outbox_retention hourly, whenever jobs are on (rows already queued are deleted after 30 days even when
 // email is later turned off, and a row holds an address and a name); evidence_cleanup hourly, only when evidence
-// storage is set up, and running with EVIDENCE_ORPHAN_TTL.
+// storage is set up, and running with EVIDENCE_ORPHAN_TTL; and, whenever jobs are on, payment_retry every minute and
+// payments_failed_digest daily at 03:00 UTC.
 func TestBackgroundJobs(t *testing.T) {
 	logs := captureLogs(t)
 	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour}, PeopleOpsEmail: "people-ops@example.com"}
@@ -144,15 +182,18 @@ func TestBackgroundJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	mail := &mailer{}
+	pays := &payStub{}
 	deps := func(blobs *evidence.Client, sender notifications.Sender) jobDeps {
 		return jobDeps{Repo: stub, Blobs: blobs, InstallID: install, Sender: sender,
-			Common: notifications.Common{WebURL: "https://one.example", ContactEmail: cfg.PeopleOpsEmail}}
+			Common: notifications.Common{WebURL: "https://one.example", ContactEmail: cfg.PeopleOpsEmail},
+			Payer:  payout.New(pays, nil, nil, time.Now)}
 	}
+	payments := []string{"payment_retry", "payments_failed_digest"}
 
 	// With neither a sender nor storage the retention is still there: only it.
 	list := backgroundJobs(cfg, deps(off, nil))
-	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox_retention"}) {
-		t.Fatalf("with no storage and no sender: %v, want only email_outbox_retention", got)
+	if got := jobNames(list); !slices.Equal(got, append([]string{"email_outbox_retention"}, payments...)) {
+		t.Fatalf("with no storage and no sender: %v, want email_outbox_retention and the payment jobs", got)
 	}
 	retention := list[0]
 	if retention.Every != time.Hour || retention.Daily != nil {
@@ -174,8 +215,8 @@ func TestBackgroundJobs(t *testing.T) {
 	}
 
 	list = backgroundJobs(cfg, deps(off, mail))
-	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox", "email_outbox_retention"}) {
-		t.Fatalf("with a sender and no storage: %v, want email_outbox and email_outbox_retention", got)
+	if got := jobNames(list); !slices.Equal(got, append([]string{"email_outbox", "email_outbox_retention"}, payments...)) {
+		t.Fatalf("with a sender and no storage: %v, want email_outbox, email_outbox_retention and the payment jobs", got)
 	}
 	outbox := list[0]
 	if outbox.Every != 15*time.Second || outbox.Daily != nil {
@@ -204,8 +245,8 @@ func TestBackgroundJobs(t *testing.T) {
 	}
 
 	list = backgroundJobs(cfg, deps(emu, nil))
-	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox_retention", "evidence_cleanup"}) {
-		t.Fatalf("with storage and no sender: %v, want email_outbox_retention and evidence_cleanup", got)
+	if got := jobNames(list); !slices.Equal(got, append([]string{"email_outbox_retention", "evidence_cleanup"}, payments...)) {
+		t.Fatalf("with storage and no sender: %v, want email_outbox_retention, evidence_cleanup and the payment jobs", got)
 	}
 	cleanup := list[1]
 	if cleanup.Every != time.Hour || cleanup.Daily != nil {
@@ -224,8 +265,95 @@ func TestBackgroundJobs(t *testing.T) {
 		t.Fatalf("cleanup cutoff = %v, want about %v: EVIDENCE_ORPHAN_TTL plus the margin", stub.cutoff, want)
 	}
 
-	if got := jobNames(backgroundJobs(cfg, deps(emu, mail))); !slices.Equal(got, []string{"email_outbox", "email_outbox_retention", "evidence_cleanup"}) {
-		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention and evidence_cleanup", got)
+	both := backgroundJobs(cfg, deps(emu, mail))
+	if got := jobNames(both); !slices.Equal(got, append([]string{"email_outbox", "email_outbox_retention", "evidence_cleanup"}, payments...)) {
+		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention, evidence_cleanup and the payment jobs", got)
+	}
+
+	// payment_retry runs every 30 seconds, its first run 30 seconds after the start (an approval and a retry by hand
+	// only make a payment due: this job pays it, so it has to come round well within a minute), and pays at most 10
+	// due payments a run, leasing one at a time under the payout's lease (each attempt has the whole lease to itself).
+	job := func(name string) jobs.Job {
+		i := slices.IndexFunc(both, func(j jobs.Job) bool { return j.Name == name })
+		if i < 0 {
+			t.Fatalf("no %s job in %v", name, jobNames(both))
+		}
+		return both[i]
+	}
+	retry, digest := job("payment_retry"), job("payments_failed_digest")
+	if retry.Every != 30*time.Second || retry.FirstAfter != 30*time.Second || retry.Daily != nil {
+		t.Fatalf("payment_retry = %+v, want every 30 seconds with its first run 30 seconds after the start", retry)
+	}
+	if cursor, err := retry.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
+		t.Fatalf("payment_retry Run = %q, %v", cursor, err)
+	}
+	if !slices.Equal(pays.asked, []int{1}) || pays.lease != payout.Lease || paymentBatch != 10 {
+		t.Fatalf("payment_retry asked for %v due payments under a lease of %v (batch %d), want one claim of 1 under %v and a batch of 10", pays.asked, pays.lease, paymentBatch, payout.Lease)
+	}
+
+	// payments_failed_digest runs daily at 03:00 UTC (checked on the minute tick the runner gives a daily job). It asks
+	// for the payments failing since 24 hours ago, and queues one email to People Operations when there are any.
+	if d := digest.Daily; d == nil || d.Hour != 3 || d.Minute != 0 || d.Loc != time.UTC || digest.Every != 0 {
+		t.Fatalf("payments_failed_digest = %+v, want daily at 03:00 UTC", digest)
+	}
+	if cursor, err := digest.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" || len(stub.queued) != 0 {
+		t.Fatalf("payments_failed_digest Run with nothing failing = %q, %v, queued %v; want nothing queued", cursor, err, stub.queued)
+	}
+	since := time.Now().Add(-48 * time.Hour)
+	stub.failing = []repository.Payment{{ClaimNo: "RW-0012", Amount: 5, FailureCode: "rejected", FailedSince: &since}}
+	if _, err := digest.Run(context.Background(), repository.JobState{}); err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Now().Add(-24 * time.Hour); len(stub.failedAsked) != 2 || stub.failedAsked[1].Sub(want).Abs() > 5*time.Second {
+		t.Fatalf("the digest asked for failures since %v, want about %v", stub.failedAsked, want)
+	}
+	if len(stub.queued) != 1 || stub.queued[0].template != notifications.TemplatePaymentsFailed || stub.queued[0].to != "people-ops@example.com" ||
+		!strings.HasPrefix(stub.queued[0].dedupe, "payments_failed:") {
+		t.Fatalf("queued %+v, want one payments_failed email to People Operations", stub.queued)
+	}
+	stub.failing, stub.queued = nil, nil
+}
+
+// Both payment jobs are there with no email and no storage, and a job's lock name (rewards:<16 hex>:job:<name>) is at
+// most 64 characters, so a name has 35.
+func TestPaymentJobsNeedNeitherEmailNorStorage(t *testing.T) {
+	cfg := &Config{}
+	off, err := newEvidenceClient(EvidenceConfig{Container: "rewards-evidence"}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := backgroundJobs(cfg, jobDeps{Repo: &jobStub{}, Blobs: off, InstallID: "x", Payer: payout.New(&payStub{}, nil, nil, time.Now)})
+	for _, name := range []string{"payment_retry", "payments_failed_digest"} {
+		if !slices.Contains(jobNames(list), name) {
+			t.Errorf("%s is missing with no email and no storage: %v", name, jobNames(list))
+		}
+	}
+	for _, j := range list {
+		if len(j.Name) > 35 {
+			t.Errorf("job name %q has %d characters, want at most 35", j.Name, len(j.Name))
+		}
+	}
+}
+
+// With JOBS_ENABLED=false the retry job is off too, and it is the only thing that pays a payment, so the one startup WARN
+// says so: jobs_disabled, that payouts are paused, and what that means for an approval and a retry by hand. It is one
+// line and holds no address, name, wallet or balance.
+func TestJobsDisabledWarning(t *testing.T) {
+	logs := captureLogs(t)
+	warnJobsDisabled()
+	out := logs.String()
+	if n := strings.Count(out, "\n"); n != 1 {
+		t.Fatalf("%d log lines, want 1: %s", n, out)
+	}
+	for _, want := range []string{"level=WARN", "msg=jobs_disabled", "payouts are paused", "PENDING", "retry by hand only queues"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the warning lacks %q: %s", want, out)
+		}
+	}
+	for _, private := range []string{"@", "0x", "example.com", "wso2.com"} {
+		if strings.Contains(out, private) {
+			t.Errorf("the warning carries %q: %s", private, out)
+		}
 	}
 }
 

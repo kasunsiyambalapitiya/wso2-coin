@@ -58,10 +58,13 @@ const (
 // viewer may not view. Reject rejects a claim the viewer saw at version: it returns the claim as it is
 // afterwards, or an *approvals.Error for a reason that is missing or too long, approvals.ErrOwnClaim,
 // repository.ErrNotFound for an unknown claim or one the viewer may not decide, and the store's refusals
-// repository.ErrAlreadyDecided, repository.ErrClaimWithdrawn and repository.ErrStateConflict.
+// repository.ErrAlreadyDecided, repository.ErrClaimWithdrawn and repository.ErrStateConflict. Approve approves
+// one the same way, without a reason: it returns the claim as it is afterwards, with its payment, PENDING (the retry
+// job pays it after the answer), and the same refusals.
 type ApprovalService interface {
 	Detail(ctx context.Context, v approvals.Viewer, claimNo string) (*repository.Claim, error)
 	Reject(ctx context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int, rawReason string) (*repository.Claim, error)
+	Approve(ctx context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int) (*repository.Claim, error)
 }
 
 // ApprovalQueues are the three lists an approver works from (repository.Store). Each answers one page and the
@@ -75,7 +78,7 @@ type ApprovalQueues interface {
 }
 
 // ApprovalsHandler serves the approver side under /approvals: the queue, the list of every waiting claim, the
-// caller's decisions, one claim and the rejection of one. The route chain sets Cache-Control (NoStore); these
+// caller's decisions, one claim and the rejection or approval of one. The route chain sets Cache-Control (NoStore); these
 // handlers set no header.
 type ApprovalsHandler struct {
 	guard  *AccessGuard
@@ -108,6 +111,7 @@ type approvalItemJSON struct {
 	EventName     *string              `json:"eventName"`
 	Approver      claimApproverJSON    `json:"approver"`
 	Decision      *claimDecisionJSON   `json:"decision"`
+	Payment       *claimPaymentJSON    `json:"payment"`
 	SentAt        time.Time            `json:"sentAt"`
 	Version       int                  `json:"version"`
 }
@@ -136,7 +140,7 @@ func approvalItem(c *repository.Claim) approvalItemJSON {
 	return approvalItemJSON{
 		ClaimNo: s.ClaimNo, Status: s.Status, Employee: approvalEmployee(c), Activity: s.Activity, Coins: s.Coins,
 		DateCompleted: s.DateCompleted, EventName: s.EventName, Approver: s.Approver, Decision: s.Decision,
-		SentAt: s.CreatedAt, Version: c.Version,
+		Payment: s.Payment, SentAt: s.CreatedAt, Version: c.Version,
 	}
 }
 
@@ -288,7 +292,47 @@ func (h *ApprovalsHandler) Reject(c *gin.Context) {
 	writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
 }
 
-// writeDecisionError answers a refused decision (a rejection now, an approval later) with its status, errorCode
+// approveJSON is the POST /approvals/claims/{claimNo}/approval body: the claim's version as the approver opened it.
+type approveJSON struct {
+	Version *int `json:"version"`
+}
+
+func (b approveJSON) validate() error {
+	if b.Version == nil || *b.Version < 1 {
+		return errors.New(errMsgBadVersion)
+	}
+	return nil
+}
+
+// Approve answers POST /approvals/claims/{claimNo}/approval {version}: the approver approves a waiting claim they
+// may decide, and the answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards (APPROVED, with
+// its decision and its payment, which is PENDING: the retry job pays it within a minute, so the request does not
+// wait for transaction-service and the answer is 200 whatever the payout later does). A malformed number, a body
+// without a version of 1 or more and an unknown field (a reason has no place here) are 400 before the service is
+// asked; every other refusal is writeDecisionError's. The decider is the caller, named as the token names them. The
+// service logs the approval, by claim number and activity.
+func (h *ApprovalsHandler) Approve(c *gin.Context) {
+	claimNo := c.Param("claimNo")
+	if !claims.ParseClaimNo(claimNo) {
+		writeError(c, http.StatusBadRequest, errMsgBadClaimNo)
+		return
+	}
+	var body approveJSON
+	if !readJSON(c, &body) {
+		return
+	}
+	ctx := c.Request.Context()
+	u := reqctx.UserFrom(ctx)
+	v := h.guard.Viewer(u)
+	claim, err := h.svc.Approve(ctx, v, repository.Decider{Email: u.Email, Name: displayName(u)}, claimNo, *body.Version)
+	if err != nil {
+		writeDecisionError(c, err)
+		return
+	}
+	writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
+}
+
+// writeDecisionError answers a refused decision (a rejection or an approval) with its status, errorCode
 // and fixed message: a reason the rule refused is 400 with the rule's own code and message; the caller's own
 // claim is 403 own_claim; a claim they may not decide and an unknown one are the same 404; a claim somebody
 // decided first is 409 already_decided (naming them when the token gave a name), one the employee withdrew 409

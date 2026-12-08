@@ -4,7 +4,10 @@ Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infra
 (`middleware`, `reqctx`, `apierror`, `httpsec`, `migrate`, `testdb`, `dbconn`) are copies of the Swag Store
 backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
-`Wallets` and the employee queries only); a fix to their shared code (token, GraphQL, cache) goes in both. The
+`Wallets`, `Treasury`, `Health` and the employee queries only, its own `Transfer` and `MasterBalance`, and `Transaction`, which is
+a copy of the Swag Store client's method); a fix to
+their shared code (token, GraphQL, cache) goes in both. `payout.TreasuryGuard` is a copy of the Swag Store's
+`checkout/treasury.go`, with its logs changed to `LogSafe` and no wallet address. The
 organizer search's `hr.Directory` is ported from the wallet backend's `internal/people`.
 `notifications` (the email client and the debug redirect) is a copy of the Swag Store's too; its templates and the
 outbox job are Rewards' own. Rewards-only so far, to carry over when the copies are next synced: `apierror.LogSafe`,
@@ -40,7 +43,7 @@ user assertion in the request context so slog and the clients never import Gin.
   A House organizer (`REWARDS_HOUSE_APPROVER_GROUPS`, `houseId:group`) and a named approver (the lead, or the
   organizer the employee picked) are not route permissions: their reach is per claim. A route that reads or
   decides someone else's claim is `PermAuthenticated` and applies a record rule inside: the claim detail asks
-  `approvals.MayView` and the rejection `approvals.MayDecide`. A claim the caller may not reach is the same 404
+  `approvals.MayView`, and the rejection and the approval `approvals.MayDecide`. A claim the caller may not reach is the same 404
   as an unknown one; their own claim is 403 `own_claim`. The three lists filter in SQL instead (the waiting list
   is `PermPeopleOps`).
 - **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `CheckReason`), built
@@ -74,8 +77,8 @@ user assertion in the request context so slog and the clients never import Gin.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec
   §8.1 step 8, and leaves WAITING only through the transactions of its state changes (`WithdrawClaim`, §8.2, and
-  `RejectClaim`: a conditional `UPDATE … status = 'WAITING' AND version = ?`, with the quota slot and the name key
-  given back by the one `releaseHolds`). A yearly limit changes only through the conditional
+  `RejectClaim` and `ApproveClaim`: a conditional `UPDATE … status = 'WAITING' AND version = ?`, with the quota slot
+  and the name key given back by the one `releaseHolds` on a withdrawal or a rejection; an approval keeps both). A yearly limit changes only through the conditional
   `UPDATE … used < max` (never a count) and the guarded `used > 0` release. A decision goes through `decide`
   (one conditional UPDATE setting status, reason, decider and `decided_at`, then the event) and a rejection then
   through `releaseHolds`; never write a decision any other way. `counts_toward_limit` records whether
@@ -140,23 +143,71 @@ user assertion in the request context so slog and the clients never import Gin.
   edit, never retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the
   seed does not reach a catalog that already has, or had, rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.
+- **Payout.** The payment is written in the approve transaction and paid by the retry job. An approval is `ApproveClaim`:
+  `decide` and the claim's `rw_payments` row (PENDING, due at once: `next_attempt_at` is the approval's instant,
+  `leased_until` NULL) in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service`
+  has no payer and the request pays nothing: it answers the claim with `payment` PENDING, and the `payment_retry` job
+  (`payout.Service.RunDue`, the only place a payment is paid) takes the row within a minute, while the jobs run
+  (`JOBS_ENABLED=false` on every replica pauses all payouts; see Jobs). A payout error therefore
+  never reaches a request, and the approval stands whatever the payout does (M4). Every transfer carries
+  `payout.Reference(claimID)` (`rewards:claim:<id>`, one per claim), which transaction-service records, so a repeat is
+  a replay and never moves coins twice; an attempt that follows a recorded attempt looks the reference up first (an attempt
+  that died before it recorded anything is not counted, and a transfer under a used reference is replayed in any case; a
+  lookup that fails stops the attempt and is recorded with `FailureCode(err)`, as a transfer's failure is, so a 403 or a 400
+  is not hidden as `service_unavailable`).
+  `Pay` sends nothing unless the payment's reference is `payout.Reference(claimID)` (`payout_bad_reference`, FAILED
+  `rejected`; an empty one would make transaction-service invent its own and so lose the idempotency), the table refuses any
+  other (`ck_payments_reference`, compared as binary: `ascii_bin` ignores trailing spaces), and an answer, to a transfer or a
+  lookup, must carry the reference that was sent, else `reference_conflict`. Coins go out only
+  while `payout.TreasuryGuard` confirms transaction-service reports `REWARDS_TREASURY_WALLET_ADDRESS` as Rewards' own
+  wallet (the config refuses to start without it), and a transfer found under the reference counts as paid only when
+  it is from that wallet, to the claim's wallet and for the claim's coins; anything else is `reference_conflict`.
+  A guard that does not confirm the treasury (`mismatch`, `error`, `unknown`) **holds** the payment, it does not fail
+  an attempt: `Pay` calls `hold`, which writes `Store.MarkHeld` (`MarkPaymentHeld`): FAILED with `treasury_mismatch` or
+  `treasury_unavailable`, `attempts` unchanged, `next_attempt_at` a fixed `payout.HoldRetryAfter` (1 minute) away (never
+  the back-off, which follows the attempts and would put a long hold on the 6 or 12 hour step), the lease ended, and
+  `failed_since` kept or set (`COALESCE`), so a hold of a day reaches `payments_failed_digest`. Nothing is sent or looked
+  up, and the next run after the guard passes pays it. The log is `payout_result` with `result=held` (a WARN) and the
+  attempts as they were. Only a real attempt (`fail`, `settle`) goes through `MarkFailed` / `MarkPaid` and counts. No
+  schema change: `ck_payments_failed` already allows FAILED with a code and any attempt count.
+  A claim's `payment` is told to the employee as PENDING or PAID only (a FAILED payment shows PENDING), and only for
+  an APPROVED claim; the failure code is never in a claim body. Logs carry the claim number, the result and the code,
+  never a wallet address, a balance or what transaction-service answered. Payout needs transaction-service with
+  transfer references (wso2-coin #56): without it the transfer is a 400 (the older service refuses the unknown `reference`
+  field), recorded `rejected`, so payments approved before it is deployed each need a manual retry afterwards. The lease and
+  the back-off are two columns: `next_attempt_at` is only the back-off and `leased_until` only the lease. The `payment_retry`
+  job pays what is due (back-off come, no lease running), up to 10 a run, one at a time: `RunDue` leases one row for
+  `payout.Lease`, 2 minutes, pays it, and only then takes the next, so no row is paid after its lease has ended. People
+  Operations' retry by hand (`PaymentsHandler.Retry`, `Store.QueuePayment`) never pays in the request: it queues any
+  payment that is not PAID and that nobody holds by setting `next_attempt_at` to now (the status, the failure code and the
+  attempts stay as they were, and a payment that waits for a person or sits in a long back-off becomes due) and answers 200
+  with the payment as it stands, so a repeat is the same 200; the job pays it at its next run. A payment, PENDING or FAILED,
+  whose lease is in the future is `ErrPaymentInProgress` (409 `payment_in_progress`), and `MarkPaid` and `MarkFailed` end the
+  lease, and so does `MarkHeld`. `MarkPaid`
+  queues the `claim_paid` email in the same transaction as the `PAID` update, only when that call changed the row, so
+  the email exists exactly when the payment was recorded and never twice. Never undo an approval for a payment error.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
-- **Jobs.** Three jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
+- **Jobs.** Five jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
   MySQL `GET_LOCK` per job on its own small pool, one replica at a time. `email_outbox` (every 15 seconds) is built
   only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `email_outbox_retention` (hourly) is built
   whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
-  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. The two hourly jobs make their first
+  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. `payment_retry` (every 30 seconds, first run
+  30 seconds after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
+  date>` key; it logs `payments_failed_digest` only when `Store.QueueEmail` reports a row written) are built whenever jobs are on. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
-  always at least one job, and `JOBS_ENABLED=false` turns them all off. Queueing does not follow the jobs (they can be
-  on for one replica only), so email on with jobs off logs one `email_jobs_disabled` WARN at startup
+   always at least one job, and `JOBS_ENABLED=false` turns them all off, `payment_retry` too: it is the only payer, so with jobs
+  off on every replica no payment is made (approvals stay PENDING, a retry by hand only queues) until a replica runs the jobs
+  again, and `main` logs one `jobs_disabled` WARN (`warnJobsDisabled`) when it happens. Queueing does not follow the jobs
+  (they can be on for one replica only), so email on with jobs off also logs one `email_jobs_disabled` WARN
   (`warnEmailJobsDisabled`): the emails wait, and go out together when a replica runs the jobs. A new job goes in
   `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
   the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
-  `stopGrace` (`2*markTimeout + 1 s` = 11 s: a cancelled outbox run can still write twice in a row, the mark of an
-  email it had just delivered and the hand-back of the rows it did not try, each up to `markTimeout`) before `main`
-  closes the database. User
+  `stopGrace` (`max(2*markTimeout, payout.SettleTimeout) + 1 s` = 11 s: the longest run of writes a cancelled run
+  still lands is the outbox's two, marking the email it had just delivered SENT and then handing back the rows it did
+  not try, 5 s `markTimeout` each, against the payout's one 10 s `payout.SettleTimeout`; under the 30 s a pod is given
+  with the 15 s drain) before `main` closes the database. User
   locks are server-wide, so the lock name carries the database
   (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the migrate lock
   `rewards_migrate` stays server-wide.
@@ -182,7 +233,8 @@ user assertion in the request context so slog and the clients never import Gin.
   recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
   rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
   address) and never fails the change. A payload holds what the template needs and never evidence content: no
-  note, link, file or wallet. Payloads and addresses are never logged; the job logs the id and the template. The
+  note, link, file or wallet (the claim_paid payload holds `notifications.ShortWallet` of the address, the last four
+  characters the email shows, and never the address: the outbox keeps the row for 30 days). Payloads and addresses are never logged; the job logs the id and the template. The
   outbox is at-least-once: `jobs.Outbox` leases a batch, marks a delivered row SENT on a context that outlives a
   cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
   sends). The lease counts an attempt for every row it takes, so a run that ends early (the lease nearly over, the
@@ -226,7 +278,9 @@ user assertion in the request context so slog and the clients never import Gin.
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`
    (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs. A request for a
    role's route needs the role's group in the environment's `userGroups` (the server's `AUTH_*_GROUPS`; the local
-   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder).
+   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder and
+   `AUTH_PEOPLE_OPS_GROUPS=rewards-people-ops` for Payments). A request that must come from another person (the lead
+   who approves) carries its own token, as the Approvals requests do.
 
 ## Gotchas
 

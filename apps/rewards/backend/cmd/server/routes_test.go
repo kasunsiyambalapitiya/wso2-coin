@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 )
 
 func init() { gin.SetMode(gin.TestMode) }
@@ -67,6 +69,7 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /approvals/claims/:claimNo": handler.PermAuthenticated,
 	// A decision is the record rule too: the service refuses a claim the caller may not decide with a 404.
 	"POST /approvals/claims/:claimNo/rejection": handler.PermAuthenticated,
+	"POST /approvals/claims/:claimNo/approval":  handler.PermAuthenticated,
 
 	// Catalog management: every route is the catalog manager's. A person who is only People Operations is refused.
 	"GET /admin/catalog":                        handler.PermManageCatalog,
@@ -89,6 +92,11 @@ var expectedPerms = map[string]handler.Permission{
 	"POST /admin/activities/:id/retirement":     handler.PermManageCatalog,
 	"POST /admin/activities/:id/restoration":    handler.PermManageCatalog,
 	"DELETE /admin/activities/:id":              handler.PermManageCatalog,
+
+	// Payments: People Operations only. A catalog manager who is not People Operations is refused.
+	"GET /admin/payments":                 handler.PermPeopleOps,
+	"POST /admin/payments/:claimNo/retry": handler.PermPeopleOps,
+	"GET /admin/treasury":                 handler.PermPeopleOps,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
@@ -103,6 +111,7 @@ var expectedLimits = map[string]rateLimit{
 
 	// Decisions share one bucket with the admin writes (backend-spec §3).
 	"POST /approvals/claims/:claimNo/rejection": {"admin", 60},
+	"POST /approvals/claims/:claimNo/approval":  {"admin", 60},
 
 	// The catalog writes share that bucket; the tree and the history are reads and have no limit.
 	"POST /admin/categories":                    {"admin", 60},
@@ -123,6 +132,9 @@ var expectedLimits = map[string]rateLimit{
 	"POST /admin/activities/:id/retirement":     {"admin", 60},
 	"POST /admin/activities/:id/restoration":    {"admin", 60},
 	"DELETE /admin/activities/:id":              {"admin", 60},
+
+	// A retry by hand is an admin write; the list and the treasury are reads.
+	"POST /admin/payments/:claimNo/retry": {"admin", 60},
 }
 
 func gin2openapi(path string) string {
@@ -251,6 +263,7 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 type openapiSchema struct {
 	Type       string                   `yaml:"type"`
 	Nullable   bool                     `yaml:"nullable"`
+	Enum       []any                    `yaml:"enum"`
 	Properties map[string]openapiSchema `yaml:"properties"`
 	Required   []string                 `yaml:"required"`
 	AllOf      []any                    `yaml:"allOf"`
@@ -390,13 +403,18 @@ func catalogCodes(method, path string) []string {
 	return codes
 }
 
+// isPaymentsPath is a payments route: the payments' list and retry, and the treasury.
+func isPaymentsPath(path string) bool {
+	return strings.HasPrefix(path, "/admin/payments") || path == "/admin/treasury"
+}
+
 // Every catalog route documents the answers its handler gives (the codes' text is in the descriptions), and each 503
 // is the one shared catalog_busy response.
 func TestOpenAPICatalogRoutesDocumentTheirAnswers(t *testing.T) {
 	doc := loadOpenAPI(t)
 	checked := 0
 	for _, r := range routeTable(&app{}) {
-		if !strings.HasPrefix(r.Path, "/admin/") {
+		if !strings.HasPrefix(r.Path, "/admin/") || isPaymentsPath(r.Path) {
 			continue
 		}
 		path := gin2openapi(r.Path)
@@ -425,6 +443,81 @@ func TestOpenAPICatalogRoutesDocumentTheirAnswers(t *testing.T) {
 	}
 	if !strings.Contains(readDoc(t, "../../openapi.yaml"), "catalog_busy") {
 		t.Error("openapi.yaml does not document catalog_busy")
+	}
+}
+
+// paymentsCodes is every response a payments route documents, by the rules of its handler: the success it answers, the
+// guard's 401 and 403, the fixed 500, and what each route adds: the list a 400 for a bad status or page; the retry a 400
+// for a bad claim number, the limiter's 429, a 404 and a 409 (already_paid, payment_in_progress), and no 413, as it
+// reads no body; the treasury a 503 coins_unavailable.
+var paymentsCodes = map[string][]string{
+	"GET /admin/payments":                  {"200", "400", "401", "403", "500"},
+	"POST /admin/payments/{claimNo}/retry": {"200", "400", "401", "403", "404", "409", "429", "500"},
+	"GET /admin/treasury":                  {"200", "401", "403", "500", "503"},
+}
+
+// Every payments route documents the answers its handler gives, and the 409 of the retry names both of its codes.
+func TestOpenAPIPaymentRoutesDocumentTheirAnswers(t *testing.T) {
+	doc := loadOpenAPI(t)
+	checked := 0
+	for _, r := range routeTable(&app{}) {
+		if !isPaymentsPath(r.Path) {
+			continue
+		}
+		key := r.Method + " " + gin2openapi(r.Path)
+		op, ok := doc.Paths[gin2openapi(r.Path)][strings.ToLower(r.Method)]
+		if !ok {
+			continue // TestEveryRegisteredRouteIsInOpenAPI says so
+		}
+		want, ok := paymentsCodes[key]
+		if !ok {
+			t.Errorf("%s has no row in paymentsCodes", key)
+			continue
+		}
+		for _, code := range want {
+			if _, ok := op.Responses[code]; !ok {
+				t.Errorf("%s documents no %s", key, code)
+			}
+		}
+		for code := range op.Responses {
+			if !slices.Contains(want, code) {
+				t.Errorf("%s documents %s, which its handler never answers", key, code)
+			}
+		}
+		checked++
+	}
+	if checked != len(paymentsCodes) {
+		t.Errorf("checked %d payments routes, want %d", checked, len(paymentsCodes))
+	}
+	spec := readDoc(t, "../../openapi.yaml")
+	for _, text := range []string{"already_paid", "payment_in_progress", "This payment is being sent. Try again in a minute.", "coins_unavailable"} {
+		if !strings.Contains(spec, text) {
+			t.Errorf("openapi.yaml does not document %q", text)
+		}
+	}
+	// The payment's failure codes are the payout's, no more and no fewer, and null: a PENDING or PAID payment carries a
+	// null failureCode, and a strict OpenAPI 3.0.3 validator refuses a null that a nullable enum does not list.
+	codes := []string{payout.CodeInsufficientFunds, payout.CodeWalletNotFound, payout.CodeTreasuryMismatch, payout.CodeTreasuryUnavailable,
+		payout.CodeNotRegistered, payout.CodeReferenceConflict, payout.CodeServiceUnavailable, payout.CodeRejected}
+	failureCode := loadOpenAPI(t).Components.Schemas["AdminPayment"].Properties["failureCode"]
+	listed := map[string]bool{}
+	for _, v := range failureCode.Enum {
+		if v == nil {
+			listed["null"] = true
+			continue
+		}
+		listed["code:"+fmt.Sprint(v)] = true
+	}
+	for _, code := range codes {
+		if !listed["code:"+code] {
+			t.Errorf("openapi.yaml's AdminPayment.failureCode does not list %q", code)
+		}
+	}
+	if !listed["null"] || !failureCode.Nullable {
+		t.Errorf("openapi.yaml's AdminPayment.failureCode is nullable: %v, lists null: %v; want both", failureCode.Nullable, listed["null"])
+	}
+	if len(listed) != len(codes)+1 {
+		t.Errorf("openapi.yaml's AdminPayment.failureCode lists %d values, want the %d codes and null", len(listed), len(codes))
 	}
 }
 

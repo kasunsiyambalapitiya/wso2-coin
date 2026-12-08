@@ -21,7 +21,6 @@ import (
 	"database/sql"
 	"errors"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
@@ -80,6 +79,9 @@ func (s *Store) RoutedQueue(ctx context.Context, f QueueFilter) ([]Claim, int, e
 	for _, r := range rows {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
 	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, err
+	}
 	return items, int(total), nil
 }
 
@@ -103,6 +105,9 @@ func (s *Store) WaitingQueue(ctx context.Context, f QueueFilter) ([]Claim, int, 
 	for _, r := range rows {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
 	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, err
+	}
 	return items, int(total), nil
 }
 
@@ -122,6 +127,9 @@ func (s *Store) DecidedBy(ctx context.Context, email string, limit, offset int) 
 	items := make([]Claim, 0, len(rows))
 	for _, r := range rows {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
+	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, err
 	}
 	return items, int(total), nil
 }
@@ -230,6 +238,43 @@ func decide(ctx context.Context, q *store.Queries, claimID string, version int, 
 	return row, nil
 }
 
+// ApproveClaim approves the waiting claim claimID, which the decider saw at version, and writes its payment in one
+// transaction, in this order:
+//
+//  1. decide it APPROVED (decide: the refusals, the one conditional UPDATE, the APPROVED event by d);
+//  2. insert its payment, PENDING, for the claim's coins to the claim's wallet, under reference (the transfer's
+//     caller reference, "rewards:claim:" and the claim id; the table refuses any other), due at the approval's
+//     instant and held by nobody (next_attempt_at is that instant, leased_until NULL): nothing is paid here, the
+//     retry job takes the row at its next run.
+//
+// An approved claim keeps what it holds, its yearly slot and its hackathon name (it is a count of waiting and
+// approved claims), so releaseHolds is not called. The claim is approved exactly when its payment exists: the
+// refusals are RejectClaim's (ErrAlreadyDecided with who and how, ErrClaimWithdrawn, ErrStateConflict, ErrNotFound),
+// each leaves nothing behind, and two approvals or an approval and a rejection at once leave one winner and at most
+// one payment. The claim is read back in the same transaction, as an approver sees it, with its payment (Payment).
+func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d Decider, reference string) (*Claim, error) {
+	var out *Claim
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		now := s.now().UTC()
+		row, err := decide(ctx, q, claimID, version, claims.StatusApproved, d, "", now)
+		if err != nil {
+			return err
+		}
+		if err := q.InsertPayment(ctx, store.InsertPaymentParams{
+			ClaimID: row.ID, Reference: reference, Amount: row.Coins, ToAddress: row.WalletAddress,
+			NextAttemptAt: nullTime(&now), CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		out, err = readClaim(ctx, q, row.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RejectClaim rejects the waiting claim claimID, which the decider saw at version, with reason (already checked
 // and trimmed) in one transaction, in this order:
 //
@@ -271,12 +316,8 @@ func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d 
 // the reason and who decided, and the claimant's first name (the first word of the name their SUBMITTED event
 // holds). It carries no note, link, file or wallet.
 func rejectedEmail(c *Claim, d Decider) notifications.ClaimDecisionEmail {
-	first := ""
-	if words := strings.Fields(c.UserName); len(words) > 0 {
-		first = words[0]
-	}
 	return notifications.ClaimDecisionEmail{
-		ClaimNo: c.ClaimNo, FirstName: first, ActivityName: c.ActivityName, Coins: c.Coins,
+		ClaimNo: c.ClaimNo, FirstName: firstName(c.UserName), ActivityName: c.ActivityName, Coins: c.Coins,
 		Reason: c.DecisionReason, DeciderName: d.Name,
 	}
 }

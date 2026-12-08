@@ -50,7 +50,7 @@ func openOutbox(t *testing.T) (*sql.DB, *repository.Store) {
 func queueDue(t *testing.T, db *sql.DB, s *repository.Store, n int, prefix string) {
 	t.Helper()
 	for i := range n {
-		if err := s.QueueEmail(context.Background(), "claim_waiting", fmt.Sprintf("%s%02d@example.com", prefix, i),
+		if _, err := s.QueueEmail(context.Background(), "claim_waiting", fmt.Sprintf("%s%02d@example.com", prefix, i),
 			map[string]string{"claimNo": fmt.Sprintf("RW-%04d", i)}, fmt.Sprintf("%s:%d", prefix, i)); err != nil {
 			t.Fatal(err)
 		}
@@ -126,7 +126,7 @@ func TestOutboxClaimAndLease(t *testing.T) {
 
 	// The same dedupe key twice is one row; the address is stored trimmed and lower-case; "" is nothing.
 	for range 2 {
-		if err := s.QueueEmail(ctx, "claim_waiting", "  To@example.com ", map[string]string{"claimNo": "RW-9"}, "claim_waiting:c-9"); err != nil {
+		if _, err := s.QueueEmail(ctx, "claim_waiting", "  To@example.com ", map[string]string{"claimNo": "RW-9"}, "claim_waiting:c-9"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -139,7 +139,7 @@ func TestOutboxClaimAndLease(t *testing.T) {
 	rows := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`)
 	logs := emailLogs(t)
 	for _, blank := range []string{"", "   "} {
-		if err := s.QueueEmail(ctx, "claim_waiting", blank, map[string]string{}, "claim_waiting:none"); err != nil {
+		if _, err := s.QueueEmail(ctx, "claim_waiting", blank, map[string]string{}, "claim_waiting:none"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -432,6 +432,42 @@ func TestOutboxReleaseGivesBackTheAttempt(t *testing.T) {
 	}
 }
 
+// QueueEmail says whether it wrote a row: true for a new one, false while email is off, for an address the outbox
+// cannot take and for a dedupe key already there (the same email asked for twice is one row, and the second is not
+// "queued"). The job that logs a digest relies on it to log only a digest that was queued.
+func TestQueueEmailReportsWhetherARowWasWritten(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	s := repository.New(db)
+	queue := func(to, dedupe string) bool {
+		t.Helper()
+		queued, err := s.QueueEmail(ctx, "claim_waiting", to, map[string]string{"claimNo": "RW-1"}, dedupe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return queued
+	}
+	if queue("lead@example.com", "claim_waiting:r-1") {
+		t.Error("email off: reported a row written")
+	}
+	s.EnableEmail()
+	if !queue("lead@example.com", "claim_waiting:r-1") {
+		t.Error("a new email: reported nothing written")
+	}
+	if queue("lead@example.com", "claim_waiting:r-1") {
+		t.Error("the same dedupe key again: reported a row written")
+	}
+	if queue("  ", "claim_waiting:r-2") || queue("not an address", "claim_waiting:r-3") {
+		t.Error("an address the outbox cannot take: reported a row written")
+	}
+	if !queue("other@example.com", "claim_waiting:r-4") {
+		t.Error("another new email: reported nothing written")
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 2 {
+		t.Errorf("%d rows, want the 2 that were reported written", n)
+	}
+}
+
 // A hand-back that arrives late must not touch a row another run has leased since. Run A leases two rows and goes
 // quiet; its lease runs out, run B claims them (a second attempt counted), and A, which resumes while the database is
 // reachable, hands its rows back. The rows are B's now: their attempt and their lease stay as B left them, where
@@ -505,14 +541,14 @@ func TestOutboxLateReleaseLeavesAnotherRunsRowAlone(t *testing.T) {
 func TestEnqueueOffWritesNothing(t *testing.T) {
 	db := testdb.Open(t)
 	s := repository.New(db)
-	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
+	if _, err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 0 {
 		t.Fatalf("a store with email off wrote %d rows", n)
 	}
 	s.EnableEmail()
-	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
+	if _, err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 1 {

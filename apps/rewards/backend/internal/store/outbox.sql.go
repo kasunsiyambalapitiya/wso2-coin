@@ -79,7 +79,7 @@ func (q *Queries) DueEmails(ctx context.Context, nextAttemptAt time.Time) ([]Due
 	return items, nil
 }
 
-const enqueueEmail = `-- name: EnqueueEmail :exec
+const enqueueEmail = `-- name: EnqueueEmail :execrows
 
 
 INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key) VALUES (?, ?, ?, ?)
@@ -109,15 +109,19 @@ type EnqueueEmailParams struct {
 // specific language governing permissions and limitations
 // under the License.
 // The email outbox (migration 0002): queueing, and the sender job's claim and outcomes.
-// A dedupe_key that is already there makes this a no-op, so a retried step never queues twice.
-func (q *Queries) EnqueueEmail(ctx context.Context, arg EnqueueEmailParams) error {
-	_, err := q.db.ExecContext(ctx, enqueueEmail,
+// A dedupe_key that is already there makes this a no-op, so a retried step never queues twice. The number of rows is 1
+// for a new email and 0 for a no-op (the update leaves the row as it was, which MySQL does not count).
+func (q *Queries) EnqueueEmail(ctx context.Context, arg EnqueueEmailParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, enqueueEmail,
 		arg.Template,
 		arg.ToEmail,
 		arg.PayloadJson,
 		arg.DedupeKey,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const leaseEmails = `-- name: LeaseEmails :exec

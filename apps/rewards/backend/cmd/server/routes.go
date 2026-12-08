@@ -54,6 +54,7 @@ type app struct {
 	claims    *handler.ClaimsHandler
 	approvals *handler.ApprovalsHandler
 	admin     *handler.AdminCatalogHandler
+	payments  *handler.PaymentsHandler
 }
 
 // Rate limits, one bucket per name and user (backend-spec §3). An upload costs storage and bandwidth, so uploads
@@ -100,6 +101,7 @@ func routeTable(a *app) []routeDef {
 		{get, "/approvals/decided", permAuthn, nil, a.approvals.Decided},
 		{get, "/approvals/claims/:claimNo", permAuthn, nil, a.approvals.Get},
 		{post, "/approvals/claims/:claimNo/rejection", permAuthn, limitAdmin, a.approvals.Reject},
+		{post, "/approvals/claims/:claimNo/approval", permAuthn, limitAdmin, a.approvals.Approve},
 
 		// Catalog management: the tree and its history are reads; every write shares the admin bucket.
 		{get, "/admin/catalog", permCatalog, nil, a.admin.Tree},
@@ -122,6 +124,12 @@ func routeTable(a *app) []routeDef {
 		{post, "/admin/activities/:id/retirement", permCatalog, limitAdmin, a.admin.Retire(activity)},
 		{post, "/admin/activities/:id/restoration", permCatalog, limitAdmin, a.admin.Restore(activity)},
 		{del, "/admin/activities/:id", permCatalog, limitAdmin, a.admin.Delete(activity)},
+
+		// Payments, for People Operations: the list, a retry by hand (an admin write, so the shared bucket) and the
+		// treasury's balance.
+		{get, "/admin/payments", permPeopleOps, nil, a.payments.List},
+		{post, "/admin/payments/:claimNo/retry", permPeopleOps, limitAdmin, a.payments.Retry},
+		{get, "/admin/treasury", permPeopleOps, nil, a.payments.Treasury},
 	}
 }
 

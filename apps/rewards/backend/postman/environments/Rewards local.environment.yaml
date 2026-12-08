@@ -36,7 +36,17 @@ values:
   type: default
   description: family_name claim
 - key: userGroups
-  value: rewards-catalog-managers
+  value: rewards-catalog-managers,rewards-people-ops
   enabled: true
   type: default
-  description: groups claim, a comma list; must hold a group of the service's AUTH_CATALOG_MANAGER_GROUPS (the .env.example value is rewards-catalog-managers) for the Catalog management requests. Empty = an employee only
+  description: groups claim, a comma list; must hold a group of the service's AUTH_CATALOG_MANAGER_GROUPS for the Catalog management requests and one of AUTH_PEOPLE_OPS_GROUPS for the Payments requests (the .env.example values are rewards-catalog-managers and rewards-people-ops). Empty = an employee only
+- key: approverEmail
+  value: lead.manager@wso2.com
+  enabled: true
+  type: default
+  description: email claim of the token that decides the claim in the Approvals folder, the lead the fakes give every employee (it needs no group with the fakes)
+- key: approverJwtAssertion
+  value: ''
+  enabled: true
+  type: secret
+  description: A real x-jwt-assertion for the approver, for a service that checks signatures. Leave empty locally to use the minted token

@@ -276,6 +276,49 @@ func (ns NullEmailStatus) Value() (driver.Value, error) {
 	return string(ns.EmailStatus), nil
 }
 
+type PaymentStatus string
+
+const (
+	RwPaymentsStatusPENDING PaymentStatus = "PENDING"
+	RwPaymentsStatusPAID    PaymentStatus = "PAID"
+	RwPaymentsStatusFAILED  PaymentStatus = "FAILED"
+)
+
+func (e *PaymentStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = PaymentStatus(s)
+	case string:
+		*e = PaymentStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for PaymentStatus: %T", src)
+	}
+	return nil
+}
+
+type NullPaymentStatus struct {
+	PaymentStatus PaymentStatus
+	Valid         bool // Valid is true if PaymentStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullPaymentStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.PaymentStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.PaymentStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullPaymentStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.PaymentStatus), nil
+}
+
 type Activity struct {
 	ID            string
 	SubcategoryID string
@@ -416,6 +459,23 @@ type JobState struct {
 	JobCursor  sql.NullString
 	LastRunAt  sql.NullTime
 	LastStatus sql.NullString
+}
+
+type Payment struct {
+	ClaimID       string
+	Reference     string
+	Amount        int32
+	ToAddress     string
+	FromAddress   sql.NullString
+	Status        PaymentStatus
+	FailureCode   sql.NullString
+	Attempts      int32
+	NextAttemptAt sql.NullTime
+	LeasedUntil   sql.NullTime
+	FailedSince   sql.NullTime
+	PaidAt        sql.NullTime
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type Subcategory struct {

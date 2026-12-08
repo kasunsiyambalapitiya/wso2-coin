@@ -29,18 +29,27 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
-// Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns. A cancelled
-// outbox run can still need two writes one after the other, each with its own markTimeout: the mark of the email whose
-// send had just finished, then the hand-back of the rows it did not try. A grace for one write let the second one be
-// cut off, and the untried rows then waited out their lease with a try counted. The grace keeps a margin over both
-// writes, so a pair that takes all of its time still finishes inside it.
-func TestStopGraceCoversTwoWritesInARow(t *testing.T) {
-	want := 2*markTimeout + time.Second
-	if stopGrace < want {
-		t.Errorf("stopGrace = %v, want at least %v (two marks of %v and a second)", stopGrace, want, markTimeout)
+// Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns, so the grace must
+// cover the longest run of writes a cancelled run still lands, each on a context of its own: a cancelled outbox run can
+// need two of them one after the other, the mark of the email whose send had just finished (markTimeout) and then the
+// hand-back of the rows it did not try (markTimeout again), and a cancelled payout run lands the record of a transfer's
+// outcome (payout.SettleTimeout, one write, since the loop stops before the next payment). With a grace for one outbox
+// write the second was cut off and the untried rows waited out their lease with a try counted; with a grace under the
+// settle timeout a paid payment stayed unrecorded. The grace keeps a margin over the longest, so a run that takes all of
+// its time still finishes inside it, and it is no longer than that: main drains requests for up to 15 seconds and then
+// calls Stop, and the process must be done inside the 30 seconds a pod is given.
+func TestStopGraceCoversTheLongestRunOfWrites(t *testing.T) {
+	const drain, podGrace = 15 * time.Second, 30 * time.Second // cmd/server/main.go, and the platform's termination grace
+	longest := max(2*markTimeout, payout.SettleTimeout)
+	if want := longest + time.Second; stopGrace < want {
+		t.Errorf("stopGrace = %v, want at least %v (the longest run of writes, %v, and a second)", stopGrace, want, longest)
+	}
+	if drain+stopGrace >= podGrace {
+		t.Errorf("the drain (%v) and stopGrace (%v) add up to %v, want under the %v a pod is given", drain, stopGrace, drain+stopGrace, podGrace)
 	}
 	if NewRunner(nil).grace != stopGrace {
 		t.Errorf("a runner's grace = %v, want stopGrace %v", NewRunner(nil).grace, stopGrace)

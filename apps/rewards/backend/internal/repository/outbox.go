@@ -68,26 +68,34 @@ const maxAddress = 320
 // already there is ignored, so a replayed step never queues twice, and an empty one is an error. payload is
 // encoded as JSON; it holds what the template needs and never evidence content (no note, link or file).
 func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) (skipped string, err error) {
+	_, skipped, err = s.enqueueRow(ctx, q, template, to, payload, dedupe)
+	return skipped, err
+}
+
+// enqueueRow is enqueue that also says whether it wrote a row: not while email is off, not for an address it skips
+// (skipped says why), not for a dedupe key that is already there.
+func (s *Store) enqueueRow(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) (queued bool, skipped string, err error) {
 	if dedupe == "" {
 		// The unique index on the key would queue the first such email and silently drop every later one. A bug
 		// in the caller, so it is refused even while email is off, where a test would otherwise never see it.
-		return "", fmt.Errorf("enqueue %s: an empty dedupe key", template)
+		return false, "", fmt.Errorf("enqueue %s: an empty dedupe key", template)
 	}
 	if !s.emailOn.Load() {
-		return "", nil
+		return false, "", nil
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
 	if !UsableAddress(to) {
 		if to == "" {
-			return problemNoRecipient, nil
+			return false, problemNoRecipient, nil
 		}
-		return problemInvalidRecipient, nil
+		return false, problemInvalidRecipient, nil
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("encode %s payload: %w", template, err)
+		return false, "", fmt.Errorf("encode %s payload: %w", template, err)
 	}
-	return "", q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
+	rows, err := q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
+	return rows > 0, "", err
 }
 
 // The problems an enqueue that skips an email reports.
@@ -127,14 +135,16 @@ func UsableAddress(addr string) bool {
 	return true
 }
 
-// QueueEmail adds one outbox row outside any other change (a job's digest). See enqueue.
-func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) error {
-	skipped, err := s.enqueue(ctx, s.q, template, to, payload, dedupe)
+// QueueEmail adds one outbox row outside any other change (a job's digest). See enqueue. queued says whether a row
+// was written: false while email is off, for an address that is skipped (logged here) and for a dedupe key that was
+// already there, so a caller that reports a queued email can tell the truth.
+func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) (queued bool, err error) {
+	queued, skipped, err := s.enqueueRow(ctx, s.q, template, to, payload, dedupe)
 	if err != nil {
-		return err
+		return false, err
 	}
 	logSkipped(ctx, template, skipped) // no transaction of its own to wait for
-	return nil
+	return queued, nil
 }
 
 // ClaimDueEmails takes up to 20 due rows, the one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases

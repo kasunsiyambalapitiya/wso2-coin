@@ -45,6 +45,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/submit"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
@@ -114,6 +115,11 @@ func run() error {
 	employees := hr.NewCache(hrClient, cfg.HRCacheTTL)
 	directory := hr.NewDirectory(hrClient, cfg.HRDirectoryTTL)
 
+	// The treasury guard pins the wallet Rewards pays from to REWARDS_TREASURY_WALLET_ADDRESS: no coins move
+	// while transaction-service reports another wallet as Rewards' own (it checks lazily, nothing here calls it).
+	treasury := payout.NewTreasuryGuard(cfg.TreasuryWallet, coinsClient)
+	payer := payout.New(repo, coinsClient, treasury, time.Now)
+
 	// Evidence files are optional: without EVIDENCE_ACCOUNT_URL, uploads answer 503 and claims can still be
 	// sent with links only.
 	blobs, err := newEvidenceClient(cfg.Evidence, cfg.UpstreamTimeout)
@@ -133,6 +139,10 @@ func run() error {
 		health: handler.NewHealthHandler([]handler.Probe{
 			handler.ErrProbe("database", db.PingContext),
 			handler.ErrProbe("transactionService", coinsClient.Health),
+			{Name: "treasury", Check: func(ctx context.Context) string {
+				treasury.Allow(ctx)
+				return string(treasury.State())
+			}},
 			handler.ErrProbe("hrEntity", hrClient.Health),
 			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
 			emailProbe,
@@ -145,6 +155,7 @@ func run() error {
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
 		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo), repo, blobs),
 		admin:     handler.NewAdminCatalogHandler(repo),
+		payments:  handler.NewPaymentsHandler(repo, coinsClient, treasury, cfg.TreasuryLowBalance),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))
@@ -153,8 +164,8 @@ func run() error {
 	var runner *jobs.Runner
 	if cfg.JobsEnabled {
 		common := notifications.Common{WebURL: cfg.WebURL, ContactEmail: cfg.PeopleOpsEmail}
-		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common}
-		// There is always a job (the outbox retention), so there is always a runner.
+		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common, Payer: payer}
+		// There is always a job (the outbox retention and the payments), so there is always a runner.
 		jobList := backgroundJobs(cfg, deps)
 		// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
 		// which may be as small as one connection.
@@ -168,7 +179,7 @@ func run() error {
 		runner = jobs.NewRunner(repo)
 		runner.Start(jobsCtx, jobList)
 	} else {
-		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
+		warnJobsDisabled()
 		warnEmailJobsDisabled(mailer)
 	}
 

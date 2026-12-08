@@ -573,7 +573,7 @@ func TestEmailOffQueuesNothing(t *testing.T) {
 }
 
 // SkipStaleEmail settles the claim_waiting email of a claim that is no longer WAITING, in one statement: the
-// withdrawn claim's and the rejected one's (and, with payouts, an approved one's), and nothing else. The row is FAILED
+// withdrawn claim's, the rejected one's and an approved one's, and nothing else. The row is FAILED
 // with its reason; a waiting claim's row, a row whose claim cannot be found, a row of another template and a row
 // that is not PENDING any more are left alone; and asking twice settles once.
 func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
@@ -601,8 +601,9 @@ func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
 	if _, err := reject(s, rejected, nimal); err != nil {
 		t.Fatal(err)
 	}
-	// The approval is made by hand, as the other tests do; it is the payout branch's decision.
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', decided_by_name = 'Kamal Dias', decided_by_email = 'kamal@example.com', decided_at = NOW(6) WHERE id = ?`, approved.ID); err != nil {
+	// The approval is the real one (ApproveClaim, which also queues the payment); TestSkipStaleEmailOfAnApprovedClaim
+	// follows it through the outbox job.
+	if _, err := s.ApproveClaim(ctx, approved.ID, approved.Version, repository.Decider{Email: "kamal@example.com", Name: "Kamal Dias"}, "rewards:claim:"+approved.ID); err != nil {
 		t.Fatal(err)
 	}
 	rowID := func(key string) int64 {
@@ -636,7 +637,7 @@ func TestSkipStaleEmailSettlesOnlyTheEmailOfADecidedClaim(t *testing.T) {
 		t.Fatalf("claim_rejected row: SkipStaleEmail = %v, %v, row %s; want false and PENDING", skipped, err, status(id))
 	}
 	// A waiting email whose claim cannot be found is sent as it is, and an unknown row is nothing.
-	if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-9999"}, "claim_waiting:no-such-claim"); err != nil {
+	if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@example.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-9999"}, "claim_waiting:no-such-claim"); err != nil {
 		t.Fatal(err)
 	}
 	id = rowID("claim_waiting:no-such-claim")

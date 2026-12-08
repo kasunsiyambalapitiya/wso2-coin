@@ -18,9 +18,11 @@ package notifications
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 )
@@ -41,9 +43,23 @@ const rejectedJSON = `{
   "note": "private-note-text"
 }`
 
+const paidJSON = `{
+  "claimNo": "RW-0012", "firstName": "Sam", "activityName": "External certification", "coins": 10,
+  "wallet": "…8F3A", "walletAddress": "0xab5f3a8f3a", "reason": "private-reason-text", "note": "private-note-text"
+}`
+
+const paymentsFailedJSON = `{
+  "items": [
+    {"claimNo": "RW-0012", "coins": 150, "failureCode": "insufficient_funds", "failedSince": "2027-03-04T21:30:00Z"},
+    {"claimNo": "RW-0007", "coins": 1, "failureCode": "wallet_not_found", "failedSince": "2027-03-01T03:05:00Z"}
+  ]
+}`
+
 var allTemplates = []struct{ name, payload string }{
 	{TemplateClaimWaiting, waitingJSON},
 	{TemplateClaimRejected, rejectedJSON},
+	{TemplateClaimPaid, paidJSON},
+	{TemplatePaymentsFailed, paymentsFailedJSON},
 }
 
 func mustRender(t *testing.T, name, payload string) Rendered {
@@ -106,6 +122,7 @@ func assertOnlyURLs(t *testing.T, html, claimLink string) {
 const (
 	approverLink = "https://one.example/people-ops/rewards/approvals/RW-0012"
 	employeeLink = "https://one.example/rewards/claims/RW-0012"
+	paymentsLink = "https://one.example/people-ops/rewards/payments"
 )
 
 func TestRenderClaimWaiting(t *testing.T) {
@@ -225,6 +242,61 @@ func TestRenderClaimRejectedFillsMissingParts(t *testing.T) {
 	assertOmits(t, r.HTML, "Reason")
 }
 
+// The payment email names the claim, the coins and the last four characters of the wallet, and nothing else of it.
+func TestRenderClaimPaid(t *testing.T) {
+	r := mustRender(t, TemplateClaimPaid, paidJSON)
+	if r.Subject != "Your Rewards claim RW-0012 was paid" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, `href="`+employeeLink+`"`, "Hi Sam,", "RW-0012", "External certification",
+		"10 coins", "to your wallet &#8230;8F3A")
+	assertOmits(t, r.HTML, "0xab", "5f3a8f3a", "private-note-text", "private-reason-text", "rejected")
+	assertOnlyURLs(t, r.HTML, employeeLink)
+}
+
+func TestRenderClaimPaidFillsMissingParts(t *testing.T) {
+	payload, _ := json.Marshal(ClaimDecisionEmail{ClaimNo: "RW-0012", ActivityName: "Talk", Coins: 1})
+	r := mustRender(t, TemplateClaimPaid, string(payload))
+	assertContains(t, r.HTML, ">Hi,<", "We paid 1 coin for", "to your wallet.")
+	assertOmits(t, r.HTML, "&#8230;")
+}
+
+// The digest lists each failing payment by claim, coins, reason and the time its run of failures began, longest
+// first as the job gives them, and links to the payments page.
+func TestRenderPaymentsFailed(t *testing.T) {
+	r := mustRender(t, TemplatePaymentsFailed, paymentsFailedJSON)
+	if r.Subject != "2 Rewards payments have been failing for over a day" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, `href="`+paymentsLink+`"`, "2 Rewards payments have been failing for over a day.",
+		"RW-0012", "150 coins", "insufficient funds", "4 Mar 2027 21:30 UTC",
+		"RW-0007", "1 coin<", "wallet not found", "1 Mar 2027 03:05 UTC")
+	if strings.Index(r.HTML, "RW-0012") > strings.Index(r.HTML, "RW-0007") {
+		t.Error("the payments are not in the order the digest gave them")
+	}
+	assertOmits(t, r.HTML, "insufficient_funds", "0x")
+	assertOnlyURLs(t, r.HTML, paymentsLink)
+
+	one, _ := json.Marshal(PaymentsFailedDigest{Items: []FailedPayment{{ClaimNo: "RW-0012", Coins: 5, FailureCode: "rejected"}}})
+	r = mustRender(t, TemplatePaymentsFailed, string(one))
+	if r.Subject != "1 Rewards payment has been failing for over a day" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, "1 Rewards payment has been failing for over a day.", "5 coins")
+}
+
+// A long digest lists the first rows and says how many more there are, so the email stays a short one.
+func TestRenderPaymentsFailedCapsTheList(t *testing.T) {
+	var d PaymentsFailedDigest
+	for i := range maxDigestRows + 3 {
+		d.Items = append(d.Items, FailedPayment{ClaimNo: fmt.Sprintf("RW-%04d", i+1), Coins: 5, FailureCode: "rejected"})
+	}
+	payload, _ := json.Marshal(d)
+	r := mustRender(t, TemplatePaymentsFailed, string(payload))
+	assertContains(t, r.HTML, fmt.Sprintf("RW-%04d", maxDigestRows), "and 3 more are on the payments page.")
+	assertOmits(t, r.HTML, fmt.Sprintf("RW-%04d", maxDigestRows+1))
+}
+
 // TestEveryEmail checks what every template shares: the layout, the Rewards link, the contact line, no wallet
 // balance, no unfilled placeholder.
 func TestEveryEmail(t *testing.T) {
@@ -274,7 +346,12 @@ func TestEmailTemplatesEscape(t *testing.T) {
 	rejected, _ := json.Marshal(ClaimDecisionEmail{ClaimNo: `RW-1"><script>`, FirstName: "Zoë <i>",
 		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, Reason: `Café <script>alert("x")</script>`,
 		DeciderName: "Zoë <b>"})
-	for name, p := range map[string][]byte{TemplateClaimWaiting: waiting, TemplateClaimRejected: rejected} {
+	paid, _ := json.Marshal(ClaimDecisionEmail{ClaimNo: `RW-1"><script>`, FirstName: "Zoë <i>",
+		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, Wallet: ShortWallet("0xZoë<b>é")})
+	failed, _ := json.Marshal(PaymentsFailedDigest{Items: []FailedPayment{{ClaimNo: `RW-1"><script>`, Coins: 5,
+		FailureCode: `Café Zoë <script>alert("x")</script>`, FailedSince: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)}}})
+	for name, p := range map[string][]byte{TemplateClaimWaiting: waiting, TemplateClaimRejected: rejected,
+		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed} {
 		t.Run(name, func(t *testing.T) {
 			r, err := Render(name, p, testCommon)
 			if err != nil {
@@ -296,6 +373,8 @@ func TestEmailTemplatesEscape(t *testing.T) {
 	assertContains(t, r.HTML, `href="https://one.example/people-ops/rewards/approvals/RW-1%22%3E%3Cscript%3E"`)
 	r, _ = Render(TemplateClaimRejected, rejected, testCommon)
 	assertContains(t, r.HTML, `href="https://one.example/rewards/claims/RW-1%22%3E%3Cscript%3E"`)
+	r, _ = Render(TemplateClaimPaid, paid, testCommon)
+	assertContains(t, r.HTML, `href="https://one.example/rewards/claims/RW-1%22%3E%3Cscript%3E"`)
 }
 
 // A value that holds a placeholder is shown as it is, not filled in a second time.
@@ -306,7 +385,7 @@ func TestRenderDoesNotExpandPlaceholdersInValues(t *testing.T) {
 }
 
 func TestRenderSubjectHasNoLineBreaks(t *testing.T) {
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid} {
 		payload, _ := json.Marshal(map[string]string{"claimNo": "RW-0012\r\nBcc: someone@example.com"})
 		r, err := Render(name, payload, testCommon)
 		if err != nil {
@@ -319,7 +398,7 @@ func TestRenderSubjectHasNoLineBreaks(t *testing.T) {
 }
 
 func TestRenderUnknownTemplate(t *testing.T) {
-	for _, name := range []string{"nope", "", "claim_paid"} {
+	for _, name := range []string{"nope", "", "claim_approved"} {
 		if _, err := Render(name, []byte(`{}`), testCommon); err == nil {
 			t.Errorf("template %q: want error", name)
 		}
@@ -331,7 +410,11 @@ func TestRenderBadPayload(t *testing.T) {
 		if _, err := Render(tc.name, []byte(`{not json`), testCommon); err == nil {
 			t.Errorf("%s: bad JSON: want error", tc.name)
 		}
-		if _, err := Render(tc.name, []byte(`{"claimNo": 12}`), testCommon); err == nil {
+		wrongType := `{"claimNo": 12}`
+		if tc.name == TemplatePaymentsFailed {
+			wrongType = `{"items": [{"claimNo": 12}]}`
+		}
+		if _, err := Render(tc.name, []byte(wrongType), testCommon); err == nil {
 			t.Errorf("%s: a number for claimNo: want error", tc.name)
 		}
 	}
@@ -343,6 +426,9 @@ func TestClaimPaths(t *testing.T) {
 	}
 	if got := EmployeeClaimPath("RW-0012"); got != "/rewards/claims/RW-0012" {
 		t.Errorf("EmployeeClaimPath = %q", got)
+	}
+	if PaymentsPath != "/people-ops/rewards/payments" {
+		t.Errorf("PaymentsPath = %q", PaymentsPath)
 	}
 }
 

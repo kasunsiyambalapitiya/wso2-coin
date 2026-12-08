@@ -38,3 +38,5 @@ sql:
           rw_email_outbox_status: EmailStatus
           rw_catalog_audit: CatalogAudit
           rw_catalog_audit_entity_type: CatalogEntityType
+          rw_payment: Payment
+          rw_payments_status: PaymentStatus

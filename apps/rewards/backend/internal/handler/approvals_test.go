@@ -36,8 +36,8 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
-// fakeApprovalService is the approver detail and rejection: one claim or one error for each. It records who
-// asked for which number, and every rejection it was handed.
+// fakeApprovalService is the approver detail and the two decisions: one claim or one error for each. It records
+// who asked for which number, and every rejection and approval it was handed.
 type fakeApprovalService struct {
 	claim   *repository.Claim
 	err     error
@@ -47,6 +47,18 @@ type fakeApprovalService struct {
 	rejected  *repository.Claim
 	rejectErr error
 	rejects   []rejectCall
+
+	approved   *repository.Claim
+	approveErr error
+	approves   []approveCall
+}
+
+// approveCall is what Approve was handed.
+type approveCall struct {
+	viewer  approvals.Viewer
+	d       repository.Decider
+	claimNo string
+	version int
 }
 
 // rejectCall is what Reject was handed. The reason is as the body carried it: trimming is the service's.
@@ -67,6 +79,11 @@ func (f *fakeApprovalService) Detail(_ context.Context, v approvals.Viewer, clai
 func (f *fakeApprovalService) Reject(_ context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int, reason string) (*repository.Claim, error) {
 	f.rejects = append(f.rejects, rejectCall{v, d, claimNo, version, reason})
 	return f.rejected, f.rejectErr
+}
+
+func (f *fakeApprovalService) Approve(_ context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int) (*repository.Claim, error) {
+	f.approves = append(f.approves, approveCall{v, d, claimNo, version})
+	return f.approved, f.approveErr
 }
 
 // fakeQueues are the three lists. It records every call; err fails them all.
@@ -164,7 +181,7 @@ func TestApprovalQueueShape(t *testing.T) {
 	for k := range item {
 		keys = append(keys, k)
 	}
-	wantKeys := []string{"claimNo", "status", "employee", "activity", "coins", "dateCompleted", "eventName", "approver", "decision", "sentAt", "version"}
+	wantKeys := []string{"claimNo", "status", "employee", "activity", "coins", "dateCompleted", "eventName", "approver", "decision", "payment", "sentAt", "version"}
 	if len(keys) != len(wantKeys) {
 		t.Errorf("item keys = %v, want %v", keys, wantKeys)
 	}
@@ -174,7 +191,7 @@ func TestApprovalQueueShape(t *testing.T) {
 		}
 	}
 	if item["claimNo"] != "RW-0012" || item["status"] != "WAITING" || item["coins"] != float64(10) || item["dateCompleted"] != "2027-03-02" ||
-		item["eventName"] != nil || item["decision"] != nil || item["version"] != float64(1) || item["sentAt"] != "2027-03-03T03:35:00Z" {
+		item["eventName"] != nil || item["decision"] != nil || item["payment"] != nil || item["version"] != float64(1) || item["sentAt"] != "2027-03-03T03:35:00Z" {
 		t.Errorf("item = %v", item)
 	}
 	if emp, _ := item["employee"].(map[string]any); len(emp) != 2 || emp["name"] != "Sam Fernando" || emp["email"] != "you@wso2.com" {
@@ -458,7 +475,7 @@ func TestApprovalDetailRefusals(t *testing.T) {
 		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
-		if strings.Contains(rec.Body.String(), "wso2.com") {
+		if strings.Contains(rec.Body.String(), "example.com") || strings.Contains(rec.Body.String(), "wso2.com") {
 			t.Errorf("%s: an address is in the answer: %s", name, rec.Body)
 		}
 	}
@@ -614,7 +631,7 @@ func TestRejectMapping(t *testing.T) {
 		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
-		if strings.Contains(rec.Body.String(), "wso2.com") {
+		if strings.Contains(rec.Body.String(), "example.com") || strings.Contains(rec.Body.String(), "wso2.com") {
 			t.Errorf("%s: an address is in the answer: %s", name, rec.Body)
 		}
 	}
@@ -654,5 +671,158 @@ func TestRejectBodyRefusals(t *testing.T) {
 	approvalsHandler(svc, &fakeQueues{}, noURLs()).rejectAs(leadUser, "RW-0012", `{"version": 3}`)
 	if len(svc.rejects) != 1 || svc.rejects[0].reason != "" || svc.rejects[0].version != 3 {
 		t.Errorf("a body with no reason: %+v", svc.rejects)
+	}
+}
+
+// approvedItem is the claim of decidedItem as the store returns it straight after lead@wso2.com approved it:
+// APPROVED at version 2, with the decision, the APPROVED line in its history and its payment, which nothing has paid.
+func approvedItem(payment *repository.Payment) *repository.Claim {
+	c := decidedItem()
+	c.ClaimNo, c.Status, c.DecisionReason, c.Payment = "RW-0012", claims.StatusApproved, "", payment
+	c.History[1].Type = repository.EventApproved
+	return &c
+}
+
+// approve posts body to /approvals/claims/{claimNo}/approval as user.
+func (h *ApprovalsHandler) approveAs(user *reqctx.User, claimNo, body string) *httptest.ResponseRecorder {
+	const route = "/approvals/claims/:claimNo/approval"
+	return do(testRouter(user, http.MethodPost, route, h.Approve), http.MethodPost, "/approvals/claims/"+claimNo+"/approval", body)
+}
+
+const approveBody = `{"version": 1}`
+
+// An approval answers the claim as the approver sees it afterwards: APPROVED, with its decision (outcome, who,
+// when, no reason), its new version, canDecide false, the history line "you" for the decider and its payment,
+// which is always PENDING with no paid time: the retry job pays it after the answer, so the request never waits for
+// the coins. The service is handed the viewer the token makes, the decider (the token's address and name), the
+// claim number and the version as sent.
+func TestApproveSucceeds(t *testing.T) {
+	type answer struct {
+		ClaimNo   string `json:"claimNo"`
+		Status    string `json:"status"`
+		Version   int    `json:"version"`
+		CanDecide *bool  `json:"canDecide"`
+		Decision  struct {
+			Outcome string  `json:"outcome"`
+			Reason  *string `json:"reason"`
+			ByName  *string `json:"byName"`
+			At      string  `json:"at"`
+		} `json:"decision"`
+		Payment *struct {
+			Status string  `json:"status"`
+			PaidAt *string `json:"paidAt"`
+		} `json:"payment"`
+		History []struct {
+			Type string `json:"type"`
+			By   string `json:"by"`
+		} `json:"history"`
+	}
+	svc := &fakeApprovalService{approved: approvedItem(&repository.Payment{Status: repository.PaymentPending})}
+	rec := approvalsHandler(svc, &fakeQueues{}, &fakeSigner{}).approveAs(leadUser, "RW-0012", approveBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	got := decode[answer](t, rec)
+	if got.ClaimNo != "RW-0012" || got.Status != "APPROVED" || got.Version != 2 || got.CanDecide == nil || *got.CanDecide {
+		t.Errorf("claim = %+v", got)
+	}
+	if d := got.Decision; d.Outcome != "APPROVED" || d.Reason != nil || d.ByName == nil || *d.ByName != "Nimal Perera" || d.At != "2027-03-04T09:30:00Z" {
+		t.Errorf("decision = %+v", d)
+	}
+	if got.Payment == nil || got.Payment.Status != "PENDING" || got.Payment.PaidAt != nil {
+		t.Errorf("payment = %+v, want PENDING with no paid time", got.Payment)
+	}
+	if len(got.History) != 2 || got.History[1].Type != "APPROVED" || got.History[1].By != "you" {
+		t.Errorf("history = %+v", got.History)
+	}
+	// The payment is its status and paid time and nothing else: a fresh one is PENDING with a null time.
+	if raw := rec.Body.String(); !strings.Contains(raw, `"payment":{"status":"PENDING","paidAt":null}`) {
+		t.Errorf("the answer's payment is not PENDING with no paid time: %s", raw)
+	}
+	// It says nothing about the wallets, the reference, the attempts or why one failed.
+	if raw := rec.Body.String(); strings.Contains(raw, "insufficient") || strings.Contains(raw, "failureCode") || strings.Contains(raw, "reference") ||
+		strings.Contains(raw, "lead@wso2.com") || strings.Contains(raw, "po@wso2.com") {
+		t.Errorf("more than the payment's state is in the answer: %s", raw)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "" {
+		t.Errorf("the handler set Cache-Control %q; NoStore does", cc)
+	}
+
+	svc = &fakeApprovalService{approved: approvedItem(&repository.Payment{Status: repository.PaymentPending})}
+	approvalsHandler(svc, &fakeQueues{}, noURLs()).approveAs(leadUser, "RW-0012", `{"version": 4}`)
+	approvalsHandler(svc, &fakeQueues{}, noURLs()).approveAs(peopleOpsHouse, "RW-0012", approveBody)
+	want := []approveCall{
+		{viewer: approvals.Viewer{Email: "lead@wso2.com", Houses: []int{}, GroupedHouses: []int{3, 4}}, d: repository.Decider{Email: "lead@wso2.com", Name: "Nimal Perera"}, claimNo: "RW-0012", version: 4},
+		{viewer: approvals.Viewer{Email: "po@wso2.com", PeopleOps: true, Houses: []int{3}, GroupedHouses: []int{3, 4}}, d: repository.Decider{Email: "po@wso2.com"}, claimNo: "RW-0012", version: 1},
+	}
+	if !reflect.DeepEqual(svc.approves, want) {
+		t.Errorf("service was handed %+v, want %+v (a decider with no name on the token is handed over with none)", svc.approves, want)
+	}
+}
+
+// Every refusal of an approval, with the status, errorCode and message of a rejection's: the same function maps
+// both. The messages are the handler's fixed ones; the answer never carries an address, and the log holds the
+// error number of a database failure, no address and no claim_approved line (the service logs that, once the
+// approval is stored).
+func TestApproveMapping(t *testing.T) {
+	logs := captureLogs(t)
+	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'lead@example.com' for key 'rw_payments.uq_payments_reference'"}
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+		code   string
+		msg    string
+	}{
+		"own claim":          {approvals.ErrOwnClaim, 403, "own_claim", "You can't decide your own claim."},
+		"own claim, wrapped": {fmt.Errorf("approve: %w", approvals.ErrOwnClaim), 403, "own_claim", "You can't decide your own claim."},
+		"not found":          {repository.ErrNotFound, 404, "", ErrMsgNotFound},
+		"not found, wrapped": {fmt.Errorf("read: %w", repository.ErrNotFound), 404, "", ErrMsgNotFound},
+		"approved by":        {repository.ErrAlreadyDecided{Outcome: "APPROVED", ByName: "Nimal Perera"}, 409, "already_decided", "This claim was already approved by Nimal Perera."},
+		"approved, no name":  {repository.ErrAlreadyDecided{Outcome: "APPROVED"}, 409, "already_decided", "This claim was already approved."},
+		"rejected by":        {repository.ErrAlreadyDecided{Outcome: "REJECTED", ByName: "Kamal Silva"}, 409, "already_decided", "This claim was already rejected by Kamal Silva."},
+		"rejected, no name":  {repository.ErrAlreadyDecided{Outcome: "REJECTED"}, 409, "already_decided", "This claim was already rejected."},
+		"decided, wrapped":   {fmt.Errorf("approve: %w", repository.ErrAlreadyDecided{Outcome: "APPROVED", ByName: "Nimal Perera"}), 409, "already_decided", "This claim was already approved by Nimal Perera."},
+		"withdrawn":          {repository.ErrClaimWithdrawn, 409, "claim_withdrawn", "The employee withdrew this claim."},
+		"state conflict":     {repository.ErrStateConflict, 409, "state_conflict", "This claim changed since you opened it. Reload it and try again."},
+		"database":           {fmt.Errorf("insert: %w", dup), 500, "", ErrMsgInternal},
+	} {
+		svc := &fakeApprovalService{approveErr: tc.err}
+		rec := approvalsHandler(svc, &fakeQueues{}, noURLs()).approveAs(leadUser, "RW-0012", approveBody)
+		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
+			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
+		}
+		if strings.Contains(rec.Body.String(), "example.com") || strings.Contains(rec.Body.String(), "wso2.com") {
+			t.Errorf("%s: an address is in the answer: %s", name, rec.Body)
+		}
+	}
+	if out := logs.String(); strings.Contains(out, "lead@example.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "claim_approved") {
+		t.Errorf("the log should hold the error number, no address and no claim_approved line: %s", out)
+	}
+}
+
+// The body is checked before the service is asked: the claim number is RW- and four digits or more, version is
+// there and 1 or more, and nothing unknown is in it (a reason has no place in an approval).
+func TestApproveBodyRefusals(t *testing.T) {
+	for name, tc := range map[string]struct{ claimNo, body string }{
+		"bad claim number":  {"RW-12x", approveBody},
+		"short number":      {"RW-123", approveBody},
+		"lower case number": {"rw-0012", approveBody},
+		"no body":           {"RW-0012", ""},
+		"not json":          {"RW-0012", "version=1"},
+		"empty object":      {"RW-0012", `{}`},
+		"null version":      {"RW-0012", `{"version": null}`},
+		"version 0":         {"RW-0012", `{"version": 0}`},
+		"negative version":  {"RW-0012", `{"version": -1}`},
+		"text version":      {"RW-0012", `{"version": "1"}`},
+		"fraction version":  {"RW-0012", `{"version": 1.5}`},
+		"a reason":          {"RW-0012", `{"version": 1, "reason": "Fine."}`},
+		"unknown field":     {"RW-0012", `{"version": 1, "outcome": "APPROVED"}`},
+		"trailing data":     {"RW-0012", `{"version": 1} {}`},
+	} {
+		svc := &fakeApprovalService{approved: approvedItem(nil)}
+		rec := approvalsHandler(svc, &fakeQueues{}, noURLs()).approveAs(leadUser, tc.claimNo, tc.body)
+		if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.Message == "" || got.ErrorCode != "" || len(svc.approves) != 0 {
+			t.Errorf("%s: %d %s, %d service calls; want 400 with no errorCode and no service call", name, rec.Code, rec.Body, len(svc.approves))
+		}
 	}
 }

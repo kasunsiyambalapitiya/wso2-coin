@@ -99,6 +99,7 @@ func newHandler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /wallets/me", handleWalletsMe)
+	newTreasury().register(mux)
 	mux.HandleFunc("POST /graphql", handleGraphQL)
 	newMailbox().register(mux)
 	return mux

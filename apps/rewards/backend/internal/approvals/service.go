@@ -18,7 +18,9 @@ package approvals
 
 import (
 	"context"
+	"log/slog"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -31,9 +33,14 @@ type Store interface {
 	// already checked, and returns it as it is afterwards. It refuses with repository.ErrAlreadyDecided,
 	// repository.ErrClaimWithdrawn, repository.ErrStateConflict or repository.ErrNotFound.
 	RejectClaim(ctx context.Context, claimID string, version int, d repository.Decider, reason string) (*repository.Claim, error)
+	// ApproveClaim approves the waiting claim claimID, which the decider saw at version, and writes its payment, PENDING,
+	// due at once and under reference, in one transaction. It returns the claim as it is afterwards, with its payment
+	// (Payment), and refuses as RejectClaim does.
+	ApproveClaim(ctx context.Context, claimID string, version int, d repository.Decider, reference string) (*repository.Claim, error)
 }
 
-// Service is the approver side: it applies the rules of this package to a stored claim and a viewer.
+// Service is the approver side: it applies the rules of this package to a stored claim and a viewer. It pays nothing:
+// an approval writes the payment, and the retry job pays it (payout.Service.RunDue).
 type Service struct {
 	store Store
 }
@@ -89,4 +96,26 @@ func (s *Service) Reject(ctx context.Context, v Viewer, d repository.Decider, cl
 		return nil, err
 	}
 	return s.store.RejectClaim(ctx, c.ID, version, d, reason)
+}
+
+// Approve approves the waiting claim claimNo for the viewer, who saw it at version. The claim must be one the viewer may
+// decide (decidable: ErrOwnClaim, repository.ErrNotFound), and the store approves it and writes its payment
+// (ApproveClaim, under payout.Reference), so the version, a decision somebody else made and a withdrawal are the
+// store's refusals, passed on as they are, with nothing written.
+//
+// Nothing is paid in the request: the payment is written PENDING, due at once, and the retry job pays it within the
+// minute (M4: the approval stands whatever the payout does, and a slow transaction-service no longer holds the
+// approver's request). The claim is returned as the store left it, with that PENDING payment. One line records the
+// approval, by claim number and activity.
+func (s *Service) Approve(ctx context.Context, v Viewer, d repository.Decider, claimNo string, version int) (*repository.Claim, error) {
+	c, err := s.decidable(ctx, v, claimNo)
+	if err != nil {
+		return nil, err
+	}
+	approved, err := s.store.ApproveClaim(ctx, c.ID, version, d, payout.Reference(c.ID))
+	if err != nil {
+		return nil, err
+	}
+	slog.InfoContext(ctx, "claim_approved", "claimNo", approved.ClaimNo, "activityId", approved.ActivityID)
+	return approved, nil
 }

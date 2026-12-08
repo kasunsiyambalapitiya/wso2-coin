@@ -684,6 +684,69 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}/approval:
+    post:
+      summary: "Approve a waiting claim"
+      description: "Approves a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}); there is no reason. One transaction moves the claim to APPROVED (its version goes up by one, and the decision time is set with the status), stores who decided it, adds an APPROVED event by the caller to its history and writes the claim's payment, PENDING, for the claim's coins to the wallet the claim names. The claim keeps the yearly-limit slot and the hackathon name it holds. The decision is final. Nothing is paid in this request: the payment is written PENDING and due at once, and the retry job (payment_retry, every 30 seconds) pays it from Rewards' treasury wallet within a minute, so the call answers at once whatever transaction-service is doing and no gateway timeout can leave the approver unsure. The transfer carries a reference made from the claim (one per claim), so a repeat of it never moves the coins twice. The approval stands whatever the payout does later: a payment that does not go through (the treasury is low or not confirmed, transaction-service is down) is tried again by itself or by People Operations. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome APPROVED and no reason, canDecide false, and payment PENDING with paidAt null; later reads show PAID with its time once the job has paid it (a payment that failed is PENDING too). Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided (\"This claim was already approved by Nimal Perera.\", else \"This claim was already approved.\"). A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes. Needs transaction-service with transfer references (wso2-coin #56)."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ApproveClaim"
+      responses:
+        "200":
+          description: "Approved; status is APPROVED, decision holds who decided, payment is PENDING (the retry job pays it after the answer), and the history ends with an APPROVED event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits, the body is not JSON, has an unknown or mistyped field (a reason is one), or has no version of 1 or more (no errorCode; the service is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"), whatever roles they hold; or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_decided (somebody approved or rejected it first; the message names them when the token gave a name: \"This claim was already approved by Nimal Perera.\", else \"This claim was already approved.\" or \"…rejected.\"); claim_withdrawn (\"The employee withdrew this claim.\"); state_conflict (the claim is still waiting at another version than the body names: \"This claim changed since you opened it. Reload it and try again.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
   /admin/catalog:
     get:
       summary: "The whole catalog, for its managers"
@@ -1562,6 +1625,124 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /admin/payments:
+    get:
+      summary: "The payments, for People Operations"
+      description: "The payments of approved claims. Without status, the open ones (PENDING and FAILED), oldest first, which is what People Operations works from; with status PENDING or FAILED, that one of them; with PAID, the paid ones, newest first. total is the number of payments in that list before paging, and counts has the number in each status whatever the list is narrowed to. A payment is PENDING until its first attempt ends, then PAID or FAILED; a FAILED one carries the failureCode of its last attempt and, when the payout tries it again by itself, the time of that attempt (nextAttemptAt, null when only a person retries it: wallet_not_found, reference_conflict and rejected). A payment the treasury guard holds (the treasury is not confirmed: treasury_mismatch, or treasury_unavailable) is FAILED with that code but is not an attempt: its attempts stay as they were, its nextAttemptAt is a minute away each time, and the job pays it as soon as the guard passes, so it needs no retry by hand. failedSince is when the current run of failures began, a hold included. walletAddress is the wallet the claim named, which the coins go to; the wallet that paid is not returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - name: "status"
+          in: "query"
+          required: false
+          description: "PENDING, FAILED or PAID. Absent or empty: the open payments, PENDING and FAILED. Anything else (a lower-case spelling included) is 400"
+          schema:
+            type: "string"
+            enum:
+              - "PENDING"
+              - "FAILED"
+              - "PAID"
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when there is none"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminPaymentList"
+        "400":
+          description: "status is not PENDING, FAILED or PAID, or limit or offset is out of range (no errorCode, the message names the field); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/payments/{claimNo}/retry:
+    post:
+      summary: "Queue a payment for the retry job"
+      description: "Queues the claim's payment for the retry job: it makes the payment due now (its nextAttemptAt becomes the time of the call) and the job, which runs every 30 seconds, makes the attempt within a minute. Nothing is paid in this request, so it answers at once whatever transaction-service is doing. The attempt is the one the job always makes: it first looks the claim's transfer reference up when the payment has been tried before, so coins never move twice. This also takes a FAILED payment that waits for a person (wallet_not_found, reference_conflict or rejected, whose nextAttemptAt is null) or sits in a long back-off. The answer is the payment as it now stands, 200: its status and failureCode are what they were (a FAILED payment stays FAILED until the job has tried it) and its nextAttemptAt is about now; read the claim or GET /admin/payments again for the outcome. A repeat before the job runs is the same 200. A payment that was paid is 409 already_paid (\"This payment was already paid.\"), and one the job is sending (its lease has not ended, PENDING or FAILED alike) is 409 payment_in_progress (\"This payment is being sent. Try again in a minute.\"); neither is changed. A payment nobody holds is queued whatever its status and its back-off. A number that is no claim's, and a claim with no payment, are the same 404. There is no request body. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the admin writes. Needs transaction-service with transfer references (wso2-coin #56)."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "The payment as queued: its status and failureCode as they were, and nextAttemptAt about now"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminPayment"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_paid (the payment was paid); payment_in_progress (the retry job is sending the payment: try again in a minute)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/treasury:
+    get:
+      summary: "The treasury wallet and its balance, for People Operations"
+      description: "The wallet Rewards pays from (walletAddress, the pinned REWARDS_TREASURY_WALLET_ADDRESS), its balance, the threshold under which it is called low (REWARDS_TREASURY_LOW_BALANCE, a whole number of coins; 0 turns the warning off) and whether it is (low: the balance is under the threshold; false while balance is null and for a threshold of 0). pinState is the treasury guard's last result: ok (transaction-service reports the pinned wallet as Rewards' own), mismatch (it reports another wallet: payments are held), error (the last check failed: payments are held) or unknown (not checked yet; the call runs the check when it is due, so this is rare). A held payment sends nothing and is no failed attempt: it keeps its attempts, is tried again every minute and is paid at the first run after the guard passes. pinState is also mismatch when the wallet transaction-service reports now is not the pinned one, whatever the guard last saw. The call reads that wallet itself, and when it disagrees with the guard's state (another wallet while the guard was ok, or the pinned wallet while it was mismatch, error or unknown) it makes the guard check again at once, so the payments stop, or go on, then and not at the guard's next check. balance is a decimal string, and null unless pinState is ok and the wallet reported is the pinned one: the balance of another wallet is never returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Treasury"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "transaction-service failed or answered a balance that is no decimal (errorCode coins_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
 components:
   securitySchemes:
     jwtAssertion:
@@ -2004,6 +2185,23 @@ components:
         - "reason"
         - "byName"
         - "at"
+    ClaimPayment:
+      type: "object"
+      description: "Where an approved claim's coins are. A payment that failed is PENDING too: the coins are on the way until People Operations has dealt with it. Nothing else of the payment is returned"
+      properties:
+        status:
+          type: "string"
+          enum:
+            - "PENDING"
+            - "PAID"
+        paidAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the coins arrived; null while PENDING"
+      required:
+        - "status"
+        - "paidAt"
     ClaimEvidence:
       type: "object"
       properties:
@@ -2103,6 +2301,25 @@ components:
             - "reason"
             - "byName"
             - "at"
+        # The ClaimPayment schema inline, as for decision: nullable needs an explicit type.
+        payment:
+          type: "object"
+          nullable: true
+          description: "Set for an APPROVED claim only; null for every other state. A payment that failed is PENDING too"
+          properties:
+            status:
+              type: "string"
+              enum:
+                - "PENDING"
+                - "PAID"
+            paidAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the coins arrived; null while PENDING"
+          required:
+            - "status"
+            - "paidAt"
         createdAt:
           type: "string"
           format: "date-time"
@@ -2119,6 +2336,7 @@ components:
         - "approver"
         - "eventName"
         - "decision"
+        - "payment"
         - "createdAt"
         - "updatedAt"
     Claim:
@@ -2247,6 +2465,25 @@ components:
             - "reason"
             - "byName"
             - "at"
+        # The ClaimPayment schema inline, as for decision: nullable needs an explicit type.
+        payment:
+          type: "object"
+          nullable: true
+          description: "Set for an APPROVED claim only; null for every other state. A payment that failed is PENDING too"
+          properties:
+            status:
+              type: "string"
+              enum:
+                - "PENDING"
+                - "PAID"
+            paidAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the coins arrived; null while PENDING"
+          required:
+            - "status"
+            - "paidAt"
         sentAt:
           type: "string"
           format: "date-time"
@@ -2264,6 +2501,7 @@ components:
         - "eventName"
         - "approver"
         - "decision"
+        - "payment"
         - "sentAt"
         - "version"
     ApprovalList:
@@ -2311,6 +2549,16 @@ components:
       required:
         - "version"
         - "reason"
+    ApproveClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 1
+          description: "The claim's version as the caller opened it. A claim still waiting at another version is 409 state_conflict"
+      required:
+        - "version"
     AdminActivity:
       type: "object"
       description: "An activity as its catalog manager sees it: retired ones too, with the version a write must name"
@@ -2709,12 +2957,15 @@ components:
         - "total"
     DependencyHealth:
       type: "object"
-      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable). email is not_configured while EMAIL_BASE_URL is unset"
+      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable; treasury also unknown or mismatch). email is not_configured while EMAIL_BASE_URL is unset"
       properties:
         database:
           type: "string"
         transactionService:
           type: "string"
+        treasury:
+          type: "string"
+          description: "ok when transaction-service reports REWARDS_TREASURY_WALLET_ADDRESS as Rewards' own wallet. mismatch when it reports another wallet: no coins are paid until it matches. error when the check failed, unknown before the first one. Anything but ok makes the answer 503"
         hrEntity:
           type: "string"
         evidence:
@@ -2723,6 +2974,142 @@ components:
         email:
           type: "string"
           description: "ok or error, or not_configured when EMAIL_BASE_URL is unset (no email is queued then)"
+    AdminPayment:
+      type: "object"
+      description: "A payment as People Operations sees it. The wallet that paid is not returned"
+      properties:
+        claimNo:
+          type: "string"
+          pattern: "^RW-[0-9]{4,}$"
+        employee:
+          "$ref": "#/components/schemas/ApprovalEmployee"
+        activityName:
+          type: "string"
+        coins:
+          type: "integer"
+        walletAddress:
+          type: "string"
+          description: "The wallet the claim named, which the coins go to"
+        reference:
+          type: "string"
+          description: "The transfer's caller reference, rewards:claim: and the claim's id; transaction-service records it, so one claim is never paid twice"
+        status:
+          type: "string"
+          enum:
+            - "PENDING"
+            - "PAID"
+            - "FAILED"
+        failureCode:
+          type: "string"
+          nullable: true
+          enum:
+            - "insufficient_funds"
+            - "wallet_not_found"
+            - "treasury_mismatch"
+            - "treasury_unavailable"
+            - "not_registered"
+            - "reference_conflict"
+            - "service_unavailable"
+            - "rejected"
+            - null
+          description: "Why the last attempt did not pay, or, for treasury_mismatch and treasury_unavailable, why the treasury guard holds the payment (no attempt is made); set exactly while status is FAILED, null otherwise (null is in the enum for a strict OpenAPI 3.0.3 validator, which refuses a null that a nullable enum does not list). Never what transaction-service answered"
+        attempts:
+          type: "integer"
+          description: "The attempts that ended. A hold by the treasury guard is not one: a payment held for hours has the attempts it had before"
+        nextAttemptAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the retry job next takes the payment: the approval's time for a PENDING one, the back-off of a FAILED one (a minute after each hold, for a payment the treasury guard holds), or the time of a retry by hand (which makes it due now); null when none is planned (only a person retries it). It says nothing about whether a payment is being sent right now: a retry made while one is answers 409 payment_in_progress"
+        failedSince:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the current run of failures began, a hold by the treasury guard included; null unless FAILED"
+        paidAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When it was paid; null unless PAID"
+        approvedAt:
+          type: "string"
+          format: "date-time"
+        approvedByName:
+          type: "string"
+          nullable: true
+          description: "Who approved the claim, as the token named them; null when it gave no name"
+      required:
+        - "claimNo"
+        - "employee"
+        - "activityName"
+        - "coins"
+        - "walletAddress"
+        - "reference"
+        - "status"
+        - "failureCode"
+        - "attempts"
+        - "nextAttemptAt"
+        - "failedSince"
+        - "paidAt"
+        - "approvedAt"
+        - "approvedByName"
+    AdminPaymentList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/AdminPayment"
+        total:
+          type: "integer"
+          description: "Payments in the list before paging"
+        counts:
+          type: "object"
+          description: "How many payments there are in each status, whatever the list is narrowed to"
+          properties:
+            PENDING:
+              type: "integer"
+            FAILED:
+              type: "integer"
+            PAID:
+              type: "integer"
+          required:
+            - "PENDING"
+            - "FAILED"
+            - "PAID"
+      required:
+        - "items"
+        - "total"
+        - "counts"
+    Treasury:
+      type: "object"
+      properties:
+        walletAddress:
+          type: "string"
+          description: "The pinned treasury wallet"
+        balance:
+          type: "string"
+          nullable: true
+          description: "A decimal string; null unless pinState is ok and transaction-service reports the pinned wallet"
+        lowBalanceThreshold:
+          type: "integer"
+          description: "Whole coins; 0 turns the warning off"
+        low:
+          type: "boolean"
+          description: "The balance is under the threshold; false while balance is null"
+        pinState:
+          type: "string"
+          enum:
+            - "ok"
+            - "mismatch"
+            - "error"
+            - "unknown"
+      required:
+        - "walletAddress"
+        - "balance"
+        - "lowBalanceThreshold"
+        - "low"
+        - "pinState"
     EvidenceUpload:
       type: "object"
       properties:

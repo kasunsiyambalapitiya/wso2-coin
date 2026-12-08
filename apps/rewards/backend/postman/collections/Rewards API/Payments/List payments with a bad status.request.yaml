@@ -1,0 +1,18 @@
+$kind: http-request
+description: 'A status that is none of PENDING, FAILED and PAID: 400 with a message and no errorCode, before the store is asked.'
+method: GET
+url: '{{baseUrl}}/admin/payments?status=LATE'
+queryParams:
+- key: status
+  value: 'LATE'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('Error has a message and no errorCode', () => {
+      const body = pm.response.json();
+      pm.expect(body.message).to.be.a('string').and.not.be.empty;
+      pm.expect(body.errorCode).to.be.undefined;
+    });
+  language: text/javascript
+order: 3000
