@@ -1628,7 +1628,7 @@ paths:
   /admin/payments:
     get:
       summary: "The payments, for People Operations"
-      description: "The payments of approved claims. Without status, the open ones (PENDING and FAILED), oldest first, which is what People Operations works from; with status PENDING or FAILED, that one of them; with PAID, the paid ones, newest first. total is the number of payments in that list before paging, and counts has the number in each status whatever the list is narrowed to. A payment is PENDING until its first attempt ends, then PAID or FAILED; a FAILED one carries the failureCode of its last attempt and, when the payout tries it again by itself, the time of that attempt (nextAttemptAt, null when only a person retries it: wallet_not_found, reference_conflict and rejected). failedSince is when the current run of failures began. walletAddress is the wallet the claim named, which the coins go to; the wallet that paid is not returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The payments of approved claims. Without status, the open ones (PENDING and FAILED), oldest first, which is what People Operations works from; with status PENDING or FAILED, that one of them; with PAID, the paid ones, newest first. total is the number of payments in that list before paging, and counts has the number in each status whatever the list is narrowed to. A payment is PENDING until its first attempt ends, then PAID or FAILED; a FAILED one carries the failureCode of its last attempt and, when the payout tries it again by itself, the time of that attempt (nextAttemptAt, null when only a person retries it: wallet_not_found, reference_conflict and rejected). A payment the treasury guard holds (the treasury is not confirmed: treasury_mismatch, or treasury_unavailable) is FAILED with that code but is not an attempt: its attempts stay as they were, its nextAttemptAt is a minute away each time, and the job pays it as soon as the guard passes, so it needs no retry by hand. failedSince is when the current run of failures began, a hold included. walletAddress is the wallet the claim named, which the coins go to; the wallet that paid is not returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       parameters:
         - name: "status"
           in: "query"
@@ -1717,7 +1717,7 @@ paths:
   /admin/treasury:
     get:
       summary: "The treasury wallet and its balance, for People Operations"
-      description: "The wallet Rewards pays from (walletAddress, the pinned REWARDS_TREASURY_WALLET_ADDRESS), its balance, the threshold under which it is called low (REWARDS_TREASURY_LOW_BALANCE, a whole number of coins; 0 turns the warning off) and whether it is (low: the balance is under the threshold; false while balance is null and for a threshold of 0). pinState is the treasury guard's last result: ok (transaction-service reports the pinned wallet as Rewards' own), mismatch (it reports another wallet: payments are paused), error (the last check failed: payments are paused) or unknown (not checked yet; the call runs the check when it is due, so this is rare). pinState is also mismatch when the wallet transaction-service reports now is not the pinned one, whatever the guard last saw. The call reads that wallet itself, and when it disagrees with the guard's state (another wallet while the guard was ok, or the pinned wallet while it was mismatch, error or unknown) it makes the guard check again at once, so the payments stop, or go on, then and not at the guard's next check. balance is a decimal string, and null unless pinState is ok and the wallet reported is the pinned one: the balance of another wallet is never returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The wallet Rewards pays from (walletAddress, the pinned REWARDS_TREASURY_WALLET_ADDRESS), its balance, the threshold under which it is called low (REWARDS_TREASURY_LOW_BALANCE, a whole number of coins; 0 turns the warning off) and whether it is (low: the balance is under the threshold; false while balance is null and for a threshold of 0). pinState is the treasury guard's last result: ok (transaction-service reports the pinned wallet as Rewards' own), mismatch (it reports another wallet: payments are held), error (the last check failed: payments are held) or unknown (not checked yet; the call runs the check when it is due, so this is rare). A held payment sends nothing and is no failed attempt: it keeps its attempts, is tried again every minute and is paid at the first run after the guard passes. pinState is also mismatch when the wallet transaction-service reports now is not the pinned one, whatever the guard last saw. The call reads that wallet itself, and when it disagrees with the guard's state (another wallet while the guard was ok, or the pinned wallet while it was mismatch, error or unknown) it makes the guard check again at once, so the payments stop, or go on, then and not at the guard's next check. balance is a decimal string, and null unless pinState is ok and the wallet reported is the pinned one: the balance of another wallet is never returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       responses:
         "200":
           description: "OK"
@@ -3012,20 +3012,20 @@ components:
             - "service_unavailable"
             - "rejected"
             - null
-          description: "Why the last attempt did not pay; set exactly while status is FAILED, null otherwise (null is in the enum for a strict OpenAPI 3.0.3 validator, which refuses a null that a nullable enum does not list). Never what transaction-service answered"
+          description: "Why the last attempt did not pay, or, for treasury_mismatch and treasury_unavailable, why the treasury guard holds the payment (no attempt is made); set exactly while status is FAILED, null otherwise (null is in the enum for a strict OpenAPI 3.0.3 validator, which refuses a null that a nullable enum does not list). Never what transaction-service answered"
         attempts:
           type: "integer"
-          description: "The attempts that ended"
+          description: "The attempts that ended. A hold by the treasury guard is not one: a payment held for hours has the attempts it had before"
         nextAttemptAt:
           type: "string"
           format: "date-time"
           nullable: true
-          description: "When the retry job next takes the payment: the approval's time for a PENDING one, the back-off of a FAILED one, or the time of a retry by hand (which makes it due now); null when none is planned (only a person retries it). It says nothing about whether a payment is being sent right now: a retry made while one is answers 409 payment_in_progress"
+          description: "When the retry job next takes the payment: the approval's time for a PENDING one, the back-off of a FAILED one (a minute after each hold, for a payment the treasury guard holds), or the time of a retry by hand (which makes it due now); null when none is planned (only a person retries it). It says nothing about whether a payment is being sent right now: a retry made while one is answers 409 payment_in_progress"
         failedSince:
           type: "string"
           format: "date-time"
           nullable: true
-          description: "When the current run of failures began; null unless FAILED"
+          description: "When the current run of failures began, a hold by the treasury guard included; null unless FAILED"
         paidAt:
           type: "string"
           format: "date-time"

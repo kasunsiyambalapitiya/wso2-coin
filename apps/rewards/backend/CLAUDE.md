@@ -153,6 +153,14 @@ user assertion in the request context so slog and the clients never import Gin.
   while `payout.TreasuryGuard` confirms transaction-service reports `REWARDS_TREASURY_WALLET_ADDRESS` as Rewards' own
   wallet (the config refuses to start without it), and a transfer found under the reference counts as paid only when
   it is from that wallet, to the claim's wallet and for the claim's coins; anything else is `reference_conflict`.
+  A guard that does not confirm the treasury (`mismatch`, `error`, `unknown`) **holds** the payment, it does not fail
+  an attempt: `Pay` calls `hold`, which writes `Store.MarkHeld` (`MarkPaymentHeld`): FAILED with `treasury_mismatch` or
+  `treasury_unavailable`, `attempts` unchanged, `next_attempt_at` a fixed `payout.HoldRetryAfter` (1 minute) away (never
+  the back-off, which follows the attempts and would put a long hold on the 6 or 12 hour step), the lease ended, and
+  `failed_since` kept or set (`COALESCE`), so a hold of a day reaches `payments_failed_digest`. Nothing is sent or looked
+  up, and the next run after the guard passes pays it. The log is `payout_result` with `result=held` (a WARN) and the
+  attempts as they were. Only a real attempt (`fail`, `settle`) goes through `MarkFailed` / `MarkPaid` and counts. No
+  schema change: `ck_payments_failed` already allows FAILED with a code and any attempt count.
   A claim's `payment` is told to the employee as PENDING or PAID only (a FAILED payment shows PENDING), and only for
   an APPROVED claim; the failure code is never in a claim body. Logs carry the claim number, the result and the code,
   never a wallet address, a balance or what transaction-service answered. Payout needs transaction-service with
@@ -166,7 +174,7 @@ user assertion in the request context so slog and the clients never import Gin.
   attempts stay as they were, and a payment that waits for a person or sits in a long back-off becomes due) and answers 200
   with the payment as it stands, so a repeat is the same 200; the job pays it at its next run. A payment, PENDING or FAILED,
   whose lease is in the future is `ErrPaymentInProgress` (409 `payment_in_progress`), and `MarkPaid` and `MarkFailed` end the
-  lease. `MarkPaid`
+  lease, and so does `MarkHeld`. `MarkPaid`
   queues the `claim_paid` email in the same transaction as the `PAID` update, only when that call changed the row, so
   the email exists exactly when the payment was recorded and never twice. Never undo an approval for a payment error.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for

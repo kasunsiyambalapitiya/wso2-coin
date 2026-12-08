@@ -493,6 +493,39 @@ func (q *Queries) MarkPaymentFailed(ctx context.Context, arg MarkPaymentFailedPa
 	return result.RowsAffected()
 }
 
+const markPaymentHeld = `-- name: MarkPaymentHeld :execrows
+UPDATE rw_payments SET status = 'FAILED', failure_code = ?, next_attempt_at = ?,
+    leased_until = NULL, failed_since = COALESCE(failed_since, ?), updated_at = ?
+WHERE claim_id = ? AND status <> 'PAID'
+`
+
+type MarkPaymentHeldParams struct {
+	FailureCode   sql.NullString
+	NextAttemptAt sql.NullTime
+	FailedAt      sql.NullTime
+	UpdatedAt     time.Time
+	ClaimID       string
+}
+
+// The treasury guard held the payment: nothing was sent, so this is not an attempt. FAILED with the guard's code (so
+// People Operations sees why it waits), attempts exactly as they were, the lease ended, the next attempt planned by the
+// caller (a fixed short wait, not the growing back-off), and failed_since kept from the first failure of the run or set
+// now, so a hold that lasts a day reaches the daily digest. Never on a PAID row. failed_at and updated_at are the same
+// instant, two names for the reason MarkPaymentPaid gives.
+func (q *Queries) MarkPaymentHeld(ctx context.Context, arg MarkPaymentHeldParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markPaymentHeld,
+		arg.FailureCode,
+		arg.NextAttemptAt,
+		arg.FailedAt,
+		arg.UpdatedAt,
+		arg.ClaimID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const markPaymentPaid = `-- name: MarkPaymentPaid :execrows
 UPDATE rw_payments SET status = 'PAID', from_address = ?, attempts = attempts + 1,
     paid_at = ?, failure_code = NULL, next_attempt_at = NULL, leased_until = NULL, failed_since = NULL,

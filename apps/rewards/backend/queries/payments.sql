@@ -84,6 +84,16 @@ UPDATE rw_payments SET status = 'FAILED', failure_code = sqlc.arg(failure_code),
     updated_at = sqlc.arg(updated_at)
 WHERE claim_id = sqlc.arg(claim_id) AND status <> 'PAID';
 
+-- name: MarkPaymentHeld :execrows
+-- The treasury guard held the payment: nothing was sent, so this is not an attempt. FAILED with the guard's code (so
+-- People Operations sees why it waits), attempts exactly as they were, the lease ended, the next attempt planned by the
+-- caller (a fixed short wait, not the growing back-off), and failed_since kept from the first failure of the run or set
+-- now, so a hold that lasts a day reaches the daily digest. Never on a PAID row. failed_at and updated_at are the same
+-- instant, two names for the reason MarkPaymentPaid gives.
+UPDATE rw_payments SET status = 'FAILED', failure_code = sqlc.arg(failure_code), next_attempt_at = sqlc.arg(next_attempt_at),
+    leased_until = NULL, failed_since = COALESCE(failed_since, sqlc.arg(failed_at)), updated_at = sqlc.arg(updated_at)
+WHERE claim_id = sqlc.arg(claim_id) AND status <> 'PAID';
+
 -- name: ListOpenPayments :many
 -- The PENDING and FAILED payments, or the one status the caller narrows to, oldest first (then by claim id, which is
 -- time-ordered, for payments made at one instant): People Operations works the oldest first.

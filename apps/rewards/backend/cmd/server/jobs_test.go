@@ -73,6 +73,9 @@ func (p *payStub) MarkPaid(context.Context, string, string) (*repository.Payment
 func (p *payStub) MarkFailed(context.Context, string, string, *time.Time) (*repository.Payment, error) {
 	return nil, nil
 }
+func (p *payStub) MarkHeld(context.Context, string, string, time.Time) (*repository.Payment, error) {
+	return nil, nil
+}
 func (p *payStub) DuePayments(_ context.Context, _ time.Time, limit int, lease time.Duration) ([]repository.Payment, error) {
 	p.asked, p.lease = append(p.asked, limit), lease
 	return nil, nil

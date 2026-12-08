@@ -66,7 +66,13 @@ const (
 	resultPaid     = "paid"
 	resultReplayed = "replayed"
 	resultFailed   = "failed"
+	resultHeld     = "held" // the treasury guard did not confirm the treasury: nothing sent, not an attempt
 )
+
+// HoldRetryAfter is how long a payment held by the treasury guard waits for its next try. It is fixed: a hold is not a
+// failed attempt, so the growing back-off does not apply, and the payment is paid as soon as the guard passes, within
+// about a minute of it.
+const HoldRetryAfter = time.Minute
 
 // backoff is the wait after the first, second, ... failed attempt; every attempt after the last waits as long as it.
 var backoff = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour}
@@ -138,10 +144,12 @@ func NextAttempt(attempts int, code string, now time.Time) *time.Time {
 	return &next
 }
 
-// Store is the part of repository.Store the payout uses.
+// Store is the part of repository.Store the payout uses. MarkHeld records a hold of the treasury guard, which is not an
+// attempt (MarkFailed counts one).
 type Store interface {
 	MarkPaid(ctx context.Context, claimID, fromAddress string) (*repository.Payment, error)
 	MarkFailed(ctx context.Context, claimID, code string, next *time.Time) (*repository.Payment, error)
+	MarkHeld(ctx context.Context, claimID, code string, next time.Time) (*repository.Payment, error)
 	DuePayments(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]repository.Payment, error)
 }
 
@@ -178,7 +186,7 @@ func New(store Store, coins Coins, guard Guard, now func() time.Time) *Service {
 // The attempt is: nothing at all unless p's reference is its claim's (payout_bad_reference; FAILED rejected, which waits
 // for a person): an empty reference would make transaction-service invent its own, so the transfer would no longer be
 // idempotent, and another claim's could find or pay that claim's transfer; no payment while the treasury is not
-// confirmed; after an attempt that was recorded, a lookup of the reference, because that attempt may have moved the
+// confirmed, which holds the payment instead of failing an attempt (hold); after an attempt that was recorded, a lookup of the reference, because that attempt may have moved the
 // coins (an attempt that died before it recorded anything is not counted, and the transfer under a used reference is a
 // replay in any case); then the transfer, which transaction-service answers as a replay when the reference was already
 // used with the same recipient and amount. A reference that holds another transfer is never paid and never retried by
@@ -194,7 +202,7 @@ func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Pa
 		if s.guard.State() == TreasuryMismatch {
 			code = CodeTreasuryMismatch
 		}
-		return s.fail(ctx, p, code, nil)
+		return s.hold(ctx, p, code)
 	}
 	if p.Attempts > 0 {
 		tx, err := s.coins.Transaction(ctx, p.Reference)
@@ -250,15 +258,36 @@ func (s *Service) fail(ctx context.Context, p repository.Payment, code string, c
 	return out, nil
 }
 
+// hold records a payment the treasury guard did not let through (a mismatch of the pin, or a check that failed or has
+// not run). Nothing was sent, so it is not an attempt: the attempts stay as they were and the next try is a fixed
+// HoldRetryAfter away, not the next step of the back-off, which a long hold would grow to hours. The payment is FAILED
+// with the treasury code, so People Operations sees why it waits, and its failed_since is kept or set, so a hold that
+// lasts a day reaches the daily digest. As soon as the guard passes, the next run pays it.
+func (s *Service) hold(ctx context.Context, p repository.Payment, code string) (*repository.Payment, error) {
+	wctx, cancel := settleContext(ctx)
+	defer cancel()
+	out, err := s.store.MarkHeld(wctx, p.ClaimID, code, s.now().Add(HoldRetryAfter))
+	if err != nil {
+		return nil, err
+	}
+	logResult(ctx, p, resultHeld, code, nil)
+	return out, nil
+}
+
 // settleContext is a context for the write that records an outcome: the caller's values, not its cancellation.
 func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), SettleTimeout)
 }
 
-// logResult logs how an attempt ended: the claim, the result and the code, never a wallet address or a balance. An
-// upstream error is logged by its status (apierror.LogSafe).
+// logResult logs how an attempt ended: the claim, the result and the code, never a wallet address or a balance.
+// attempts is how many attempts the payment has had, this one included; a hold is no attempt, so it shows the attempts
+// as they were. An upstream error is logged by its status (apierror.LogSafe).
 func logResult(ctx context.Context, p repository.Payment, result, code string, cause error) {
-	attrs := []any{"claimNo", p.ClaimNo, "result", result, "attempts", p.Attempts + 1}
+	attempts := p.Attempts + 1
+	if result == resultHeld {
+		attempts = p.Attempts
+	}
+	attrs := []any{"claimNo", p.ClaimNo, "result", result, "attempts", attempts}
 	if code != "" {
 		attrs = append(attrs, "failureCode", code)
 	}
@@ -266,18 +295,20 @@ func logResult(ctx context.Context, p repository.Payment, result, code string, c
 		attrs = append(attrs, "err", apierror.LogSafe(cause))
 	}
 	level := slog.LevelInfo
-	if result == resultFailed {
+	if result == resultFailed || result == resultHeld {
 		level = slog.LevelWarn
 	}
 	slog.Log(ctx, level, "payout_result", attrs...)
 }
 
-// RunDue pays up to limit payments that are due, one after another, and returns how many it settled (paid or failed).
+// RunDue pays up to limit payments that are due, one after another, and returns how many it settled (paid, failed or
+// held by the treasury guard).
 // It takes one payment at a time (DuePayments with a limit of 1), pays it, and only then takes the next, so every
 // attempt starts under a lease of its own and ends inside it, however long the attempts before it took: when
 // transaction-service hangs, a payment is never left waiting for its turn with its lease running out, where another
 // run could take it while this one is about to send it. The run stops when nothing is due, after limit payments, or
-// when ctx is done. A payment that failed waits out its back-off (a minute at least), and one whose outcome could not
+// when ctx is done. A payment that failed waits out its back-off (a minute at least), one held by the treasury guard
+// waits HoldRetryAfter (it is the same payment each run, with the same attempts), and one whose outcome could not
 // be recorded is logged and skipped and stays leased, so it comes due after the lease; the first such error is
 // returned after the rest were tried. A cancelled ctx stops the run before the next payment, and its error is
 // returned together with that first one.

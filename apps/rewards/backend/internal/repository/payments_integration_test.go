@@ -506,6 +506,65 @@ func TestMarksEndTheLease(t *testing.T) {
 	}
 }
 
+// MarkHeld is the outcome of a payment the treasury guard held, which is no attempt: the attempts stay as they were, the
+// payment is FAILED with the code, the lease ends, the next attempt is the one the caller gave, and failed_since is set
+// by the first failure of the run and kept after it (a hold after an attempt that failed keeps that attempt's time). It
+// never moves a PAID row, an unknown claim is ErrNotFound, and a code is required.
+func TestMarkHeld(t *testing.T) {
+	f := newPayFixture(t)
+	ctx := context.Background()
+	_, pay := f.approved()
+	f.at(30 * time.Second)
+	if due, err := f.s.DuePayments(ctx, f.now, 10, 2*time.Minute); err != nil || len(due) != 1 {
+		t.Fatalf("the job's claim = %v, %v", claimIDs(due), err)
+	}
+
+	next := f.now.Add(time.Minute)
+	got, err := f.s.MarkHeld(ctx, pay.ClaimID, "treasury_mismatch", next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != repository.PaymentFailed || got.FailureCode != "treasury_mismatch" || got.Attempts != 0 || got.LeasedUntil != nil ||
+		got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(next) || got.FailedSince == nil || !got.FailedSince.Equal(f.now) {
+		t.Fatalf("a first hold = %+v, want FAILED treasury_mismatch, no attempt, no lease, due %v, failed since %v", got, next, f.now)
+	}
+
+	// A second hold keeps failed_since, moves the next attempt and the code, and still counts nothing.
+	later := f.at(5 * time.Minute)
+	got, err = f.s.MarkHeld(ctx, pay.ClaimID, "treasury_unavailable", later.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FailureCode != "treasury_unavailable" || got.Attempts != 0 || !got.NextAttemptAt.Equal(later.Add(time.Minute)) || !got.FailedSince.Equal(t0.Add(30*time.Second)) {
+		t.Fatalf("a second hold = %+v, want the new code and next attempt, no attempt, failed since the first hold", got)
+	}
+
+	// An attempt that fails counts one and keeps the run's start; a hold after it counts nothing more.
+	if _, err := f.s.MarkFailed(ctx, pay.ClaimID, "service_unavailable", ptr(later.Add(5*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	got, err = f.s.MarkHeld(ctx, pay.ClaimID, "treasury_mismatch", later.Add(time.Minute))
+	if err != nil || got.Attempts != 1 || !got.FailedSince.Equal(t0.Add(30*time.Second)) || !got.NextAttemptAt.Equal(later.Add(time.Minute)) {
+		t.Fatalf("a hold after a failed attempt = %+v, %v; want 1 attempt, the run's start kept, the hold's next attempt", got, err)
+	}
+
+	// A paid payment is never moved by a hold, and a hold needs a code and a claim.
+	if _, err := f.s.MarkPaid(ctx, pay.ClaimID, "0xTreasury"); err != nil {
+		t.Fatal(err)
+	}
+	paid := f.payment(pay.ClaimID)
+	got, err = f.s.MarkHeld(ctx, pay.ClaimID, "treasury_mismatch", f.now.Add(time.Minute))
+	if err != nil || got.Status != repository.PaymentPaid || got.FailureCode != "" || got.Attempts != paid.Attempts || got.NextAttemptAt != nil || got.FailedSince != nil {
+		t.Fatalf("a hold after the payment = %+v, %v; want the paid row as it was", got, err)
+	}
+	if _, err := f.s.MarkHeld(ctx, pay.ClaimID, "", f.now); err == nil {
+		t.Error("a hold with no code was accepted")
+	}
+	if _, err := f.s.MarkHeld(ctx, "no-such-claim", "treasury_mismatch", f.now); !errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("a hold of an unknown claim = %v, want ErrNotFound", err)
+	}
+}
+
 // The email to the claimant is queued in the transaction that marks the payment PAID, only when that call changed the
 // row: a repeat of MarkPaid, and a failure after the payment, queue nothing. It names the claim, the coins and the
 // wallet the coins went to, and nothing of the claim's evidence. A payment that failed first and was paid later

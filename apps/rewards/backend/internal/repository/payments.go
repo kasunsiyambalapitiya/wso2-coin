@@ -305,6 +305,36 @@ func (s *Store) MarkFailed(ctx context.Context, claimID, code string, next *time
 	return out, nil
 }
 
+// MarkHeld records that the treasury guard held the payment of claimID: nothing was sent, so it is not an attempt. The
+// payment is FAILED with code (the guard's, so a person sees why it waits), its attempts exactly as they were, the
+// lease ended, and the next attempt at next (the caller's fixed wait, not the back-off, which follows the attempts).
+// failed_since is kept from the first failure of the run, or set now when there was none, so a hold that lasts a day
+// is in the daily digest. It never touches a PAID row, so a hold that arrives after the payment changes nothing and gets
+// the row as it is. code is required, as for MarkFailed. An unknown claim is ErrNotFound. It returns the payment as it
+// reads afterwards.
+func (s *Store) MarkHeld(ctx context.Context, claimID, code string, next time.Time) (*Payment, error) {
+	if code == "" {
+		return nil, errors.New("repository: a held payment needs a failure code")
+	}
+	var out *Payment
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		now := s.now().UTC()
+		nextAt := next.UTC()
+		if _, err := q.MarkPaymentHeld(ctx, store.MarkPaymentHeldParams{
+			FailureCode: nullStr(code), NextAttemptAt: nullTime(&nextAt), FailedAt: nullTime(&now), UpdatedAt: now, ClaimID: claimID,
+		}); err != nil {
+			return err
+		}
+		var err error
+		out, err = readPayment(ctx, q, claimID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // utcPtr is t in UTC, or nil.
 func utcPtr(t *time.Time) *time.Time {
 	if t == nil {

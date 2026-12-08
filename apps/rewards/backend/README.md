@@ -493,13 +493,22 @@ can also hide a payment that was made: if transaction-service's mapping of Rewar
 between two treasury checks (up to 10 minutes), a transfer can leave from the new wallet, and the payment is recorded as
 `reference_conflict` although the employee was paid. Before paying one outside Rewards, look its reference up in
 transaction-service (`GET /transactions/{reference}`). An attempt that does not pay leaves the payment `FAILED` with a code, never what transaction-service said:
-`insufficient_funds`, `wallet_not_found`, `treasury_mismatch`, `treasury_unavailable`, `not_registered`,
-`reference_conflict`, `service_unavailable` or `rejected`. `wallet_not_found`, `reference_conflict` and `rejected` wait for
-a person; the rest are tried again after 1 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours
-(the `payment_retry` job, below). After a treasury outage or mismatch the payments sit in a back-off of up to 12 hours:
-once `GET /admin/treasury` shows `pinState` `ok`, People Operations retries them by hand instead of waiting. Every outcome is
-logged as `payout_result` with the claim number, the result, the attempt number and the failure code, never a wallet
-address, a balance or a body.
+`insufficient_funds`, `wallet_not_found`, `not_registered`, `reference_conflict`, `service_unavailable` or `rejected`.
+`wallet_not_found`, `reference_conflict` and `rejected` wait for a person; the rest are tried again after 1 minute,
+5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours (the `payment_retry` job, below).
+
+**A treasury that is not confirmed holds a payment; it does not fail an attempt.** While the guard reports `mismatch`
+(another wallet than the pinned one) or has no good check (`error`, or `unknown`: not checked yet), `Pay` sends and looks
+up nothing, and writes a hold (`Store.MarkHeld`): the payment is `FAILED` with `treasury_mismatch` or
+`treasury_unavailable`, so People Operations sees why it waits, its `attempts` stay as they were, its next try is a
+fixed minute away (no growing back-off: a mismatch that lasted hours would otherwise put every payment on the 6 or 12
+hour step), and its `failedSince` is set, or kept if the payment was already failing, so a hold that lasts a day is in
+the daily digest like any other failing payment. The job pays the payment as soon as the guard passes, within about a
+minute of it, so nobody has to retry the payments by hand after a treasury outage or after the pin is corrected. A
+payment that was attempted before still looks its reference up first, as any such payment does. Every outcome is logged
+as `payout_result` with the claim number, the result (`paid`, `replayed`, `failed` or `held`), the attempts (a hold
+shows them as they were) and the failure code, never a wallet address, a balance or a body. A hold is a WARN, as a
+failed attempt is.
 
 **The job pays; the requests do not.** An approval writes the payment, due at once, and answers; a retry by hand makes a payment
 due now and answers (see below). Both are one short database write, so neither waits for transaction-service and neither can be
@@ -792,7 +801,9 @@ bounded), where a batch leased in one go would leave the later payments waiting 
 a run stays short when transaction-service is slow; payouts are low volume. Runs never overlap: a replica runs a
 job's ticks in turn, and a second replica takes the database lock (`GET_LOCK`) for the whole run or skips the tick. A payment that does not go through is `FAILED` with its code and its next attempt (1
 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours; a `wallet_not_found`, `reference_conflict` or
-`rejected` waits for a person, who retries it by hand, which makes it due now). A payment whose outcome could not be recorded is
+`rejected` waits for a person, who retries it by hand, which makes it due now). A payment the treasury guard holds
+(`treasury_mismatch`, `treasury_unavailable`) is not an attempt: it keeps its attempts, is due again in a minute whatever
+it had before, and is paid at the first run after the guard passes (see Payout). A payment whose outcome could not be recorded is
 logged (`payout_unsettled`, by claim number) and keeps its lease, so it comes due after the lease; the run then ends failed. The
 outcomes are logged by `payout` (`payout_result`), never with a wallet, a balance or a body.
 
@@ -802,7 +813,8 @@ Daily at 03:00 UTC (a replica that starts after 03:00 and has not run it today r
 current run of failures began 24 hours ago or earlier (`failed_since`) and queues one `payments_failed` email to
 `REWARDS_PEOPLE_OPS_EMAIL`, with the dedupe key `payments_failed:<UTC date>`, so a second run the same day (or another replica) queues
 no second one. It queues nothing when no payment has been failing that long, when `REWARDS_PEOPLE_OPS_EMAIL` is unset, and (as for every
-email) while email is off. A payment that is paid, or that fails for the first time, is not in it. The log line `payments_failed_digest`
+email) while email is off. A payment that is paid, or that fails for the first time, is not in it. A payment the treasury guard has held for a day is
+in it (a hold sets `failed_since` and keeps it), with `treasury_mismatch` or `treasury_unavailable` as its code. The log line `payments_failed_digest`
 carries the number of payments and is written only when a row was queued: not while email is off, not for an address the outbox
 cannot take, and not for a day's digest that is already there.
 

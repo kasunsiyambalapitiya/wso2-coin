@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/coins"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/jobs"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
@@ -126,14 +127,37 @@ type payoutRig struct {
 	svc    *payout.Service
 }
 
-func newPayoutRig(t *testing.T) *payoutRig {
+func newPayoutRig(t *testing.T) *payoutRig { return newGuardedPayoutRig(t, openTreasury{}) }
+
+// newGuardedPayoutRig is a payout rig whose payments go through guard.
+func newGuardedPayoutRig(t *testing.T, guard payout.Guard) *payoutRig {
 	t.Helper()
 	f := newPayFixture(t)
 	f.s.EnableEmail()
 	emailLogs(t) // the payout's lines and the skipped emails of claims with no approver address stay out of the output
 	l := newLedger()
-	return &payoutRig{payFixture: f, ledger: l, svc: payout.New(f.s, l, openTreasury{}, func() time.Time { return f.now })}
+	return &payoutRig{payFixture: f, ledger: l, svc: payout.New(f.s, l, guard, func() time.Time { return f.now })}
 }
+
+// switchTreasury is a guard a test opens and closes: closed, it answers as the real one does for the state it is given
+// (a mismatch of the pin, or a failed check).
+type switchTreasury struct {
+	mu    sync.Mutex
+	state payout.TreasuryState
+}
+
+func (g *switchTreasury) set(state payout.TreasuryState) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.state = state
+}
+func (g *switchTreasury) Allow(context.Context) bool { return g.State() == payout.TreasuryOK }
+func (g *switchTreasury) State() payout.TreasuryState {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state
+}
+func (g *switchTreasury) IsPin(addr string) bool { return strings.EqualFold(addr, ledgerPin) }
 
 // approve approves a new claim as the approvals service does, with the claim's payout reference. Nothing is paid: the
 // payment is PENDING and due at once, for the job.
@@ -408,5 +432,118 @@ func TestPayoutJobLeasesOnePaymentAtATime(t *testing.T) {
 	}
 	if _, moved, _ := r.ledger.counts(); moved != 2 {
 		t.Errorf("%d transfers moved coins, want 2", moved)
+	}
+}
+
+// A payment the treasury guard holds is not failing: nothing is sent, so run after run it keeps its attempts and is due
+// again a minute later (a growing back-off would put it hours out after a few runs, and People Operations would have to
+// retry every payment by hand once the pin was fixed), with the treasury code on it so a person sees why it waits, and
+// the job does not touch it inside the minute. As soon as the guard passes the next run pays it, with the lookup of the
+// reference that a payment which was attempted before gets, and the coins move once.
+func TestPayoutHeldPaymentKeepsItsAttemptsAndIsPaidOnceTheGuardPasses(t *testing.T) {
+	for name, state := range map[string]payout.TreasuryState{"mismatch": payout.TreasuryMismatch, "unavailable": payout.TreasuryError} {
+		for _, earlier := range []int{0, 2} { // attempts that ended before the holds
+			t.Run(fmt.Sprintf("%s after %d earlier attempts", name, earlier), func(t *testing.T) {
+				guard := &switchTreasury{state: state}
+				r := newGuardedPayoutRig(t, guard)
+				ctx := context.Background()
+				_, pay := r.approve()
+				code := payout.CodeTreasuryMismatch
+				if state == payout.TreasuryError {
+					code = payout.CodeTreasuryUnavailable
+				}
+				// The earlier attempts failed for another reason, at the approval's instant (the clock has not moved).
+				for i := range earlier {
+					if _, err := r.s.MarkFailed(ctx, pay.ClaimID, payout.CodeServiceUnavailable, ptr(t0.Add(time.Duration(i+1)*time.Minute))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.at(time.Duration(earlier) * time.Minute) // the last earlier back-off has come
+
+				for run := 0; run < 5; run++ {
+					if run > 0 {
+						// Inside the minute the job takes nothing: the payment is not due.
+						r.now = r.now.Add(payout.HoldRetryAfter / 2)
+						if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 0 {
+							t.Fatalf("run %d inside the minute = %d, %v; want nothing due", run, n, err)
+						}
+						r.now = r.now.Add(payout.HoldRetryAfter / 2)
+					}
+					at := r.now
+					if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 {
+						t.Fatalf("run %d = %d, %v; want the held payment settled", run, n, err)
+					}
+					got := r.payment(pay.ClaimID)
+					if got.Status != repository.PaymentFailed || got.FailureCode != code || got.Attempts != earlier ||
+						got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(at.Add(payout.HoldRetryAfter)) || got.LeasedUntil != nil {
+						t.Fatalf("after hold %d (at %v) = %+v; want FAILED %s with the same %d attempts, due in %v, no lease", run, at, got, code, earlier, payout.HoldRetryAfter)
+					}
+					// The run of failures began at t0: with the first earlier attempt, or with the first hold.
+					if got.FailedSince == nil || !got.FailedSince.Equal(t0) {
+						t.Fatalf("after hold %d: failed_since = %v, want %v kept from the first failure", run, got.FailedSince, t0)
+					}
+				}
+				if attempts, moved, lookups := r.ledger.counts(); attempts != 0 || moved != 0 || lookups != 0 {
+					t.Fatalf("ledger: %d transfers asked, %d moved, %d lookups while the guard held; want none", attempts, moved, lookups)
+				}
+
+				guard.set(payout.TreasuryOK)
+				if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 0 { // still inside the last hold's minute
+					t.Fatalf("a run right after the guard passed = %d, %v; want nothing: the payment waits out its minute", n, err)
+				}
+				r.now = r.now.Add(payout.HoldRetryAfter)
+				if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 {
+					t.Fatalf("the run when the minute is over = %d, %v; want the payment paid", n, err)
+				}
+				got := r.payment(pay.ClaimID)
+				if got.Status != repository.PaymentPaid || got.Attempts != earlier+1 || got.FailureCode != "" || got.FailedSince != nil || got.NextAttemptAt != nil || got.LeasedUntil != nil {
+					t.Fatalf("after the guard passed = %+v; want PAID, one attempt more than before, the failure forgotten", got)
+				}
+				wantLookups := 0
+				if earlier > 0 {
+					wantLookups = 1
+				}
+				if attempts, moved, lookups := r.ledger.counts(); attempts != 1 || moved != 1 || lookups != wantLookups {
+					t.Fatalf("ledger: %d transfers asked, %d moved, %d lookups; want 1, 1 and %d", attempts, moved, lookups, wantLookups)
+				}
+				if n := r.paidEmails(); n != 1 {
+					t.Fatalf("%d claim_paid emails, want 1", n)
+				}
+			})
+		}
+	}
+}
+
+// A hold that lasts a day is a payment that needs a person, so it is in the daily digest: failed_since is set by the
+// first hold and kept by every one after it, and the digest asks for the payments failing since 24 hours ago. A hold of
+// 23 hours is not in its list yet.
+func TestPayoutHoldOfADayReachesTheDigest(t *testing.T) {
+	guard := &switchTreasury{state: payout.TreasuryMismatch}
+	r := newGuardedPayoutRig(t, guard)
+	ctx := context.Background()
+	_, pay := r.approve()
+	digestList := func() []string {
+		t.Helper()
+		failing, err := r.s.FailedPaymentsSince(ctx, r.now.Add(-jobs.FailingFor))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return claimIDs(failing)
+	}
+	for minutes := 0; minutes <= 25*60; minutes += 30 { // a run every half hour, for 25 hours
+		r.at(time.Duration(minutes) * time.Minute)
+		if n, err := r.svc.RunDue(ctx, 10); err != nil || n != 1 {
+			t.Fatalf("run at minute %d = %d, %v; want the held payment settled", minutes, n, err)
+		}
+		got := r.payment(pay.ClaimID)
+		if got.Attempts != 0 || got.FailedSince == nil || !got.FailedSince.Equal(t0) {
+			t.Fatalf("at minute %d = %+v; want no attempt and failed_since at the first hold, %v", minutes, got, t0)
+		}
+		switch listed := digestList(); {
+		case minutes < 24*60 && len(listed) != 0:
+			t.Fatalf("at minute %d the digest lists %v, want nothing: the hold is under a day old", minutes, listed)
+		case minutes >= 24*60 && (len(listed) != 1 || listed[0] != pay.ClaimID):
+			t.Fatalf("at minute %d the digest lists %v, want the held payment", minutes, listed)
+		}
 	}
 }

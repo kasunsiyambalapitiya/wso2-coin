@@ -52,6 +52,10 @@ type markedFailed struct {
 	claimID, code string
 	next          *time.Time
 }
+type markedHeld struct {
+	claimID, code string
+	next          time.Time
+}
 
 // fakeStore keeps the payment rows a test adds and settles them the way repository.Store does: one more attempt
 // for every mark.
@@ -59,6 +63,7 @@ type fakeStore struct {
 	rows       map[string]*repository.Payment
 	paid       []markedPaid
 	failed     []markedFailed
+	held       []markedHeld
 	markCtxErr []error          // ctx.Err() as each mark was called
 	markErr    map[string]error // a mark of this claim fails
 
@@ -103,6 +108,25 @@ func (s *fakeStore) MarkFailed(ctx context.Context, claimID, code string, next *
 	p := s.rows[claimID]
 	p.Status, p.FailureCode, p.NextAttemptAt = repository.PaymentFailed, code, next
 	p.Attempts++
+	out := *p
+	return &out, nil
+}
+
+// MarkHeld is a hold of the treasury guard: FAILED with the code and the next attempt, the attempts as they were, and
+// failed_since kept or set (the fake's clock is testNow).
+func (s *fakeStore) MarkHeld(ctx context.Context, claimID, code string, next time.Time) (*repository.Payment, error) {
+	s.markCtxErr = append(s.markCtxErr, ctx.Err())
+	if err := s.markErr[claimID]; err != nil {
+		return nil, err
+	}
+	s.events = append(s.events, "held:"+claimID)
+	s.held = append(s.held, markedHeld{claimID, code, next})
+	p := s.rows[claimID]
+	p.Status, p.FailureCode, p.NextAttemptAt = repository.PaymentFailed, code, &next
+	if p.FailedSince == nil {
+		since := testNow
+		p.FailedSince = &since
+	}
 	out := *p
 	return &out, nil
 }
@@ -286,7 +310,11 @@ func TestPayLookupNotFoundRetriesSameReference(t *testing.T) {
 	}
 }
 
-func TestPayTreasuryGuardNoCall(t *testing.T) {
+// A treasury guard that does not confirm the treasury holds the payment: nothing is sent or looked up, and the hold is
+// not an attempt. The payment is FAILED with the treasury code, so People Operations sees why it waits, with its
+// attempts as they were, due again in a minute whatever it had before (HoldRetryAfter, not the growing back-off), and
+// the hold is written with MarkHeld, never MarkFailed, which counts an attempt.
+func TestPayTreasuryGuardHoldsThePayment(t *testing.T) {
 	cases := map[string]struct {
 		state TreasuryState
 		code  string
@@ -296,33 +324,72 @@ func TestPayTreasuryGuardNoCall(t *testing.T) {
 		"unknown":  {TreasuryUnknown, CodeTreasuryUnavailable},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t, payment(0))
-			r.guard.allow, r.guard.state = false, tc.state
-			got, err := r.svc.Pay(context.Background(), payment(0))
-			if err != nil {
-				t.Fatalf("Pay: %v", err)
-			}
-			if got.Status != repository.PaymentFailed || got.FailureCode != tc.code || !sameTime(got.NextAttemptAt, at(time.Minute)) {
-				t.Fatalf("payment = %+v, want %s due in a minute", got, tc.code)
-			}
-			if len(r.coins.transfers) != 0 || len(r.coins.lookups) != 0 {
-				t.Fatalf("transfers %v, lookups %v: nothing may be sent while the treasury is not confirmed", r.coins.transfers, r.coins.lookups)
-			}
-		})
+		for _, attempts := range []int{0, 2, 9} {
+			t.Run(fmt.Sprintf("%s after %d attempts", name, attempts), func(t *testing.T) {
+				r := newRig(t, payment(attempts))
+				r.guard.allow, r.guard.state = false, tc.state
+				got, err := r.svc.Pay(context.Background(), payment(attempts))
+				if err != nil {
+					t.Fatalf("Pay: %v", err)
+				}
+				if got.Status != repository.PaymentFailed || got.FailureCode != tc.code || got.Attempts != attempts || !sameTime(got.NextAttemptAt, at(time.Minute)) {
+					t.Fatalf("payment = %+v, want FAILED %s after the same %d attempts, due in a minute", got, tc.code, attempts)
+				}
+				if got.FailedSince == nil {
+					t.Fatalf("payment = %+v: a hold sets failed_since, so a hold of a day reaches the daily digest", got)
+				}
+				if len(r.store.failed) != 0 || len(r.store.held) != 1 || r.store.held[0].code != tc.code {
+					t.Fatalf("failed %v, held %v: a hold is written as a hold, not as an attempt", r.store.failed, r.store.held)
+				}
+				if len(r.coins.transfers) != 0 || len(r.coins.lookups) != 0 {
+					t.Fatalf("transfers %v, lookups %v: nothing may be sent while the treasury is not confirmed", r.coins.transfers, r.coins.lookups)
+				}
+			})
+		}
 	}
 }
 
-// The attempt after a mismatch also waits for the guard before it looks anything up.
-func TestPayTreasuryMismatchNoCall(t *testing.T) {
+// Hold after hold, run after run, the payment keeps its attempts and waits a minute each time (a growing back-off
+// would put it hours out after a few of them, and People Operations would retry every payment by hand once the pin was
+// fixed). Once the guard passes the payment is paid at its next run, by a lookup and a transfer as any payment that
+// was attempted before.
+func TestHeldPaymentKeepsItsAttemptsAndIsPaidOnceTheGuardPasses(t *testing.T) {
 	r := newRig(t, payment(2))
 	r.guard.allow, r.guard.state = false, TreasuryMismatch
-	got, err := r.svc.Pay(context.Background(), payment(2))
-	if err != nil || got.FailureCode != CodeTreasuryMismatch || !sameTime(got.NextAttemptAt, at(15*time.Minute)) {
+	p := payment(2)
+	for run := 1; run <= 6; run++ {
+		got, err := r.svc.Pay(context.Background(), p)
+		if err != nil || got.Attempts != 2 || got.FailureCode != CodeTreasuryMismatch || !sameTime(got.NextAttemptAt, at(time.Minute)) {
+			t.Fatalf("hold %d = %+v, %v; want the same 2 attempts and a minute", run, got, err)
+		}
+		p = *got // the next run reads the row as the hold left it
+	}
+	if len(r.store.failed) != 0 || len(r.store.held) != 6 || len(r.coins.transfers) != 0 || len(r.coins.lookups) != 0 {
+		t.Fatalf("failed %v, held %d, transfers %v, lookups %v", r.store.failed, len(r.store.held), r.coins.transfers, r.coins.lookups)
+	}
+
+	r.guard.allow, r.guard.state = true, TreasuryOK
+	got, err := r.svc.Pay(context.Background(), p)
+	if err != nil || got.Status != repository.PaymentPaid || got.Attempts != 3 {
+		t.Fatalf("Pay once the guard passes = %+v, %v; want PAID after the 2 attempts and this one", got, err)
+	}
+	if len(r.coins.lookups) != 1 || len(r.coins.transfers) != 1 {
+		t.Fatalf("lookups %v, transfers %v; want the lookup of a payment that was attempted, then the transfer", r.coins.lookups, r.coins.transfers)
+	}
+}
+
+// The hold is written on a context of its own, like every outcome: a run cancelled at the shutdown deadline, with the
+// guard not confirmed, still records the hold.
+func TestPayHoldIsWrittenAfterTheCallerIsCancelled(t *testing.T) {
+	r := newRig(t, payment(0))
+	r.guard.allow, r.guard.state = false, TreasuryError
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, err := r.svc.Pay(ctx, payment(0)); err != nil || got.FailureCode != CodeTreasuryUnavailable {
 		t.Fatalf("Pay = %+v, %v", got, err)
 	}
-	if len(r.coins.transfers) != 0 || len(r.coins.lookups) != 0 {
-		t.Fatalf("a mismatched treasury was called: %v %v", r.coins.transfers, r.coins.lookups)
+	if len(r.store.markCtxErr) != 1 || r.store.markCtxErr[0] != nil {
+		t.Fatalf("the hold ran on a cancelled context: %v", r.store.markCtxErr)
 	}
 }
 
@@ -627,6 +694,7 @@ func TestPayStoreErrorIsReturned(t *testing.T) {
 		"failed": func(r *rig) {
 			r.coins.transfer = func(coins.TransferRequest) (*coins.Transfer, error) { return nil, errTimeout }
 		},
+		"held": func(r *rig) { r.guard.allow, r.guard.state = false, TreasuryMismatch },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, payment(0))
@@ -667,6 +735,27 @@ func TestPayLogsNoAddressOrBody(t *testing.T) {
 		}
 	}
 	for _, secret := range []string{testPin, testWallet, strings.ToLower(testPin), strings.ToLower(testWallet), "0xBODYADDR", "Balance of", "0x"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("the log holds %q:\n%s", secret, out)
+		}
+	}
+}
+
+// The log line of a hold names the claim and the treasury code, and shows the attempts as they were: the hold is
+// no attempt. It is a warning, as a failed attempt is. No address, as for every outcome.
+func TestPayHoldLogShowsTheAttemptsAsTheyWere(t *testing.T) {
+	r := newRig(t, payment(4))
+	r.guard.allow, r.guard.state = false, TreasuryMismatch
+	if _, err := r.svc.Pay(context.Background(), payment(4)); err != nil {
+		t.Fatal(err)
+	}
+	out := r.logs.String()
+	for _, want := range []string{"level=WARN", "msg=payout_result", "claimNo=RW-0001", "result=held", "failureCode=treasury_mismatch", "attempts=4"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the log lacks %q:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{testPin, testWallet, strings.ToLower(testPin), strings.ToLower(testWallet), "0x"} {
 		if strings.Contains(out, secret) {
 			t.Errorf("the log holds %q:\n%s", secret, out)
 		}
@@ -749,6 +838,19 @@ func TestRunDue(t *testing.T) {
 		}
 	})
 
+	t.Run("a held payment is a settled one, and no attempt", func(t *testing.T) {
+		r := newRig(t, rows...)
+		r.store.due = append([]repository.Payment(nil), rows...)
+		r.guard.allow, r.guard.state = false, TreasuryError
+		if n, err := r.svc.RunDue(context.Background(), 20); err != nil || n != 3 || len(r.store.held) != 3 || len(r.store.failed) != 0 {
+			t.Fatalf("RunDue = %d, %v, held %v, failed %v", n, err, r.store.held, r.store.failed)
+		}
+		for _, h := range r.store.held {
+			if h.code != CodeTreasuryUnavailable || !h.next.Equal(testNow.Add(HoldRetryAfter)) {
+				t.Errorf("hold = %+v, want %s due in %v", h, CodeTreasuryUnavailable, HoldRetryAfter)
+			}
+		}
+	})
 	t.Run("a failed payment is a settled one", func(t *testing.T) {
 		r := newRig(t, rows...)
 		r.store.due = append([]repository.Payment(nil), rows...)
