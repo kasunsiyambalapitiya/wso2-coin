@@ -46,3 +46,15 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       body in a log line: the outbox job logs the id and the template.
 - [ ] Every new email column has its lower-case CHECK (`ck_<table>_<column>_lower`) and a row in
       `TestStoredEmailsAreLowerCase`.
+- [ ] Every catalog write (create, edit, move, retire, restore, delete) goes through `catalogTx` or `categorySetTx`: it
+      takes its locks in the order of `catalog_admin_lock.go` (category lock, parent row, siblings, item row), checks
+      the version, writes and audits in one transaction. A write that skips the audit, edits or deletes an audit row,
+      or takes the locks in another order fails this item.
+- [ ] A catalog delete checks for claims (an activity) or children (a category, a sub-category) under the item's row
+      lock, never before it, so a delete and a first claim cannot both succeed.
+- [ ] A catalog write that can change nothing (a move at the edge, a retire of a retired item, a restore of an active
+      one) reports `changed` and the handler logs `catalog_changed` only for a change.
+- [ ] `make seed` still fills an empty catalog only: nothing in `cmd/seed` upserts over, retires or deletes a row of
+      a catalog that has any category.
+- [ ] A new catalog field is required in the create and `PUT` bodies (`nullableField` or a pointer, with a `validate`
+      message) and in the `openapi.yaml` schema's `required`.
