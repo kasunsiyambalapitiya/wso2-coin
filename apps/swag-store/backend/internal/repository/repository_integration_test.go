@@ -788,3 +788,90 @@ func TestPhotosStoredInViewOrder(t *testing.T) {
 		t.Fatalf("product_image_uploaded events = %d", found)
 	}
 }
+
+// Every stored user_email compares byte for byte with a NO PAD binary collation (utf8mb4_0900_bin; plain utf8mb4_bin
+// is PAD SPACE, so 'a@x.com' = 'a@x.com '), see migration 0003. The query covers every column named user_email, so a
+// column a later migration adds is held to the same rule, and it refuses a PAD SPACE binary column anywhere.
+func TestUserEmailColumnsUseANoPadBinaryCollation(t *testing.T) {
+	db := testdb.Open(t)
+	rows, err := db.Query(`SELECT table_name, column_name, collation_name FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND collation_name IS NOT NULL AND (column_name = 'user_email' OR collation_name = 'utf8mb4_bin')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var table, column, collation string
+		if err := rows.Scan(&table, &column, &collation); err != nil {
+			t.Fatal(err)
+		}
+		if column == "user_email" {
+			seen++
+		}
+		if collation != "utf8mb4_0900_bin" {
+			t.Errorf("%s.%s has collation %q, want utf8mb4_0900_bin", table, column, collation)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if seen < 3 {
+		t.Fatalf("found %d user_email columns, want at least cart lines, orders and stock alerts", seen)
+	}
+}
+
+// The collation name is not the behaviour: against real columns, a trailing space and a different case are each a
+// different value. A temporary copy of each table that holds a user_email (its columns and keys, no foreign key) on
+// one pinned connection takes the probe rows; under PAD SPACE or a case-insensitive collation the second insert of a
+// pair would collide with the first on the unique key.
+func TestUserEmailDistinguishesTrailingSpaceAndCase(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	conn, err := db.Conn(ctx) // temporary tables belong to one connection
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	tables := []struct {
+		table  string
+		insert string // takes the email, then a unique id; every unique key apart from the email is the same on each row
+	}{
+		{"swag_cart_lines", `INSERT INTO probe (id, user_email, variant_id, quantity) VALUES (?, ?, 'variant-1', 1)`},
+		{"swag_stock_alerts", `INSERT INTO probe (id, user_email, variant_id) VALUES (?, ?, 'variant-1')`},
+		{"swag_orders", `INSERT INTO probe (id, order_no, payment_reference, user_email, user_id, status, pickup_office_id,
+			office_name, wallet_address, total_coins, idempotency_key)
+			VALUES (?, ?, ?, ?, 'u-1', 'CONFIRMED', 'office-1', 'Colombo', '0xuser', 10, 'idem-1')`},
+	}
+	emails := []string{"a@x.com", "a@x.com ", "A@x.com"}
+	for _, tc := range tables {
+		t.Run(tc.table, func(t *testing.T) {
+			if _, err := conn.ExecContext(ctx, `CREATE TEMPORARY TABLE probe LIKE `+tc.table); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _, _ = conn.ExecContext(ctx, `DROP TEMPORARY TABLE probe`) }()
+			for i, email := range emails {
+				id := string(rune('a' + i))
+				var args []any
+				if tc.table == "swag_orders" {
+					args = []any{id, "SW-" + id, "ref-" + id, email}
+				} else {
+					args = []any{id, email}
+				}
+				if _, err := conn.ExecContext(ctx, tc.insert, args...); err != nil {
+					t.Fatalf("insert %q: %v; an email that differs only by a trailing space or case collided with another", email, err)
+				}
+			}
+			for _, email := range emails {
+				var n int
+				if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM probe WHERE user_email = ?`, email).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n != 1 {
+					t.Errorf("user_email = %q matched %d rows, want 1", email, n)
+				}
+			}
+		})
+	}
+}

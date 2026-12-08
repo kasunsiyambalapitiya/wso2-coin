@@ -18,8 +18,13 @@ package migrate_test
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
+	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/migrate"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/testdb"
@@ -109,4 +114,160 @@ func mustFiles(t *testing.T) []string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+// Stage is already on 0001 and 0002, so the e-mail collation change reaches it as an upgrade: the three user_email
+// columns move from utf8mb4_bin (PAD SPACE) to utf8mb4_0900_bin (NO PAD) and nothing else about the schema or the
+// rows changes.
+func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
+	db := testdb.OpenEmpty(t)
+	ctx := context.Background()
+
+	// The files before 0003 are what Stage has; 0003 and anything after it are the upgrade.
+	const emailMigration = "0003_email_columns_no_pad.sql"
+	before := fstest.MapFS{}
+	err := fs.WalkDir(migrations.FS, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || path >= emailMigration || !strings.HasSuffix(path, ".sql") {
+			return err
+		}
+		body, err := fs.ReadFile(migrations.FS, path)
+		before[path] = &fstest.MapFile{Data: body}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrate.Apply(ctx, db, before); err != nil {
+		t.Fatal(err)
+	}
+	emailCollations := func() map[string]string {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, `SELECT table_name, collation_name FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND column_name = 'user_email'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		got := map[string]string{}
+		for rows.Next() {
+			var table, collation string
+			if err := rows.Scan(&table, &collation); err != nil {
+				t.Fatal(err)
+			}
+			got[table] = collation
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for table, collation := range emailCollations() {
+		if collation != "utf8mb4_bin" {
+			t.Fatalf("before 0003, %s.user_email has collation %q, want utf8mb4_bin", table, collation)
+		}
+	}
+
+	for _, q := range []string{
+		`INSERT INTO swag_products (id, slug, name, price_coins) VALUES ('p-1', 'hoodie', 'Hoodie', 90)`,
+		`INSERT INTO swag_variants (id, product_id, sku) VALUES ('v-1', 'p-1', 'HOODIE-1')`,
+		`INSERT INTO swag_pickup_offices (id, name, hr_locations_json) VALUES ('o-1', 'Colombo', '[]')`,
+		`INSERT INTO swag_cart_lines (id, user_email, variant_id, quantity) VALUES ('c-1', 'You@wso2.com', 'v-1', 2)`,
+		`INSERT INTO swag_stock_alerts (id, user_email, variant_id) VALUES ('s-1', 'You@wso2.com', 'v-1')`,
+		`INSERT INTO swag_orders (id, order_no, user_email, user_id, status, pickup_office_id, office_name, wallet_address,
+			total_coins, payment_reference, idempotency_key) VALUES ('r-1', 'SW-1', 'You@wso2.com', 'u-1', 'CONFIRMED', 'o-1',
+			'Colombo', '0xuser', 90, 'ref-1', 'idem-1')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	schemaBefore := snapshotSchema(t, db)
+
+	applied, err := migrate.Apply(ctx, db, migrations.FS)
+	if err != nil || len(applied) == 0 || applied[0] != emailMigration {
+		t.Fatalf("upgrade applied %v, %v; want %s first", applied, err, emailMigration)
+	}
+	for table, collation := range emailCollations() {
+		if collation != "utf8mb4_0900_bin" {
+			t.Errorf("after 0003, %s.user_email has collation %q, want utf8mb4_0900_bin", table, collation)
+		}
+	}
+	// Type, NULL-ness, default, character set, key and index layout are all as before; only the three
+	// collations differ.
+	schemaAfter := snapshotSchema(t, db)
+	for key, was := range schemaBefore {
+		now, ok := schemaAfter[key]
+		switch {
+		case !ok:
+			t.Errorf("%s is gone after 0003", key)
+		case was != now && !(strings.HasSuffix(key, ".user_email") && strings.Replace(was, "utf8mb4_bin", "utf8mb4_0900_bin", 1) == now):
+			t.Errorf("%s changed: %s -> %s", key, was, now)
+		}
+	}
+	if len(schemaAfter) != len(schemaBefore) {
+		t.Errorf("schema entries: %d before, %d after", len(schemaBefore), len(schemaAfter))
+	}
+	// A run stopped inside the file is replayed: the same MODIFY again leaves the schema as it is.
+	if _, err := db.ExecContext(ctx, "DELETE FROM swag_applied_migrations WHERE filename = ?", emailMigration); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := migrate.Apply(ctx, db, migrations.FS); err != nil || len(again) != 1 {
+		t.Fatalf("replay of %s applied %v, %v", emailMigration, again, err)
+	}
+	if replayed := snapshotSchema(t, db); fmt.Sprint(replayed) != fmt.Sprint(schemaAfter) {
+		t.Errorf("replay changed the schema:\n%v\n%v", schemaAfter, replayed)
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM swag_cart_lines WHERE user_email = 'You@wso2.com' AND quantity = 2`,
+		`SELECT COUNT(*) FROM swag_stock_alerts WHERE user_email = 'You@wso2.com' AND status = 'PENDING'`,
+		`SELECT COUNT(*) FROM swag_orders WHERE user_email = 'You@wso2.com' AND order_no = 'SW-1'`,
+	} {
+		var n int
+		if err := db.QueryRowContext(ctx, q).Scan(&n); err != nil || n != 1 {
+			t.Errorf("%s = %d, %v; want the seeded row", q, n, err)
+		}
+	}
+}
+
+// snapshotSchema lists every column (type, NULL-ness, default, extra, character set, collation) and every index
+// column of the test database, one entry each, keyed by table and column or index.
+func snapshotSchema(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	cols, err := db.Query(`SELECT table_name, column_name, ordinal_position, column_type, is_nullable,
+		IFNULL(column_default, '<none>'), extra, IFNULL(character_set_name, ''), IFNULL(collation_name, '')
+		FROM information_schema.columns WHERE table_schema = DATABASE()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cols.Close()
+	for cols.Next() {
+		var table, column, ctype, nullable, def, extra, charset, collation string
+		var pos int
+		if err := cols.Scan(&table, &column, &pos, &ctype, &nullable, &def, &extra, &charset, &collation); err != nil {
+			t.Fatal(err)
+		}
+		got[table+"."+column] = fmt.Sprintf("#%d %s null=%s default=%s extra=%s charset=%s collation=%s", pos, ctype, nullable, def, extra, charset, collation)
+	}
+	if err := cols.Err(); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := db.Query(`SELECT table_name, index_name, seq_in_index, column_name, non_unique
+		FROM information_schema.statistics WHERE table_schema = DATABASE()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	for idx.Next() {
+		var table, index, column string
+		var seq, nonUnique int
+		if err := idx.Scan(&table, &index, &seq, &column, &nonUnique); err != nil {
+			t.Fatal(err)
+		}
+		got[fmt.Sprintf("index %s.%s#%d", table, index, seq)] = fmt.Sprintf("%s unique=%t", column, nonUnique == 0)
+	}
+	if err := idx.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
