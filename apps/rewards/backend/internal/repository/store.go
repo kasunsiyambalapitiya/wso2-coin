@@ -35,9 +35,10 @@ import (
 
 // MySQL error numbers the repository handles.
 const (
-	errDuplicateEntry = 1062
-	errDeadlock       = 1213
-	errLockWait       = 1205
+	errDuplicateEntry  = 1062
+	errDeadlock        = 1213
+	errLockWait        = 1205
+	errNoReferencedRow = 1452 // a child row names a parent that does not exist ("Cannot add or update a child row")
 )
 
 // txRetries is how often a transaction is retried after a deadlock.
@@ -71,10 +72,21 @@ func (s *Store) UseLockPool(pool *sql.DB) { s.locks = pool }
 // DB exposes the pool (health probe, job locks).
 func (s *Store) DB() *sql.DB { return s.db }
 
+// txStarter is what a transaction begins on: the pool, or one connection of it (*sql.DB and *sql.Conn).
+type txStarter interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
 // inTx runs fn in a READ COMMITTED transaction and retries it up to txRetries times on a deadlock or
 // lock-wait timeout (retryTx).
 func (s *Store) inTx(ctx context.Context, fn func(q *store.Queries) error) error {
-	return retryTx(ctx, func() error { return s.tryTx(ctx, fn) })
+	return s.inTxOn(ctx, s.db, fn)
+}
+
+// inTxOn is inTx on a connection of the caller's choosing, for a transaction that must run on the connection
+// that holds a user lock (the catalog's category lock).
+func (s *Store) inTxOn(ctx context.Context, on txStarter, fn func(q *store.Queries) error) error {
+	return retryTx(ctx, func() error { return s.tryTx(ctx, on, fn) })
 }
 
 // txBackoff is the first wait between two tries; the n-th retry waits n times as long.
@@ -98,8 +110,8 @@ func retryTx(ctx context.Context, try func() error) error {
 	}
 }
 
-func (s *Store) tryTx(ctx context.Context, fn func(q *store.Queries) error) (err error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+func (s *Store) tryTx(ctx context.Context, on txStarter, fn func(q *store.Queries) error) (err error) {
+	tx, err := on.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -132,6 +144,11 @@ func isRetryable(err error) bool {
 }
 
 func isDuplicate(err error) bool { return mysqlNumber(err) == errDuplicateEntry }
+
+// fkViolation reports MySQL error 1452: a row names a parent that does not exist (a claim for an activity that was
+// deleted). It is told by the number, since the message names the table and the constraint. The other error about a
+// foreign key, 1451 (a parent that a row still names cannot go), is not it.
+func fkViolation(err error) bool { return mysqlNumber(err) == errNoReferencedRow }
 
 // duplicateKey returns the index a duplicate-entry error is about, without its table: "uq_claims_request" for
 // "Duplicate entry '…' for key 'rw_claims.uq_claims_request'". It is "" for any other error, and for nil. The

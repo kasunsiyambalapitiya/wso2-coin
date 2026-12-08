@@ -14,9 +14,10 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Catalog management: the whole catalog for the manager's screen, and the writes that create, edit and order its
--- items. Every write runs in one transaction in this order: lock the row (the parent too on a create), count the
--- item's audit rows (its version), write, audit.
+-- Catalog management: the whole catalog for the manager's screen, and the writes that create, edit, order, retire,
+-- restore and delete its items. Every write runs in one transaction in this order: lock the parent's row (and, for
+-- a category, the database's category lock, which is not a row), then the item's, count the item's audit rows (its
+-- version), write, audit.
 
 -- name: AdminListCategories :many
 -- Every category, retired ones too, in shelf order.
@@ -47,10 +48,11 @@ SELECT EXISTS (SELECT 1 FROM rw_claims WHERE activity_id = sqlc.arg(activity_id)
 SELECT COUNT(*) FROM rw_catalog_audit WHERE entity_type = sqlc.arg(entity_type) AND entity_id = sqlc.arg(entity_id);
 
 -- name: InsertCatalogAudit :exec
--- before_json is NULL for a create and after_json for a delete.
-INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, actor_name, before_json, after_json)
+-- before_json is NULL for a create and after_json for a delete. at is the store's clock, always passed: the
+-- column's default is the database's clock, which a test cannot pin.
+INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, actor_name, at, before_json, after_json)
 VALUES (sqlc.arg(entity_type), sqlc.arg(entity_id), sqlc.arg(action), sqlc.arg(actor_email), sqlc.arg(actor_name),
-    sqlc.arg(before_json), sqlc.arg(after_json));
+    sqlc.arg(at), sqlc.arg(before_json), sqlc.arg(after_json));
 
 -- name: LockCategory :one
 SELECT id, name, caption, sort_order, active FROM rw_categories WHERE id = sqlc.arg(id) FOR UPDATE;
@@ -125,3 +127,38 @@ UPDATE rw_subcategories SET sort_order = sqlc.arg(sort_order) WHERE id = sqlc.ar
 
 -- name: SetActivityOrder :exec
 UPDATE rw_activities SET sort_order = sqlc.arg(sort_order) WHERE id = sqlc.arg(id);
+
+-- name: SetCategoryActive :exec
+UPDATE rw_categories SET active = sqlc.arg(active) WHERE id = sqlc.arg(id);
+
+-- name: SetSubcategoryActive :exec
+UPDATE rw_subcategories SET active = sqlc.arg(active) WHERE id = sqlc.arg(id);
+
+-- name: SetActivityActive :exec
+UPDATE rw_activities SET active = sqlc.arg(active) WHERE id = sqlc.arg(id);
+
+-- name: CategoryHasSubcategories :one
+-- Whether a category has any sub-category, retired ones too (a delete needs none). Read under the category's row
+-- lock, which every write that adds, restores or removes a child of it takes first.
+SELECT EXISTS (SELECT 1 FROM rw_subcategories WHERE category_id = sqlc.arg(category_id)) AS has_children;
+
+-- name: CategoryHasActiveSubcategories :one
+-- A retire needs none.
+SELECT EXISTS (SELECT 1 FROM rw_subcategories WHERE category_id = sqlc.arg(category_id) AND active) AS has_children;
+
+-- name: SubcategoryHasActivities :one
+SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = sqlc.arg(subcategory_id)) AS has_children;
+
+-- name: SubcategoryHasActiveActivities :one
+SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = sqlc.arg(subcategory_id) AND active) AS has_children;
+
+-- name: DeleteCategory :exec
+-- Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+DELETE FROM rw_categories WHERE id = sqlc.arg(id);
+
+-- name: DeleteSubcategory :exec
+DELETE FROM rw_subcategories WHERE id = sqlc.arg(id);
+
+-- name: DeleteActivity :exec
+-- Only an activity no claim used (the caller has checked under the row lock); the foreign key refuses any other.
+DELETE FROM rw_activities WHERE id = sqlc.arg(id);

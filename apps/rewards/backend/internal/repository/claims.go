@@ -39,7 +39,7 @@ var (
 	// ErrEvidenceNotUsable: an upload is not the caller's, is already attached, or is older than the orphan TTL
 	// (400 evidence_not_usable).
 	ErrEvidenceNotUsable = errors.New("evidence not usable")
-	// ErrActivityInactive: the activity was retired (409 activity_inactive).
+	// ErrActivityInactive: the activity was retired, or deleted while the claim was being sent (409 activity_inactive).
 	ErrActivityInactive = errors.New("activity inactive")
 	// ErrDuplicateRequest: the caller already has a claim with this clientRequestId, which a parallel send of the
 	// same request committed first. The caller reads that claim (ClaimByRequest) and replays it.
@@ -174,8 +174,9 @@ type Claim struct {
 //  6. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
 //     number of the claim that holds the name.
 //
-// Any refusal rolls everything back, the queued email included, so the uploads stay usable for a corrected send
-// and nobody is emailed about a claim that does not exist. The claim is read back in the same transaction, with
+// An activity deleted since the caller read it fails a foreign key (MySQL 1452) in step 2 or 3, and is
+// ErrActivityInactive. Any refusal rolls everything back, the queued email included, so the uploads stay usable
+// for a corrected send and nobody is emailed about a claim that does not exist. The claim is read back in the same transaction, with
 // its links, files and history.
 func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
 	if (n.EventGroup == "") != (n.EventKey == "") {
@@ -235,6 +236,13 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		out, err = readClaim(ctx, q, id)
 		return err
 	})
+	if fkViolation(err) {
+		// The activity was deleted between the read that checked it and this transaction (a delete is allowed only
+		// for an activity no claim used, and holds the activity's row lock while it checks). The foreign key fires in
+		// the quota upsert for a limited activity and in the claim insert for any other, so the whole transaction's
+		// error is read, not one statement's. Nothing is left behind: the transaction rolled back.
+		return nil, ErrActivityInactive
+	}
 	if err != nil {
 		return nil, err
 	}

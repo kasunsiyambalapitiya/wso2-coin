@@ -136,6 +136,29 @@ func TestDuplicateKey(t *testing.T) {
 	}
 }
 
+// A send whose activity is gone fails on a foreign key: MySQL error 1452, no referenced row. It is told by the
+// number (the message names the table and constraint); the other error about a foreign key, 1451 (a row is still
+// referenced), is a different case and is not it.
+func TestFKViolation(t *testing.T) {
+	noParent := &mysql.MySQLError{Number: errNoReferencedRow, Message: "Cannot add or update a child row: a foreign key constraint fails (`rw`.`rw_claims`, CONSTRAINT `fk_claims_activity`)"}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"no referenced row": {noParent, true},
+		"wrapped":           {fmt.Errorf("insert: %w", noParent), true},
+		"still referenced":  {&mysql.MySQLError{Number: 1451}, false},
+		"duplicate":         {&mysql.MySQLError{Number: errDuplicateEntry}, false},
+		"deadlock":          {deadlock, false},
+		"other error":       {errors.New("a foreign key constraint fails"), false},
+		"nil":               {nil, false},
+	} {
+		if got := fkViolation(tc.err); got != tc.want {
+			t.Errorf("%s: fkViolation = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // The refusal names who decided in its fields; the error text is fixed, so a log line or a wrapped message
 // built from the error never carries the name.
 func TestAlreadyDecidedErrorHasNoName(t *testing.T) {

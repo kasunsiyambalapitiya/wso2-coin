@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"time"
 )
 
 const adminListActivities = `-- name: AdminListActivities :many
@@ -94,9 +95,10 @@ type AdminListCategoriesRow struct {
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Catalog management: the whole catalog for the manager's screen, and the writes that create, edit and order its
-// items. Every write runs in one transaction in this order: lock the row (the parent too on a create), count the
-// item's audit rows (its version), write, audit.
+// Catalog management: the whole catalog for the manager's screen, and the writes that create, edit, order, retire,
+// restore and delete its items. Every write runs in one transaction in this order: lock the parent's row (and, for
+// a category, the database's category lock, which is not a row), then the item's, count the item's audit rows (its
+// version), write, audit.
 // Every category, retired ones too, in shelf order.
 func (q *Queries) AdminListCategories(ctx context.Context) ([]AdminListCategoriesRow, error) {
 	rows, err := q.db.QueryContext(ctx, adminListCategories)
@@ -166,6 +168,31 @@ func (q *Queries) AdminListSubcategories(ctx context.Context) ([]AdminListSubcat
 	return items, nil
 }
 
+const categoryHasActiveSubcategories = `-- name: CategoryHasActiveSubcategories :one
+SELECT EXISTS (SELECT 1 FROM rw_subcategories WHERE category_id = ? AND active) AS has_children
+`
+
+// A retire needs none.
+func (q *Queries) CategoryHasActiveSubcategories(ctx context.Context, categoryID string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, categoryHasActiveSubcategories, categoryID)
+	var has_children bool
+	err := row.Scan(&has_children)
+	return has_children, err
+}
+
+const categoryHasSubcategories = `-- name: CategoryHasSubcategories :one
+SELECT EXISTS (SELECT 1 FROM rw_subcategories WHERE category_id = ?) AS has_children
+`
+
+// Whether a category has any sub-category, retired ones too (a delete needs none). Read under the category's row
+// lock, which every write that adds, restores or removes a child of it takes first.
+func (q *Queries) CategoryHasSubcategories(ctx context.Context, categoryID string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, categoryHasSubcategories, categoryID)
+	var has_children bool
+	err := row.Scan(&has_children)
+	return has_children, err
+}
+
 const countAudits = `-- name: CountAudits :one
 SELECT COUNT(*) FROM rw_catalog_audit WHERE entity_type = ? AND entity_id = ?
 `
@@ -215,6 +242,35 @@ func (q *Queries) CountAuditsByItem(ctx context.Context) ([]CountAuditsByItemRow
 		return nil, err
 	}
 	return items, nil
+}
+
+const deleteActivity = `-- name: DeleteActivity :exec
+DELETE FROM rw_activities WHERE id = ?
+`
+
+// Only an activity no claim used (the caller has checked under the row lock); the foreign key refuses any other.
+func (q *Queries) DeleteActivity(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, deleteActivity, id)
+	return err
+}
+
+const deleteCategory = `-- name: DeleteCategory :exec
+DELETE FROM rw_categories WHERE id = ?
+`
+
+// Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+func (q *Queries) DeleteCategory(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, deleteCategory, id)
+	return err
+}
+
+const deleteSubcategory = `-- name: DeleteSubcategory :exec
+DELETE FROM rw_subcategories WHERE id = ?
+`
+
+func (q *Queries) DeleteSubcategory(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, deleteSubcategory, id)
+	return err
 }
 
 const getActivityParent = `-- name: GetActivityParent :one
@@ -277,9 +333,9 @@ func (q *Queries) InsertActivity(ctx context.Context, arg InsertActivityParams) 
 }
 
 const insertCatalogAudit = `-- name: InsertCatalogAudit :exec
-INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, actor_name, before_json, after_json)
+INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, actor_name, at, before_json, after_json)
 VALUES (?, ?, ?, ?, ?,
-    ?, ?)
+    ?, ?, ?)
 `
 
 type InsertCatalogAuditParams struct {
@@ -288,11 +344,13 @@ type InsertCatalogAuditParams struct {
 	Action     string
 	ActorEmail string
 	ActorName  sql.NullString
+	At         time.Time
 	BeforeJson json.RawMessage
 	AfterJson  json.RawMessage
 }
 
-// before_json is NULL for a create and after_json for a delete.
+// before_json is NULL for a create and after_json for a delete. at is the store's clock, always passed: the
+// column's default is the database's clock, which a test cannot pin.
 func (q *Queries) InsertCatalogAudit(ctx context.Context, arg InsertCatalogAuditParams) error {
 	_, err := q.db.ExecContext(ctx, insertCatalogAudit,
 		arg.EntityType,
@@ -300,6 +358,7 @@ func (q *Queries) InsertCatalogAudit(ctx context.Context, arg InsertCatalogAudit
 		arg.Action,
 		arg.ActorEmail,
 		arg.ActorName,
+		arg.At,
 		arg.BeforeJson,
 		arg.AfterJson,
 	)
@@ -595,6 +654,20 @@ func (q *Queries) NextSubcategoryOrder(ctx context.Context, categoryID string) (
 	return next_order, err
 }
 
+const setActivityActive = `-- name: SetActivityActive :exec
+UPDATE rw_activities SET active = ? WHERE id = ?
+`
+
+type SetActivityActiveParams struct {
+	Active bool
+	ID     string
+}
+
+func (q *Queries) SetActivityActive(ctx context.Context, arg SetActivityActiveParams) error {
+	_, err := q.db.ExecContext(ctx, setActivityActive, arg.Active, arg.ID)
+	return err
+}
+
 const setActivityOrder = `-- name: SetActivityOrder :exec
 UPDATE rw_activities SET sort_order = ? WHERE id = ?
 `
@@ -606,6 +679,20 @@ type SetActivityOrderParams struct {
 
 func (q *Queries) SetActivityOrder(ctx context.Context, arg SetActivityOrderParams) error {
 	_, err := q.db.ExecContext(ctx, setActivityOrder, arg.SortOrder, arg.ID)
+	return err
+}
+
+const setCategoryActive = `-- name: SetCategoryActive :exec
+UPDATE rw_categories SET active = ? WHERE id = ?
+`
+
+type SetCategoryActiveParams struct {
+	Active bool
+	ID     string
+}
+
+func (q *Queries) SetCategoryActive(ctx context.Context, arg SetCategoryActiveParams) error {
+	_, err := q.db.ExecContext(ctx, setCategoryActive, arg.Active, arg.ID)
 	return err
 }
 
@@ -623,6 +710,20 @@ func (q *Queries) SetCategoryOrder(ctx context.Context, arg SetCategoryOrderPara
 	return err
 }
 
+const setSubcategoryActive = `-- name: SetSubcategoryActive :exec
+UPDATE rw_subcategories SET active = ? WHERE id = ?
+`
+
+type SetSubcategoryActiveParams struct {
+	Active bool
+	ID     string
+}
+
+func (q *Queries) SetSubcategoryActive(ctx context.Context, arg SetSubcategoryActiveParams) error {
+	_, err := q.db.ExecContext(ctx, setSubcategoryActive, arg.Active, arg.ID)
+	return err
+}
+
 const setSubcategoryOrder = `-- name: SetSubcategoryOrder :exec
 UPDATE rw_subcategories SET sort_order = ? WHERE id = ?
 `
@@ -635,6 +736,28 @@ type SetSubcategoryOrderParams struct {
 func (q *Queries) SetSubcategoryOrder(ctx context.Context, arg SetSubcategoryOrderParams) error {
 	_, err := q.db.ExecContext(ctx, setSubcategoryOrder, arg.SortOrder, arg.ID)
 	return err
+}
+
+const subcategoryHasActiveActivities = `-- name: SubcategoryHasActiveActivities :one
+SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = ? AND active) AS has_children
+`
+
+func (q *Queries) SubcategoryHasActiveActivities(ctx context.Context, subcategoryID string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, subcategoryHasActiveActivities, subcategoryID)
+	var has_children bool
+	err := row.Scan(&has_children)
+	return has_children, err
+}
+
+const subcategoryHasActivities = `-- name: SubcategoryHasActivities :one
+SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = ?) AS has_children
+`
+
+func (q *Queries) SubcategoryHasActivities(ctx context.Context, subcategoryID string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, subcategoryHasActivities, subcategoryID)
+	var has_children bool
+	err := row.Scan(&has_children)
+	return has_children, err
 }
 
 const updateActivityFields = `-- name: UpdateActivityFields :exec
