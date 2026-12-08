@@ -37,7 +37,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
-var poUser = &reqctx.User{Email: "po@wso2.com", UserID: "u-po", FirstName: "People", LastName: "Ops"}
+var poUser = &reqctx.User{Email: "po@example.com", UserID: "u-po", FirstName: "People", LastName: "Ops"}
 
 // fakePayments is the payments store: one answer for ListPayments and one for QueuePayment, and what each was asked.
 type fakePayments struct {
@@ -153,7 +153,7 @@ func failedPayment() repository.Payment {
 		ClaimID: "0192f3c4-0000-7000-8000-000000000001", ClaimNo: "RW-0012", Reference: "rewards:claim:0192f3c4-0000-7000-8000-000000000001",
 		ToAddress: "0xAbC1", FromAddress: treasuryPin, Amount: 150, Status: repository.PaymentFailed, FailureCode: "insufficient_funds",
 		Attempts: 2, NextAttemptAt: &nextAttempt, FailedSince: &failedSince, CreatedAt: approvedAt,
-		UserEmail: "sam@wso2.com", UserName: "Sam Fernando", ActivityName: "External certification", ApprovedByName: "Nimal Perera", ApprovedAt: approvedAt,
+		UserEmail: "sam@example.com", UserName: "Sam Fernando", ActivityName: "External certification", ApprovedByName: "Nimal Perera", ApprovedAt: approvedAt,
 	}
 }
 
@@ -161,7 +161,7 @@ func paidPayment() repository.Payment {
 	return repository.Payment{
 		ClaimID: "0192f3c4-0000-7000-8000-000000000002", ClaimNo: "RW-0013", Reference: "rewards:claim:0192f3c4-0000-7000-8000-000000000002",
 		ToAddress: "0xAbC2", FromAddress: treasuryPin, Amount: 10, Status: repository.PaymentPaid, Attempts: 1, PaidAt: &paidAt, CreatedAt: approvedAt,
-		UserEmail: "tom@wso2.com", ActivityName: "Fire Marshal", ApprovedAt: approvedAt,
+		UserEmail: "tom@example.com", ActivityName: "Fire Marshal", ApprovedAt: approvedAt,
 	}
 }
 
@@ -194,7 +194,7 @@ func TestPaymentsList(t *testing.T) {
 		"reference": "rewards:claim:0192f3c4-0000-7000-8000-000000000001", "status": "FAILED", "failureCode": "insufficient_funds",
 		"attempts": float64(2), "nextAttemptAt": "2027-03-05T09:30:00Z", "failedSince": "2027-03-04T21:30:00Z", "paidAt": nil,
 		"approvedAt": "2027-03-04T09:30:00Z", "approvedByName": "Nimal Perera",
-		"employee": map[string]any{"name": "Sam Fernando", "email": "sam@wso2.com"},
+		"employee": map[string]any{"name": "Sam Fernando", "email": "sam@example.com"},
 	}
 	if fmt.Sprint(failed) != fmt.Sprint(want) {
 		t.Errorf("failed payment =\n%v\nwant\n%v", failed, want)
@@ -206,7 +206,7 @@ func TestPaymentsList(t *testing.T) {
 		"reference": "rewards:claim:0192f3c4-0000-7000-8000-000000000002", "status": "PAID", "failureCode": nil,
 		"attempts": float64(1), "nextAttemptAt": nil, "failedSince": nil, "paidAt": "2027-03-04T09:30:02Z",
 		"approvedAt": "2027-03-04T09:30:00Z", "approvedByName": nil,
-		"employee": map[string]any{"name": nil, "email": "tom@wso2.com"},
+		"employee": map[string]any{"name": nil, "email": "tom@example.com"},
 	}
 	if fmt.Sprint(paid) != fmt.Sprint(wantPaid) {
 		t.Errorf("paid payment =\n%v\nwant\n%v", paid, wantPaid)
@@ -266,12 +266,12 @@ func TestPaymentsListRefusals(t *testing.T) {
 func TestPaymentsListStoreFailure(t *testing.T) {
 	logs := captureLogs(t)
 	r := newPaymentsRig(0)
-	r.payments.err = fmt.Errorf("select: %w", &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'sam@wso2.com' for key 'rw_payments.x'"})
+	r.payments.err = fmt.Errorf("select: %w", &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'sam@example.com' for key 'rw_payments.x'"})
 	rec := r.get("/admin/payments")
 	if got := decode[errorBody](t, rec); rec.Code != 500 || got.Message != ErrMsgInternal || got.ErrorCode != "" {
 		t.Fatalf("list = %d %s", rec.Code, rec.Body)
 	}
-	if out := logs.String(); strings.Contains(out, "sam@wso2.com") || !strings.Contains(out, "mysql error 1062") {
+	if out := logs.String(); strings.Contains(out, "sam@example.com") || !strings.Contains(out, "mysql error 1062") {
 		t.Errorf("the log should hold the error number and no address: %s", out)
 	}
 }
@@ -322,7 +322,7 @@ func TestPaymentRetry(t *testing.T) {
 		!strings.Contains(out, "claimNo=RW-0013") || !strings.Contains(out, "status=PENDING") {
 		t.Errorf("log = %s, want a payment_retry_queued line per retry with the claim number and status", out)
 	}
-	for _, private := range []string{"0xAbC", "wso2.com", "Sam", "Fernando"} {
+	for _, private := range []string{"0xAbC", "example.com", "wso2.com", "Sam", "Fernando"} {
 		if strings.Contains(out, private) {
 			t.Errorf("the log carries %q: %s", private, out)
 		}
@@ -331,7 +331,7 @@ func TestPaymentRetry(t *testing.T) {
 
 func TestPaymentRetryMapping(t *testing.T) {
 	logs := captureLogs(t)
-	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'sam@wso2.com' for key 'rw_payments.x'"}
+	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'sam@example.com' for key 'rw_payments.x'"}
 	for name, tc := range map[string]struct {
 		err    error
 		status int
@@ -353,7 +353,7 @@ func TestPaymentRetryMapping(t *testing.T) {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
 	}
-	if out := logs.String(); strings.Contains(out, "sam@wso2.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "msg=payment_retry_queued") {
+	if out := logs.String(); strings.Contains(out, "sam@example.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "msg=payment_retry_queued") {
 		t.Errorf("the log should hold the error number, no address and no payment_retry_queued line: %s", out)
 	}
 }

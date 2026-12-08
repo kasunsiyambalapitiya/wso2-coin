@@ -525,7 +525,7 @@ func failedClaim(t *testing.T, s *repository.Store, db *sql.DB, code string, sin
 	t.Helper()
 	ctx := context.Background()
 	c, err := s.InsertClaim(ctx, repository.NewClaim{
-		UserEmail: "sam@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+		UserEmail: "sam@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
 		Note: "Did it.", WalletAddress: "0xAbC1",
@@ -533,7 +533,7 @@ func failedClaim(t *testing.T, s *repository.Store, db *sql.DB, code string, sin
 	if err != nil {
 		t.Fatal(err)
 	}
-	approved, err := s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@wso2.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID)
+	approved, err := s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@example.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,10 +604,10 @@ func TestFailedDigest(t *testing.T) {
 	}
 
 	// No payment at all, then a payment that is PENDING and one that failed an hour ago: nothing is queued.
-	run("po@wso2.com", now)
+	run("po@example.com", now)
 	failedClaim(t, s, db, "", time.Time{})
 	recent := failedClaim(t, s, db, "service_unavailable", now.Add(-time.Hour))
-	run("po@wso2.com", now)
+	run("po@example.com", now)
 	if got := digests(); len(got) != 0 {
 		t.Fatalf("a digest was queued with nothing failing for a day: %+v", got)
 	}
@@ -626,31 +626,31 @@ func TestFailedDigest(t *testing.T) {
 	if got := digests(); len(got) != 0 {
 		t.Fatalf("a digest was queued with no recipient: %+v", got)
 	}
-	run("po@wso2.com", now)
+	run("po@example.com", now)
 	got := digests()
 	if len(got) != 1 {
 		t.Fatalf("%d digests, want 1: %+v", len(got), got)
 	}
 	// The longest-failing first, then the one of exactly a day; not the recent, the almost, or the paid.
-	if d := got[0]; d.to != "po@wso2.com" || d.dedupe != "payments_failed:2027-03-05" || !slices.Equal(claimNos(d), []string{old.ClaimNo, exactly.ClaimNo}) {
-		t.Fatalf("digest = %+v, want to po@wso2.com, dedupe payments_failed:2027-03-05, claims %s and %s", got[0], old.ClaimNo, exactly.ClaimNo)
+	if d := got[0]; d.to != "po@example.com" || d.dedupe != "payments_failed:2027-03-05" || !slices.Equal(claimNos(d), []string{old.ClaimNo, exactly.ClaimNo}) {
+		t.Fatalf("digest = %+v, want to po@example.com, dedupe payments_failed:2027-03-05, claims %s and %s", got[0], old.ClaimNo, exactly.ClaimNo)
 	}
 	if it := got[0].items[0]; it.Coins != 5 || it.FailureCode != "insufficient_funds" || !it.FailedSince.Equal(now.Add(-30*time.Hour)) {
 		t.Errorf("first line = %+v", it)
 	}
-	if strings.Contains(got[0].raw, "0xAbC1") || strings.Contains(got[0].raw, "sam@wso2.com") || strings.Contains(got[0].raw, "Sam") {
+	if strings.Contains(got[0].raw, "0xAbC1") || strings.Contains(got[0].raw, "sam@example.com") || strings.Contains(got[0].raw, "Sam") {
 		t.Errorf("the payload names the claimant or the wallet: %s", got[0].raw)
 	}
 
 	// Another run the same day queues nothing more, however the clock moved; the next day's does, and by then the
 	// payment that was a minute short of a day is in it.
-	run("po@wso2.com", now)
-	run("po@wso2.com", now.Add(time.Minute))
-	run("po@wso2.com", now.Add(10*time.Hour))
+	run("po@example.com", now)
+	run("po@example.com", now.Add(time.Minute))
+	run("po@example.com", now.Add(10*time.Hour))
 	if n := len(digests()); n != 1 {
 		t.Fatalf("%d digests after more runs on the same day, want 1", n)
 	}
-	run("po@wso2.com", now.Add(24*time.Hour))
+	run("po@example.com", now.Add(24*time.Hour))
 	got = digests()
 	if len(got) != 2 || got[1].dedupe != "payments_failed:2027-03-06" ||
 		!slices.Equal(claimNos(got[1]), []string{old.ClaimNo, exactly.ClaimNo, almost.ClaimNo, recent.ClaimNo}) {
@@ -729,7 +729,7 @@ func TestOutboxJobSkipsTheWaitingEmailOfAnApprovedClaimOnMySQL(t *testing.T) {
 		c, err := s.InsertClaim(ctx, repository.NewClaim{
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
-			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@wso2.com",
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
 			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
 		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
@@ -737,8 +737,8 @@ func TestOutboxJobSkipsTheWaitingEmailOfAnApprovedClaimOnMySQL(t *testing.T) {
 		}
 		return c
 	}
-	approved, waiting := send("sam@wso2.com"), send("kim@wso2.com")
-	got, err := s.ApproveClaim(ctx, approved.ID, approved.Version, repository.Decider{Email: "po@wso2.com", Name: "Pat Ops"}, "rewards:claim:"+approved.ID)
+	approved, waiting := send("sam@example.com"), send("kim@example.com")
+	got, err := s.ApproveClaim(ctx, approved.ID, approved.Version, repository.Decider{Email: "po@example.com", Name: "Pat Ops"}, "rewards:claim:"+approved.ID)
 	if err != nil || got.Status != "APPROVED" {
 		t.Fatalf("approve = %+v, %v", got, err)
 	}

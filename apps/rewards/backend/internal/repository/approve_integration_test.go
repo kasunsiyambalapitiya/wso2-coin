@@ -120,7 +120,7 @@ func TestApproveWritesPayment(t *testing.T) {
 func TestApproveWithoutDeciderName(t *testing.T) {
 	db, s := openClaims(t)
 	c := sendAs(t, s, claimant, "external-certification", "2027-03-02")
-	got, pay := mustApprove(t, s, c, repository.Decider{Email: "po@wso2.com"})
+	got, pay := mustApprove(t, s, c, repository.Decider{Email: "po@example.com"})
 	if got.DecidedByName != "" || pay.ApprovedByName != "" || got.History[1].ActorName != "" {
 		t.Fatalf("nameless decider: claim %q, payment %q, event %q", got.DecidedByName, pay.ApprovedByName, got.History[1].ActorName)
 	}
@@ -190,7 +190,7 @@ func TestApproveRefusals(t *testing.T) {
 func TestApproveAndRejectInEitherOrder(t *testing.T) {
 	db, s := openClaims(t)
 	approvedFirst := sendAs(t, s, claimant, "fire-marshal", "2027-03-02")
-	rejectedFirst := sendAs(t, s, "other@wso2.com", "fire-marshal", "2027-03-02")
+	rejectedFirst := sendAs(t, s, "other@example.com", "fire-marshal", "2027-03-02")
 
 	mustApprove(t, s, approvedFirst, nimal)
 	var decided repository.ErrAlreadyDecided
@@ -213,7 +213,7 @@ func TestApproveAndRejectInEitherOrder(t *testing.T) {
 	if n := used(t, db, claimant, "fire-marshal", 2027); n != 1 {
 		t.Errorf("the approved claim's count = %d, want 1: it keeps its slot", n)
 	}
-	if n := used(t, db, "other@wso2.com", "fire-marshal", 2027); n != 0 {
+	if n := used(t, db, "other@example.com", "fire-marshal", 2027); n != 0 {
 		t.Errorf("the rejected claim's count = %d, want 0: it gave its slot back", n)
 	}
 }
@@ -225,7 +225,7 @@ func TestApproveRacesReject(t *testing.T) {
 	db, s := openClaims(t)
 	approvedFirst, rejectedFirst := 0, 0
 	for round := range 12 {
-		email := fmt.Sprintf("racer%d@wso2.com", round)
+		email := fmt.Sprintf("racer%d@example.com", round)
 		c := sendAs(t, s, email, "fire-marshal", "2027-03-02")
 		out, errs := parallel(4, func(i int) (*repository.Claim, error) {
 			if i%2 == 0 {
@@ -372,7 +372,7 @@ func TestEveryReadCarriesPayment(t *testing.T) {
 	}
 
 	// A waiting claim has no payment in any read: the queues hold only waiting claims.
-	flt := repository.QueueFilter{Email: "po@wso2.com", PeopleOps: true, Limit: 50}
+	flt := repository.QueueFilter{Email: "po@example.com", PeopleOps: true, Limit: 50}
 	queues := map[string]func() ([]repository.Claim, int, error){
 		"RoutedQueue":  func() ([]repository.Claim, int, error) { return s.RoutedQueue(ctx, flt) },
 		"WaitingQueue": func() ([]repository.Claim, int, error) { return s.WaitingQueue(ctx, flt) },

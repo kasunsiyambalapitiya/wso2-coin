@@ -61,7 +61,7 @@ func (f *fakeDigest) QueueEmail(_ context.Context, template, to string, payload 
 
 func failing(claimNo string, coins int, code string, since time.Time) repository.Payment {
 	return repository.Payment{ClaimNo: claimNo, Amount: coins, Status: repository.PaymentFailed, FailureCode: code, FailedSince: &since,
-		UserEmail: "sam@wso2.com", UserName: "Sam Fernando", ToAddress: "0xAbC1"}
+		UserEmail: "sam@example.com", UserName: "Sam Fernando", ToAddress: "0xAbC1"}
 }
 
 // The digest asks for the payments failing since 24 hours ago or before, and queues one email to People Operations for
@@ -75,13 +75,13 @@ func TestFailedPaymentsDigestQueuesOneEmailForTheDay(t *testing.T) {
 	// The clock is 23:30 on 5 March in UTC-5, which is 04:30 on 6 March UTC: the day is the UTC one, as the job's schedule is.
 	zone := time.FixedZone("UTC-5", -5*3600)
 	now := time.Date(2027, 3, 5, 23, 30, 0, 0, zone)
-	if err := FailedPaymentsDigest(store, "po@wso2.com", func() time.Time { return now })(context.Background()); err != nil {
+	if err := FailedPaymentsDigest(store, "po@example.com", func() time.Time { return now })(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if want := []time.Time{now.Add(-24 * time.Hour)}; len(store.before) != 1 || !store.before[0].Equal(want[0]) {
 		t.Errorf("asked for failures since %v, want %v", store.before, want)
 	}
-	want := queuedEmail{notifications.TemplatePaymentsFailed, "po@wso2.com", "payments_failed:2027-03-06", notifications.PaymentsFailedDigest{Items: []notifications.FailedPayment{
+	want := queuedEmail{notifications.TemplatePaymentsFailed, "po@example.com", "payments_failed:2027-03-06", notifications.PaymentsFailedDigest{Items: []notifications.FailedPayment{
 		{ClaimNo: "RW-0012", Coins: 150, FailureCode: "insufficient_funds", FailedSince: since},
 		{ClaimNo: "RW-0007", Coins: 1, FailureCode: "wallet_not_found", FailedSince: since.Add(time.Hour)},
 	}}}
@@ -100,7 +100,7 @@ func TestFailedPaymentsDigestLogsOnlyWhatWasQueued(t *testing.T) {
 	for name, writes := range map[string]bool{"a row was queued": true, "nothing was queued": false} {
 		logs := captureLogs(t)
 		store := &fakeDigest{items: items, writes: writes}
-		if err := FailedPaymentsDigest(store, "po@wso2.com", now)(context.Background()); err != nil {
+		if err := FailedPaymentsDigest(store, "po@example.com", now)(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		line := logs.String()
@@ -123,7 +123,7 @@ func TestFailedPaymentsDigestQueuesNothing(t *testing.T) {
 	since := now().Add(-48 * time.Hour)
 
 	none := &fakeDigest{}
-	if err := FailedPaymentsDigest(none, "po@wso2.com", now)(context.Background()); err != nil || none.queueing != 0 {
+	if err := FailedPaymentsDigest(none, "po@example.com", now)(context.Background()); err != nil || none.queueing != 0 {
 		t.Errorf("no failing payments: %v, queued %d", err, none.queueing)
 	}
 	nobody := &fakeDigest{items: []repository.Payment{failing("RW-0012", 5, "rejected", since)}}
@@ -138,11 +138,11 @@ func TestFailedPaymentsDigestFailures(t *testing.T) {
 	now := func() time.Time { return time.Date(2027, 3, 5, 3, 0, 0, 0, time.UTC) }
 	boom := errors.New("db down")
 	read := &fakeDigest{err: boom}
-	if err := FailedPaymentsDigest(read, "po@wso2.com", now)(context.Background()); !errors.Is(err, boom) || read.queueing != 0 {
+	if err := FailedPaymentsDigest(read, "po@example.com", now)(context.Background()); !errors.Is(err, boom) || read.queueing != 0 {
 		t.Errorf("read failure: %v, queued %d", err, read.queueing)
 	}
 	queue := &fakeDigest{items: []repository.Payment{failing("RW-0012", 5, "rejected", now())}, queueErr: boom}
-	if err := FailedPaymentsDigest(queue, "po@wso2.com", now)(context.Background()); !errors.Is(err, boom) {
+	if err := FailedPaymentsDigest(queue, "po@example.com", now)(context.Background()); !errors.Is(err, boom) {
 		t.Errorf("queue failure: %v", err)
 	}
 }

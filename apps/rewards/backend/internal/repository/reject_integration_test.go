@@ -214,7 +214,7 @@ func TestRejectRefusals(t *testing.T) {
 	withdrawn := sendAs(t, s, claimant, "external-certification", "2027-04-02")
 	named := sendAs(t, s, claimant, "hackathon-take-part", "2027-03-02")
 	mustApprove(t, s, approved, nimal)
-	mustApprove(t, s, approvedNoName, repository.Decider{Email: "po@wso2.com"})
+	mustApprove(t, s, approvedNoName, repository.Decider{Email: "po@example.com"})
 	mustApprove(t, s, named, nimal)
 	if _, err := reject(s, rejected, nimal); err != nil {
 		t.Fatal(err)

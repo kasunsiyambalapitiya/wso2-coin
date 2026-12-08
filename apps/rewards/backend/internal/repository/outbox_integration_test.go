@@ -447,20 +447,20 @@ func TestQueueEmailReportsWhetherARowWasWritten(t *testing.T) {
 		}
 		return queued
 	}
-	if queue("lead@wso2.com", "claim_waiting:r-1") {
+	if queue("lead@example.com", "claim_waiting:r-1") {
 		t.Error("email off: reported a row written")
 	}
 	s.EnableEmail()
-	if !queue("lead@wso2.com", "claim_waiting:r-1") {
+	if !queue("lead@example.com", "claim_waiting:r-1") {
 		t.Error("a new email: reported nothing written")
 	}
-	if queue("lead@wso2.com", "claim_waiting:r-1") {
+	if queue("lead@example.com", "claim_waiting:r-1") {
 		t.Error("the same dedupe key again: reported a row written")
 	}
 	if queue("  ", "claim_waiting:r-2") || queue("not an address", "claim_waiting:r-3") {
 		t.Error("an address the outbox cannot take: reported a row written")
 	}
-	if !queue("other@wso2.com", "claim_waiting:r-4") {
+	if !queue("other@example.com", "claim_waiting:r-4") {
 		t.Error("another new email: reported nothing written")
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 2 {

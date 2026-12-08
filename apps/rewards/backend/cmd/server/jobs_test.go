@@ -350,7 +350,7 @@ func TestJobsDisabledWarning(t *testing.T) {
 			t.Errorf("the warning lacks %q: %s", want, out)
 		}
 	}
-	for _, private := range []string{"@", "0x", "wso2.com"} {
+	for _, private := range []string{"@", "0x", "example.com", "wso2.com"} {
 		if strings.Contains(out, private) {
 			t.Errorf("the warning carries %q: %s", private, out)
 		}

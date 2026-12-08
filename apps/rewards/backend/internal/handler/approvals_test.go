@@ -475,7 +475,7 @@ func TestApprovalDetailRefusals(t *testing.T) {
 		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
-		if strings.Contains(rec.Body.String(), "wso2.com") {
+		if strings.Contains(rec.Body.String(), "example.com") || strings.Contains(rec.Body.String(), "wso2.com") {
 			t.Errorf("%s: an address is in the answer: %s", name, rec.Body)
 		}
 	}
@@ -631,7 +631,7 @@ func TestRejectMapping(t *testing.T) {
 		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
-		if strings.Contains(rec.Body.String(), "wso2.com") {
+		if strings.Contains(rec.Body.String(), "example.com") || strings.Contains(rec.Body.String(), "wso2.com") {
 			t.Errorf("%s: an address is in the answer: %s", name, rec.Body)
 		}
 	}
@@ -766,7 +766,7 @@ func TestApproveSucceeds(t *testing.T) {
 // approval is stored).
 func TestApproveMapping(t *testing.T) {
 	logs := captureLogs(t)
-	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'lead@wso2.com' for key 'rw_payments.uq_payments_reference'"}
+	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'lead@example.com' for key 'rw_payments.uq_payments_reference'"}
 	for name, tc := range map[string]struct {
 		err    error
 		status int
@@ -791,11 +791,11 @@ func TestApproveMapping(t *testing.T) {
 		if got := decode[errorBody](t, rec); rec.Code != tc.status || got.ErrorCode != tc.code || got.Message != tc.msg {
 			t.Errorf("%s: %d %s, want %d %q %q", name, rec.Code, rec.Body, tc.status, tc.code, tc.msg)
 		}
-		if strings.Contains(rec.Body.String(), "wso2.com") {
+		if strings.Contains(rec.Body.String(), "example.com") || strings.Contains(rec.Body.String(), "wso2.com") {
 			t.Errorf("%s: an address is in the answer: %s", name, rec.Body)
 		}
 	}
-	if out := logs.String(); strings.Contains(out, "lead@wso2.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "claim_approved") {
+	if out := logs.String(); strings.Contains(out, "lead@example.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "claim_approved") {
 		t.Errorf("the log should hold the error number, no address and no claim_approved line: %s", out)
 	}
 }
