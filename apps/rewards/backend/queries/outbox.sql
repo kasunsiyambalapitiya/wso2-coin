@@ -41,6 +41,16 @@ UPDATE rw_email_outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id
 UPDATE rw_email_outbox SET attempts = attempts - 1, next_attempt_at = ?
 WHERE id IN (sqlc.slice('ids')) AND status = 'PENDING' AND attempts > 0;
 
+-- name: SkipStaleWaitingEmail :execrows
+-- Settles a PENDING claim_waiting row whose claim is no longer WAITING (withdrawn, rejected or, once payouts exist,
+-- approved) as FAILED with the caller's reason, in one statement, so the email that says the claim waits for a
+-- decision is not sent after the decision. It touches nothing else: not a row of another template, not a settled
+-- row, and not a row whose claim cannot be found (it is sent as it is). The claim's id is the dedupe key after its
+-- 'claim_waiting:' prefix (14 characters; the key is made in repository/claims.go).
+UPDATE rw_email_outbox SET status = 'FAILED', last_error = ?
+WHERE rw_email_outbox.id = ? AND rw_email_outbox.status = 'PENDING' AND rw_email_outbox.template = 'claim_waiting' AND LEFT(rw_email_outbox.dedupe_key, 14) = 'claim_waiting:'
+  AND EXISTS (SELECT 1 FROM rw_claims WHERE rw_claims.id = SUBSTRING(rw_email_outbox.dedupe_key, 15) AND rw_claims.status <> 'WAITING');
+
 -- name: MarkEmailSent :exec
 -- The three outcomes settle a PENDING row and nothing else: a replica whose lease ran out can finish a send that
 -- another replica already settled, and a late outcome must not move a SENT or FAILED row.

@@ -171,6 +171,21 @@ func (s *Store) ReleaseEmails(ctx context.Context, ids []int64) error {
 	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids})
 }
 
+// StaleWaitingReason is what SkipStaleEmail keeps as the reason of the row it settles. The README's statement that
+// re-queues FAILED rows by hand leaves out every reason that starts with "skipped:": the claim is still not waiting.
+const StaleWaitingReason = "skipped: the claim is no longer waiting"
+
+// SkipStaleEmail settles the claim_waiting row id as FAILED, with StaleWaitingReason, when its claim is no longer
+// WAITING (withdrawn, rejected or approved), and reports whether it did. The job calls it just before it sends such
+// a row, so an email that says a claim waits for a decision is not sent after the decision (an outage, or email
+// switched back on over queued rows, can leave one PENDING for hours). It is one statement, so the check and the
+// settling cannot be split by a decision in between, and it touches only a PENDING claim_waiting row whose claim it
+// finds: a row of another template, a settled row, and a row whose claim is not there are left alone (false).
+func (s *Store) SkipStaleEmail(ctx context.Context, id int64) (bool, error) {
+	n, err := s.q.SkipStaleWaitingEmail(ctx, store.SkipStaleWaitingEmailParams{LastError: reasonColumn(StaleWaitingReason), ID: id})
+	return n > 0, err
+}
+
 // The three outcomes below settle a row that is still PENDING and nothing else: a replica whose lease ran out can
 // finish a send that another replica already settled, and a late outcome must not move a SENT or FAILED row.
 

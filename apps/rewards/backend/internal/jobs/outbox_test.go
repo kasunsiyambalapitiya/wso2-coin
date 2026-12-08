@@ -51,6 +51,14 @@ type fakeOutbox struct {
 	outcomeTimeout time.Duration
 	beforeWrite    func() // runs as EmailSent, EmailRetry or EmailFailed starts: a test's way to cancel the run just then
 
+	// SkipStaleEmail: the claim_waiting rows whose claim is no longer waiting (the store settles such a row and says
+	// so), the rows the run asked about in call order, and what it answers instead when it fails.
+	stale     map[int64]bool
+	asked     []int64
+	skipErr   error
+	skipDone  time.Duration // the time the last ask had left, when it had a deadline
+	skippedAs []int64       // the rows it settled
+
 	// ReleaseEmails: the rows the run handed back, in call order, and what it answers.
 	released    [][]int64
 	releaseErr  error
@@ -107,6 +115,23 @@ func (f *fakeOutbox) outcomeContext(ctx context.Context) error {
 		f.outcomeTimeout = time.Until(d)
 	}
 	return nil
+}
+
+func (f *fakeOutbox) SkipStaleEmail(ctx context.Context, id int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		f.skipDone = time.Until(d)
+	}
+	f.asked = append(f.asked, id)
+	if f.skipErr != nil {
+		return false, f.skipErr
+	}
+	if f.stale[id] {
+		f.skippedAs = append(f.skippedAs, id)
+	}
+	return f.stale[id], nil
 }
 
 func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
@@ -626,5 +651,88 @@ func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
 				t.Fatalf("released %v, want row 2 handed back", store.released)
 			}
 		})
+	}
+}
+
+// A claim_waiting email says the claim waits for a decision. A claim that was withdrawn, rejected (or, once payouts
+// exist, approved) before the email went out must not get it: the job asks the store, just before the send, whether
+// the claim is still waiting, and a row whose claim is not is settled by the store without a send. The rows around it
+// go as usual, and the settled one is neither retried nor handed back.
+func TestOutboxRunSkipsAWaitingEmailOfAClaimThatIsNoLongerWaiting(t *testing.T) {
+	lines := logLines(t)
+	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 0), waitingEmail(3, "lead@wso2.com", 0))
+	store.stale = map[int64]bool{2: true}
+	sender := &mailSender{}
+	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(store.sent, []int64{1, 3}) || len(sender.subjects) != 2 {
+		t.Fatalf("sent %v through %d calls; want rows 1 and 3 only", store.sent, len(sender.subjects))
+	}
+	if !slices.Equal(store.asked, []int64{1, 2, 3}) || !slices.Equal(store.skippedAs, []int64{2}) {
+		t.Fatalf("asked about %v, settled %v; want each row asked about and only row 2 settled", store.asked, store.skippedAs)
+	}
+	if len(store.retry) != 0 || len(store.failed) != 0 || len(store.released) != 0 {
+		t.Fatalf("retry %v, failed %v, released %v: the settled row is none of these", store.retry, store.failed, store.released)
+	}
+	if store.skipDone <= 0 || store.skipDone > markTimeout {
+		t.Fatalf("the settle had %v left, want a timeout of its own of at most %v", store.skipDone, markTimeout)
+	}
+	var skipped []map[string]any
+	for _, l := range lines() {
+		if l["msg"] == "outbox_skipped" {
+			skipped = append(skipped, l)
+		}
+	}
+	if len(skipped) != 1 || skipped[0]["level"] != "INFO" || skipped[0]["id"] != float64(2) ||
+		skipped[0]["template"] != notifications.TemplateClaimWaiting || skipped[0]["reason"] != "claim_not_waiting" || len(skipped[0]) != 6 {
+		t.Fatalf("log = %v, want one INFO outbox_skipped with the id, the template and the reason, and nothing else", skipped)
+	}
+	if strings.Contains(fmt.Sprint(skipped), "@") || strings.Contains(fmt.Sprint(skipped), "RW-0012") {
+		t.Errorf("the log line holds an address or a claim number: %v", skipped)
+	}
+}
+
+// Only a claim_waiting row is checked: the email to a claimant about a rejection is as true as ever once the claim
+// is REJECTED.
+func TestOutboxRunChecksOnlyWaitingEmails(t *testing.T) {
+	captureLogs(t)
+	payload, _ := json.Marshal(notifications.ClaimDecisionEmail{ClaimNo: "RW-0012", FirstName: "Sam", ActivityName: "Talk", Coins: 50, Reason: "No", DeciderName: "Nimal"})
+	store := newFakeOutbox(repository.OutboxEmail{ID: 1, Template: notifications.TemplateClaimRejected, To: "sam@wso2.com", Payload: payload})
+	store.stale = map[int64]bool{1: true} // would be skipped if it were asked about
+	if err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.asked) != 0 || !slices.Equal(store.sent, []int64{1}) {
+		t.Fatalf("asked about %v, sent %v; want the rejection sent without a check", store.asked, store.sent)
+	}
+}
+
+// The check is made after the lease and shutdown guards (a row left for the next run is not asked about) and a store
+// that cannot answer ends the run like any store error: the rows from the one asked about on were not tried, so they
+// are handed back.
+func TestOutboxRunSkipCheckFailureEndsTheRunAndHandsBackTheRest(t *testing.T) {
+	captureLogs(t)
+	boom := errors.New("db down")
+	store := newFakeOutbox(batchOf(3)...)
+	store.skipErr = boom
+	sender := &mailSender{}
+	err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background())
+	if !errors.Is(err, boom) {
+		t.Fatalf("Run = %v, want the store's error", err)
+	}
+	if len(sender.subjects) != 0 {
+		t.Fatalf("%d sends, want none: the claim's state was unknown", len(sender.subjects))
+	}
+	if want := [][]int64{{1, 2, 3}}; !slices.EqualFunc(store.released, want, slices.Equal[[]int64]) {
+		t.Fatalf("released %v, want one hand-back of %v", store.released, want[0])
+	}
+
+	// A run cancelled before its first row asks nothing.
+	store = newFakeOutbox(batchOf(2)...)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := newOutbox(store, &mailSender{}, time.Unix(1_800_000_000, 0)).Run(ctx); err != nil || len(store.asked) != 0 {
+		t.Fatalf("Run = %v after asking about %v, want a quiet stop", err, store.asked)
 	}
 }

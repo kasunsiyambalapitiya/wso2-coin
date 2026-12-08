@@ -20,11 +20,13 @@ import (
 	"os"
 	"regexp"
 	"testing"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 // The statement the README gives for queueing the FAILED emails of an outage again (the "After a long email outage"
 // paragraph) is run as it is written there, so it cannot drift from the table. It touches only FAILED rows created
-// since the outage began and not failed by a render problem: a SENT row, a PENDING row, an earlier FAILED row and a
+// since the outage began and not failed by a render problem or skipped because its claim was no longer waiting: a SENT row, a PENDING row, an earlier FAILED row and a
 // render failure stay as they are. A row it queues again has the full retry budget and is due now.
 func TestReadmeRedriveStatement(t *testing.T) {
 	readme, err := os.ReadFile("../../README.md")
@@ -38,7 +40,7 @@ func TestReadmeRedriveStatement(t *testing.T) {
 	redrive := string(m[1])
 
 	db, s := openOutbox(t)
-	queueDue(t, db, s, 6, "u")
+	queueDue(t, db, s, 7, "u")
 	ids := scalarIDs(t, db)
 	rows := []struct {
 		status, lastError, created string
@@ -51,6 +53,7 @@ func TestReadmeRedriveStatement(t *testing.T) {
 		{"FAILED", "upstream returned 502", "2026-12-09 23:59:59", 6, false},       // before it
 		{"SENT", "", "2026-12-11 08:00:00", 1, false},                              // delivered
 		{"PENDING", "upstream returned 502", "2026-12-11 08:00:00", 2, false},      // still being retried
+		{"FAILED", repository.StaleWaitingReason, "2026-12-11 08:00:00", 1, false}, // its claim was no longer waiting
 	}
 	for i, r := range rows {
 		var lastError any

@@ -63,6 +63,7 @@ func (f *jobStub) EmailSent(_ context.Context, id int64) error {
 func (f *jobStub) EmailRetry(context.Context, int64, time.Time, string) error { return nil }
 func (f *jobStub) EmailFailed(context.Context, int64, string) error           { return nil }
 func (f *jobStub) ReleaseEmails(context.Context, []int64) error               { return nil }
+func (f *jobStub) SkipStaleEmail(context.Context, int64) (bool, error)        { return false, nil }
 func (f *jobStub) DeleteSettledEmails(_ context.Context, before time.Time, limit int) (int, error) {
 	f.prunes++
 	f.pruneBefore, f.pruneLimit = before, limit
