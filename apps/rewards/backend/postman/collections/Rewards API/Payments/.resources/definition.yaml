@@ -1,0 +1,3 @@
+$kind: collection
+description: 'People Operations role (userGroups must hold a group of AUTH_PEOPLE_OPS_GROUPS): the payments the approval queued, a retry by hand, and the treasury. The retry job pays a queued payment within about a minute, so a request here may meet the payment already paid.'
+order: 7500

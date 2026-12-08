@@ -5,16 +5,16 @@ description: 'WSO2 Rewards backend: the activity catalog, coin claims with evide
   The contract is openapi.yaml next to this folder. Errors are {message, errorCode}: message is always there, errorCode only on errors a client can act on (snake_case). Branch on errorCode only.
 
 
-  Auth: every request except Health sends x-jwt-assertion, so the collection is for a local service or one reached directly, not through the Choreo gateway (there the client sends a bearer access token and the gateway adds x-jwt-assertion; this collection sends no bearer token). Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName, userLastName and userGroups (the Catalog management folder needs a group of the service''s AUTH_CATALOG_MANAGER_GROUPS there). To call a service that checks signatures (reached directly), set jwtAssertion to a real x-jwt-assertion and mintLocalToken to false.
+  Auth: every request except Health sends x-jwt-assertion, so the collection is for a local service or one reached directly, not through the Choreo gateway (there the client sends a bearer access token and the gateway adds x-jwt-assertion; this collection sends no bearer token). Locally, run the service with AUTH_TOKEN_VALIDATOR_ENABLED=false and the fakes (make fakes); the collection then mints an unsigned token from userEmail, userId, userFirstName, userLastName and userGroups (the Catalog management folder needs a group of the service''s AUTH_CATALOG_MANAGER_GROUPS there, and Payments one of AUTH_PEOPLE_OPS_GROUPS). The Approvals folder decides the claim as the lead of the fakes, with a token of its own from approverEmail (or approverJwtAssertion). To call a service that checks signatures (reached directly), set jwtAssertion to a real x-jwt-assertion and mintLocalToken to false.
 
 
   The folders are in end-to-end order, so a full run works on a freshly seeded database: read the catalog and wallets, upload a file, send a claim (and replay it), list, read and withdraw it, then the rule refusals and the yearly limits. Responses fill the collection variables the next requests use (see Variables on the collection); the Rewards local environment holds only the inputs: baseUrl, the token settings and the user claims. Evidence uploads need Azurite (see the README).
 
 
-  Catalog management (a Catalog Manager group in userGroups) makes and removes catalog items of its own, so it leaves the seeded catalog as it found it.
+  Catalog management (a Catalog Manager group in userGroups) makes and removes catalog items of its own, so it leaves the seeded catalog as it found it. Approvals sends one more claim (links only), has its lead approve it and tries the refusals; Payments (a People Operations group in userGroups) follows the payment that approval queued, retries it by hand and reads the treasury.
 
 
-  Rate limits: sending and withdrawing a claim share 10 a minute per user and one full run uses 9; the catalog writes share 60 a minute with the other admin writes and the folder uses 33. Wait about a minute before running it again.'
+  Rate limits: sending and withdrawing a claim share 10 a minute per user and one full run uses 10; the catalog writes share 60 a minute with the other admin writes and the folder uses 33. Wait about a minute before running it again.'
 variables:
 - key: launchDate
   value: ''
@@ -46,6 +46,18 @@ variables:
 - key: hackathonClaimNo
   value: ''
   description: Set by Claims › Send hackathon claim (withdrawn again at the end)
+- key: approvalClientRequestId
+  value: ''
+  description: Set by Approvals › Send claim for approval (a new UUID per run)
+- key: approvalDateCompleted
+  value: ''
+  description: Set by Approvals › Send claim for approval (today, UTC)
+- key: approvalClaimNo
+  value: ''
+  description: Set by Approvals › Send claim for approval (RW-nnnn); approved by Approvals › Approve claim, then followed in Payments
+- key: approvalClaimVersion
+  value: ''
+  description: Set by Approvals › Open claim as the lead (the version the lead decides at)
 - key: adminSuffix
   value: ''
   description: Set by Catalog management › Get admin catalog (a new one per run); it names the items the folder makes

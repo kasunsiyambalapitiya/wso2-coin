@@ -1,0 +1,25 @@
+$kind: http-request
+description: 'Queues the claim''s payment for the retry job, which pays it within a minute (nothing is paid in the request): 200 with the payment as it now stands, PENDING and due now. A repeat before the job runs is the same 200. If the job has already paid it, or is sending it right now, the answer is 409 already_paid or payment_in_progress instead.'
+method: POST
+url: '{{baseUrl}}/admin/payments/:claimNo/retry'
+pathVariables:
+- key: claimNo
+  value: '{{approvalClaimNo}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('Status is 200, or 409 when the job got there first', () => pm.expect(pm.response.code).to.be.oneOf([200, 409]));
+    if (pm.response.code === 200) {
+      const p = pm.response.json();
+      pm.test('The payment is this claim\'s, queued and due now', () => {
+        pm.expect(p.claimNo).to.equal(pm.collectionVariables.get('approvalClaimNo'));
+        pm.expect(p.status).to.be.oneOf(['PENDING', 'FAILED']);
+        pm.expect(p.paidAt).to.equal(null);
+        pm.expect(p.nextAttemptAt).to.be.a('string');
+      });
+    } else {
+      pm.test('The 409 says the payment was paid or is being sent', () => pm.expect(pm.response.json().errorCode).to.be.oneOf(['already_paid', 'payment_in_progress']));
+    }
+  language: text/javascript
+order: 4000

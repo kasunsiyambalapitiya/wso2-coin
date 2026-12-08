@@ -1,0 +1,76 @@
+$kind: http-request
+description: 'The lead approves the claim at the version they read: 200 with the claim APPROVED, the decision (who and when), no further decision for them, and its payment PENDING: the approval pays nothing itself, the retry job pays it within about a minute. Sent with the approver''s own token.'
+method: POST
+url: '{{baseUrl}}/approvals/claims/:claimNo/approval'
+pathVariables:
+- key: claimNo
+  value: '{{approvalClaimNo}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{approvalClaimVersion}}
+    }
+auth:
+  type: apikey
+  credentials:
+  - key: key
+    value: x-jwt-assertion
+  - key: value
+    value: '{{approverJwt}}'
+  - key: in
+    value: header
+scripts:
+- type: beforeRequest
+  code: |-
+    // The claim is the caller's own, so someone else must decide it: the lead the fakes give every employee
+    // (approverEmail), with a token of its own. Locally (mintLocalToken "true", a loopback baseUrl) it is minted here, as the
+    // collection mints the caller's; against a service that checks signatures, set approverJwtAssertion to a real one.
+    const CryptoJS = require('crypto-js');
+    const b64url = (obj) => CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(obj)))
+      .replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+    let approverToken = pm.variables.get('approverJwtAssertion');
+    if (!approverToken && pm.variables.get('mintLocalToken') === 'true') {
+      const baseUrl = pm.variables.replaceIn('{{baseUrl}}');
+      const authority = (baseUrl.match(/^https?:\/\/([^\/?#]*)/i) || [])[1] || '';
+      const hostname = authority.replace(/^.*@/, '').replace(/:\d+$/, '').toLowerCase();
+      if (!['localhost', '127.0.0.1', '[::1]'].includes(hostname)) {
+        throw new Error('mintLocalToken is "true" but baseUrl (' + baseUrl + ') is not localhost, 127.0.0.1 or [::1]: '
+          + 'point baseUrl at a local service, or set mintLocalToken to "false" and approverJwtAssertion');
+      }
+      const now = Math.floor(Date.now() / 1000);
+      approverToken = b64url({ alg: 'none', typ: 'JWT' }) + '.' + b64url({
+        sub: 'approver-1', email: pm.variables.get('approverEmail'), userid: 'approver-1',
+        given_name: 'Lena', family_name: 'Lead', iat: now, exp: now + 3600,
+      }) + '.';
+    }
+    if (!approverToken) {
+      throw new Error('No token for the approver: set approverJwtAssertion, or mintLocalToken to "true" for a local service');
+    }
+    pm.variables.set('approverJwt', approverToken);
+  language: text/javascript
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 200) {
+      const claim = pm.response.json();
+      pm.test('The claim is APPROVED by the lead', () => {
+        pm.expect(claim.claimNo).to.equal(pm.collectionVariables.get('approvalClaimNo'));
+        pm.expect(claim.status).to.equal('APPROVED');
+        pm.expect(claim.decision.outcome).to.equal('APPROVED');
+        pm.expect(claim.decision.reason).to.equal(null);
+        pm.expect(claim.decision.byName).to.be.a('string').and.not.be.empty;
+        pm.expect(claim.canDecide).to.equal(false);
+        pm.expect(claim.version).to.equal(Number(pm.collectionVariables.get('approvalClaimVersion')) + 1);
+      });
+      pm.test('Its payment is queued: PENDING, not yet paid', () => {
+        pm.expect(claim.payment.status).to.equal('PENDING');
+        pm.expect(claim.payment.paidAt).to.equal(null);
+      });
+    }
+  language: text/javascript
+order: 4000

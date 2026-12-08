@@ -1,0 +1,24 @@
+$kind: http-request
+description: 'The claimant (the collection''s own token) cannot decide their own claim, whatever they hold: 403 own_claim.'
+method: POST
+url: '{{baseUrl}}/approvals/claims/:claimNo/approval'
+pathVariables:
+- key: claimNo
+  value: '{{approvalClaimNo}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{approvalClaimVersion}}
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 403', () => pm.response.to.have.status(403));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is own_claim', () => pm.expect(pm.response.json().errorCode).to.equal('own_claim'));
+  language: text/javascript
+order: 3000

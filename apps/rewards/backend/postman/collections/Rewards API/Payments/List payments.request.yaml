@@ -1,0 +1,42 @@
+$kind: http-request
+description: 'The open payments, PENDING and FAILED, oldest first, as {items, total, counts}; counts always has all three states. The claim approved above is there, PENDING, unless the retry job (every 30 seconds) has already paid it. Needs the People Operations group in userGroups (the service''s AUTH_PEOPLE_OPS_GROUPS).'
+method: GET
+url: '{{baseUrl}}/admin/payments?limit=100&offset=0'
+queryParams:
+- key: limit
+  value: '100'
+- key: offset
+  value: '0'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const list = pm.response.json();
+    pm.test('Has items, total and all three counts', () => {
+      pm.expect(list.items).to.be.an('array');
+      pm.expect(list.total).to.equal(list.counts.PENDING + list.counts.FAILED);
+      pm.expect(list.counts).to.have.all.keys('PENDING', 'FAILED', 'PAID');
+    });
+    pm.test('Every open payment has its fields and is PENDING or FAILED', () => {
+      list.items.forEach((p) => {
+        ['claimNo', 'employee', 'activityName', 'coins', 'walletAddress', 'reference', 'status', 'failureCode', 'attempts', 'nextAttemptAt', 'failedSince', 'paidAt', 'approvedAt', 'approvedByName'].forEach((key) => pm.expect(p, p.claimNo + ' ' + key).to.have.property(key));
+        pm.expect(p.status).to.be.oneOf(['PENDING', 'FAILED']);
+        pm.expect(p.reference).to.match(/^rewards:claim:/);
+        pm.expect(p.paidAt).to.equal(null);
+      });
+    });
+    pm.test('The claim of this run is waiting for its payment, or the job has paid it already', () => {
+      const p = list.items.find((x) => x.claimNo === pm.collectionVariables.get('approvalClaimNo'));
+      if (p) {
+        pm.expect(p.status).to.equal('PENDING');
+        pm.expect(p.coins).to.be.a('number').above(0);
+        pm.expect(p.walletAddress).to.equal(pm.collectionVariables.get('walletAddress'));
+        pm.expect(p.employee.email).to.equal(pm.variables.get('userEmail'));
+        pm.expect(p.approvedByName).to.be.a('string');
+      } else {
+        pm.expect(list.counts.PAID, 'paid payments').to.be.above(0);
+      }
+    });
+  language: text/javascript
+order: 1000

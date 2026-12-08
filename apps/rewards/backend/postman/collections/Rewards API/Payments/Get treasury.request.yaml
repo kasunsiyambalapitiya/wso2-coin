@@ -1,0 +1,28 @@
+$kind: http-request
+description: 'The wallet Rewards pays from, its balance, the threshold under which it is called low and whether it is, and the guard''s state. The balance is null unless pinState is ok, that is, unless transaction-service reports the pinned wallet (REWARDS_TREASURY_WALLET_ADDRESS; the fakes'' wallet is the .env.example value). 503 coins_unavailable when transaction-service cannot be reached.'
+method: GET
+url: '{{baseUrl}}/admin/treasury'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    const t = pm.response.json();
+    pm.test('Has the wallet, balance, threshold, low and pinState', () => {
+      pm.expect(t).to.have.all.keys('walletAddress', 'balance', 'lowBalanceThreshold', 'low', 'pinState');
+      pm.expect(t.walletAddress).to.match(/^0x[0-9a-fA-F]+$/);
+      pm.expect(t.lowBalanceThreshold).to.be.a('number').at.least(0);
+      pm.expect(t.low).to.be.a('boolean');
+      pm.expect(t.pinState).to.be.oneOf(['ok', 'mismatch', 'error', 'unknown']);
+    });
+    pm.test('The balance is a decimal string exactly when the pin is ok, and low follows it', () => {
+      if (t.pinState === 'ok') {
+        pm.expect(t.balance).to.match(/^[0-9]+(\.[0-9]+)?$/);
+        pm.expect(t.low).to.equal(t.lowBalanceThreshold > 0 && Number(t.balance) < t.lowBalanceThreshold);
+      } else {
+        pm.expect(t.balance).to.equal(null);
+        pm.expect(t.low).to.equal(false);
+      }
+    });
+  language: text/javascript
+order: 7000

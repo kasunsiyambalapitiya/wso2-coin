@@ -243,7 +243,9 @@ user assertion in the request context so slog and the clients never import Gin.
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`
    (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs. A request for a
    role's route needs the role's group in the environment's `userGroups` (the server's `AUTH_*_GROUPS`; the local
-   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder).
+   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder and
+   `AUTH_PEOPLE_OPS_GROUPS=rewards-people-ops` for Payments). A request that must come from another person (the lead
+   who approves) carries its own token, as the Approvals requests do.
 
 ## Gotchas
 
