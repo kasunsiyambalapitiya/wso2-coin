@@ -179,10 +179,17 @@ func TestOutboxReleaseGivesBackTheAttempt(t *testing.T) {
 	}
 	settled := readOutbox(t, db, ids[2])
 
-	if err := s.ReleaseEmails(ctx, nil); err != nil { // no ids: nothing to do
+	// The claim returns the lease it set: every row of the batch holds it, to the microsecond.
+	for _, e := range claimed {
+		if got := readOutbox(t, db, e.ID).next; !got.Equal(e.LeasedUntil) {
+			t.Errorf("row %d: next_attempt_at = %v, want the lease the claim returned, %v", e.ID, got, e.LeasedUntil)
+		}
+	}
+
+	if err := s.ReleaseEmails(ctx, nil, claimed[0].LeasedUntil); err != nil { // no ids: nothing to do
 		t.Fatal(err)
 	}
-	if err := s.ReleaseEmails(ctx, []int64{ids[0], ids[1], ids[2], ids[4]}); err != nil { // ids[3] stays leased
+	if err := s.ReleaseEmails(ctx, []int64{ids[0], ids[1], ids[2], ids[4]}, claimed[0].LeasedUntil); err != nil { // ids[3] stays leased
 		t.Fatal(err)
 	}
 	for id, want := range map[int64]int{ids[0]: 0, ids[1]: 2, ids[3]: 1, ids[4]: 0} {
@@ -202,5 +209,66 @@ func TestOutboxReleaseGivesBackTheAttempt(t *testing.T) {
 	}
 	if again[0].Attempts != 0 || again[1].Attempts != 2 {
 		t.Errorf("tries made before the next claim: %d and %d, want 0 and 2", again[0].Attempts, again[1].Attempts)
+	}
+}
+
+// A hand-back that arrives late must not touch a row another run has leased since. Run A leases two rows and goes
+// quiet; its lease runs out, run B claims them (a second try counted), and A, which resumes while the database is
+// reachable, hands its rows back. The rows are B's now: their tries and their lease stay as B left them, where
+// returning A's try gave B's back and made the row due at once, so it lost its backoff and its count ran one short.
+// B's own hand-back, which holds the lease it took, still works.
+func TestOutboxLateReleaseLeavesAnotherRunsRowAlone(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	ctx := context.Background()
+	ids := queueDue(t, db, s, 2)
+
+	a, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(a) != 2 {
+		t.Fatalf("run A's claim = %v, %v", claimedIDs(a), err)
+	}
+	// A's lease runs out.
+	if _, err := db.Exec(`UPDATE swag_notification_outbox SET next_attempt_at = '2000-01-01 00:00:00' WHERE status = 'PENDING'`); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond) // B's lease ends later than A's, as it does in life
+	b, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(b) != 2 {
+		t.Fatalf("run B's claim = %v, %v", claimedIDs(b), err)
+	}
+	if a[0].LeasedUntil.Equal(b[0].LeasedUntil) {
+		t.Fatalf("both runs hold the lease %v, want B's to end later than A's", a[0].LeasedUntil)
+	}
+	// B tries the first row, which fails and waits out its backoff; the second stays leased to B.
+	retryAt := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	if err := s.EmailRetry(ctx, ids[0], retryAt, "email-service returned 503"); err != nil {
+		t.Fatal(err)
+	}
+	before := []outboxRow{readOutbox(t, db, ids[0]), readOutbox(t, db, ids[1])}
+	if before[0].attempts != 2 || before[1].attempts != 2 {
+		t.Fatalf("tries before the late hand-back: %d and %d, want 2 and 2 (A's claim and B's)", before[0].attempts, before[1].attempts)
+	}
+
+	if err := s.ReleaseEmails(ctx, claimedIDs(a), a[0].LeasedUntil); err != nil { // A, late
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		if got := readOutbox(t, db, id); !got.equal(before[i]) {
+			t.Errorf("row %d after A's late hand-back = %+v, want it as B left it, %+v", id, got, before[i])
+		}
+	}
+	if due, err := s.ClaimDueEmails(ctx); err != nil || len(due) != 0 {
+		t.Fatalf("a claim after A's late hand-back took %v (%v), want nothing: both rows are B's", claimedIDs(due), err)
+	}
+
+	// B hands back the row it never tried: a try returned, due at once.
+	if err := s.ReleaseEmails(ctx, []int64{ids[1]}, b[0].LeasedUntil); err != nil {
+		t.Fatal(err)
+	}
+	if got := readOutbox(t, db, ids[1]); got.attempts != 1 || got.status != "PENDING" {
+		t.Errorf("row %d after B's own hand-back: %d tries, %s; want 1, PENDING", ids[1], got.attempts, got.status)
+	}
+	if due, err := s.ClaimDueEmails(ctx); err != nil || !slices.Equal(claimedIDs(due), []int64{ids[1]}) {
+		t.Errorf("a claim after B's own hand-back took %v (%v), want row %d, due at once", claimedIDs(due), err, ids[1])
 	}
 }

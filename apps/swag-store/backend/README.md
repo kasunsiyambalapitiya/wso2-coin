@@ -66,7 +66,9 @@ them one at a time.
   email-service (up to `UPSTREAM_TIMEOUT` a send; keep it under 60 s) cannot spend the tries of emails that
   were never sent.
 - **Late outcomes.** Sent, retry and failed change a `PENDING` row only, so a replica whose lease ran out
-  cannot move a row another replica already settled.
+  cannot move a row another replica already settled. The hand-back changes a row only while it still holds
+  the lease the run took (the claim returns it), so a run that comes back after its lease ran out leaves
+  a row another run has leased since as it is, with that run's try and backoff.
 
 ## Developer guide
 

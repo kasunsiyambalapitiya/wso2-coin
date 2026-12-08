@@ -148,6 +148,7 @@ type fakeOutbox struct {
 	releases       int
 	releaseTimeout time.Duration
 	releaseErr     error
+	releasedLease  time.Time // the lease the last hand-back named
 }
 
 func (f *fakeOutbox) ClaimDueEmails(context.Context) ([]repository.OutboxEmail, error) {
@@ -163,8 +164,9 @@ func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
 	f.sent = append(f.sent, id)
 	return nil
 }
-func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
+func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error {
 	f.releases++
+	f.releasedLease = leasedUntil
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -596,11 +598,15 @@ func TestOutboxRunMarksSentAfterCancel(t *testing.T) {
 	}
 }
 
-// queuedEmails is n due emails with ids 1..n, none tried before.
+// claimedLease is the end of the lease queuedEmails gives its rows: one claim, one lease for the whole batch.
+var claimedLease = time.Unix(1_800_000_000, 0).Add(repository.OutboxLease)
+
+// queuedEmails is n due emails with ids 1..n, none tried before, claimed together under one lease.
 func queuedEmails(n int) []repository.OutboxEmail {
 	var list []repository.OutboxEmail
 	for i := range n {
-		list = append(list, repository.OutboxEmail{ID: int64(i + 1), Template: notifications.TemplateOrderConfirmed, To: "you@wso2.com", Payload: orderPayload()})
+		list = append(list, repository.OutboxEmail{ID: int64(i + 1), Template: notifications.TemplateOrderConfirmed, To: "you@wso2.com",
+			Payload: orderPayload(), LeasedUntil: claimedLease})
 	}
 	return list
 }
@@ -628,6 +634,9 @@ func TestOutboxRunStopsBeforeTheLeaseEndsAndHandsBackWhatItNeverTried(t *testing
 	}
 	if want := []int64{4, 5}; store.releases != 1 || !slices.Equal(store.released, want) {
 		t.Fatalf("handed back %v in %d call(s), want %v in one", store.released, store.releases, want)
+	}
+	if !store.releasedLease.Equal(claimedLease) {
+		t.Fatalf("the hand-back named the lease %v, want the one the claim took, %v: the store hands a row back only while it holds it", store.releasedLease, claimedLease)
 	}
 	if len(store.retry) != 0 || len(store.failed) != 0 {
 		t.Fatalf("retry %v, failed %v: a row never tried is neither", store.retry, store.failed)

@@ -32,8 +32,10 @@ request context so slog and the clients never import Gin.
   the lease. `Runner.Stop` waits `stopGrace` (mark timeout plus 1 s) after cancelling the runs, and `main.go`
   closes the databases only after `Stop`: keep that order. The claim leases a batch for `OutboxLease` and counts
   a try per row; a run stops starting sends `outboxLeaseMargin` before the lease ends and hands the rest back
-  (`ReleaseEmails`: attempts - 1, due now), so a hung email-service cannot burn the six tries. The three outcome
-  queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`) change a PENDING row only.
+  (`ReleaseEmails`: attempts - 1, due now), so a hung email-service cannot burn the six tries. The claim returns
+  the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes a row only while it is PENDING, has an
+  attempt to return and still holds that lease, so a late hand-back leaves another run's row alone. The three
+  outcome queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`) change a PENDING row only.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   logged, never returned (`mapUpstreamErrorGeneric`).
 - **Logs.** Never log emails, names, balances, bodies or tokens. `userID` and `correlationID` are added

@@ -30,13 +30,16 @@ import (
 // OutboxLease is how long a claimed email stays invisible to the next run.
 const OutboxLease = 5 * time.Minute
 
-// OutboxEmail is one queued email.
+// OutboxEmail is one queued email, as the sender job gets it. Attempts is how many were made before this claim (the
+// claim itself counts one more in the row). LeasedUntil is the end of the lease the claim took on the row, the same
+// for the whole batch: the hand-back of a row the run never tried (ReleaseEmails) names it.
 type OutboxEmail struct {
-	ID       int64
-	Template string
-	To       string
-	Payload  []byte
-	Attempts int
+	ID          int64
+	Template    string
+	To          string
+	Payload     []byte
+	Attempts    int
+	LeasedUntil time.Time
 }
 
 // ClaimDueEmails takes up to 20 due rows with SKIP LOCKED and leases them for
@@ -47,6 +50,9 @@ type OutboxEmail struct {
 func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	var out []OutboxEmail
 	now := s.now().UTC()
+	// The column keeps microseconds, so the lease is cut to them here: the value the hand-back compares with is then
+	// the value the row holds, to the digit.
+	leasedUntil := now.Add(OutboxLease).Truncate(time.Microsecond)
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		out = nil // a deadlock retry starts the claim again
 		rows, err := q.DueEmails(ctx, now)
@@ -54,10 +60,11 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 			return err
 		}
 		for _, r := range rows {
-			if _, err := s.leaseEmail(ctx, q, r.ID, now.Add(OutboxLease)); err != nil {
+			if _, err := s.leaseEmail(ctx, q, r.ID, leasedUntil); err != nil {
 				return err
 			}
-			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts)})
+			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts),
+				LeasedUntil: leasedUntil})
 		}
 		return nil
 	})
@@ -71,13 +78,15 @@ func (s *Store) leaseEmail(ctx context.Context, q *store.Queries, id int64, unti
 
 // ReleaseEmails hands back rows that ClaimDueEmails leased and the run never tried, because it stopped before the
 // lease ended: it returns the attempt the lease counted and makes the rows due now, so the retry budget counts
-// real sends only and a service that hangs cannot fail emails that were never sent. It touches only a PENDING row
-// that has an attempt to return (a row settled meanwhile stays settled), and does nothing for no ids.
-func (s *Store) ReleaseEmails(ctx context.Context, ids []int64) error {
+// real sends only and a service that hangs cannot fail emails that were never sent. leasedUntil is the lease the run
+// took (OutboxEmail.LeasedUntil). It touches only a PENDING row that has an attempt to return (a row settled
+// meanwhile stays settled) and that still holds that lease: a run that resumes after its lease ran out, when another
+// run has claimed the row and holds its own lease or has set a backoff, changes nothing. It does nothing for no ids.
+func (s *Store) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids})
+	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids, LeasedUntil: leasedUntil.UTC()})
 }
 
 // The three outcomes below settle a row that is still PENDING and nothing else: a replica whose lease ran out can
