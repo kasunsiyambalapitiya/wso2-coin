@@ -61,6 +61,22 @@ go run ./cmd/server
 The master-wallet endpoints resolve the calling client from the token's `sub` claim (client
 ID); the query endpoints require only a valid token. See `openapi.yaml` for the full contract.
 
+### Idempotent transfers
+
+`POST /wallets/master/transfer` takes an optional `reference` in the body. It works like the
+`reference` on `POST /payments`:
+
+- **Omitted or empty:** the service generates a reference. Repeating the call moves coins again.
+- **Set:** the reference is the caller's idempotency key. It must match
+  `^[A-Za-z0-9][A-Za-z0-9._:-]{0,65}$` and is not trimmed (an invalid one is `400`). It is unique
+  across all transactions, so use a caller prefix such as `rewards:claim:<id>`.
+  - First use: `201` with a `Location` header.
+  - Same reference, recipient and amount again (from the same master wallet): `200` with the
+    original transaction and no `Location`. No coins move.
+  - Same reference with a different recipient or amount, or one recorded from another wallet: `409`.
+
+A retry after a timeout or a `5xx` is therefore safe when it reuses the reference.
+
 ## Test
 
 ```bash

@@ -13,6 +13,10 @@ request context so slog and the clients never import Gin.
 
 ## Rules that are easy to break
 
+- **Auth.** Accounts come only from the company directory, so the token's `email` is authoritative. A token whose
+  `email_verified` is false is refused (401, logged as `email not verified`); a token without the claim is
+  accepted, because the gateway may leave it out, and the first one per process logs a WARN (`sync.Once`, no email
+  or id). The claim's type never fails the parse (`emailVerified`).
 - **Payee.** `checkout.payRequest` is the only code that builds a `coins.PayRequest`, and `toAddress` is
   always the treasury pin. Never add a payee field to a request type. A payment is confirmed only after the
   reply check (`Service.matches`).
@@ -32,6 +36,13 @@ request context so slog and the clients never import Gin.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`; order numbers with `orderNoParam`.
 - **Another user's row** answers 404, never 403.
+- **Email columns** (`user_email`) use `utf8mb4_0900_bin`, never `utf8mb4_bin`: both compare byte for byte, but
+  `utf8mb4_bin` is PAD SPACE in MySQL 8.4, so a trailing space would be the same address. The auth middleware
+  already trims and lower-cases the email; MySQL must not fold anything further. Migration 0003 made the
+  change; a new email column states its collation the same way.
+- **Applied migrations are never edited** (Stage is live). A schema change is a new `NNNN_*.sql`, and the
+  deploy runs `make migrate` before the new build, because the server refuses to start until the newest
+  migration is applied.
 
 ## How to add an endpoint
 
@@ -49,6 +60,9 @@ request context so slog and the clients never import Gin.
 - `CURSOR` is a MySQL reserved word: the job cursor column is `job_cursor`.
 - `swag_stock_alerts.pending_variant_id` is a generated column; the unique key on it allows one pending
   alert per user and variant.
+- Upstream clients (`coins`, `hr`, `notifications`) set `CheckRedirect: httpsec.RefuseRedirects` on both the
+  token client and the returned client (oauth2 does not copy it), so no redirect carries the bearer or the
+  user assertion to another origin; a 3xx takes the non-2xx path.
 - Integration tests skip unless `SWAG_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `repository`, `checkout` or `migrations`.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.

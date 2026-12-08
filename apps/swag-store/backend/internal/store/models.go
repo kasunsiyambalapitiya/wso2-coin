@@ -287,10 +287,10 @@ type AdminAction struct {
 
 type CartLine struct {
 	ID        string
-	UserEmail string
 	VariantID string
 	Quantity  int32
 	AddedAt   time.Time
+	UserEmail string
 }
 
 type Category struct {
@@ -343,7 +343,6 @@ type OptionValue struct {
 type Order struct {
 	ID               string
 	OrderNo          string
-	UserEmail        string
 	UserID           string
 	UserName         string
 	Status           OrderStatus
@@ -364,6 +363,7 @@ type Order struct {
 	CollectedByEmail sql.NullString
 	ReminderSentAt   sql.NullTime
 	UpdatedAt        time.Time
+	UserEmail        string
 }
 
 type OrderEvent struct {
@@ -465,13 +465,13 @@ type ProductStat struct {
 
 type StockAlert struct {
 	ID               string
-	UserEmail        string
 	VariantID        string
 	Status           AlertStatus
 	PendingVariantID sql.NullString
 	CreatedAt        time.Time
 	NotifiedAt       sql.NullTime
 	ClosedAt         sql.NullTime
+	UserEmail        string
 }
 
 type Variant struct {

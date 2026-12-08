@@ -1,0 +1,18 @@
+$kind: http-request
+description: 'id is not a UUID: 400 with no errorCode.'
+method: DELETE
+url: '{{baseUrl}}/evidence/:id'
+pathVariables:
+- key: id
+  value: 'not-a-uuid'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('Error has a message and no errorCode', () => {
+      const body = pm.response.json();
+      pm.expect(body.message).to.be.a('string').and.not.be.empty;
+      pm.expect(body.errorCode).to.be.undefined;
+    });
+  language: text/javascript
+order: 5000

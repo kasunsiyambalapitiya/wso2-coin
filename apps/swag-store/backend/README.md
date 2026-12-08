@@ -67,6 +67,19 @@ The token needs `email`, `userid` (or, without it, `sub`) and (for admin) `group
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` any JWT shape is decoded without a signature check; startup refuses
 that unless every upstream is loopback.
 
+### Migrations
+
+`migrations/NNNN_*.sql` are applied in order by `make migrate` and recorded in `swag_applied_migrations`.
+An applied file is never edited (Stage's schema is live); a change is a new numbered file. At startup the
+server checks that the newest file is recorded and refuses to start otherwise (`database schema is behind;
+run make migrate`). **Run `make migrate` on each environment before deploying a build that adds a migration.**
+
+`0003_email_columns_no_pad.sql` moves the three `user_email` columns (cart lines, orders, stock alerts) from
+`utf8mb4_bin` to `utf8mb4_0900_bin`. Both compare byte for byte, but `utf8mb4_bin` is PAD SPACE in MySQL 8.4
+(`'a@x.com' = 'a@x.com '`) and `utf8mb4_0900_bin` is NO PAD. MySQL copies each of the three tables for this
+change, so writes to them wait while it runs; they are small. Existing rows cannot collide on a unique key
+because values only become more distinct. So run `make migrate` first when deploying this change.
+
 ### Product photos
 
 Photos go to a private Blob container; the API returns each one with a signed, read-only URL for that blob
@@ -95,7 +108,9 @@ without saving. Contributor already allows the deletes.
 `postman/collections/Swag Store API` is a Postman v3 collection that covers every route (53 requests).
 Use it with the `Swag Store local` environment in `postman/environments`. With `mintLocalToken=true` and
 an empty `jwtAssertion`, the collection builds an unsigned token from `userEmail`, `userId` and
-`userGroups`, so it works only against a store started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`.
+`userGroups`, so it works only against a store started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints
+that token only when `baseUrl` is `localhost`, `127.0.0.1` or `[::1]`: any other `baseUrl` stops the request before
+it is sent, so a forged token never reaches Stage or Choreo.
 The folders are in end-to-end order: the Catalog Manager creates, publishes and stocks a product, the
 shopper buys it, and Fulfilment Ops hands it over. Responses fill the ids the next requests need, so a
 full run passes on a freshly seeded database (with the fakes) and can be repeated.
@@ -150,6 +165,15 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `ASSETS_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL |
 
 Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
+
+## Authentication
+
+Accounts come only from the company directory (there is no self sign-up), so the `email` in the gateway's
+`x-jwt-assertion` is authoritative. A token whose `email_verified` claim is false (JSON `false`, or the string
+`"false"` in any case) is refused with 401, and the log says only `email not verified`. A token without the claim
+is accepted, because the gateway may leave it out, and the first one after each process start logs a WARN (once, with
+no email, user id or token). Any other value (`null`, `true`, a number, an object) counts as not false. The same
+401 message is used for every refusal, and no log line holds an email.
 
 ## API surface
 

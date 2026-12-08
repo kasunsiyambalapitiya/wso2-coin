@@ -1,0 +1,12 @@
+$kind: http-request
+description: 'An empty 200 while the process is up.'
+method: GET
+url: '{{baseUrl}}/health'
+auth:
+  type: noauth
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.expect(pm.response.code).to.equal(200));
+  language: text/javascript
+order: 1000
