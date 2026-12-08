@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MicahParks/keyfunc/v3"
@@ -47,6 +48,10 @@ const errMsgUnauthorized = "You are not authorized to perform this action. Pleas
 // validMethods are the signing algorithms the store accepts. "none" and the
 // HMAC family are never accepted.
 var validMethods = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"}
+
+// warnNoEmailVerifiedOnce makes the no-claim WARN fire once per process.
+// Tests replace it to re-arm the WARN.
+var warnNoEmailVerifiedOnce sync.Once
 
 // AuthConfig holds the token checks.
 type AuthConfig struct {
@@ -72,9 +77,13 @@ type jwtClaims struct {
 // string "false" in any case) counts as false. Everything else (absent, null,
 // true, "true", a number, an object, any other string) is not false. It never
 // returns an error, so a malformed claim can't fail the whole token.
-type emailVerified struct{ explicitFalse bool }
+//
+// present tells an absent claim from a sent one. UnmarshalJSON runs only when
+// the key exists, so it sets present, and a JSON null counts as sent.
+type emailVerified struct{ explicitFalse, present bool }
 
 func (v *emailVerified) UnmarshalJSON(b []byte) error {
+	v.present = true
 	v.explicitFalse = false
 	if bytes.Equal(bytes.TrimSpace(b), []byte("false")) {
 		v.explicitFalse = true
@@ -138,7 +147,7 @@ func jwksHTTPClient() *http.Client {
 // GET /health/dependencies. It stores the user and the raw assertion in the
 // request context. Every 401 carries the same message; the reason is logged
 // (never the email). A token whose email_verified claim is false is refused; a
-// token without the claim is accepted.
+// token without the claim is accepted, and the first one per process logs a WARN.
 func Auth(cfg AuthConfig, keyFunc jwt.Keyfunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodGet &&
@@ -205,6 +214,13 @@ func parseToken(token string, cfg AuthConfig, keyFunc jwt.Keyfunc) (*reqctx.User
 	}
 	if userID == "" {
 		return nil, errors.New("token missing userid and sub claims")
+	}
+	if !c.EmailVerified.present {
+		// Every request parses a token, so log it once per process. No email,
+		// user id or token goes in the line.
+		warnNoEmailVerifiedOnce.Do(func() {
+			slog.Warn("auth: token has no email_verified claim; accepting it (accounts come from the company directory)")
+		})
 	}
 	return &reqctx.User{
 		Email:     email,
