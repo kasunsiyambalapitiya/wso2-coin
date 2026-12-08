@@ -29,7 +29,8 @@ generate:
 migrate:
 	go run ./cmd/migrate
 
-# Loads the activity catalog (design §4) by slug. Idempotent; run it after migrate. Same database settings.
+# Fills an empty catalog with the activity catalog (design §4); a catalog that has any category is left as it is, so a
+# manager's edits survive a second run. Run it after migrate. Same database settings.
 seed:
 	go run ./cmd/seed
 

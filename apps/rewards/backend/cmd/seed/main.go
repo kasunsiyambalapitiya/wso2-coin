@@ -14,11 +14,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Command seed loads the activity catalog of design §4 (make seed). It is idempotent: it upserts every
-// category, sub-category and activity by slug, so a second run changes nothing and a changed name or coin
-// value is picked up. It never deletes: a slug that is no longer listed is set inactive, so claims sent
-// earlier still point at it. Run it after make migrate, with the same database settings. With a local Azurite
-// (EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY) it also creates the evidence container.
+// Command seed loads the activity catalog of design §4 (make seed) into a database that has none: it fills an
+// empty catalog and nothing else. A catalog that has any category, a retired one included, is left exactly as it
+// is and the run says so, because from the day a catalog manager can edit the catalog a second run would undo
+// their edits (a name or a coin value) and retire what they added. Nothing is upserted, retired or deleted after
+// the first run; the catalog changes through the admin API. Run it after make migrate, with the same database
+// settings. With a local Azurite (EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY) it also creates the evidence
+// container, which it does on every run.
 package main
 
 import (
@@ -26,6 +28,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -141,19 +144,25 @@ func run() error {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := seed(ctx, repository.New(db)); err != nil {
+	if _, err := seed(ctx, repository.New(db), os.Stdout); err != nil {
 		return err
 	}
 	return evidenceContainer(ctx, os.Getenv)
 }
 
-// seed writes the catalog and prints what it holds.
-func seed(ctx context.Context, s *repository.Store) error {
-	if err := s.SyncCatalog(ctx, repository.CatalogSeed{Categories: categories, Subcategories: subcategories, Activities: activities}); err != nil {
-		return err
+// seed fills an empty catalog and says what it did on w: what it loaded, or that the catalog was not empty. It
+// reports whether it loaded anything.
+func seed(ctx context.Context, s *repository.Store, w io.Writer) (seeded bool, err error) {
+	seeded, err = s.SeedCatalog(ctx, repository.CatalogSeed{Categories: categories, Subcategories: subcategories, Activities: activities})
+	switch {
+	case err != nil:
+		return false, err
+	case !seeded:
+		_, err = fmt.Fprintln(w, "catalog: not empty, seed skipped")
+	default:
+		_, err = fmt.Fprintf(w, "catalog: seeded %d categories, %d sub-categories, %d activities\n", len(categories), len(subcategories), len(activities))
 	}
-	fmt.Printf("catalog: %d categories, %d sub-categories, %d activities\n", len(categories), len(subcategories), len(activities))
-	return nil
+	return seeded, err
 }
 
 // evidenceContainer creates the evidence container in the local emulator. It runs only with

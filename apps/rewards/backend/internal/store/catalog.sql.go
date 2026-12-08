@@ -11,6 +11,18 @@ import (
 	"strings"
 )
 
+const catalogHasCategories = `-- name: CatalogHasCategories :one
+SELECT EXISTS (SELECT 1 FROM rw_categories) AS not_empty
+`
+
+// Whether the catalog has any category, a retired one included: the seed fills an empty catalog only.
+func (q *Queries) CatalogHasCategories(ctx context.Context) (bool, error) {
+	row := q.db.QueryRowContext(ctx, catalogHasCategories)
+	var not_empty bool
+	err := row.Scan(&not_empty)
+	return not_empty, err
+}
+
 const getActivity = `-- name: GetActivity :one
 SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption,
        s.id AS subcategory_id, s.name AS subcategory_name,
@@ -109,8 +121,8 @@ type ListCatalogRowsRow struct {
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; written
-// only by cmd/seed through the repository's SyncCatalog.
+// Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; filled once by
+// cmd/seed through the repository's SeedCatalog, then written by the catalog managers (catalog_admin.sql).
 // Every active activity under an active sub-category under an active category, in shelf order. A category
 // or sub-category with no active activity has no row, so the catalog never shows an empty shelf.
 func (q *Queries) ListCatalogRows(ctx context.Context) ([]ListCatalogRowsRow, error) {
