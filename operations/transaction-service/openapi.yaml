@@ -83,6 +83,13 @@ paths:
   /wallets/master/transfer:
     post:
       summary: Transfer from the caller's master wallet
+      description: >-
+        Moves coins from the caller's master wallet to an existing wallet. The optional
+        reference is a caller-supplied idempotency key: when it is omitted the service
+        generates one and the transfer is not idempotent; when it is set, replaying it
+        with the same recipient and amount returns the original transaction (200)
+        without moving coins again, and reusing it with a different recipient or amount
+        is a 409.
       requestBody:
         required: true
         content:
@@ -90,6 +97,12 @@ paths:
             schema:
               $ref: "#/components/schemas/TransferRequest"
       responses:
+        "200":
+          description: Idempotent replay of an already-recorded transfer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferResponse"
         "201":
           description: Transfer accepted
           headers:
@@ -106,6 +119,8 @@ paths:
         "401":
           $ref: "#/components/responses/Error"
         "403":
+          $ref: "#/components/responses/Error"
+        "409":
           $ref: "#/components/responses/Error"
         "413":
           $ref: "#/components/responses/Error"
@@ -282,6 +297,16 @@ components:
         amount:
           type: string
           description: Decimal amount as a string
+        reference:
+          type: string
+          maxLength: 66
+          pattern: "^$|^[A-Za-z0-9][A-Za-z0-9._:-]{0,65}$"
+          description: >-
+            Optional caller-supplied idempotency key, unique across all transactions.
+            Use a caller-specific prefix such as rewards:claim:<id> so it cannot collide
+            with another caller's references. It is validated as given, without
+            trimming; an empty string is treated as absent. When omitted, the service
+            generates a reference.
     TransferResponse:
       type: object
       properties:

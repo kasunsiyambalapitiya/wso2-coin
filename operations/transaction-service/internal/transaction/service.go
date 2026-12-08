@@ -90,42 +90,105 @@ func (s *Service) MasterBalance(ctx context.Context, clientID string) (model.Bal
 	return s.walletBalance(ctx, address)
 }
 
+// TransferResult is the outcome of a transfer. Idempotent is true when the caller's
+// reference already existed with matching details and the original transaction was
+// replayed.
+type TransferResult struct {
+	Response   model.TransferResponse
+	Idempotent bool
+}
+
 // Transfer moves coins from the caller's master wallet to an existing recipient
-// atomically and returns a reference for the recorded transaction.
-func (s *Service) Transfer(ctx context.Context, clientID string, req model.TransferRequest) (model.TransferResponse, error) {
+// atomically and returns the reference of the recorded transaction.
+//
+// The request reference is optional. When it is empty the service generates one and
+// the transfer is not idempotent. When it is set (validated like a payment reference,
+// without trimming) it is the caller's idempotency key: repeating it with the same
+// recipient and amount returns the original transaction without moving coins again,
+// and reusing it with different details is ErrReferenceConflict. A used reference is
+// resolved before the new-transfer checks, so reusing it with a recipient those checks
+// would reject (the master wallet itself, an unknown wallet) is still a conflict.
+func (s *Service) Transfer(ctx context.Context, clientID string, req model.TransferRequest) (TransferResult, error) {
+	if req.Reference != "" && !validReference(req.Reference) {
+		return TransferResult{}, ErrInvalidReference
+	}
 	from, err := s.masterAddress(ctx, clientID)
 	if err != nil {
-		return model.TransferResponse{}, err
+		return TransferResult{}, err
 	}
 	amount, err := money.ParseUnits(req.Amount)
 	if err != nil || amount.Sign() <= 0 {
-		return model.TransferResponse{}, ErrInvalidAmount
+		return TransferResult{}, ErrInvalidAmount
+	}
+	if req.Reference != "" {
+		existing, err := s.repo.TransactionByReference(ctx, req.Reference)
+		if err != nil {
+			return TransferResult{}, err
+		}
+		if existing != nil {
+			return transferReplay(s.replayExisting(*existing, req.Reference, from, req.ToAddress, amount))
+		}
 	}
 	if strings.EqualFold(from, req.ToAddress) {
-		return model.TransferResponse{}, ErrSelfTransfer
+		return TransferResult{}, ErrSelfTransfer
 	}
 	to, err := s.repo.WalletByAddress(ctx, req.ToAddress)
 	if err != nil {
-		return model.TransferResponse{}, err
+		return TransferResult{}, err
 	}
 	if to == nil {
 		slog.WarnContext(ctx, "transfer recipient wallet not found", "recipient", req.ToAddress)
-		return model.TransferResponse{}, ErrRecipientNotFound
+		return TransferResult{}, ErrRecipientNotFound
 	}
 
-	ref, err := newReference()
+	ref := req.Reference
+	if ref == "" {
+		if ref, err = newReference(); err != nil {
+			return TransferResult{}, err
+		}
+	}
+	err = s.settle(ctx, from, to.Address, amount, ref, "")
+	if err == nil {
+		return TransferResult{Response: model.TransferResponse{
+			Reference:   ref,
+			FromAddress: from,
+			ToAddress:   to.Address,
+			Amount:      money.FormatUnits(amount),
+		}}, nil
+	}
+	if req.Reference == "" {
+		return TransferResult{}, err
+	}
+	return s.replayTransfer(ctx, err, ref, from, to.Address, amount)
+}
+
+// replayTransfer resolves a failed settle of a transfer that carries a caller
+// reference that was unused when Transfer looked it up, so another request recorded it
+// since. A duplicate reference is replayed (or conflicts). Insufficient funds is also
+// checked against the reference: the other request may have drained the wallet, and
+// this one must not be reported as underfunded. Any other error is returned unchanged.
+func (s *Service) replayTransfer(ctx context.Context, settleErr error, ref, from, to string, amount *big.Int) (TransferResult, error) {
+	if errors.Is(settleErr, ErrInsufficientFunds) {
+		existing, err := s.repo.TransactionByReference(ctx, ref)
+		if err != nil {
+			return TransferResult{}, err
+		}
+		if existing == nil {
+			return TransferResult{}, settleErr
+		}
+	} else if !errors.Is(settleErr, ErrDuplicateReference) {
+		return TransferResult{}, settleErr
+	}
+	return transferReplay(s.replay(ctx, ref, from, to, amount))
+}
+
+// transferReplay converts the outcome of replaying a payment-shaped record into the
+// transfer result.
+func transferReplay(res PaymentResult, err error) (TransferResult, error) {
 	if err != nil {
-		return model.TransferResponse{}, err
+		return TransferResult{}, err
 	}
-	if err := s.settle(ctx, from, to.Address, amount, ref, ""); err != nil {
-		return model.TransferResponse{}, err
-	}
-	return model.TransferResponse{
-		Reference:   ref,
-		FromAddress: from,
-		ToAddress:   to.Address,
-		Amount:      money.FormatUnits(amount),
-	}, nil
+	return TransferResult{Response: model.TransferResponse(res.Response), Idempotent: true}, nil
 }
 
 // PaymentResult is the outcome of a payment. Idempotent is true when the reference
@@ -198,7 +261,14 @@ func (s *Service) replay(ctx context.Context, reference, from, to string, amount
 	if existing == nil {
 		return PaymentResult{}, ErrReferenceConflict
 	}
-	plainAmount, err := s.enc.Decrypt(existing.Amount, amountAADForRow(*existing))
+	return s.replayExisting(*existing, reference, from, to, amount)
+}
+
+// replayExisting compares an already-recorded transaction with the requested
+// from/to/amount: it returns the original as an idempotent success when they match
+// and a conflict when they differ.
+func (s *Service) replayExisting(existing TxnRow, reference, from, to string, amount *big.Int) (PaymentResult, error) {
+	plainAmount, err := s.enc.Decrypt(existing.Amount, amountAADForRow(existing))
 	if err != nil {
 		return PaymentResult{}, ErrIntegrity
 	}
