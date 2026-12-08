@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,6 +277,7 @@ func TestRunnerStopLetsARunInProgressFinish(t *testing.T) {
 }
 
 func TestRunnerStopCancelsRunsAtTheDeadline(t *testing.T) {
+	captureLogs(t) // the run's cancellation and the shutdown warning are logged; this test is about the cancel
 	r := NewRunner(&fakeLocks{})
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -294,5 +296,83 @@ func TestRunnerStopCancelsRunsAtTheDeadline(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(time.Second):
 		t.Fatal("the run was not cancelled after the shutdown deadline")
+	}
+}
+
+// Stop returns only when the runs it has just cancelled have finished what they were in the middle of: main closes
+// the database right after Stop, and a run cancelled at the shutdown deadline still has a write to land (the outbox
+// marks a delivered email SENT on a context of its own). So Stop waits for them after cancelling, as it waits for
+// them before.
+func TestRunnerStopWaitsForCancelledRunsToFinish(t *testing.T) {
+	captureLogs(t) // Stop warns that it is cancelling the run; this test is about the wait that follows
+	r := NewRunner(&fakeLocks{})
+	started := make(chan struct{})
+	var finished atomic.Bool
+	var once sync.Once
+	job := Job{Name: "email_outbox", Every: time.Millisecond, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+		once.Do(func() {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(100 * time.Millisecond) // the mark that must still land after the cancellation
+			finished.Store(true)
+		})
+		return "", nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{job})
+	<-started
+	cancel()
+	deadline, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer stop()
+	r.Stop(deadline)
+	if !finished.Load() {
+		t.Fatal("Stop returned before the cancelled run finished its work")
+	}
+}
+
+// The wait after the cancellation is bounded: a run that ignores its context must not hold the shutdown up for
+// good, so Stop gives up on it after the grace and says so.
+func TestRunnerStopGivesUpOnARunThatIgnoresItsContext(t *testing.T) {
+	logs := captureLogs(t)
+	r := NewRunner(&fakeLocks{})
+	r.grace = 100 * time.Millisecond
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	job := Job{Name: "email_outbox", Every: time.Millisecond, Run: func(context.Context, repository.JobState) (string, error) {
+		once.Do(func() { close(started); <-release }) // never looks at ctx
+		return "", nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{job})
+	<-started
+	cancel()
+	deadline, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	begun := time.Now()
+	r.Stop(deadline)
+	took := time.Since(begun)
+	close(release) // let the goroutine go
+	if took < 100*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("Stop took %v, want it to wait the 100ms grace for the run and then give up", took)
+	}
+	if got := logs.String(); !strings.Contains(got, "giving up") {
+		t.Errorf("log = %q, want a warning that Stop gave up on a run", got)
+	}
+}
+
+// With nothing running, and with runs that finish inside the deadline, Stop is quick and quiet.
+func TestRunnerStopIsQuickWhenNothingRuns(t *testing.T) {
+	logs := captureLogs(t)
+	r := NewRunner(&fakeLocks{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx, []Job{{Name: "email_outbox", Every: time.Hour, Run: func(context.Context, repository.JobState) (string, error) { return "", nil }}})
+	cancel()
+	begun := time.Now()
+	r.Stop(context.Background())
+	if took := time.Since(begun); took > time.Second {
+		t.Fatalf("Stop took %v with nothing running", took)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("log = %q, want nothing", logs.String())
 	}
 }

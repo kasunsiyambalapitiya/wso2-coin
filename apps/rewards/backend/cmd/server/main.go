@@ -153,21 +153,19 @@ func run() error {
 	if cfg.JobsEnabled {
 		common := notifications.Common{WebURL: cfg.WebURL, ContactEmail: cfg.PeopleOpsEmail}
 		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common}
-		if jobList := backgroundJobs(cfg, deps); len(jobList) > 0 {
-			// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
-			// which may be as small as one connection.
-			lockDB, err := openDB(ctx, cfg)
-			if err != nil {
-				return err
-			}
-			defer lockDB.Close()
-			lockDB.SetMaxOpenConns(len(jobList))
-			repo.UseLockPool(lockDB)
-			runner = jobs.NewRunner(repo)
-			runner.Start(jobsCtx, jobList)
-		} else {
-			slog.Info("no background jobs: neither email nor evidence storage is configured")
+		// There is always a job (the outbox retention), so there is always a runner.
+		jobList := backgroundJobs(cfg, deps)
+		// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
+		// which may be as small as one connection.
+		lockDB, err := openDB(ctx, cfg)
+		if err != nil {
+			return err
 		}
+		defer lockDB.Close()
+		lockDB.SetMaxOpenConns(len(jobList))
+		repo.UseLockPool(lockDB)
+		runner = jobs.NewRunner(repo)
+		runner.Start(jobsCtx, jobList)
 	} else {
 		slog.Warn("JOBS_ENABLED=false: background jobs are off on this replica")
 	}

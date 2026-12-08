@@ -316,6 +316,75 @@ func TestConfigEmail(t *testing.T) {
 	}
 }
 
+// EMAIL_FROM_ADDRESS goes through the one address rule (the outbox's and the other recipient settings'): one plain
+// ASCII address. A setting the email service would refuse stops startup instead of failing every send. The error
+// names the variable and never the value. A good address is kept as written, since the service matches its
+// pre-approved sender and the case of it is not ours to change.
+func TestConfigEmailFromAddressIsChecked(t *testing.T) {
+	for name, bad := range map[string]string{
+		"not an address":   "rewards-at-wso2",
+		"two addresses":    "rewards@wso2.com, other@wso2.com",
+		"a display name":   "Rewards <rewards@wso2.com>",
+		"a quoted name":    `"Rewards" rewards@wso2.com`,
+		"non-ASCII":        "rëwards@wso2.com",
+		"no domain":        "rewards@",
+		"a trailing token": "rewards@wso2.com;secret",
+	} {
+		env := emailEnv()
+		env["EMAIL_FROM_ADDRESS"] = bad
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "EMAIL_FROM_ADDRESS") {
+			t.Errorf("%s: err = %v, want EMAIL_FROM_ADDRESS named", name, err)
+			continue
+		}
+		for _, leak := range []string{bad, "rewards@wso2.com", "secret", "Rewards"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s: the error echoes %q: %v", name, leak, err)
+			}
+		}
+	}
+
+	env := emailEnv()
+	env["EMAIL_FROM_ADDRESS"] = " Rewards@wso2.com "
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.EmailFromAddress != "Rewards@wso2.com" {
+		t.Errorf("a good address: %q, %v; want it kept as written, trimmed", cfg.EmailFromAddress, err)
+	}
+
+	// With email off the setting is not read at all, so a leftover bad value does not stop startup.
+	env = baseEnv()
+	env["EMAIL_FROM_ADDRESS"] = "not an address"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("email off with a leftover EMAIL_FROM_ADDRESS: %v", err)
+	}
+}
+
+// REWARDS_WEB_URL is the base of the links: a path is added to it, so a query or a fragment would swallow the
+// path. It is refused whenever it is set, as EVIDENCE_ACCOUNT_URL refuses a query.
+func TestConfigWebURLTakesNoQueryOrFragment(t *testing.T) {
+	for name, bad := range map[string]string{
+		"a query":          "https://one.example/?lang=en",
+		"a fragment":       "https://one.example/#top",
+		"a path and query": "https://one.example/rewards?x=1",
+		"an empty query":   "https://one.example/?",
+		"an empty hash":    "https://one.example/#",
+	} {
+		for _, env := range []map[string]string{emailEnv(), baseEnv()} { // email on, and off
+			env["REWARDS_WEB_URL"] = bad
+			_, err := loadConfig(envFunc(env))
+			if err == nil || !strings.Contains(err.Error(), "REWARDS_WEB_URL") || !strings.Contains(err.Error(), "query") {
+				t.Errorf("%s: err = %v, want REWARDS_WEB_URL refused for its query or fragment", name, err)
+			}
+		}
+	}
+	for _, good := range []string{"https://one.example", "https://one.example/", "https://one.example/rewards"} {
+		env := emailEnv()
+		env["REWARDS_WEB_URL"] = good
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("REWARDS_WEB_URL=%q: %v", good, err)
+		}
+	}
+}
+
 // The email service joins the loopback rule of a run with the token validator off.
 func TestConfigEmailAndTheLoopbackRule(t *testing.T) {
 	env := emailEnv()
@@ -506,6 +575,30 @@ func TestWarnMissingRecipients(t *testing.T) {
 	warnMissingRecipients(cfg)
 	if got := warnings(); len(got) != 0 {
 		t.Errorf("everything set, yet warned: %q", got)
+	}
+
+	// An address for a House with no approver group is never used (People Operations decides that House's claims,
+	// and the House's own address is only for a House with a group): the warning names the House, in order, and
+	// never the address.
+	cfg.HouseApproverEmails = map[int]string{3: "a@wso2.com", 4: "b@wso2.com", 5: "c@wso2.com", 9: "nine@wso2.com", 7: "seven@wso2.com"}
+	warnMissingRecipients(cfg)
+	got = warnings()
+	if len(got) != 2 {
+		t.Fatalf("warnings = %q, want one each for Houses 7 and 9, which have an address and no group", got)
+	}
+	for i, id := range []string{"houseId=7", "houseId=9"} {
+		line := got[i]
+		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, id) || !strings.Contains(line, "REWARDS_HOUSE_APPROVER_GROUPS") ||
+			!strings.Contains(line, "never used") || strings.Contains(line, "@") {
+			t.Errorf("warning %q: want %s, the group setting named, that the address is never used, and no address", line, id)
+		}
+	}
+
+	// With email off nothing is queued, so that is not said either.
+	cfg.Email.BaseURL = ""
+	warnMissingRecipients(cfg)
+	if got := warnings(); len(got) != 0 {
+		t.Errorf("email is off, yet warned: %q", got)
 	}
 }
 

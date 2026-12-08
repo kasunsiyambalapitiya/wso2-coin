@@ -48,12 +48,10 @@ type fakeOutbox struct {
 	// EmailSent, like a database, refuses a context that is done; sentTimeout is the time the last one had left.
 	sentTimeout time.Duration
 
-	// DeleteSettledEmails: what it was asked, what it answers.
-	pruneBefore time.Time
-	pruneLimit  int
-	pruned      int
-	pruneErr    error
-	prunes      int
+	// ReleaseEmails: the rows the run handed back, in call order, and what it answers.
+	released    [][]int64
+	releaseErr  error
+	releaseDone time.Duration // the time the last release had left, when it had a deadline
 }
 
 func newFakeOutbox(emails ...repository.OutboxEmail) *fakeOutbox {
@@ -84,10 +82,15 @@ func (f *fakeOutbox) EmailFailed(_ context.Context, id int64, reason string) err
 	return f.marked
 }
 
-func (f *fakeOutbox) DeleteSettledEmails(_ context.Context, before time.Time, limit int) (int, error) {
-	f.prunes++
-	f.pruneBefore, f.pruneLimit = before, limit
-	return f.pruned, f.pruneErr
+func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		f.releaseDone = time.Until(d)
+	}
+	f.released = append(f.released, slices.Clone(ids))
+	return f.releaseErr
 }
 
 // mailSender is the email service: it keeps what it was asked to send and fails with err; onSend, when set, runs
@@ -261,6 +264,12 @@ func TestOutboxRunLogsIDTemplateAndSafeErrorsOnly(t *testing.T) {
 			if len(got) < 2 {
 				t.Fatalf("logged %d lines, want the retry and the failure", len(got))
 			}
+			// The events are named like the others (snake_case): the retry is outbox_send_retry, the end of the road
+			// outbox_failed.
+			if r, f := got[len(got)-2], got[len(got)-1]; r["msg"] != "outbox_send_retry" || r["level"] != "WARN" ||
+				f["msg"] != "outbox_failed" || f["level"] != "ERROR" {
+				t.Errorf("log events = %v and %v, want a WARN outbox_send_retry and an ERROR outbox_failed", r, f)
+			}
 			for _, line := range got[len(got)-2:] {
 				for key, v := range line {
 					switch key {
@@ -360,7 +369,9 @@ func TestOutboxRunMarksSentAfterCancel(t *testing.T) {
 // A batch is leased for repository.OutboxLease from its claim. A send that would start in the last minute of the
 // lease is left for the next claim, since another replica may take the row once the lease is over (the job lock
 // keeps two replicas from running the job together; this is the guard for a run that outlasts its lease anyway,
-// a slow service or a lock connection lost mid-run). The rows left stay leased and come due after it.
+// a slow service or a lock connection lost mid-run). The rows left are handed back in one call: the lease counted
+// an attempt for each, and a row the run never tried must not lose a try of its retry budget, or a service that
+// hangs would fail emails after a few real sends. They come due again at once.
 func TestOutboxRunStopsBeforeTheLeaseEnds(t *testing.T) {
 	lines := logLines(t)
 	t0 := time.Unix(1_800_000_000, 0)
@@ -383,6 +394,14 @@ func TestOutboxRunStopsBeforeTheLeaseEnds(t *testing.T) {
 	if outboxLeaseMargin <= 0 || outboxLeaseMargin >= repository.OutboxLease {
 		t.Fatalf("margin %v, want a part of the %v lease", outboxLeaseMargin, repository.OutboxLease)
 	}
+	// Rows 4 and 5, which were never tried, go back in one statement; the three that were tried are not.
+	if want := [][]int64{{4, 5}}; !slices.EqualFunc(store.released, want, slices.Equal[[]int64]) {
+		t.Fatalf("released %v, want one hand-back of %v", store.released, want[0])
+	}
+	// The hand-back is a write that must land at a shutdown too, so it has a context and a timeout of its own.
+	if store.releaseDone <= 0 || store.releaseDone > markTimeout {
+		t.Fatalf("the hand-back had %v left, want a timeout of its own of at most %v", store.releaseDone, markTimeout)
+	}
 	var cut []map[string]any
 	for _, l := range lines() {
 		if l["msg"] == "outbox_lease_nearly_over" {
@@ -394,51 +413,25 @@ func TestOutboxRunStopsBeforeTheLeaseEnds(t *testing.T) {
 	}
 }
 
-// What the job keeps: SENT and FAILED rows for 30 days, then they go, 500 a run, after the sends and whatever the
-// sends did. The store's error ends the run and is returned; a count is logged and nothing else.
-func TestOutboxRunDeletesSettledRowsAfter30Days(t *testing.T) {
-	lines := logLines(t)
+// Nothing is handed back when every row was tried, and a hand-back that fails is the run's error.
+func TestOutboxRunReleasesNothingWhenEveryRowWasTried(t *testing.T) {
+	captureLogs(t)
 	now := time.Unix(1_800_000_000, 0)
-	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0))
-	store.pruned = 7
-	if err := newOutbox(store, &mailSender{}, now).Run(context.Background()); err != nil {
+	store := newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 3))
+	if err := newOutbox(store, &mailSender{err: errors.New("down")}, now).Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if want := now.Add(-30 * 24 * time.Hour); store.prunes != 1 || !store.pruneBefore.Equal(want) || store.pruneLimit != 500 {
-		t.Fatalf("pruned %d times before %v, limit %d; want once before %v, limit 500", store.prunes, store.pruneBefore, store.pruneLimit, want)
-	}
-	var pruned []map[string]any
-	for _, l := range lines() {
-		if l["msg"] == "outbox_pruned" {
-			pruned = append(pruned, l)
-		}
-	}
-	if len(pruned) != 1 || pruned[0]["deleted"] != float64(7) || len(pruned[0]) != 4 {
-		t.Fatalf("log = %v, want one outbox_pruned with the count and nothing else", pruned)
+	if len(store.released) != 0 {
+		t.Fatalf("released %v, want no call: both rows were tried", store.released)
 	}
 
-	// Nothing to delete logs nothing, and a run with nothing to send still prunes.
-	lines = logLines(t)
-	store = newFakeOutbox()
-	if err := newOutbox(store, &mailSender{}, now).Run(context.Background()); err != nil || store.prunes != 1 {
-		t.Fatalf("an empty batch: Run = %v, %d prunes; want nil and 1", err, store.prunes)
-	}
-	if got := lines(); len(got) != 0 {
-		t.Fatalf("log = %v, want nothing", got)
-	}
-
-	// A failed delete is the run's error, and the emails sent before it stay sent.
 	boom := errors.New("db down")
-	store = newFakeOutbox(waitingEmail(2, "lead@wso2.com", 0))
-	store.pruneErr = boom
-	if err := newOutbox(store, &mailSender{}, now).Run(context.Background()); !errors.Is(err, boom) || !slices.Equal(store.sent, []int64{2}) {
-		t.Fatalf("Run = %v, sent %v; want the store's error and row 2 sent", err, store.sent)
-	}
-
-	// A claim that fails ends the run before anything is deleted.
-	store = newFakeOutbox()
-	store.claimed = boom
-	if err := newOutbox(store, &mailSender{}, now).Run(context.Background()); !errors.Is(err, boom) || store.prunes != 0 {
-		t.Fatalf("claim failed: Run = %v, %d prunes; want the error and none", err, store.prunes)
+	clock := now
+	store = newFakeOutbox(waitingEmail(1, "lead@wso2.com", 0), waitingEmail(2, "lead@wso2.com", 0))
+	store.releaseErr = boom
+	o := newOutbox(store, &mailSender{onSend: func() { clock = clock.Add(5 * time.Minute) }}, now)
+	o.now = func() time.Time { return clock }
+	if err := o.Run(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("Run = %v, want the failed hand-back as its error", err)
 	}
 }

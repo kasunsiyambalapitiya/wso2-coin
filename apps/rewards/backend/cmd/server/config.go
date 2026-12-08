@@ -318,9 +318,15 @@ func (e *envReader) optionalAddress(name, value string) string {
 	}
 	addr, ok := mailAddress(value)
 	if !ok {
-		e.errs = append(e.errs, fmt.Errorf("%s must be one plain ASCII email address, with no space, list, bracket or quote characters", name))
+		e.errs = append(e.errs, badAddress(name))
 	}
 	return addr
+}
+
+// badAddress is the error for a setting that is not one address the outbox takes. It names the variable and never
+// echoes the value, which is logged at startup.
+func badAddress(name string) error {
+	return fmt.Errorf("%s must be one plain ASCII email address, with no space, list, bracket, quote or colon characters", name)
 }
 
 // addressList checks a comma-separated list of email addresses (EMAIL_DEBUG_RECIPIENTS) and returns them
@@ -422,12 +428,21 @@ func loadConfig(get func(string) string) (*Config, error) {
 	c.Email = shared(e.str("EMAIL_BASE_URL"), e.str("EMAIL_SCOPES"))
 	e.secureURL("EMAIL_BASE_URL", c.Email.BaseURL)
 	if c.Email.BaseURL != "" {
+		// The From address is kept as written (the email service matches its pre-approved sender); it only has to
+		// pass the rule of every other address.
 		c.EmailFromAddress = e.must("EMAIL_FROM_ADDRESS")
+		if _, ok := mailAddress(c.EmailFromAddress); c.EmailFromAddress != "" && !ok {
+			e.errs = append(e.errs, badAddress("EMAIL_FROM_ADDRESS"))
+		}
 		c.WebURL = e.must("REWARDS_WEB_URL")
 	} else {
 		c.WebURL = e.str("REWARDS_WEB_URL")
 	}
 	e.secureURL("REWARDS_WEB_URL", c.WebURL)
+	if strings.ContainsAny(c.WebURL, "?#") {
+		// A link is this base plus a path, so a query or a fragment would swallow the path.
+		e.errs = append(e.errs, errors.New("REWARDS_WEB_URL must not carry a query or a fragment"))
+	}
 	c.EmailDebug = e.addressList("EMAIL_DEBUG_RECIPIENTS", e.str("EMAIL_DEBUG_RECIPIENTS"))
 
 	// Decode-only tokens are for local runs: every upstream must be loopback.
@@ -452,8 +467,9 @@ func loadConfig(get func(string) string) (*Config, error) {
 
 // warnMissingRecipients says at startup what the recipient settings leave without a mailbox: People Operations
 // with no address, and each House that has an approver group but no address (its claims then go to the People
-// Operations address, and to nobody when that is unset too). It says nothing while email is off: nothing is queued
-// then, and newEmail has said so once. Neither stops startup.
+// Operations address, and to nobody when that is unset too). It also names each House that has an address but no
+// approver group: People Operations decides that House's claims, so the address is never used. It says nothing
+// while email is off: nothing is queued then, and newEmail has said so once. None of it stops startup.
 func warnMissingRecipients(cfg *Config) {
 	if cfg.Email.BaseURL == "" {
 		return
@@ -469,6 +485,11 @@ func warnMissingRecipients(cfg *Config) {
 			slog.Warn("a House has an approver group but no address in REWARDS_HOUSE_APPROVER_EMAILS, and REWARDS_PEOPLE_OPS_EMAIL is not set either: nobody is emailed about its claims", "houseId", id)
 		} else {
 			slog.Warn("a House has an approver group but no address in REWARDS_HOUSE_APPROVER_EMAILS: its claims go to the People Operations address", "houseId", id)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(cfg.HouseApproverEmails)) {
+		if _, grouped := cfg.Access.HouseGroups[id]; !grouped {
+			slog.Warn("REWARDS_HOUSE_APPROVER_EMAILS has an address for a House with no approver group in REWARDS_HOUSE_APPROVER_GROUPS: it is never used", "houseId", id)
 		}
 	}
 }

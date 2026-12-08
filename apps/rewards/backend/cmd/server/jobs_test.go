@@ -33,12 +33,15 @@ import (
 )
 
 // jobStub is the repository the jobs run against: upload rows with a listing that fails (noting the cutoff it
-// was asked for), and an outbox that holds one email.
+// was asked for), and an outbox that holds one email and notes the cutoff and limit of its retention delete.
 type jobStub struct {
-	cutoff  time.Time
-	emails  []repository.OutboxEmail
-	claimed int
-	sent    []int64
+	cutoff      time.Time
+	emails      []repository.OutboxEmail
+	claimed     int
+	sent        []int64
+	pruneBefore time.Time
+	pruneLimit  int
+	prunes      int
 }
 
 func (f *jobStub) OrphanUploads(_ context.Context, cutoff time.Time, _ int) ([]repository.Upload, error) {
@@ -59,7 +62,10 @@ func (f *jobStub) EmailSent(_ context.Context, id int64) error {
 }
 func (f *jobStub) EmailRetry(context.Context, int64, time.Time, string) error { return nil }
 func (f *jobStub) EmailFailed(context.Context, int64, string) error           { return nil }
-func (f *jobStub) DeleteSettledEmails(context.Context, time.Time, int) (int, error) {
+func (f *jobStub) ReleaseEmails(context.Context, []int64) error               { return nil }
+func (f *jobStub) DeleteSettledEmails(_ context.Context, before time.Time, limit int) (int, error) {
+	f.prunes++
+	f.pruneBefore, f.pruneLimit = before, limit
 	return 0, nil
 }
 
@@ -91,8 +97,9 @@ func jobNames(list []jobs.Job) []string {
 }
 
 // The job table (backend-spec §9): email_outbox every 15 seconds, only when there is a sender (email is set up);
-// evidence_cleanup hourly, only when evidence storage is set up, and running with EVIDENCE_ORPHAN_TTL. With
-// neither set up there are no jobs.
+// email_outbox_retention hourly, whenever jobs are on (rows already queued are deleted after 30 days even when
+// email is later turned off, and a row holds an address and a name); evidence_cleanup hourly, only when evidence
+// storage is set up, and running with EVIDENCE_ORPHAN_TTL.
 func TestBackgroundJobs(t *testing.T) {
 	logs := captureLogs(t)
 	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour}, PeopleOpsEmail: "people-ops@wso2.com"}
@@ -115,13 +122,33 @@ func TestBackgroundJobs(t *testing.T) {
 			Common: notifications.Common{WebURL: "https://one.example", ContactEmail: cfg.PeopleOpsEmail}}
 	}
 
-	if got := backgroundJobs(cfg, deps(off, nil)); len(got) != 0 {
-		t.Fatalf("with no storage and no sender there are jobs: %+v", got)
+	// With neither a sender nor storage the retention is still there: only it.
+	list := backgroundJobs(cfg, deps(off, nil))
+	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox_retention"}) {
+		t.Fatalf("with no storage and no sender: %v, want only email_outbox_retention", got)
+	}
+	retention := list[0]
+	if retention.Every != time.Hour || retention.Daily != nil {
+		t.Fatalf("email_outbox_retention = %+v, want every hour", retention)
+	}
+	// Stage redeploys more often than hourly, so like the cleanup its first run comes minutes after the start.
+	if first := retention.FirstAfter; first <= 0 || first > 5*time.Minute {
+		t.Fatalf("email_outbox_retention first run %v after the start, want a few minutes", first)
+	}
+	// It deletes the settled rows older than 30 days, 500 a run, and nothing is sent or claimed by it.
+	if cursor, err := retention.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
+		t.Fatalf("Run = %q, %v", cursor, err)
+	}
+	if want := time.Now().Add(-30 * 24 * time.Hour); stub.prunes != 1 || stub.pruneLimit != 500 || stub.pruneBefore.Sub(want).Abs() > 5*time.Second {
+		t.Fatalf("pruned %d times before %v, limit %d; want once, before about %v, limit 500", stub.prunes, stub.pruneBefore, stub.pruneLimit, want)
+	}
+	if stub.claimed != 0 {
+		t.Fatalf("the retention claimed %d batches of emails, want none", stub.claimed)
 	}
 
-	list := backgroundJobs(cfg, deps(off, mail))
-	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox"}) {
-		t.Fatalf("with a sender and no storage: %v, want only email_outbox", got)
+	list = backgroundJobs(cfg, deps(off, mail))
+	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox", "email_outbox_retention"}) {
+		t.Fatalf("with a sender and no storage: %v, want email_outbox and email_outbox_retention", got)
 	}
 	outbox := list[0]
 	if outbox.Every != 15*time.Second || outbox.Daily != nil {
@@ -130,7 +157,9 @@ func TestBackgroundJobs(t *testing.T) {
 	if outbox.FirstAfter > 0 {
 		t.Fatalf("email_outbox first run %v after the start, want the plain 15 seconds", outbox.FirstAfter)
 	}
-	// It runs the outbox: one queued email goes to its recipient, with the sender the job was given.
+	// It runs the outbox: one queued email goes to its recipient, with the sender the job was given. It does not
+	// delete anything: the retention is a job of its own.
+	stub.prunes = 0
 	stub.emails = []repository.OutboxEmail{{ID: 9, Template: notifications.TemplateClaimWaiting, To: "lead@wso2.com",
 		Payload: []byte(`{"claimNo":"RW-0001","employeeName":"Sam","activityName":"Talk","coins":5,"approverKind":"LEAD"}`)}}
 	if cursor, err := outbox.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
@@ -139,20 +168,27 @@ func TestBackgroundJobs(t *testing.T) {
 	if stub.claimed != 1 || !slices.Equal(stub.sent, []int64{9}) || len(mail.to) != 1 || !slices.Equal(mail.to[0], []string{"lead@wso2.com"}) {
 		t.Fatalf("claimed %d, sent %v, mailed %v; want the one email sent to its recipient", stub.claimed, stub.sent, mail.to)
 	}
+	if stub.prunes != 0 {
+		t.Fatalf("the email_outbox run deleted settled rows %d times, want none (email_outbox_retention does)", stub.prunes)
+	}
 	// The run logged the email by id and template, and nothing of the address.
 	if got := logs.String(); !strings.Contains(got, "msg=outbox_sent id=9 template=claim_waiting") || strings.Contains(got, "@") {
 		t.Fatalf("log = %q, want the sent email by id and template and no address", got)
 	}
 
 	list = backgroundJobs(cfg, deps(emu, nil))
-	if len(list) != 1 || list[0].Name != "evidence_cleanup" || list[0].Every != time.Hour || list[0].Daily != nil {
-		t.Fatalf("jobs = %+v, want evidence_cleanup every hour", list)
+	if got := jobNames(list); !slices.Equal(got, []string{"email_outbox_retention", "evidence_cleanup"}) {
+		t.Fatalf("with storage and no sender: %v, want email_outbox_retention and evidence_cleanup", got)
+	}
+	cleanup := list[1]
+	if cleanup.Every != time.Hour || cleanup.Daily != nil {
+		t.Fatalf("evidence_cleanup = %+v, want every hour", cleanup)
 	}
 	// Stage redeploys more often than hourly, so the first run comes minutes after the start, not an hour.
-	if first := list[0].FirstAfter; first <= 0 || first > 5*time.Minute {
+	if first := cleanup.FirstAfter; first <= 0 || first > 5*time.Minute {
 		t.Fatalf("first run %v after the start, want a few minutes", first)
 	}
-	cursor, err := list[0].Run(context.Background(), repository.JobState{})
+	cursor, err := cleanup.Run(context.Background(), repository.JobState{})
 	if err == nil || cursor != "" {
 		t.Fatalf("Run = %q, %v, want the store's failure and no cursor", cursor, err)
 	}
@@ -161,8 +197,8 @@ func TestBackgroundJobs(t *testing.T) {
 		t.Fatalf("cleanup cutoff = %v, want about %v: EVIDENCE_ORPHAN_TTL plus the margin", stub.cutoff, want)
 	}
 
-	if got := jobNames(backgroundJobs(cfg, deps(emu, mail))); !slices.Equal(got, []string{"email_outbox", "evidence_cleanup"}) {
-		t.Fatalf("with both set up: %v, want email_outbox and evidence_cleanup", got)
+	if got := jobNames(backgroundJobs(cfg, deps(emu, mail))); !slices.Equal(got, []string{"email_outbox", "email_outbox_retention", "evidence_cleanup"}) {
+		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention and evidence_cleanup", got)
 	}
 }
 

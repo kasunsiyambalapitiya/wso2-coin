@@ -137,10 +137,10 @@ func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any
 
 // ClaimDueEmails takes up to 20 due rows, the one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases
 // them for OutboxLease in the same transaction, so sending happens outside it. The lease counts one attempt and
-// moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again. What keeps two
-// replicas from sending the same row is the job lock (one replica runs the outbox job at a time) and, behind it,
-// this lease; the lease holds only while the sender finishes its batch inside it, so the job stops starting sends
-// shortly before it ends.
+// moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again; a run that stops
+// before it has tried a row gives that attempt back (ReleaseEmails). What keeps two replicas from sending the
+// same row is the job lock (one replica runs the outbox job at a time) and, behind it, this lease; the lease holds
+// only while the sender finishes its batch inside it, so the job stops starting sends shortly before it ends.
 func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	var out []OutboxEmail
 	now := s.now().UTC()
@@ -160,11 +160,26 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	return out, err
 }
 
+// ReleaseEmails hands back rows that ClaimDueEmails leased and the run never tried, because it stopped before the
+// lease ended: it returns the attempt the lease counted and makes the rows due now, so the retry budget counts real
+// sends only and a service that hangs cannot fail emails that were never sent. It touches only a PENDING row that
+// has an attempt to return (a row settled meanwhile stays settled), and does nothing for no ids.
+func (s *Store) ReleaseEmails(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids})
+}
+
+// The three outcomes below settle a row that is still PENDING and nothing else: a replica whose lease ran out can
+// finish a send that another replica already settled, and a late outcome must not move a SENT or FAILED row.
+
 // EmailSent marks a row sent.
 func (s *Store) EmailSent(ctx context.Context, id int64) error { return s.q.MarkEmailSent(ctx, id) }
 
 // EmailRetry schedules the next attempt after a failure. The lease already counted the attempt. reason is what
-// the sender may keep (a status or an error number, never a response body).
+// the sender may keep: an HTTP status, a MySQL error number, or the transport error text (apierror.LogSafe), and
+// never a response body.
 func (s *Store) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
 	return s.q.MarkEmailRetry(ctx, store.MarkEmailRetryParams{NextAttemptAt: next.UTC(), LastError: reasonColumn(reason), ID: id})
 }

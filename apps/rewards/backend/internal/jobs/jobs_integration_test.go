@@ -349,10 +349,10 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	}
 }
 
-// The outbox job on MySQL: it sends what is due and, in the same run under its lock, deletes the SENT and FAILED
-// rows older than 30 days (500 a run). A row that is PENDING stays however old, and so does a settled row of
-// 29 days.
-func TestOutboxJobPrunesOnMySQL(t *testing.T) {
+// The outbox and its retention on MySQL. The sender job sends what is due and deletes nothing. The retention job,
+// run through the runner and its MySQL lock, deletes the SENT and FAILED rows created more than 30 days ago (500 a
+// run). A row that is PENDING stays however old, and so does a settled row of 29 days.
+func TestOutboxRetentionOnMySQL(t *testing.T) {
 	db := testdb.Open(t)
 	s := repository.New(db)
 	s.EnableEmail()
@@ -389,28 +389,32 @@ func TestOutboxJobPrunesOnMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	due := queue("due")
-
-	sender := &sentTo{}
-	job := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "")
-	captureLogs(t)
-	if err := job.Run(ctx); err != nil {
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00' WHERE id = ?`, due); err != nil { // due whatever the clocks say
 		t.Fatal(err)
 	}
-	var left []int64
-	rows, err := db.Query(`SELECT id FROM rw_email_outbox ORDER BY id`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+	left := func() []int64 {
+		t.Helper()
+		var ids []int64
+		rows, err := db.Query(`SELECT id FROM rw_email_outbox ORDER BY id`)
+		if err != nil {
 			t.Fatal(err)
 		}
-		left = append(left, id)
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		return ids
 	}
-	if want := []int64{recentSent, recentFailed, oldPending, due}; !slices.Equal(left, want) {
-		t.Fatalf("rows left %v, want %v: the two old settled rows are gone", left, want)
+	captureLogs(t)
+
+	// The sender job sends the due email and deletes nothing, however old a settled row is.
+	sender := &sentTo{}
+	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if len(sender.to) != 1 || sender.to[0] != "due@wso2.com" {
 		t.Fatalf("sent to %v, want only the due email", sender.to)
@@ -419,6 +423,91 @@ func TestOutboxJobPrunesOnMySQL(t *testing.T) {
 	if err := db.QueryRow(`SELECT status FROM rw_email_outbox WHERE id = ?`, due).Scan(&status); err != nil || status != "SENT" {
 		t.Fatalf("the due email is %q, %v; want SENT", status, err)
 	}
+	if want := []int64{oldSent, oldFailed, recentSent, recentFailed, oldPending, due}; !slices.Equal(left(), want) {
+		t.Fatalf("after the sender job: rows %v, want all of %v: it deletes nothing", left(), want)
+	}
+
+	// The retention job, through the runner under its own lock, deletes the two old settled rows.
+	job := Job{Name: "email_outbox_retention", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+		return "", OutboxRetention(s, time.Now)(ctx)
+	}}
+	NewRunner(s).tick(ctx, job)
+	if want := []int64{recentSent, recentFailed, oldPending, due}; !slices.Equal(left(), want) {
+		t.Fatalf("rows left %v, want %v: the two old settled rows are gone", left(), want)
+	}
+	if st, err := s.GetJobState(ctx, "email_outbox_retention"); err != nil || st.Status != "ok" || st.LastRunAt == nil {
+		t.Fatalf("job state = %+v, %v; want ok with a run time", st, err)
+	}
+}
+
+// A run that stops before the lease ends hands the rows it never tried back with the attempt the lease counted,
+// so they keep their retry budget and are due at once; the rows it did send are SENT. (Without the hand-back a
+// service that hangs would use up the six tries of emails that were never sent.)
+func TestOutboxJobHandsBackRowsItNeverTriedOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	ctx := context.Background()
+	for i := range 5 {
+		key := "claim_waiting:" + string(rune('a'+i))
+		if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	captureLogs(t)
+
+	clock := time.Now()
+	sender := &slowSender{onSend: func() { clock = clock.Add(90 * time.Second) }} // a slow email service
+	job := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "")
+	job.now = func() time.Time { return clock }
+	if err := job.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Sends start at 0, 90 and 180 s; the cut is at 4 minutes, so the 4th and 5th rows are left.
+	if sender.n != 3 {
+		t.Fatalf("%d sends, want 3 before the cut", sender.n)
+	}
+	// Due by the clock of the process that claims (the store's), not the database server's, as the claim compares them.
+	rows, err := db.Query(`SELECT status, attempts, next_attempt_at <= ? FROM rw_email_outbox ORDER BY id`, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type row struct {
+		status   string
+		attempts int
+		due      bool
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.status, &r.attempts, &r.due); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r)
+	}
+	// The three sent rows keep the attempt their send used; the two never tried have none, and are due now.
+	want := []row{{"SENT", 1, false}, {"SENT", 1, false}, {"SENT", 1, false}, {"PENDING", 0, true}, {"PENDING", 0, true}}
+	for i := range want {
+		if i >= len(got) || got[i].status != want[i].status || got[i].attempts != want[i].attempts || (want[i].status == "PENDING" && !got[i].due) {
+			t.Fatalf("rows = %+v, want %+v", got, want)
+		}
+	}
+}
+
+// slowSender is an email service that counts its sends and runs onSend after each.
+type slowSender struct {
+	n      int
+	onSend func()
+}
+
+func (m *slowSender) SendEmail(context.Context, []string, []string, []string, []string, string, string, []notifications.EmailAttachment) error {
+	m.n++
+	m.onSend()
+	return nil
 }
 
 // sentTo is a sender that keeps the recipients of what it was asked to send.

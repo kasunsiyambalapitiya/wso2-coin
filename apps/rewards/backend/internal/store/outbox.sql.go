@@ -23,7 +23,8 @@ type DeleteSettledEmailsParams struct {
 }
 
 // The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
-// PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name.
+// PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name. The
+// retention job runs it once an hour over a small table, so no index serves this scan.
 func (q *Queries) DeleteSettledEmails(ctx context.Context, arg DeleteSettledEmailsParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteSettledEmails, arg.CreatedAt, arg.Limit)
 	if err != nil {
@@ -147,7 +148,7 @@ func (q *Queries) LeaseEmails(ctx context.Context, arg LeaseEmailsParams) error 
 }
 
 const markEmailFailed = `-- name: MarkEmailFailed :exec
-UPDATE rw_email_outbox SET status = 'FAILED', last_error = ? WHERE id = ?
+UPDATE rw_email_outbox SET status = 'FAILED', last_error = ? WHERE id = ? AND status = 'PENDING'
 `
 
 type MarkEmailFailedParams struct {
@@ -161,7 +162,7 @@ func (q *Queries) MarkEmailFailed(ctx context.Context, arg MarkEmailFailedParams
 }
 
 const markEmailRetry = `-- name: MarkEmailRetry :exec
-UPDATE rw_email_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ?
+UPDATE rw_email_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'PENDING'
 `
 
 type MarkEmailRetryParams struct {
@@ -176,10 +177,42 @@ func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) 
 }
 
 const markEmailSent = `-- name: MarkEmailSent :exec
-UPDATE rw_email_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), last_error = NULL WHERE id = ?
+UPDATE rw_email_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), last_error = NULL
+WHERE id = ? AND status = 'PENDING'
 `
 
+// The three outcomes settle a PENDING row and nothing else: a replica whose lease ran out can finish a send that
+// another replica already settled, and a late outcome must not move a SENT or FAILED row.
 func (q *Queries) MarkEmailSent(ctx context.Context, id int64) error {
 	_, err := q.db.ExecContext(ctx, markEmailSent, id)
+	return err
+}
+
+const releaseEmails = `-- name: ReleaseEmails :exec
+UPDATE rw_email_outbox SET attempts = attempts - 1, next_attempt_at = ?
+WHERE id IN (/*SLICE:ids*/?) AND status = 'PENDING' AND attempts > 0
+`
+
+type ReleaseEmailsParams struct {
+	NextAttemptAt time.Time
+	Ids           []int64
+}
+
+// Hands back rows a run claimed and never tried (it stopped before the lease ended): returns the attempt the lease
+// counted, so the retry budget counts real sends only, and makes them due at once. Only a PENDING row with an
+// attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero.
+func (q *Queries) ReleaseEmails(ctx context.Context, arg ReleaseEmailsParams) error {
+	query := releaseEmails
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.NextAttemptAt)
+	if len(arg.Ids) > 0 {
+		for _, v := range arg.Ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(arg.Ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
 	return err
 }

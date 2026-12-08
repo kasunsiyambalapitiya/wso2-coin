@@ -34,16 +34,27 @@ ORDER BY next_attempt_at, id LIMIT 20 FOR UPDATE SKIP LOCKED;
 -- dies mid-send leaves a row that is tried again later with that attempt already counted.
 UPDATE rw_email_outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id IN (sqlc.slice('ids'));
 
+-- name: ReleaseEmails :exec
+-- Hands back rows a run claimed and never tried (it stopped before the lease ended): returns the attempt the lease
+-- counted, so the retry budget counts real sends only, and makes them due at once. Only a PENDING row with an
+-- attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero.
+UPDATE rw_email_outbox SET attempts = attempts - 1, next_attempt_at = ?
+WHERE id IN (sqlc.slice('ids')) AND status = 'PENDING' AND attempts > 0;
+
 -- name: MarkEmailSent :exec
-UPDATE rw_email_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), last_error = NULL WHERE id = ?;
+-- The three outcomes settle a PENDING row and nothing else: a replica whose lease ran out can finish a send that
+-- another replica already settled, and a late outcome must not move a SENT or FAILED row.
+UPDATE rw_email_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), last_error = NULL
+WHERE id = ? AND status = 'PENDING';
 
 -- name: MarkEmailRetry :exec
-UPDATE rw_email_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ?;
+UPDATE rw_email_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'PENDING';
 
 -- name: MarkEmailFailed :exec
-UPDATE rw_email_outbox SET status = 'FAILED', last_error = ? WHERE id = ?;
+UPDATE rw_email_outbox SET status = 'FAILED', last_error = ? WHERE id = ? AND status = 'PENDING';
 
 -- name: DeleteSettledEmails :execrows
 -- The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
--- PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name.
+-- PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name. The
+-- retention job runs it once an hour over a small table, so no index serves this scan.
 DELETE FROM rw_email_outbox WHERE status IN ('SENT', 'FAILED') AND created_at < ? ORDER BY id LIMIT ?;

@@ -326,6 +326,112 @@ func TestOutboxOutcomes(t *testing.T) {
 	}
 }
 
+// An outcome settles a row that is still PENDING, and no more: a row that is SENT or FAILED is never moved again. A
+// replica whose lease ran out can finish a send another replica already settled, and a late retry or failure must
+// not turn a delivered email into a retry, nor a late "sent" turn a given-up row into SENT.
+func TestOutboxOutcomesLeaveASettledRowAlone(t *testing.T) {
+	db, s := openOutbox(t)
+	ctx := context.Background()
+	queueDue(t, db, s, 2, "u")
+	rows, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("claim = %v, %v", emailIDs(rows), err)
+	}
+	sent, failed := rows[0].ID, rows[1].ID
+	if err := s.EmailSent(ctx, sent); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EmailFailed(ctx, failed, "upstream returned 400"); err != nil {
+		t.Fatal(err)
+	}
+
+	type outbox struct {
+		status    string
+		next      time.Time
+		lastError sql.NullString
+		sentAt    sql.NullTime
+	}
+	read := func(id int64) (o outbox) {
+		if err := db.QueryRow(`SELECT status, next_attempt_at, last_error, sent_at FROM rw_email_outbox WHERE id = ?`, id).
+			Scan(&o.status, &o.next, &o.lastError, &o.sentAt); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	sentBefore, failedBefore := read(sent), read(failed)
+
+	// The late outcomes, every combination that does not match the row's state.
+	later := time.Now().UTC().Add(time.Hour)
+	for _, late := range []struct {
+		name string
+		run  func(id int64) error
+		ids  []int64
+	}{
+		{"sent again", func(id int64) error { return s.EmailSent(ctx, id) }, []int64{sent, failed}},
+		{"a late retry", func(id int64) error { return s.EmailRetry(ctx, id, later, "upstream returned 502") }, []int64{sent, failed}},
+		{"a late failure", func(id int64) error { return s.EmailFailed(ctx, id, "upstream returned 502") }, []int64{sent}},
+	} {
+		for _, id := range late.ids {
+			if err := late.run(id); err != nil {
+				t.Fatalf("%s on row %d: %v", late.name, id, err)
+			}
+		}
+	}
+	if got := read(sent); got != sentBefore || got.status != "SENT" {
+		t.Errorf("the SENT row = %+v, want it unchanged %+v", got, sentBefore)
+	}
+	if got := read(failed); got != failedBefore || got.status != "FAILED" {
+		t.Errorf("the FAILED row = %+v, want it unchanged %+v", got, failedBefore)
+	}
+}
+
+// ReleaseEmails hands back rows a run claimed and never tried: it returns the attempt the lease counted and makes
+// the row due now, so the retry budget counts real sends only (a service that hangs must not use it up). It touches
+// only a PENDING row with an attempt to return: a row settled meanwhile is not reopened, and a count never goes
+// below zero.
+func TestOutboxReleaseGivesBackTheAttempt(t *testing.T) {
+	db, s := openOutbox(t)
+	ctx := context.Background()
+	queueDue(t, db, s, 5, "u")
+	ids := scalarIDs(t, db)
+	// Row 1 already failed twice; the claim counts a third attempt.
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET attempts = 2 WHERE id = ?`, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(claimed) != 5 {
+		t.Fatalf("claim = %v, %v", emailIDs(claimed), err)
+	}
+	if err := s.EmailSent(ctx, ids[2]); err != nil { // settled by the run before the hand-back
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET attempts = 0 WHERE id = ?`, ids[4]); err != nil { // nothing to give back
+		t.Fatal(err)
+	}
+
+	if err := s.ReleaseEmails(ctx, []int64{ids[0], ids[1], ids[2], ids[4]}); err != nil { // ids[3] stays leased
+		t.Fatal(err)
+	}
+	attempts := func(id int64) int { return scalar[int](t, db, `SELECT attempts FROM rw_email_outbox WHERE id = ?`, id) }
+	for id, want := range map[int64]int{ids[0]: 0, ids[1]: 2, ids[2]: 1, ids[3]: 1, ids[4]: 0} {
+		if got := attempts(id); got != want {
+			t.Errorf("row %d: attempts %d, want %d", id, got, want)
+		}
+	}
+	if st := scalar[string](t, db, `SELECT status FROM rw_email_outbox WHERE id = ?`, ids[2]); st != "SENT" {
+		t.Errorf("the settled row is %s, want it left SENT", st)
+	}
+
+	// The handed-back rows are due again at once, with the tries made before: 0 and 2. The leased row is not.
+	again, err := s.ClaimDueEmails(ctx)
+	if err != nil || !slices.Equal(emailIDs(again), []int64{ids[0], ids[1]}) {
+		t.Fatalf("next claim = %v, %v; want the two handed-back rows %v", emailIDs(again), err, []int64{ids[0], ids[1]})
+	}
+	if again[0].Attempts != 0 || again[1].Attempts != 2 {
+		t.Errorf("attempts made before the next claim: %d and %d, want 0 and 2", again[0].Attempts, again[1].Attempts)
+	}
+}
+
 // While email is off (a store that was never told to queue) QueueEmail writes nothing: no backlog can build up for
 // the day email is switched on (plan's call 21).
 func TestEnqueueOffWritesNothing(t *testing.T) {
