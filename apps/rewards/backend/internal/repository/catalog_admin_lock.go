@@ -41,14 +41,18 @@ import (
 
 // categorySetLock is the suffix of the category lock's name. A user lock belongs to the server, not to a database,
 // so the name carries the database as the job locks' does (WithJobLock):
-// rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:catalog-categories, 42 characters of MySQL's 64.
+// rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:catalog-categories, 43 characters of MySQL's 64
+// (8 for "rewards:", 16, 1 for the colon and 18 for the suffix).
 const categorySetLock = "catalog-categories"
 
-// categorySetWait is how many seconds a write waits for the category lock. A write holds it for a few statements.
+// categorySetWait is how many seconds a write waits for the category lock (Store.categoryWait starts as this). A
+// write holds it for a few statements, so a wait this long means something is stuck, and the caller is told to try
+// again; it is well inside the server's 60 s write timeout.
 const categorySetWait = 10
 
-// ErrCategorySetBusy: the category lock was not free for categorySetWait seconds. A write that takes it (a create,
-// move, retire, restore or delete of a category) refuses with this, and the caller may try again (503 in a handler).
+// ErrCategorySetBusy: the category lock was not free for the wait (categorySetWait seconds). A write that takes it
+// (a create, move, retire, restore or delete of a category) refuses with this, and the caller may try again (503 in
+// a handler).
 var ErrCategorySetBusy = errors.New("the catalog's category lock is held by another write")
 
 // categorySetTx runs fn as a catalog write that holds the category lock (the first of the locks above), on one
@@ -64,7 +68,7 @@ func (s *Store) categorySetTx(ctx context.Context, a Actor, fn func(w catalogWri
 		return err
 	}
 	defer conn.Close()
-	release, err := lockCategorySet(ctx, conn)
+	release, err := lockCategorySet(ctx, conn, s.categoryWait)
 	if err != nil {
 		return err
 	}
@@ -84,16 +88,17 @@ func (s *Store) catalogTxFor(ctx context.Context, k catalog.Kind, a Actor, fn fu
 	return fmt.Errorf("unknown catalog kind %q", k)
 }
 
-// lockCategorySet takes the category lock on conn and returns the function that lets it go. A connection whose lock
-// may still be held when the release fails is dropped, not returned to the pool: its next user would inherit it.
-func lockCategorySet(ctx context.Context, conn *sql.Conn) (release func(), err error) {
+// lockCategorySet takes the category lock on conn, waiting up to wait seconds, and returns the function that lets it
+// go. A connection whose lock may still be held when the release fails is dropped, not returned to the pool: its
+// next user would inherit it.
+func lockCategorySet(ctx context.Context, conn *sql.Conn, wait int) (release func(), err error) {
 	var name string
 	if err := conn.QueryRowContext(ctx,
 		"SELECT CONCAT('rewards:', LEFT(SHA2(DATABASE(), 256), 16), ':', ?)", categorySetLock).Scan(&name); err != nil {
 		return nil, err
 	}
 	var got sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", name, categorySetWait).Scan(&got); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", name, wait).Scan(&got); err != nil {
 		return nil, err
 	}
 	if !got.Valid || got.Int64 != 1 {

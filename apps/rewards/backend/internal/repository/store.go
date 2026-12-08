@@ -54,6 +54,9 @@ type Store struct {
 	locks *sql.DB // job locks; db until UseLockPool
 	q     *store.Queries
 	now   func() time.Time
+	// categoryWait is how many seconds a write to the set of categories waits for the category lock
+	// (categorySetWait; a test shortens it).
+	categoryWait int
 
 	// emailOn is whether enqueue writes outbox rows (EnableEmail). It starts off.
 	emailOn atomic.Bool
@@ -61,7 +64,7 @@ type Store struct {
 
 // New wraps db.
 func New(db *sql.DB) *Store {
-	return &Store{db: db, locks: db, q: store.New(db), now: time.Now}
+	return &Store{db: db, locks: db, q: store.New(db), now: time.Now, categoryWait: categorySetWait}
 }
 
 // UseLockPool takes job locks on connections from pool instead of the main
@@ -145,10 +148,26 @@ func isRetryable(err error) bool {
 
 func isDuplicate(err error) bool { return mysqlNumber(err) == errDuplicateEntry }
 
-// fkViolation reports MySQL error 1452: a row names a parent that does not exist (a claim for an activity that was
-// deleted). It is told by the number, since the message names the table and the constraint. The other error about a
-// foreign key, 1451 (a parent that a row still names cannot go), is not it.
-func fkViolation(err error) bool { return mysqlNumber(err) == errNoReferencedRow }
+// fkConstraint returns the foreign key a no-referenced-row error (MySQL 1452) is about: "fk_claims_activity" for
+// "Cannot add or update a child row: a foreign key constraint fails (`db`.`rw_claims`, CONSTRAINT `fk_claims_activity`
+// FOREIGN KEY …)". It is "" for any other error, 1451 (a parent that a row still names cannot go) included, for a
+// message that names no constraint, and for nil. The message holds table and constraint names only, never a value.
+func fkConstraint(err error) string {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) || me.Number != errNoReferencedRow {
+		return ""
+	}
+	const marker = "CONSTRAINT `"
+	i := strings.LastIndex(me.Message, marker)
+	if i < 0 {
+		return ""
+	}
+	name, _, closed := strings.Cut(me.Message[i+len(marker):], "`")
+	if !closed {
+		return ""
+	}
+	return name
+}
 
 // duplicateKey returns the index a duplicate-entry error is about, without its table: "uq_claims_request" for
 // "Duplicate entry '…' for key 'rw_claims.uq_claims_request'". It is "" for any other error, and for nil. The

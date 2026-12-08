@@ -385,7 +385,9 @@ func TestBlankTextIsNull(t *testing.T) {
 	}
 }
 
-// Raising Fire Marshal from 5 to 12 coins leaves a claim already waiting at 5.
+// A catalog edit never changes a claim already sent (M11): raising Fire Marshal from 5 to 12 coins, renaming it and
+// giving it another approver leaves a claim already waiting with the 5 coins, the name and the approver it was sent
+// with.
 func TestUpdateKeepsClaimSnapshot(t *testing.T) {
 	ctx := context.Background()
 	_, s := openAdmin(t)
@@ -393,30 +395,31 @@ func TestUpdateKeepsClaimSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claim.Coins != 5 {
-		t.Fatalf("claim coins = %d", claim.Coins)
+	if claim.Coins != 5 || claim.ActivityName != "Fire Marshal (for the year)" || claim.ApproverKind != catalog.ApproverPeopleOps {
+		t.Fatalf("the claim as sent: %d coins, %q, %s", claim.Coins, claim.ActivityName, claim.ApproverKind)
 	}
 	if !adminActivity(t, s, "fire-marshal").Claimed {
 		t.Error("fire-marshal has a claim and is not Claimed")
 	}
-	f := fields("Fire Marshal (for the year)")
-	f.Coins, f.MaxPerYear = 12, perYear(1)
+	f := fields("Fire Marshal (renamed)")
+	f.Coins, f.MaxPerYear, f.Approver = 12, perYear(1), catalog.ApproverLead
 	a, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !a.Claimed || a.Fields.Coins != 12 {
-		t.Errorf("updated %+v, want claimed at 12 coins", a)
+	if !a.Claimed || a.Fields.Coins != 12 || a.Fields.Name != "Fire Marshal (renamed)" || a.Fields.Approver != catalog.ApproverLead {
+		t.Errorf("updated %+v, want claimed, renamed, at 12 coins and the lead's approval", a)
 	}
 	got, err := s.ClaimByRequest(ctx, "sam@wso2.com", claim.ClientRequestID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Coins != 5 || got.Status != "WAITING" || got.ActivityName != "Fire Marshal (for the year)" {
-		t.Errorf("claim after the edit: %d coins, %s, %q; want it unchanged at 5, WAITING", got.Coins, got.Status, got.ActivityName)
+	if got.Coins != 5 || got.Status != "WAITING" || got.ActivityName != "Fire Marshal (for the year)" || got.ApproverKind != catalog.ApproverPeopleOps {
+		t.Errorf("claim after the edit: %d coins, %s, %q, approver %s; want it unchanged at 5, WAITING, the old name, PEOPLE_OPS",
+			got.Coins, got.Status, got.ActivityName, got.ApproverKind)
 	}
-	if live, err := s.Activity(ctx, "fire-marshal"); err != nil || live.Coins != 12 {
-		t.Errorf("the catalog reads %+v, %v; want 12 coins", live, err)
+	if live, err := s.Activity(ctx, "fire-marshal"); err != nil || live.Coins != 12 || live.Name != "Fire Marshal (renamed)" || live.Approver != catalog.ApproverLead {
+		t.Errorf("the catalog reads %+v, %v; want 12 coins, the new name and the lead's approval", live, err)
 	}
 }
 
@@ -462,7 +465,7 @@ func TestAutomaticActivityReadOnly(t *testing.T) {
 		t.Errorf("update with a stale version = %v, want ErrAutomaticActivity", err)
 	}
 	for _, up := range []bool{true, false} {
-		if err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, "tenure-3-months", up); !errors.Is(err, repository.ErrAutomaticActivity) {
+		if _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, "tenure-3-months", up); !errors.Is(err, repository.ErrAutomaticActivity) {
 			t.Errorf("move up=%v = %v, want ErrAutomaticActivity", up, err)
 		}
 	}
@@ -557,10 +560,10 @@ func TestAuditTimeIsTheStoreClock(t *testing.T) {
 		do     func() error
 	}{
 		{"updated", func() error { _, err := s.UpdateActivity(ctx, ada, a.ID, 1, fields("Clocked again")); return err }},
-		{"moved_up", func() error { return s.MoveCatalogItem(ctx, ada, catalog.KindActivity, a.ID, true) }},
-		{"retired", func() error { return s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 3) }},
-		{"restored", func() error { return s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 4) }},
-		{"retired", func() error { return s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 5) }},
+		{"moved_up", func() error { _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, a.ID, true); return err }},
+		{"retired", func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 3); return err }},
+		{"restored", func() error { _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 4); return err }},
+		{"retired", func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 5); return err }},
 		{"deleted", func() error { return s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, a.ID, 6) }},
 	}
 	want := []string{"created"}
@@ -596,7 +599,7 @@ func TestAuditTimeIsTheStoreClock(t *testing.T) {
 	// The clock moves on: the next write is stamped with the new reading.
 	later := at.Add(31 * 24 * time.Hour)
 	s.SetClock(func() time.Time { return later })
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "volunteer", 0); err != nil {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "volunteer", 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := scalar[time.Time](t, db, `SELECT at FROM rw_catalog_audit WHERE entity_id = 'volunteer'`); !got.Equal(later) {

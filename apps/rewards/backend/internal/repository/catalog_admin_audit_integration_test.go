@@ -55,10 +55,10 @@ func TestCatalogAudit(t *testing.T) {
 	if err != nil || act.Version != 1 {
 		t.Fatalf("update activity: %+v, %v", act, err)
 	}
-	if err := s.RetireCatalogItem(ctx, bob, catalog.KindActivity, "fire-marshal", 1); err != nil {
+	if _, err := s.RetireCatalogItem(ctx, bob, catalog.KindActivity, "fire-marshal", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MoveCatalogItem(ctx, ada, catalog.KindCategory, "safety", true); err != nil {
+	if _, err := s.MoveCatalogItem(ctx, ada, catalog.KindCategory, "safety", true); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeleteCatalogItem(ctx, ada, catalog.KindCategory, "safety", 2); err != nil {

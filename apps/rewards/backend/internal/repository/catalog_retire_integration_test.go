@@ -25,6 +25,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
 
 const (
@@ -117,7 +118,7 @@ func TestDeleteClaimedRefused(t *testing.T) {
 		t.Fatal("a refused delete changed the row or wrote an audit row")
 	}
 
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
 		t.Fatalf("retire of a claimed activity: %v", err)
 	}
 	got := adminActivity(t, s, "fire-marshal")
@@ -139,10 +140,10 @@ func TestRetireRules(t *testing.T) {
 	db, s := openAdmin(t)
 	auditBefore := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`)
 
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindCategory, "culture", 0); !errors.Is(err, repository.ErrHasActiveChildren) {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindCategory, "culture", 0); !errors.Is(err, repository.ErrHasActiveChildren) {
 		t.Errorf("retire of a category with an active sub-category = %v, want ErrHasActiveChildren", err)
 	}
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindSubcategory, "safety", 0); !errors.Is(err, repository.ErrHasActiveChildren) {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindSubcategory, "safety", 0); !errors.Is(err, repository.ErrHasActiveChildren) {
 		t.Errorf("retire of a sub-category with an active activity = %v, want ErrHasActiveChildren", err)
 	}
 	if !isActive(t, db, tblCategories, "culture") || !isActive(t, db, tblSubcategories, "safety") {
@@ -155,7 +156,7 @@ func TestRetireRules(t *testing.T) {
 		id   string
 	}{{catalog.KindActivity, "fire-marshal"}, {catalog.KindSubcategory, "safety"}, {catalog.KindCategory, "culture"}}
 	for _, st := range steps {
-		if err := s.RetireCatalogItem(ctx, ada, st.kind, st.id, 0); err != nil {
+		if _, err := s.RetireCatalogItem(ctx, ada, st.kind, st.id, 0); err != nil {
 			t.Fatalf("retire %s %s: %v", st.kind, st.id, err)
 		}
 		if got := auditActions(t, db, st.kind, st.id); !slices.Equal(got, []string{"retired"}) {
@@ -176,10 +177,10 @@ func TestRetireRules(t *testing.T) {
 	}
 
 	// Nothing comes back under a retired parent.
-	if err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); !errors.Is(err, repository.ErrParentRetired) {
+	if _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); !errors.Is(err, repository.ErrParentRetired) {
 		t.Errorf("restore of an activity under a retired sub-category = %v, want ErrParentRetired", err)
 	}
-	if err := s.RestoreCatalogItem(ctx, ada, catalog.KindSubcategory, "safety", 1); !errors.Is(err, repository.ErrParentRetired) {
+	if _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindSubcategory, "safety", 1); !errors.Is(err, repository.ErrParentRetired) {
 		t.Errorf("restore of a sub-category under a retired category = %v, want ErrParentRetired", err)
 	}
 	if isActive(t, db, tblActivities, "fire-marshal") || isActive(t, db, tblSubcategories, "safety") {
@@ -192,7 +193,7 @@ func TestRetireRules(t *testing.T) {
 	// From the top down it works: the category, then its sub-category, then the activity. Each is at version 1.
 	for i := len(steps) - 1; i >= 0; i-- {
 		st := steps[i]
-		if err := s.RestoreCatalogItem(ctx, ada, st.kind, st.id, 1); err != nil {
+		if _, err := s.RestoreCatalogItem(ctx, ada, st.kind, st.id, 1); err != nil {
 			t.Fatalf("restore %s %s: %v", st.kind, st.id, err)
 		}
 		if got := auditActions(t, db, st.kind, st.id); !slices.Equal(got, []string{"retired", "restored"}) {
@@ -241,19 +242,19 @@ func TestDeleteEmptyParents(t *testing.T) {
 func TestRetireRestoreNoOp(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
-	if err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
-		t.Fatalf("restore of an active activity: %v", err)
+	if changed, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil || changed {
+		t.Fatalf("restore of an active activity = %v, %v, want no change and no error", changed, err)
 	}
 	if got := auditActions(t, db, catalog.KindActivity, "fire-marshal"); len(got) != 0 {
 		t.Fatalf("a restore of an active activity wrote %v", got)
 	}
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
-		t.Fatal(err)
+	if changed, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil || !changed {
+		t.Fatalf("retire of an active activity = %v, %v, want a change", changed, err)
 	}
 	// The same retire again: its version (0) is now stale, and the item is already retired, which is all it asked.
 	for _, v := range []int{0, 1} {
-		if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", v); err != nil {
-			t.Errorf("retire of a retired activity at version %d: %v", v, err)
+		if changed, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", v); err != nil || changed {
+			t.Errorf("retire of a retired activity at version %d = %v, %v, want no change and no error", v, changed, err)
 		}
 	}
 	if got := auditActions(t, db, catalog.KindActivity, "fire-marshal"); !slices.Equal(got, []string{"retired"}) {
@@ -261,6 +262,16 @@ func TestRetireRestoreNoOp(t *testing.T) {
 	}
 	if got := adminActivity(t, s, "fire-marshal"); got.Active || got.Version != 1 {
 		t.Errorf("fire-marshal = %+v, want retired at version 1", got)
+	}
+	// The same for a restore: the first changes the item, the second finds it active already.
+	if changed, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); err != nil || !changed {
+		t.Errorf("restore of the retired activity = %v, %v, want a change", changed, err)
+	}
+	if changed, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); err != nil || changed {
+		t.Errorf("restore of the restored activity = %v, %v, want no change and no error", changed, err)
+	}
+	if got := auditActions(t, db, catalog.KindActivity, "fire-marshal"); !slices.Equal(got, []string{"retired", "restored"}) {
+		t.Errorf("audit actions = %v, want the retire and the restore", got)
 	}
 }
 
@@ -275,9 +286,15 @@ func TestRetireRestoreDeleteRefusals(t *testing.T) {
 	auditBefore := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`)
 
 	ops := map[string]func(k catalog.Kind, id string, v int) error{
-		"retire":  func(k catalog.Kind, id string, v int) error { return s.RetireCatalogItem(ctx, ada, k, id, v) },
-		"restore": func(k catalog.Kind, id string, v int) error { return s.RestoreCatalogItem(ctx, ada, k, id, v) },
-		"delete":  func(k catalog.Kind, id string, v int) error { return s.DeleteCatalogItem(ctx, ada, k, id, v) },
+		"retire": func(k catalog.Kind, id string, v int) error {
+			_, err := s.RetireCatalogItem(ctx, ada, k, id, v)
+			return err
+		},
+		"restore": func(k catalog.Kind, id string, v int) error {
+			_, err := s.RestoreCatalogItem(ctx, ada, k, id, v)
+			return err
+		},
+		"delete": func(k catalog.Kind, id string, v int) error { return s.DeleteCatalogItem(ctx, ada, k, id, v) },
 	}
 	for name, op := range ops {
 		for _, k := range []catalog.Kind{catalog.KindActivity, catalog.KindSubcategory, catalog.KindCategory} {
@@ -343,7 +360,7 @@ func TestRetiredHiddenFromCatalog(t *testing.T) {
 		t.Fatalf("fire-marshal is not shown (%v) or limited (%v) to start with", shown(), limited())
 	}
 
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := shown(); slices.Contains(got, "fire-marshal") || slices.Contains(got, "category:culture") {
@@ -357,7 +374,7 @@ func TestRetiredHiddenFromCatalog(t *testing.T) {
 		t.Errorf("Activity() of a retired activity = %+v, %v; want it read, inactive", a, err)
 	}
 
-	if err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); err != nil {
+	if _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(shown(), "fire-marshal") || !slices.Contains(limited(), "fire-marshal") {
@@ -384,6 +401,36 @@ func TestInsertClaimMissingActivity(t *testing.T) {
 	}
 }
 
+// The messages of a real server name the constraint, so a foreign key violation is told by it: a claim, or a yearly
+// count, for an activity that is not there is "the activity is gone", and a link of a claim that is not there is not.
+func TestForeignKeyViolationsNameTheirConstraint(t *testing.T) {
+	db := testdb.Open(t)
+	for name, tc := range map[string]struct {
+		do             func() error
+		constraint     string
+		activityIsGone bool
+	}{
+		"claim": {func() error { return insertClaim(db, "7b8c0d1e-0000-4000-8000-000000000001", "sam@wso2.com", "r1", "") },
+			"fk_claims_activity", true},
+		"quota": {func() error {
+			_, err := db.Exec(`INSERT INTO rw_claim_quota (user_email, activity_id, year, used) VALUES ('sam@wso2.com', 'no-such-activity', 2027, 1)`)
+			return err
+		}, "fk_claim_quota_activity", true},
+		"link": {func() error {
+			_, err := db.Exec(`INSERT INTO rw_claim_links (claim_id, url, sort_order) VALUES ('7b8c0d1e-0000-4000-8000-0000000000ff', 'https://x.example', 0)`)
+			return err
+		}, "fk_claim_links_claim", false},
+	} {
+		err := tc.do()
+		if got := repository.FKConstraint(err); got != tc.constraint {
+			t.Errorf("%s: the constraint of %v is %q, want %q", name, err, got, tc.constraint)
+		}
+		if got := repository.ActivityGone(err); got != tc.activityIsGone {
+			t.Errorf("%s: ActivityGone = %v, want %v", name, got, tc.activityIsGone)
+		}
+	}
+}
+
 // Claims waiting for a retired activity, or one in a retired sub-category, are still in the queues and their
 // filters, still read for approval and can still be rejected: retiring stops new claims, not the decisions on sent
 // ones (the rejection gives the slot back as for any other).
@@ -394,10 +441,10 @@ func TestRetiredActivityClaimsStayDecidable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RetireCatalogItem(ctx, ada, catalog.KindSubcategory, "safety", 0); err != nil {
+	if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindSubcategory, "safety", 0); err != nil {
 		t.Fatal(err)
 	}
 

@@ -20,3 +20,14 @@ import "time"
 
 // SetClock gives the store another clock, for the tests of the external package that pin the time of a write.
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
+
+// SetCategoryWait shortens how long a write to the set of categories waits for the category lock, in seconds, so a
+// test can hold the lock and see the refusal (ErrCategorySetBusy) without waiting the server's 10.
+func (s *Store) SetCategoryWait(seconds int) { s.categoryWait = seconds }
+
+// FKConstraint and ActivityGone are the helpers that read a foreign key violation, for the test that feeds them the
+// messages of a real server.
+var (
+	FKConstraint = fkConstraint
+	ActivityGone = activityGone
+)

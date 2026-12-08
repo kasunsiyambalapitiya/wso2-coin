@@ -33,11 +33,13 @@ type sibling struct {
 
 // MoveCatalogItem swaps an item with the sibling before it (up) or after it, retired siblings included. It takes
 // the locks of catalog_admin_lock.go and locks the whole sibling set, then renumbers it 1 … N in its current order
-// before it swaps, so two moves at once cannot interleave and leave two items in one place. The first item moved up, and the last moved down, change
-// nothing and write no audit row. A move names no version: it changes the place, which an edit does not carry.
-// ErrAutomaticActivity for an AUTOMATIC activity, ErrNotFound for an unknown item.
-func (s *Store) MoveCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, up bool) error {
-	return s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
+// before it swaps, so two moves at once cannot interleave and leave two items in one place. The first item moved up,
+// and the last moved down, change nothing and write no audit row: changed is false for them, true for a swap. A move
+// names no version: it changes the place, which an edit does not carry. ErrAutomaticActivity for an AUTOMATIC
+// activity, ErrNotFound for an unknown item.
+func (s *Store) MoveCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, up bool) (changed bool, err error) {
+	err = s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
+		changed = false // a transaction that deadlocks is run again from here
 		sibs, err := w.lockSiblings(k, id)
 		if err != nil {
 			return err
@@ -72,8 +74,13 @@ func (s *Store) MoveCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id
 		if err != nil {
 			return err
 		}
-		return w.audit(k, id, action, before.snap, after.snap)
+		if err := w.audit(k, id, action, before.snap, after.snap); err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
+	return changed && err == nil, err
 }
 
 // lockSiblings locks the sibling set of an item and returns it in shelf order. A sub-category or an activity is

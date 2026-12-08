@@ -44,6 +44,8 @@ const (
 	ErrMsgCatalogAutomatic       = "Automatic activities are added by the system and can't be changed."
 	ErrMsgCatalogBusy            = "The catalog is busy. Try again in a moment."
 
+	errMsgFieldRequired     = "%s is required."
+	errMsgNullableRequired  = "%s is required. Send null for none."
 	errMsgBadCatalogID      = "The id in the path is not a catalog id."
 	errMsgBadCatalogVersion = "version is required and must be 0 or more."
 	errMsgBadDirection      = `direction must be "up" or "down".`
@@ -79,8 +81,9 @@ const (
 // whose audit row it writes, and answers the item as it is afterwards, without its children. The errors are the
 // repository's: a *catalog.FieldError for a field a rule refuses, ErrNotFound for an unknown item or parent,
 // ErrVersionConflict, ErrParentRetired, ErrAutomaticActivity, ErrInUse, ErrHasChildren, ErrHasActiveChildren, and
-// ErrCategorySetBusy when a write to the set of categories could not get its lock. A retire of a retired item
-// and a restore of an active one answer nil, as a change does.
+// ErrCategorySetBusy when a write to the set of categories could not get its lock. A move, a retire or a restore
+// reports whether it changed anything: a move at the edge, a retire of a retired item and a restore of an active one
+// answer (false, nil), which is the same 204 as a change but is not logged.
 type AdminCatalogStore interface {
 	AdminCatalog(ctx context.Context) ([]repository.AdminCategory, error)
 	CatalogAudit(ctx context.Context, k catalog.Kind, id string, limit, offset int) ([]repository.AuditEntry, int, error)
@@ -90,9 +93,9 @@ type AdminCatalogStore interface {
 	UpdateSubcategory(ctx context.Context, a repository.Actor, id string, version int, f catalog.SubcategoryFields) (*repository.AdminSubcategory, error)
 	CreateActivity(ctx context.Context, a repository.Actor, subcategoryID string, f catalog.ActivityFields) (*repository.AdminActivity, error)
 	UpdateActivity(ctx context.Context, a repository.Actor, id string, version int, f catalog.ActivityFields) (*repository.AdminActivity, error)
-	MoveCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, up bool) error
-	RetireCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) error
-	RestoreCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) error
+	MoveCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, up bool) (changed bool, err error)
+	RetireCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) (changed bool, err error)
+	RestoreCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) (changed bool, err error)
 	DeleteCatalogItem(ctx context.Context, a repository.Actor, k catalog.Kind, id string, version int) error
 }
 
@@ -242,12 +245,39 @@ func (h *AdminCatalogHandler) Audit(c *gin.Context) {
 	writeJSON(c, http.StatusOK, out)
 }
 
+// nullableField is a body field that may be null but must be in the body: a *T cannot tell a field left out from one
+// sent as null, and an edit replaces every field, so a hint left out would otherwise wipe the stored one.
+type nullableField[T any] struct {
+	present bool
+	value   *T // nil for null
+}
+
+// UnmarshalJSON is called for a field that is in the body, null included (a *T field would be set to nil without
+// a call), and not for one that is left out. A wrong type is the decoder's own error, so the answer is the generic
+// 400 (the decoder names the field of a mistyped plain field, not of a custom unmarshaler's).
+func (n *nullableField[T]) UnmarshalJSON(raw []byte) error {
+	n.present = true
+	if string(raw) == "null" {
+		n.value = nil
+		return nil
+	}
+	var v T
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	n.value = &v
+	return nil
+}
+
 // The request bodies. readJSON refuses an unknown field, so a create that names a version, or an edit that names
-// a parent, is 400. A version is a *int so that a missing one is told from 0, the version of a seeded item.
+// a parent, is 400. A version is a *int so that a missing one is told from 0, the version of a seeded item. Every
+// field the contract marks required is required here too, except the three whose own rules refuse their absence
+// (name, coins, approver: "", 0 and "" are name_required, coins_out_of_range and approver_not_allowed), so the
+// pointer and nullableField fields below are the ones a missing value could not be told from an empty one.
 type (
 	categoryBody struct {
-		Name    string `json:"name"`
-		Caption string `json:"caption"`
+		Name    string  `json:"name"`
+		Caption *string `json:"caption"`
 	}
 	categoryEditBody struct {
 		Version *int `json:"version"`
@@ -265,13 +295,13 @@ type (
 		subcategoryBody
 	}
 	activityBody struct {
-		Name       string           `json:"name"`
-		Hint       *string          `json:"hint"`
-		Coins      int              `json:"coins"`
-		MaxPerYear *int             `json:"maxPerYear"`
-		LimitText  *string          `json:"limitText"`
-		Approver   catalog.Approver `json:"approver"`
-		Hackathon  bool             `json:"hackathon"`
+		Name       string                `json:"name"`
+		Hint       nullableField[string] `json:"hint"`
+		Coins      int                   `json:"coins"`
+		MaxPerYear nullableField[int]    `json:"maxPerYear"`
+		LimitText  nullableField[string] `json:"limitText"`
+		Approver   catalog.Approver      `json:"approver"`
+		Hackathon  *bool                 `json:"hackathon"`
 	}
 	activityCreateBody struct {
 		SubcategoryID string `json:"subcategoryId"`
@@ -296,10 +326,48 @@ func checkVersion(v *int) error {
 	return nil
 }
 
-func (b categoryEditBody) validate() error    { return checkVersion(b.Version) }
+// validate refuses a caption that was left out or null (an empty one is a value).
+func (b categoryBody) validate() error {
+	if b.Caption == nil {
+		return fmt.Errorf(errMsgFieldRequired, "caption")
+	}
+	return nil
+}
+
+// validate refuses a nullable field that was left out and a hackathon that is left out or null, in the order of
+// the contract.
+func (b activityBody) validate() error {
+	for _, f := range []struct {
+		name    string
+		present bool
+	}{{"hint", b.Hint.present}, {"maxPerYear", b.MaxPerYear.present}, {"limitText", b.LimitText.present}} {
+		if !f.present {
+			return fmt.Errorf(errMsgNullableRequired, f.name)
+		}
+	}
+	if b.Hackathon == nil {
+		return fmt.Errorf(errMsgFieldRequired, "hackathon")
+	}
+	return nil
+}
+
+func (b categoryEditBody) validate() error {
+	if err := checkVersion(b.Version); err != nil {
+		return err
+	}
+	return b.categoryBody.validate()
+}
+
 func (b subcategoryEditBody) validate() error { return checkVersion(b.Version) }
-func (b activityEditBody) validate() error    { return checkVersion(b.Version) }
-func (b versionBody) validate() error         { return checkVersion(b.Version) }
+
+func (b activityEditBody) validate() error {
+	if err := checkVersion(b.Version); err != nil {
+		return err
+	}
+	return b.activityBody.validate()
+}
+
+func (b versionBody) validate() error { return checkVersion(b.Version) }
 
 func (b subcategoryCreateBody) validate() error {
 	if !catalog.ValidSlug(b.CategoryID) {
@@ -312,7 +380,7 @@ func (b activityCreateBody) validate() error {
 	if !catalog.ValidSlug(b.SubcategoryID) {
 		return errors.New(errMsgBadSubcategoryID)
 	}
-	return nil
+	return b.activityBody.validate()
 }
 
 func (b moveBody) validate() error {
@@ -322,15 +390,15 @@ func (b moveBody) validate() error {
 	return nil
 }
 
-// fields is the body's activity as the rules check it. The store trims and checks every field; an absent or null
-// text is "" and an absent yearly limit is none.
+// fields is the body's activity as the rules check it, for a body that validate accepted. The store trims and
+// checks every field; a null text is "" and a null yearly limit is none.
 func (b activityBody) fields() catalog.ActivityFields {
-	f := catalog.ActivityFields{Name: b.Name, Coins: b.Coins, MaxPerYear: b.MaxPerYear, Approver: b.Approver, Hackathon: b.Hackathon}
-	if b.Hint != nil {
-		f.Hint = *b.Hint
+	f := catalog.ActivityFields{Name: b.Name, Coins: b.Coins, MaxPerYear: b.MaxPerYear.value, Approver: b.Approver, Hackathon: *b.Hackathon}
+	if b.Hint.value != nil {
+		f.Hint = *b.Hint.value
 	}
-	if b.LimitText != nil {
-		f.LimitText = *b.LimitText
+	if b.LimitText.value != nil {
+		f.LimitText = *b.LimitText.value
 	}
 	return f
 }
@@ -364,7 +432,7 @@ func (h *AdminCatalogHandler) CreateCategory(c *gin.Context) {
 	if !readJSON(c, &body) {
 		return
 	}
-	cat, err := h.store.CreateCategory(c.Request.Context(), actorOf(c), catalog.CategoryFields{Name: body.Name, Caption: body.Caption})
+	cat, err := h.store.CreateCategory(c.Request.Context(), actorOf(c), catalog.CategoryFields{Name: body.Name, Caption: *body.Caption})
 	if err != nil {
 		writeCatalogError(c, catalog.KindCategory, actionCatalogCreated, err)
 		return
@@ -383,7 +451,7 @@ func (h *AdminCatalogHandler) UpdateCategory(c *gin.Context) {
 	if !readJSON(c, &body) {
 		return
 	}
-	cat, err := h.store.UpdateCategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.CategoryFields{Name: body.Name, Caption: body.Caption})
+	cat, err := h.store.UpdateCategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.CategoryFields{Name: body.Name, Caption: *body.Caption})
 	if err != nil {
 		writeCatalogError(c, catalog.KindCategory, actionCatalogUpdated, err)
 		return
@@ -470,7 +538,7 @@ func (h *AdminCatalogHandler) UpdateActivity(c *gin.Context) {
 // from a zero app). The route chain sets Cache-Control; these set no header.
 
 // Move answers POST …/{id}/move {direction: "up" | "down"}: the item swaps places with the sibling before it, or
-// after it. An item already at that edge stays, and the answer is 204 as for a move.
+// after it. An item already at that edge stays, and the answer is 204 as for a move (but nothing is logged).
 func (h *AdminCatalogHandler) Move(k catalog.Kind) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := pathID(c)
@@ -486,7 +554,8 @@ func (h *AdminCatalogHandler) Move(k catalog.Kind) gin.HandlerFunc {
 		if up {
 			action = actionCatalogMovedUp
 		}
-		finishCatalogWrite(c, k, id, action, h.store.MoveCatalogItem(c.Request.Context(), actorOf(c), k, id, up))
+		changed, err := h.store.MoveCatalogItem(c.Request.Context(), actorOf(c), k, id, up)
+		finishCatalogWrite(c, k, id, action, changed, err)
 	}
 }
 
@@ -498,7 +567,8 @@ func (h *AdminCatalogHandler) Retire(k catalog.Kind) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		finishCatalogWrite(c, k, id, actionCatalogRetired, h.store.RetireCatalogItem(c.Request.Context(), actorOf(c), k, id, version))
+		changed, err := h.store.RetireCatalogItem(c.Request.Context(), actorOf(c), k, id, version)
+		finishCatalogWrite(c, k, id, actionCatalogRetired, changed, err)
 	}
 }
 
@@ -510,7 +580,8 @@ func (h *AdminCatalogHandler) Restore(k catalog.Kind) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		finishCatalogWrite(c, k, id, actionCatalogRestored, h.store.RestoreCatalogItem(c.Request.Context(), actorOf(c), k, id, version))
+		changed, err := h.store.RestoreCatalogItem(c.Request.Context(), actorOf(c), k, id, version)
+		finishCatalogWrite(c, k, id, actionCatalogRestored, changed, err)
 	}
 }
 
@@ -527,7 +598,7 @@ func (h *AdminCatalogHandler) Delete(k catalog.Kind) gin.HandlerFunc {
 			writeError(c, http.StatusBadRequest, errMsgBadCatalogVersion)
 			return
 		}
-		finishCatalogWrite(c, k, id, actionCatalogDeleted, h.store.DeleteCatalogItem(c.Request.Context(), actorOf(c), k, id, version))
+		finishCatalogWrite(c, k, id, actionCatalogDeleted, true, h.store.DeleteCatalogItem(c.Request.Context(), actorOf(c), k, id, version))
 	}
 }
 
@@ -544,13 +615,17 @@ func idAndBodyVersion(c *gin.Context) (id string, version int, ok bool) {
 	return id, *body.Version, true
 }
 
-// finishCatalogWrite answers a write that returns no item: 204 and one log line, or the error's answer.
-func finishCatalogWrite(c *gin.Context, k catalog.Kind, id, action string, err error) {
+// finishCatalogWrite answers a write that returns no item: 204, and one log line when the write changed something,
+// or the error's answer. A write that changed nothing (an edge move, a retire of a retired item) is the same 204
+// and logs nothing, as it wrote no audit row.
+func finishCatalogWrite(c *gin.Context, k catalog.Kind, id, action string, changed bool, err error) {
 	if err != nil {
 		writeCatalogError(c, k, action, err)
 		return
 	}
-	logChanged(c, k, id, action)
+	if changed {
+		logChanged(c, k, id, action)
+	}
 	c.Status(http.StatusNoContent)
 }
 

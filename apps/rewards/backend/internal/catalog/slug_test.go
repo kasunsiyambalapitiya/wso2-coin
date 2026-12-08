@@ -23,7 +23,7 @@ import (
 
 func TestSlug(t *testing.T) {
 	long := strings.Repeat("word ", 20)                              // 100 characters of four-letter words
-	cut := strings.Repeat("word-", 10) + "word"                      // 54 characters: the 11th word does not fit
+	cut := strings.Repeat("word-", 10) + "word"                      // 54 characters: eleven words fit, the 12th does not
 	oneWord := strings.Repeat("a", 100)                              // no hyphen to cut at
 	word55 := strings.Repeat("a", 55)                                // a word that ends exactly at the limit
 	word54 := strings.Repeat("b", 54)                                // a word that ends one short of the limit
@@ -127,6 +127,34 @@ func TestSlugCandidatesOfALongName(t *testing.T) {
 		got := SlugCandidate(base, KindActivity, n, "deadbeef")
 		if len(got) > 64 || !ValidSlug(got) {
 			t.Errorf("candidate %d = %q (%d characters)", n, got, len(got))
+		}
+	}
+}
+
+// The hex suffix is 8 lower-case hex characters, which the caller draws afresh for each try. A suffix that is not
+// would make an id that is too long or fails ValidSlug, so SlugCandidate refuses it (it panics: the value is the
+// caller's own, never a request's) wherever the suffix is used, and ignores it where it is not.
+func TestSlugCandidateRefusesABadHex(t *testing.T) {
+	panics := func(f func()) (did bool) {
+		defer func() { did = recover() != nil }()
+		f()
+		return false
+	}
+	for _, hex := range []string{"", "abc", "0123abc", "0123abcde", "0123ABCD", "0123abcg", "0123abc-", " 0123abc", "0123abc\n"} {
+		if !panics(func() { SlugCandidate("fire-marshal", KindActivity, 21, hex) }) {
+			t.Errorf("hex %q after the numbered tries was accepted", hex)
+		}
+		if !panics(func() { SlugCandidate("", KindCategory, 1, hex) }) {
+			t.Errorf("hex %q for an empty base was accepted", hex)
+		}
+		// Where the suffix is not used, it is not looked at.
+		if panics(func() { SlugCandidate("fire-marshal", KindActivity, 1, hex) }) || panics(func() { SlugCandidate("fire-marshal", KindActivity, 20, hex) }) {
+			t.Errorf("hex %q was refused on a numbered try, where it is not used", hex)
+		}
+	}
+	for _, hex := range []string{"00000000", "0123abcd", "ffffffff", "deadbeef"} {
+		if panics(func() { SlugCandidate("fire-marshal", KindActivity, 21, hex) }) {
+			t.Errorf("hex %q was refused", hex)
 		}
 	}
 }

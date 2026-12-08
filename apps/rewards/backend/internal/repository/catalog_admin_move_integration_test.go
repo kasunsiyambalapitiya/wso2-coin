@@ -85,7 +85,7 @@ func rowsNotIn(t *testing.T, db *sql.DB, sh shelf) []string {
 }
 
 // A move swaps an item with its neighbour; up then down restores the order. The first item up, and the last down, do
-// nothing and write no audit row. Rows of other parents keep their numbers, and Catalog() follows the order.
+// nothing, write no audit row and report no change (the handler then logs no catalog_changed line). Rows of other parents keep their numbers, and Catalog() follows the order.
 func TestMoveWithinParent(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -97,8 +97,8 @@ func TestMoveWithinParent(t *testing.T) {
 			}
 			others := rowsNotIn(t, db, sh)
 
-			if err := s.MoveCatalogItem(ctx, ada, sh.kind, ids[1], true); err != nil {
-				t.Fatal(err)
+			if changed, err := s.MoveCatalogItem(ctx, ada, sh.kind, ids[1], true); err != nil || !changed {
+				t.Fatalf("move up = %v, %v, want a change", changed, err)
 			}
 			swapped := slices.Clone(ids)
 			swapped[0], swapped[1] = swapped[1], swapped[0]
@@ -106,8 +106,8 @@ func TestMoveWithinParent(t *testing.T) {
 				t.Fatalf("after up: %v, want %v", got, swapped)
 			}
 			assertContiguous(t, db, sh.table, sh.where, 1)
-			if err := s.MoveCatalogItem(ctx, ada, sh.kind, ids[1], false); err != nil {
-				t.Fatal(err)
+			if changed, err := s.MoveCatalogItem(ctx, ada, sh.kind, ids[1], false); err != nil || !changed {
+				t.Fatalf("move down = %v, %v, want a change", changed, err)
 			}
 			if got := sh.order(t, db); !slices.Equal(got, ids) {
 				t.Fatalf("after up then down: %v, want %v", got, ids)
@@ -128,11 +128,11 @@ func TestMoveWithinParent(t *testing.T) {
 			// The edges: nothing changes and nothing is audited.
 			last := ids[len(ids)-1]
 			before := len(audit(t, db, sh.kind, ids[0])) + len(audit(t, db, sh.kind, last))
-			if err := s.MoveCatalogItem(ctx, ada, sh.kind, ids[0], true); err != nil {
-				t.Fatalf("first up: %v", err)
+			if changed, err := s.MoveCatalogItem(ctx, ada, sh.kind, ids[0], true); err != nil || changed {
+				t.Fatalf("first up = %v, %v, want no change and no error", changed, err)
 			}
-			if err := s.MoveCatalogItem(ctx, ada, sh.kind, last, false); err != nil {
-				t.Fatalf("last down: %v", err)
+			if changed, err := s.MoveCatalogItem(ctx, ada, sh.kind, last, false); err != nil || changed {
+				t.Fatalf("last down = %v, %v, want no change and no error", changed, err)
 			}
 			if after := len(audit(t, db, sh.kind, ids[0])) + len(audit(t, db, sh.kind, last)); after != before {
 				t.Errorf("an edge move wrote %d audit rows", after-before)
@@ -144,14 +144,14 @@ func TestMoveWithinParent(t *testing.T) {
 				t.Errorf("other parents changed:\n got %v\nwant %v", got, others)
 			}
 
-			if err := s.MoveCatalogItem(ctx, ada, sh.kind, "no-such-item", true); !errors.Is(err, repository.ErrNotFound) {
+			if _, err := s.MoveCatalogItem(ctx, ada, sh.kind, "no-such-item", true); !errors.Is(err, repository.ErrNotFound) {
 				t.Errorf("move of an unknown id = %v, want ErrNotFound", err)
 			}
 		})
 	}
 
 	// The shelf the claim form shows follows the new order.
-	if err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", false); err != nil {
+	if _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", false); err != nil {
 		t.Fatal(err)
 	}
 	tree, err := s.Catalog(ctx)
@@ -171,7 +171,7 @@ func TestMoveWithinParent(t *testing.T) {
 	if got := idsInOrder(t, db, "rw_activities", "subcategory_id = 'safety'"); !slices.Equal(shown, got) || shown[0] == "fire-marshal" {
 		t.Errorf("Catalog() shows %v, the table holds %v; want the same, with fire-marshal moved down", shown, got)
 	}
-	if err := s.MoveCatalogItem(ctx, ada, catalog.KindCategory, "tenure", true); err != nil {
+	if _, err := s.MoveCatalogItem(ctx, ada, catalog.KindCategory, "tenure", true); err != nil {
 		t.Fatal(err)
 	}
 	tree, err = s.Catalog(ctx)
@@ -206,7 +206,7 @@ func TestParallelMoves(t *testing.T) {
 				}
 				errs := make([]error, n)
 				runParallel(n, func(i int) {
-					errs[i] = s.MoveCatalogItem(ctx, ada, sh.kind, moves[i].id, moves[i].up)
+					_, errs[i] = s.MoveCatalogItem(ctx, ada, sh.kind, moves[i].id, moves[i].up)
 				})
 				for i, err := range errs {
 					if err != nil {
@@ -248,7 +248,7 @@ func TestCategoryCreateAndMoveInParallel(t *testing.T) {
 				_, errs[i] = s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: fmt.Sprintf("Aaa %d %d", round, i)})
 				return
 			}
-			errs[i] = s.MoveCatalogItem(ctx, ada, catalog.KindCategory, picks[i], ups[i])
+			_, errs[i] = s.MoveCatalogItem(ctx, ada, catalog.KindCategory, picks[i], ups[i])
 		})
 		for i, err := range errs {
 			if err != nil {
@@ -272,15 +272,17 @@ func catalogSetLock(t *testing.T, conn *sql.Conn) string {
 		`SELECT CONCAT('rewards:', LEFT(SHA2(DATABASE(), 256), 16), ':catalog-categories')`).Scan(&name); err != nil {
 		t.Fatal(err)
 	}
-	if len(name) > 64 {
-		t.Fatalf("lock name %q is %d characters, MySQL allows 64", name, len(name))
+	if len(name) != 43 { // catalog_admin_lock.go says 43 of MySQL's 64
+		t.Fatalf("lock name %q is %d characters, want 43 (MySQL allows 64)", name, len(name))
 	}
 	return name
 }
 
 // Every write to the set of categories (a create, a move, a retire, a restore, a delete) waits for the database's
-// category lock, and the lock is the database's own: another database on the same server is not held up by it.
-func TestCategoryLockIsPerDatabaseAndTakenByEveryCategoryWrite(t *testing.T) {
+// category lock, and the lock is the database's own: another database on the same server is not held up by it. An
+// edit of one category's fields (UpdateCategory) is not a write to the set and takes no lock: it changes neither the
+// order nor who is there, and TestCategoryWriteBusyOverTheStore shows it goes through while the lock is held.
+func TestCategoryLockIsPerDatabaseAndTakenByEveryWriteToTheCategorySet(t *testing.T) {
 	ctx := context.Background()
 	db1, s1 := openAdmin(t)
 	_, s2 := openAdmin(t)
@@ -301,9 +303,9 @@ func TestCategoryLockIsPerDatabaseAndTakenByEveryCategoryWrite(t *testing.T) {
 			_, err := s1.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Held up"})
 			return err
 		},
-		"move":    func() error { return s1.MoveCatalogItem(ctx, ada, catalog.KindCategory, "tenure", true) },
-		"retire":  func() error { return s1.RetireCatalogItem(ctx, ada, catalog.KindCategory, "tenure", 0) },
-		"restore": func() error { return s1.RestoreCatalogItem(ctx, ada, catalog.KindCategory, "tenure", 0) },
+		"move":    func() error { _, err := s1.MoveCatalogItem(ctx, ada, catalog.KindCategory, "tenure", true); return err },
+		"retire":  func() error { _, err := s1.RetireCatalogItem(ctx, ada, catalog.KindCategory, "tenure", 0); return err },
+		"restore": func() error { _, err := s1.RestoreCatalogItem(ctx, ada, catalog.KindCategory, "tenure", 0); return err },
 		"delete":  func() error { return s1.DeleteCatalogItem(ctx, ada, catalog.KindCategory, "tenure", 0) },
 	}
 	done := make(map[string]chan error, len(writes))

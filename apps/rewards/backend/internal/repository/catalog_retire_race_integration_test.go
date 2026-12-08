@@ -183,7 +183,7 @@ func levels() []level {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, a.Version); err != nil {
+				if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, a.ID, a.Version); err != nil {
 					t.Fatal(err)
 				}
 				return a.ID, a.Version + 1
@@ -208,7 +208,7 @@ func levels() []level {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.RetireCatalogItem(ctx, ada, catalog.KindSubcategory, sc.ID, sc.Version); err != nil {
+				if _, err := s.RetireCatalogItem(ctx, ada, catalog.KindSubcategory, sc.ID, sc.Version); err != nil {
 					t.Fatal(err)
 				}
 				return sc.ID, sc.Version + 1
@@ -249,7 +249,7 @@ func TestRetireRacesWritesUnderIt(t *testing.T) {
 				// Retire the parent while a child is created under it.
 				p, v := lv.newParent(t, s)
 				var retireErr, createErr error
-				race(round, func() { retireErr = s.RetireCatalogItem(ctx, ada, lv.parent, p, v) }, func() { createErr = lv.newChild(s, p) })
+				race(round, func() { _, retireErr = s.RetireCatalogItem(ctx, ada, lv.parent, p, v) }, func() { createErr = lv.newChild(s, p) })
 				eitherWay(t, round, "retire against create", retireErr, repository.ErrHasActiveChildren, createErr, repository.ErrParentRetired)
 				tally("retire against create", retireErr == nil, "retire", "create")
 
@@ -257,8 +257,8 @@ func TestRetireRacesWritesUnderIt(t *testing.T) {
 				p, v = lv.newParent(t, s)
 				child, childVersion := lv.retiredChild(t, s, p)
 				var restoreErr error
-				race(round, func() { retireErr = s.RetireCatalogItem(ctx, ada, lv.parent, p, v) }, func() {
-					restoreErr = s.RestoreCatalogItem(ctx, ada, lv.childKind, child, childVersion)
+				race(round, func() { _, retireErr = s.RetireCatalogItem(ctx, ada, lv.parent, p, v) }, func() {
+					_, restoreErr = s.RestoreCatalogItem(ctx, ada, lv.childKind, child, childVersion)
 				})
 				eitherWay(t, round, "retire against restore", retireErr, repository.ErrHasActiveChildren, restoreErr, repository.ErrParentRetired)
 				tally("retire against restore", retireErr == nil, "retire", "restore")

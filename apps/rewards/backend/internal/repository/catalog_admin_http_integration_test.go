@@ -17,13 +17,17 @@
 package repository_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -150,12 +154,18 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 
 	// Refusals: a rule (400 with its code), an unknown parent (404), a missing and a stale version, an automatic activity.
 	a.expect(400, "name_required", "POST", "/admin/categories", `{"name": "   ", "caption": ""}`)
-	a.expect(400, "approver_not_allowed", "POST", "/admin/activities", `{"subcategoryId": "courses", "name": "X", "coins": 1, "approver": "AUTOMATIC"}`)
-	a.expect(400, "coins_out_of_range", "POST", "/admin/activities", `{"subcategoryId": "courses", "name": "X", "coins": 0, "approver": "LEAD"}`)
+	// activity builds a complete body (every field the contract requires) with the given name, coins and approver.
+	activity := func(name string, coins int, approver string) string {
+		return fmt.Sprintf(`"name": %q, "hint": null, "coins": %d, "maxPerYear": null, "limitText": null, "approver": %q, "hackathon": false}`, name, coins, approver)
+	}
+	a.expect(400, "approver_not_allowed", "POST", "/admin/activities", `{"subcategoryId": "courses", `+activity("X", 1, "AUTOMATIC"))
+	a.expect(400, "coins_out_of_range", "POST", "/admin/activities", `{"subcategoryId": "courses", `+activity("X", 0, "LEAD"))
 	a.expect(404, "", "POST", "/admin/subcategories", `{"categoryId": "nowhere", "name": "X"}`)
-	a.expect(404, "", "PUT", "/admin/activities/nowhere", `{"version": 0, "name": "X", "coins": 1, "approver": "LEAD"}`)
-	a.expect(400, "", "PUT", "/admin/activities/fire-warden", `{"name": "X", "coins": 1, "approver": "LEAD"}`)
-	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, "name": "X", "coins": 1, "approver": "LEAD"}`)
+	a.expect(404, "", "PUT", "/admin/activities/nowhere", `{"version": 0, `+activity("X", 1, "LEAD"))
+	a.expect(400, "", "PUT", "/admin/activities/fire-warden", `{`+activity("X", 1, "LEAD"))                                  // no version
+	a.expect(400, "", "PUT", "/admin/activities/fire-warden", `{"version": 1, "name": "X", "coins": 1, "approver": "LEAD"}`) // no hint, yearly limit, limit wording or hackathon
+	a.expect(400, "", "POST", "/admin/categories", `{"name": "X"}`)                                                          // no caption
+	a.expect(409, "automatic_activity", "PUT", "/admin/activities/tenure-3-months", `{"version": 0, `+activity("X", 1, "LEAD"))
 	a.expect(409, "automatic_activity", "POST", "/admin/activities/tenure-3-months/move", `{"direction": "up"}`)
 
 	// An edit at the version read is 200 and bumps it; the same version again is a stale one.
@@ -256,4 +266,54 @@ func TestAdminCatalogRoutesOverTheStore(t *testing.T) {
 		t.Errorf("whole history: newest first, total %v", all["total"])
 	}
 	a.expect(400, "", "GET", "/admin/catalog/audit?entityType=WIDGET", "")
+}
+
+// A write to the set of categories that cannot get the database's category lock in time is 503 catalog_busy over the
+// real store, writes nothing and leaves nothing held; the same request goes through once the lock is free. The wait
+// is shortened to a second here (the server's is 10), and the lock is held on a connection of the test's own.
+func TestCategoryWriteBusyOverTheStore(t *testing.T) {
+	ctx := context.Background()
+	db, s := openAdmin(t)
+	s.SetCategoryWait(1)
+	a := newAdminHTTP(t, s)
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	name := catalogSetLock(t, conn)
+	var got sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 0)`, name).Scan(&got); err != nil || got.Int64 != 1 {
+		t.Fatalf("test could not take the lock: %v, %v", got, err)
+	}
+
+	audits := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`)
+	start := time.Now()
+	out := a.expect(503, "catalog_busy", "POST", "/admin/categories", `{"name": "Held up", "caption": ""}`)
+	if out["message"] != "The catalog is busy. Try again in a moment." {
+		t.Errorf("busy message = %v", out["message"])
+	}
+	if waited := time.Since(start); waited < 900*time.Millisecond || waited > 8*time.Second {
+		t.Errorf("the write waited %v for the lock, want about the one second asked", waited)
+	}
+	a.expect(503, "catalog_busy", "POST", "/admin/categories/tenure/move", `{"direction": "up"}`)
+	a.expect(503, "catalog_busy", "POST", "/admin/categories/tenure/retirement", `{"version": 0}`)
+	if _, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Held up"}); !errors.Is(err, repository.ErrCategorySetBusy) {
+		t.Errorf("CreateCategory under a held lock = %v, want ErrCategorySetBusy", err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories WHERE id = 'held-up'`); n != 0 {
+		t.Errorf("a busy refusal left %d categories", n)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != audits {
+		t.Errorf("a busy refusal wrote %d audit rows", n-audits)
+	}
+
+	// A write that takes no category lock is not held up: an edit of a category's fields, a sub-category's write.
+	a.expect(200, "", "PUT", "/admin/categories/culture", `{"version": 0, "name": "Culture", "caption": "Care"}`)
+
+	if _, err := conn.ExecContext(ctx, `SELECT RELEASE_LOCK(?)`, name); err != nil {
+		t.Fatal(err)
+	}
+	a.expect(201, "", "POST", "/admin/categories", `{"name": "Held up", "caption": ""}`)
 }

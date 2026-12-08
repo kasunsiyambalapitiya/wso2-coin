@@ -29,27 +29,29 @@ import (
 // version is the one the caller read. The answers, in the order they are decided: ErrNotFound for an unknown
 // item, ErrAutomaticActivity for an AUTOMATIC activity, nil for an item that is retired already (whatever the
 // version: a second click or a retry, with no audit row), then ErrVersionConflict for a stale version. The locks are
-// those of catalog_admin_lock.go, the parent's first.
-func (s *Store) RetireCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, version int) error {
+// those of catalog_admin_lock.go, the parent's first. changed is false for the retired item that stays retired (no
+// audit row), true for a retirement.
+func (s *Store) RetireCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, version int) (changed bool, err error) {
 	return s.retireOrRestore(ctx, a, k, id, version, false)
 }
 
 // RestoreCatalogItem puts a retired item back. Under a retired parent it is refused (ErrParentRetired), so restore
-// from the top down. Its answers are the retire's, with an item that is active already as the no-op.
-func (s *Store) RestoreCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, version int) error {
+// from the top down. Its answers are the retire's, with an item that is active already as the no-op (changed false).
+func (s *Store) RestoreCatalogItem(ctx context.Context, a Actor, k catalog.Kind, id string, version int) (changed bool, err error) {
 	return s.retireOrRestore(ctx, a, k, id, version, true)
 }
 
 // retireOrRestore makes the item k, id active or retired in one catalog write: lock the parent, then the item;
 // refuse an unknown item and an AUTOMATIC activity; stop if the item is as asked; check the version; check the
 // parent (to restore) or the children (to retire), which no other write can change while their row locks are held;
-// set the flag and audit it.
-func (s *Store) retireOrRestore(ctx context.Context, a Actor, k catalog.Kind, id string, version int, active bool) error {
+// set the flag and audit it. changed is true only when the flag was set.
+func (s *Store) retireOrRestore(ctx context.Context, a Actor, k catalog.Kind, id string, version int, active bool) (changed bool, err error) {
 	action := actionRetired
 	if active {
 		action = actionRestored
 	}
-	return s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
+	err = s.catalogTxFor(ctx, k, a, func(w catalogWrite) error {
+		changed = false // a transaction that deadlocks is run again from here
 		parent, err := w.lockParent(k, id)
 		if err != nil {
 			return err
@@ -84,8 +86,13 @@ func (s *Store) retireOrRestore(ctx context.Context, a Actor, k catalog.Kind, id
 		if err != nil {
 			return err
 		}
-		return w.audit(k, id, action, before.snap, after.snap)
+		if err := w.audit(k, id, action, before.snap, after.snap); err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
+	return changed && err == nil, err
 }
 
 // DeleteCatalogItem removes an item for good: an activity no claim used (ErrInUse otherwise; the claims keep their

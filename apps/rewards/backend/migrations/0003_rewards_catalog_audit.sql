@@ -27,8 +27,8 @@
 -- delete); they are database data for the people who manage the catalog, never log output.
 -- actor_email compares byte for byte like every stored email (utf8mb4_0900_bin, NO PAD) and is stored lower-cased,
 -- which ck_catalog_audit_actor_email_lower enforces.
--- idx_catalog_audit_entity serves the item's version (a count) and its history; idx_catalog_audit_at serves the
--- list of every change, newest first.
+-- idx_catalog_audit_entity serves the item's version (a count) and its history. The list of every change, newest first,
+-- reads the primary key backwards (id orders it, not at), so the table has no index on the time.
 
 CREATE TABLE IF NOT EXISTS rw_catalog_audit (
     id          BIGINT       NOT NULL AUTO_INCREMENT,
@@ -42,6 +42,5 @@ CREATE TABLE IF NOT EXISTS rw_catalog_audit (
     after_json  JSON         NULL,
     PRIMARY KEY (id),
     KEY idx_catalog_audit_entity (entity_type, entity_id, id),
-    KEY idx_catalog_audit_at (at),
     CONSTRAINT ck_catalog_audit_actor_email_lower CHECK (actor_email = LOWER(actor_email))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

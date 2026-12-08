@@ -227,8 +227,9 @@ func TestApproverQueueIndexes(t *testing.T) {
 }
 
 // The catalog audit's slug and action compare byte for byte (ascii_bin, as every id does), its actor's email like
-// every stored email, and it has no foreign key: a row outlives the item it describes. Its two indexes serve an
-// item's version and history, and the list of changes by time.
+// every stored email, and it has no foreign key: a row outlives the item it describes. Its one secondary index
+// serves an item's version and history; the list of every change is by id (the primary key), so there is no index on
+// the time.
 func TestCatalogAuditTable(t *testing.T) {
 	db := testdb.Open(t)
 	for column, want := range map[string]string{"entity_id": "ascii_bin", "action": "ascii_bin", "actor_email": "utf8mb4_0900_bin"} {
@@ -238,15 +239,13 @@ func TestCatalogAuditTable(t *testing.T) {
 			t.Errorf("rw_catalog_audit.%s is %s, want %s", column, got, want)
 		}
 	}
-	for index, want := range map[string]string{
-		"idx_catalog_audit_entity": "entity_type,entity_id,id",
-		"idx_catalog_audit_at":     "at",
-	} {
-		got := scalar[string](t, db, `SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
-			WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit' AND index_name = ? AND non_unique = 1`, index)
-		if got != want {
-			t.Errorf("index %s covers %s, want %s", index, got, want)
-		}
+	if got := scalar[string](t, db, `SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
+		WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit' AND index_name = 'idx_catalog_audit_entity' AND non_unique = 1`); got != "entity_type,entity_id,id" {
+		t.Errorf("index idx_catalog_audit_entity covers %s, want entity_type,entity_id,id", got)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics
+		WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit'`); n != 2 {
+		t.Errorf("rw_catalog_audit has %d indexes, want the primary key and idx_catalog_audit_entity only", n)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM information_schema.table_constraints
 		WHERE table_schema = DATABASE() AND table_name = 'rw_catalog_audit' AND constraint_type = 'FOREIGN KEY'`); n != 0 {

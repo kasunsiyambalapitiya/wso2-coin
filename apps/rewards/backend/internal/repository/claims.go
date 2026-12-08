@@ -66,6 +66,21 @@ const (
 	keyPrimary      = "PRIMARY"
 )
 
+// The foreign keys that point at rw_activities from the claim's own writes: the claim insert and the yearly count
+// (fkConstraint reads them from the message of error 1452).
+const (
+	fkClaimsActivity = "fk_claims_activity"
+	fkQuotaActivity  = "fk_claim_quota_activity"
+)
+
+// activityGone reports whether err is the foreign key violation of a claim for an activity that is no longer there (a
+// delete got in between the read that checked it and the send). Any other foreign key violation, and the number
+// alone, is not: it is an error like any other.
+func activityGone(err error) bool {
+	c := fkConstraint(err)
+	return c == fkClaimsActivity || c == fkQuotaActivity
+}
+
 // Event types of a claim's history (rw_claim_events.type).
 const (
 	EventSubmitted = "SUBMITTED"
@@ -174,10 +189,11 @@ type Claim struct {
 //  6. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
 //     number of the claim that holds the name.
 //
-// An activity deleted since the caller read it fails a foreign key (MySQL 1452) in step 2 or 3, and is
-// ErrActivityInactive. Any refusal rolls everything back, the queued email included, so the uploads stay usable
-// for a corrected send and nobody is emailed about a claim that does not exist. The claim is read back in the same transaction, with
-// its links, files and history.
+// An activity deleted since the caller read it fails a foreign key (MySQL 1452) in step 2 or 3, told by the name of
+// the constraint (fk_claim_quota_activity, fk_claims_activity), and is ErrActivityInactive; any other foreign key
+// violation is an ordinary error. Any refusal rolls everything back, the queued email included, so the uploads stay
+// usable for a corrected send and nobody is emailed about a claim that does not exist. The claim is read back in the
+// same transaction, with its links, files and history.
 func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
 	if (n.EventGroup == "") != (n.EventKey == "") {
 		return nil, errors.New("repository: a claim has an event key exactly when its activity has an event group")
@@ -236,11 +252,12 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		out, err = readClaim(ctx, q, id)
 		return err
 	})
-	if fkViolation(err) {
+	if activityGone(err) {
 		// The activity was deleted between the read that checked it and this transaction (a delete is allowed only
 		// for an activity no claim used, and holds the activity's row lock while it checks). The foreign key fires in
 		// the quota upsert for a limited activity and in the claim insert for any other, so the whole transaction's
-		// error is read, not one statement's. Nothing is left behind: the transaction rolled back.
+		// error is read, not one statement's, and told by the constraint's name: another foreign key violation is
+		// not this. Nothing is left behind: the transaction rolled back.
 		return nil, ErrActivityInactive
 	}
 	if err != nil {

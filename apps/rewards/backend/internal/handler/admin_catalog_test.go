@@ -51,16 +51,18 @@ type adminCall struct {
 }
 
 // fakeAdminCatalog is the catalog store: it answers the tree and the audit it is given, hands back the item it
-// is given for a create or an edit, and fails every call with err when err is set. It records every call.
+// is given for a create or an edit, and fails every call with err when err is set. A move, retire or restore
+// reports a change unless unchanged is set (an edge move, a retire of a retired item). It records every call.
 type fakeAdminCatalog struct {
-	tree    []repository.AdminCategory
-	entries []repository.AuditEntry
-	total   int
-	cat     *repository.AdminCategory
-	sub     *repository.AdminSubcategory
-	act     *repository.AdminActivity
-	err     error
-	calls   []adminCall
+	tree      []repository.AdminCategory
+	entries   []repository.AuditEntry
+	total     int
+	cat       *repository.AdminCategory
+	sub       *repository.AdminSubcategory
+	act       *repository.AdminActivity
+	err       error
+	unchanged bool
+	calls     []adminCall
 }
 
 func (f *fakeAdminCatalog) AdminCatalog(context.Context) ([]repository.AdminCategory, error) {
@@ -103,19 +105,19 @@ func (f *fakeAdminCatalog) UpdateActivity(_ context.Context, a repository.Actor,
 	return f.act, f.err
 }
 
-func (f *fakeAdminCatalog) MoveCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, up bool) error {
+func (f *fakeAdminCatalog) MoveCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, up bool) (bool, error) {
 	f.calls = append(f.calls, adminCall{op: "Move", actor: a, kind: k, id: id, up: up})
-	return f.err
+	return f.err == nil && !f.unchanged, f.err
 }
 
-func (f *fakeAdminCatalog) RetireCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, version int) error {
+func (f *fakeAdminCatalog) RetireCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, version int) (bool, error) {
 	f.calls = append(f.calls, adminCall{op: "Retire", actor: a, kind: k, id: id, version: version})
-	return f.err
+	return f.err == nil && !f.unchanged, f.err
 }
 
-func (f *fakeAdminCatalog) RestoreCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, version int) error {
+func (f *fakeAdminCatalog) RestoreCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, version int) (bool, error) {
 	f.calls = append(f.calls, adminCall{op: "Restore", actor: a, kind: k, id: id, version: version})
-	return f.err
+	return f.err == nil && !f.unchanged, f.err
 }
 
 func (f *fakeAdminCatalog) DeleteCatalogItem(_ context.Context, a repository.Actor, k catalog.Kind, id string, version int) error {
@@ -385,6 +387,26 @@ func TestAdminCatalogWrites(t *testing.T) {
 	}
 }
 
+// A move that finds the item at the edge, a retire of a retired item and a restore of an active one change nothing:
+// the answer is the same 204, but no catalog_changed line is logged, as none is for a refusal.
+func TestAdminCatalogNoOpLogsNothing(t *testing.T) {
+	for _, op := range adminOps() {
+		if op.method == http.MethodDelete || op.wantCall.op == "CreateCategory" || op.status != http.StatusNoContent {
+			continue
+		}
+		logs := captureLogs(t)
+		store := storeWithItems()
+		store.unchanged = true
+		rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, op.method, op.path, op.body)
+		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 || len(store.calls) != 1 {
+			t.Errorf("%s: %d %s, %d store calls; want 204, no body and the one call", op.name, rec.Code, rec.Body, len(store.calls))
+		}
+		if out := logs.String(); out != "" {
+			t.Errorf("%s: a write that changed nothing logged %q", op.name, out)
+		}
+	}
+}
+
 // The items a create and an edit answer, in the shape of the contract: no children, nulls present.
 func TestAdminCatalogWriteAnswers(t *testing.T) {
 	captureLogs(t) // a write logs its catalog_changed line
@@ -413,8 +435,9 @@ func TestAdminCatalogWriteAnswers(t *testing.T) {
 	}
 }
 
-// An activity's optional fields reach the store as the body gave them: null and absent are "" and nil, a value is
-// kept as it is (not trimmed: the store trims and checks).
+// An activity's optional fields reach the store as the body gave them: null is "" and nil, a value is kept as it is
+// (not trimmed: the store trims and checks). A name, coins or approver left out is "", 0 and "", which the store's
+// rules refuse with their own codes (name_required, coins_out_of_range, approver_not_allowed).
 func TestAdminActivityFieldsReachTheStore(t *testing.T) {
 	captureLogs(t) // a write logs its catalog_changed line
 	for name, tc := range map[string]struct {
@@ -429,13 +452,13 @@ func TestAdminActivityFieldsReachTheStore(t *testing.T) {
 			`{"name": "A", "hint": null, "coins": 7, "maxPerYear": null, "limitText": null, "approver": "LEAD", "hackathon": false}`,
 			catalog.ActivityFields{Name: "A", Coins: 7, Approver: catalog.ApproverLead},
 		},
-		"absent: the store refuses what the rules refuse": {
-			`{"name": "A"}`,
-			catalog.ActivityFields{Name: "A"},
-		},
 		"AUTOMATIC is the store's to refuse": {
-			`{"name": "A", "coins": 1, "approver": "AUTOMATIC"}`,
+			`{"name": "A", "hint": null, "coins": 1, "maxPerYear": null, "limitText": null, "approver": "AUTOMATIC", "hackathon": false}`,
 			catalog.ActivityFields{Name: "A", Coins: 1, Approver: catalog.ApproverAutomatic},
+		},
+		"name, coins and approver left out reach the store as the rules' own refusals": {
+			`{"hint": null, "maxPerYear": null, "limitText": null, "hackathon": false}`,
+			catalog.ActivityFields{},
 		},
 	} {
 		store := storeWithItems()
@@ -523,8 +546,9 @@ func TestAdminCatalogErrorMapping(t *testing.T) {
 	}
 }
 
-// A refused write is logged once, as a failure, by the error's number or text; a busy catalog and the rules are
-// not failures of the service and log nothing.
+// A write the store refuses for a reason of the request (an unknown item, a stale version, a busy catalog, a field
+// rule) logs nothing: it is no failure of the service, and no catalog_changed line, which only a change logs. Only
+// a failure of the database is logged, once, by writeInternal (TestAdminCatalogErrorMapping).
 func TestAdminCatalogRefusalsLogNothing(t *testing.T) {
 	logs := captureLogs(t)
 	for _, err := range []error{repository.ErrNotFound, repository.ErrVersionConflict, repository.ErrCategorySetBusy, &catalog.FieldError{Code: "name_required", Message: "Add a name."}} {
@@ -589,6 +613,94 @@ func TestAdminCatalogBodyRefusals(t *testing.T) {
 	}
 }
 
+// A create and an edit carry every field the contract marks required. One left out is 400 with no errorCode, naming
+// the field, before the store is asked: an edit replaces every field, so a hint left out would otherwise wipe the
+// stored one. null is a value for the three nullable fields (hint, maxPerYear, limitText) and a refusal for
+// caption and hackathon. A name, coins or approver left out is not checked here: the store's rules refuse it with
+// their own codes (TestAdminActivityFieldsReachTheStore).
+func TestAdminCatalogRequiredFields(t *testing.T) {
+	captureLogs(t) // a write logs its catalog_changed line
+	type body = map[string]any
+	activity := func(extra string, v any) body {
+		return body{"name": "Fire warden", "hint": nil, "coins": 5, "maxPerYear": nil, "limitText": nil, "approver": "LEAD", "hackathon": false, extra: v}
+	}
+	nullableMsg := func(f string) string { return f + " is required. Send null for none." }
+	plainMsg := func(f string) string { return f + " is required." }
+	for _, tc := range []struct {
+		name         string
+		method, path string
+		full         body
+		okStatus     int
+		nullable     []string // may be null, but not left out
+		plain        []string // neither null nor left out
+	}{
+		{"create category", http.MethodPost, "/admin/categories", body{"name": "Learning", "caption": "Grow"}, 201, nil, []string{"caption"}},
+		{"update category", http.MethodPut, "/admin/categories/learning", body{"version": 3, "name": "Learning", "caption": "Grow"}, 200, nil, []string{"caption"}},
+		{"create activity", http.MethodPost, "/admin/activities", activity("subcategoryId", "courses"), 201, []string{"hint", "maxPerYear", "limitText"}, []string{"hackathon"}},
+		{"update activity", http.MethodPut, "/admin/activities/fire-warden", activity("version", 2), 200, []string{"hint", "maxPerYear", "limitText"}, []string{"hackathon"}},
+	} {
+		send := func(b body) (*httptest.ResponseRecorder, *fakeAdminCatalog) {
+			raw, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := storeWithItems()
+			return serveAdmin(NewAdminCatalogHandler(store), catalogManager, tc.method, tc.path, string(raw)), store
+		}
+		without := func(f string, value ...any) body {
+			b := body{}
+			for k, v := range tc.full {
+				b[k] = v
+			}
+			delete(b, f)
+			if len(value) == 1 {
+				b[f] = value[0]
+			}
+			return b
+		}
+		refused := func(what string, b body, wantMsg string) {
+			t.Helper()
+			rec, store := send(b)
+			if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.ErrorCode != "" || got.Message != wantMsg || len(store.calls) != 0 {
+				t.Errorf("%s, %s: %d %s, %d store calls; want 400 %q with no errorCode and no store call", tc.name, what, rec.Code, rec.Body, len(store.calls), wantMsg)
+			}
+		}
+		if rec, _ := send(tc.full); rec.Code != tc.okStatus {
+			t.Fatalf("%s: the complete body is %d %s, want %d", tc.name, rec.Code, rec.Body, tc.okStatus)
+		}
+		for _, f := range tc.nullable {
+			refused(f+" left out", without(f), nullableMsg(f))
+			if rec, _ := send(without(f, nil)); rec.Code != tc.okStatus {
+				t.Errorf("%s, %s null: %d %s, want %d", tc.name, f, rec.Code, rec.Body, tc.okStatus)
+			}
+		}
+		for _, f := range tc.plain {
+			refused(f+" left out", without(f), plainMsg(f))
+			refused(f+" null", without(f, nil), plainMsg(f))
+		}
+	}
+	// An edit names its version before anything else.
+	store := storeWithItems()
+	rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, http.MethodPut, "/admin/activities/fire-warden", `{"name": "x"}`)
+	if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.Message != errMsgBadCatalogVersion || len(store.calls) != 0 {
+		t.Errorf("an edit with nothing: %d %s, want the version refused first", rec.Code, rec.Body)
+	}
+	// An empty caption is a value, not an absence.
+	if rec := serveAdmin(NewAdminCatalogHandler(storeWithItems()), catalogManager, http.MethodPost, "/admin/categories", `{"name": "x", "caption": ""}`); rec.Code != http.StatusCreated {
+		t.Errorf("an empty caption: %d %s", rec.Code, rec.Body)
+	}
+	// A nullable field of the wrong type is refused like any other (the decoder does not name the field of a custom
+	// unmarshaler, so the message is the generic one).
+	for _, wrong := range []string{`"hint": 5, "maxPerYear": null, "limitText": null`, `"hint": null, "maxPerYear": "2", "limitText": null`, `"hint": null, "maxPerYear": null, "limitText": true`} {
+		store := storeWithItems()
+		rec = serveAdmin(NewAdminCatalogHandler(store), catalogManager, http.MethodPost, "/admin/activities",
+			`{"subcategoryId": "courses", "name": "x", `+wrong+`, "coins": 1, "approver": "LEAD", "hackathon": false}`)
+		if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.Message == "" || got.ErrorCode != "" || len(store.calls) != 0 {
+			t.Errorf("%s: %d %s, %d store calls; want 400 with no errorCode and no store call", wrong, rec.Code, rec.Body, len(store.calls))
+		}
+	}
+}
+
 // A version of 0 is a seeded item that was never written: it is a valid version, on the body and in the query.
 func TestAdminCatalogVersionZero(t *testing.T) {
 	captureLogs(t) // a write logs its catalog_changed line
@@ -604,35 +716,55 @@ func TestAdminCatalogVersionZero(t *testing.T) {
 				body = strings.Replace(body, `"version": 3`, `"version": 0`, 1)
 			}
 			store := storeWithItems()
-			if rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, o.method, path, body); rec.Code != o.status || store.calls[0].version != 0 {
-				t.Errorf("%s at version 0: %d %s, version %d", op, rec.Code, rec.Body, store.calls[0].version)
+			rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, o.method, path, body)
+			if rec.Code != o.status || len(store.calls) != 1 {
+				t.Errorf("%s at version 0: %d %s, %d store calls; want %d and one", op, rec.Code, rec.Body, len(store.calls), o.status)
+				continue
+			}
+			if store.calls[0].version != 0 {
+				t.Errorf("%s at version 0: the store was asked for version %d", op, store.calls[0].version)
 			}
 		}
 	}
 }
 
 // A path id is a catalog id (lower-case letters and digits in runs split by single hyphens, 64 characters at most)
-// or the request is 400 with no errorCode and the store is not asked; so is a parent id in a body.
+// or the request is 400 with no errorCode and the store is not asked. Each route gets a body its handler accepts,
+// so it is the id in the path that is refused, and nothing else.
 func TestAdminSlugParam(t *testing.T) {
 	captureLogs(t) // a write logs its catalog_changed line
 	long := strings.Repeat("a", 65)
 	bad := []string{"Bad_Id", "UPPER", "has%20space", "-lead", "trail-", "double--hyphen", "dot.dot", "caf%C3%A9", long}
-	var routes []struct{ method, path, body string }
+	edits := map[string]string{
+		"categories":    `{"version": 1, "name": "x", "caption": ""}`,
+		"subcategories": `{"version": 1, "name": "x"}`,
+		"activities":    `{"version": 1, ` + activityRequest[1:],
+	}
+	type route struct{ method, path, body string }
+	var routes []route
 	for _, seg := range []string{"categories", "subcategories", "activities"} {
 		routes = append(routes,
-			struct{ method, path, body string }{"PUT", "/admin/" + seg + "/ID", `{"version": 1, "name": "x", "caption": "", "coins": 1, "approver": "LEAD"}`},
-			struct{ method, path, body string }{"POST", "/admin/" + seg + "/ID/move", `{"direction": "up"}`},
-			struct{ method, path, body string }{"POST", "/admin/" + seg + "/ID/retirement", `{"version": 1}`},
-			struct{ method, path, body string }{"POST", "/admin/" + seg + "/ID/restoration", `{"version": 1}`},
-			struct{ method, path, body string }{"DELETE", "/admin/" + seg + "/ID?version=1", ""},
+			route{"PUT", "/admin/" + seg + "/ID", edits[seg]},
+			route{"POST", "/admin/" + seg + "/ID/move", `{"direction": "up"}`},
+			route{"POST", "/admin/" + seg + "/ID/retirement", `{"version": 1}`},
+			route{"POST", "/admin/" + seg + "/ID/restoration", `{"version": 1}`},
+			route{"DELETE", "/admin/" + seg + "/ID?version=1", ""},
 		)
+	}
+	// The same routes with a good id are accepted, so a bad id is the only thing the loop below changes.
+	for _, rt := range routes {
+		store := storeWithItems()
+		if rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, rt.method, strings.Replace(rt.path, "ID", "fire-warden", 1), rt.body); rec.Code >= 400 || len(store.calls) != 1 {
+			t.Fatalf("%s %s with a good id: %d %s, %d store calls; the test body is not one the handler accepts", rt.method, rt.path, rec.Code, rec.Body, len(store.calls))
+		}
 	}
 	for _, id := range bad {
 		for _, rt := range routes {
 			store := storeWithItems()
-			rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, rt.method, strings.Replace(rt.path, "ID", id, 1), rt.body)
-			if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.Message == "" || got.ErrorCode != "" || len(store.calls) != 0 {
-				t.Errorf("%s %s: %d %s, %d store calls; want 400 with no errorCode and no store call", rt.method, strings.Replace(rt.path, "ID", id, 1), rec.Code, rec.Body, len(store.calls))
+			path := strings.Replace(rt.path, "ID", id, 1)
+			rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, rt.method, path, rt.body)
+			if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.Message != errMsgBadCatalogID || got.ErrorCode != "" || len(store.calls) != 0 {
+				t.Errorf("%s %s: %d %s, %d store calls; want 400 %q with no errorCode and no store call", rt.method, path, rec.Code, rec.Body, len(store.calls), errMsgBadCatalogID)
 			}
 		}
 	}

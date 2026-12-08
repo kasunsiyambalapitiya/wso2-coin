@@ -88,20 +88,37 @@ func cutSlug(s string, max int) string {
 }
 
 // SlugCandidate is the n-th id to try for a new item whose name made base (n starts at 1). Try 1 is the base,
-// tries 2 to 20 are base-2 … base-20, and every later try is base-<hex>, where hex is 8 lower-case hex
-// characters the caller draws afresh for each try. A base of "" (Slug found no Latin letter) gives
-// <kind>-<hex> on every try, e.g. activity-1f3a9c2e. A base longer than Slug returns is cut to 55
-// characters first, so every result is at most 64 characters, the width of the id columns, and passes
-// ValidSlug.
+// tries 2 to 20 are base-2 … base-20, and every later try is base-<hex>, where hex is exactly 8 lower-case hex
+// characters the caller draws afresh for each try (anything else panics where the suffix is used: it is the
+// caller's own value, and another one would make an id that is too long or not a slug). A base of "" (Slug
+// found no Latin letter) gives <kind>-<hex> on every try, e.g. activity-1f3a9c2e. A base longer than Slug
+// returns is cut to 55 characters first, so every result is at most 64 characters, the width of the id
+// columns, and passes ValidSlug.
 func SlugCandidate(base string, k Kind, n int, hex string) string {
 	base = cutSlug(base, maxSlugBase)
 	switch {
 	case base == "":
-		return strings.ToLower(string(k)) + "-" + hex
+		return strings.ToLower(string(k)) + "-" + checkedHex(hex)
 	case n <= 1:
 		return base
 	case n <= maxCountedTry:
 		return base + "-" + strconv.Itoa(n)
 	}
-	return base + "-" + hex
+	return base + "-" + checkedHex(hex)
+}
+
+// hexLength is the length of the random suffix of a slug.
+const hexLength = 8
+
+// checkedHex returns hex when it is hexLength lower-case hex characters, and panics otherwise.
+func checkedHex(hex string) string {
+	if len(hex) != hexLength {
+		panic("catalog: a slug's random suffix must be 8 lower-case hex characters")
+	}
+	for i := 0; i < len(hex); i++ {
+		if c := hex[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			panic("catalog: a slug's random suffix must be 8 lower-case hex characters")
+		}
+	}
+	return hex
 }
