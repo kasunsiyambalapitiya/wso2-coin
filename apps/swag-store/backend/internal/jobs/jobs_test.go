@@ -149,12 +149,20 @@ type fakeOutbox struct {
 	releaseTimeout time.Duration
 	releaseErr     error
 	releasedLease  time.Time // the lease the last hand-back named
+
+	// EmailRetry and EmailFailed also refuse a context that is done; outcomeTimeout is the time the last of either
+	// had left. beforeWrite runs as one of them starts: a test's way to cancel the run just then.
+	outcomeTimeout time.Duration
+	beforeWrite    func()
+
+	writes int // every EmailSent, EmailRetry, EmailFailed and ReleaseEmails call, whatever it answered
 }
 
 func (f *fakeOutbox) ClaimDueEmails(context.Context) ([]repository.OutboxEmail, error) {
 	return f.emails, nil
 }
 func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
+	f.writes++
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -165,6 +173,7 @@ func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
 	return nil
 }
 func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error {
+	f.writes++
 	f.releases++
 	f.releasedLease = leasedUntil
 	if err := ctx.Err(); err != nil {
@@ -176,25 +185,48 @@ func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil
 	f.released = append(f.released, ids...)
 	return f.releaseErr
 }
-func (f *fakeOutbox) EmailRetry(_ context.Context, id int64, next time.Time, reason string) error {
+func (f *fakeOutbox) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
+	if err := f.outcomeContext(ctx); err != nil {
+		return err
+	}
 	f.retry[id] = next
 	f.reasons = append(f.reasons, reason)
 	return nil
 }
-func (f *fakeOutbox) EmailFailed(_ context.Context, id int64, reason string) error {
+func (f *fakeOutbox) EmailFailed(ctx context.Context, id int64, reason string) error {
+	if err := f.outcomeContext(ctx); err != nil {
+		return err
+	}
 	f.failed = append(f.failed, id)
 	f.reasons = append(f.reasons, reason)
+	return nil
+}
+
+// outcomeContext is a retry or a failure write meeting its context: refused when it is done, else its time left is
+// kept.
+func (f *fakeOutbox) outcomeContext(ctx context.Context) error {
+	f.writes++
+	if f.beforeWrite != nil {
+		f.beforeWrite()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		f.outcomeTimeout = time.Until(d)
+	}
 	return nil
 }
 
 // fakeSender is the email service: it keeps what it was asked to send and fails with err; onSend, when set, runs
 // after each send is taken (a test's way to cancel the run or move a clock).
 type fakeSender struct {
-	err    error
-	onSend func()
-	sent   []string
-	to     [][]string
-	rto    [][]string
+	err      error
+	failWith func(n int) error // when set, the error of the nth send (1-based) instead of err
+	onSend   func()
+	sent     []string
+	to       [][]string
+	rto      [][]string
 }
 
 func (f *fakeSender) SendEmail(_ context.Context, to, _, _, replyTo []string, subject, _ string, _ []notifications.EmailAttachment) error {
@@ -204,6 +236,9 @@ func (f *fakeSender) SendEmail(_ context.Context, to, _, _, replyTo []string, su
 	f.sent = append(f.sent, subject)
 	f.to = append(f.to, to)
 	f.rto = append(f.rto, replyTo)
+	if f.failWith != nil {
+		return f.failWith(len(f.sent))
+	}
 	return f.err
 }
 
@@ -542,12 +577,13 @@ func TestRunnerStopGivesUpOnARunThatIgnoresItsContext(t *testing.T) {
 }
 
 // Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns, so the grace must
-// cover the longest run of writes a cancelled run still lands, each on a context of its own: a cancelled outbox run can
-// need two of them one after the other, the mark of the email whose send had just finished (markTimeout) and then the
-// hand-back of the rows it did not try (markTimeout again). With a grace for one write the second was cut off and the
-// untried rows waited out their lease with a try counted. The grace keeps a margin over the two, so a run that takes
-// all of its time still finishes inside it, and it is no longer than that: main drains requests for up to 15 seconds
-// and then calls Stop, and the process must be done inside the 30 seconds a pod is given.
+// cover the longest run of writes a cancelled run still lands, each on a context of its own: an outcome (the mark of
+// the email whose send had just finished, or the retry or the failure of one that just failed: markTimeout) and then
+// the hand-back of the rows it did not try (markTimeout again). A send the cancellation cut off is handed back without
+// an outcome, one write. With a grace for one write the second was cut off and the untried rows waited out their lease
+// with a try counted. The grace keeps a margin over the two, so a run that takes all of its time still finishes inside
+// it, and it is no longer than that: main drains requests for up to 15 seconds and then calls Stop, and the process
+// must be done inside the 30 seconds a pod is given. TestCancelledOutboxRunLandsAtMostTwoWrites holds the "two".
 func TestStopGraceCoversTheWholeFinalisation(t *testing.T) {
 	const drain, podGrace = 15 * time.Second, 30 * time.Second // cmd/server/main.go, and the platform's termination grace
 	longest := 2 * markTimeout
@@ -691,6 +727,173 @@ func TestOutboxRunHandBackOutlivesACancelAndItsErrorIsReturned(t *testing.T) {
 	o.now = func() time.Time { return clock }
 	if err := o.Run(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("Run = %v, want the failed hand-back", err)
+	}
+}
+
+// The lease counted a try for every row of the batch, so a run that ends early hands back each row it did not try. A
+// shutdown that cancels the run during a send is the case: the send in flight was cut off, not refused, so it was not
+// tried either (a send that fails because the run's context is done is not a failed send), and it goes back with the
+// rows after it, its tries as they were: no retry is written for it, and it is not failed.
+func TestOutboxRunHandsBackASendTheShutdownCutOff(t *testing.T) {
+	logs := captureLogs(t)
+	emails := queuedEmails(5)
+	emails[1].Attempts = 3 // the row the shutdown cuts off has failed three times before
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The first send goes through; the shutdown deadline comes during the second, which then fails as cancelled.
+	sender := &fakeSender{
+		onSend: func() {
+			if len(store.sent) == 1 { // after the first send is marked
+				cancel()
+			}
+		},
+		failWith: func(n int) error {
+			if n == 2 {
+				return fmt.Errorf("send: %w", context.Canceled)
+			}
+			return nil
+		},
+	}
+	o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	o.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	if err := o.Run(ctx); err != nil {
+		t.Fatalf("Run = %v, want a clean stop: the rows are safe", err)
+	}
+	if !slices.Equal(store.sent, []int64{1}) {
+		t.Fatalf("sent %v, want only row 1 marked SENT", store.sent)
+	}
+	if want := []int64{2, 3, 4, 5}; store.releases != 1 || !slices.Equal(store.released, want) {
+		t.Fatalf("handed back %v in %d call(s), want %v in one: the cut-off send and the three after it", store.released, store.releases, want)
+	}
+	if !store.releasedLease.Equal(claimedLease) {
+		t.Fatalf("the hand-back named the lease %v, want %v", store.releasedLease, claimedLease)
+	}
+	if len(store.retry) != 0 || len(store.failed) != 0 || len(store.reasons) != 0 {
+		t.Fatalf("retry %v, failed %v: a send cut off by the shutdown is neither", store.retry, store.failed)
+	}
+	if len(sender.sent) != 2 {
+		t.Fatalf("%d sends, want 2: nothing starts after the cancellation", len(sender.sent))
+	}
+	if store.releaseTimeout <= 0 || store.releaseTimeout > markTimeout {
+		t.Fatalf("the hand-back had %v left, want a timeout of its own of at most %v", store.releaseTimeout, markTimeout)
+	}
+	got := logs.String()
+	if strings.Contains(got, "will retry") || strings.Contains(got, "outbox_failed") {
+		t.Errorf("log = %q, want no retry or failure for a send the shutdown cut off", got)
+	}
+	if !strings.Contains(got, "outbox_run_cancelled") || !strings.Contains(got, "left=4") {
+		t.Errorf("log = %q, want a warning that the run was cancelled with the 4 rows left", got)
+	}
+}
+
+// A run cancelled before its first send hands back the whole batch and sends nothing.
+func TestOutboxRunCancelledBeforeTheFirstSend(t *testing.T) {
+	captureLogs(t)
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3)}
+	sender := &fakeSender{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	if err := o.Run(ctx); err != nil {
+		t.Fatalf("Run = %v, want a clean stop", err)
+	}
+	if len(sender.sent) != 0 || !slices.Equal(store.released, []int64{1, 2, 3}) {
+		t.Fatalf("sent %v, handed back %v; want nothing sent and all 3 handed back", sender.sent, store.released)
+	}
+}
+
+// The retry and the failure of a send are written on a context of their own, as the mark of a delivered email is: the
+// shutdown deadline can come just as the write starts (here, the fake cancels the run as the write begins), and the
+// outcome of a send that really happened, or of an email that cannot be rendered, must still land. A send that failed
+// because of the cancellation is a different case (above). The rest of the batch is then handed back: this is the
+// second write a cancelled run lands after the first.
+func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
+	captureLogs(t)
+	for name, tc := range map[string]struct {
+		attempts int
+		template string
+		err      error
+	}{
+		"retry":          {0, notifications.TemplateOrderConfirmed, apierror.New(500, nil)},
+		"failure":        {5, notifications.TemplateOrderConfirmed, apierror.New(500, nil)},
+		"render failure": {0, "nope", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			emails := queuedEmails(2)
+			emails[0].Attempts, emails[0].Template = tc.attempts, tc.template
+			store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store.beforeWrite = cancel
+			o := NewOutbox(store, &fakeSender{err: tc.err}, notifications.Common{StoreURL: "https://one.example"}, "")
+			o.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+			if err := o.Run(ctx); err != nil {
+				t.Fatalf("Run = %v, want the outcome written", err)
+			}
+			if len(store.retry)+len(store.failed) != 1 {
+				t.Fatalf("retry %v, failed %v; want the outcome of row 1", store.retry, store.failed)
+			}
+			if store.outcomeTimeout <= 0 || store.outcomeTimeout > markTimeout {
+				t.Fatalf("the write had %v left, want a timeout of its own of at most %v", store.outcomeTimeout, markTimeout)
+			}
+			// Row 2 was not tried: the cancellation came with row 1's outcome, so the run stops and hands it back.
+			if want := []int64{2}; store.releases != 1 || !slices.Equal(store.released, want) {
+				t.Fatalf("handed back %v in %d call(s), want %v in one", store.released, store.releases, want)
+			}
+		})
+	}
+}
+
+// The grace is sized for two writes (TestStopGraceCoversTheWholeFinalisation), so a cancelled run must not land a third:
+// however the cancellation comes (during a send that went through, during one that failed, at the write of a render
+// failure, or cutting a send off), it lands at most one outcome and then the hand-back of the rows left, and the
+// rows after the cancellation are neither sent nor written.
+func TestCancelledOutboxRunLandsAtMostTwoWrites(t *testing.T) {
+	captureLogs(t)
+	for name, tc := range map[string]struct {
+		template string
+		sender   func(cancel context.CancelFunc) *fakeSender
+		onWrite  bool // the run is cancelled as the first write starts, not during the send
+		want     int
+	}{
+		"a send that went through": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender { return &fakeSender{onSend: cancel} }, false, 2},
+		"a send that failed": {notifications.TemplateOrderConfirmed, func(context.CancelFunc) *fakeSender {
+			return &fakeSender{err: apierror.New(503, nil)}
+		}, true, 2},
+		"an email that cannot be rendered": {"nope", func(context.CancelFunc) *fakeSender { return &fakeSender{} }, true, 2},
+		"a send cut off": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender {
+			return &fakeSender{onSend: cancel, err: fmt.Errorf("send: %w", context.Canceled)}
+		}, false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			emails := queuedEmails(6)
+			emails[0].Template = tc.template
+			store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.onWrite {
+				store.beforeWrite = cancel
+			}
+			sender := tc.sender(cancel)
+			o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+			o.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+			if err := o.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if store.writes != tc.want {
+				t.Fatalf("%d writes after the cancellation, want %d", store.writes, tc.want)
+			}
+			if time.Duration(store.writes)*markTimeout >= stopGrace {
+				t.Fatalf("%d writes of up to %v do not fit in the grace of %v", store.writes, markTimeout, stopGrace)
+			}
+			if len(sender.sent) > 1 {
+				t.Fatalf("%d sends, want only the first: nothing starts after the cancellation", len(sender.sent))
+			}
+			if store.releases != 1 || store.released[len(store.released)-1] != 6 {
+				t.Fatalf("handed back %v in %d call(s), want the rows after the first, ending with row 6", store.released, store.releases)
+			}
+		})
 	}
 }
 

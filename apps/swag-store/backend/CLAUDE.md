@@ -27,18 +27,22 @@ request context so slog and the clients never import Gin.
 - **Admin writes** run in `inTx` together with an `audit(...)` row.
 - **Emails** are queued with `enqueue` in the same transaction as the change, with a dedupe key. The outbox
   job sends them. No email shows a wallet balance or address.
-- **The outbox is at-least-once.** `Outbox.Run` marks a row SENT on a context of its own (`markTimeout`, 5 s),
-  so a cancelled run still records a delivery; a replica that dies before the mark sends the email again after
-  the lease. `Runner.Stop` waits `stopGrace` (two mark timeouts plus 1 s, 11 s: the mark, then the
-  hand-back) after cancelling the runs, which with the 15 s drain stays under the pod's 30 s (a test holds
-  both), and `main.go` closes the databases only after `Stop`: keep that order. The claim leases a batch for `OutboxLease` and counts
-  a try per row; a run stops starting sends `outboxLeaseMargin` before the lease ends and hands the rest back
-  (`ReleaseEmails`: attempts - 1, due now), so a hung email-service cannot burn the six tries. The margin assumes a send ends inside it, so the email
-  client's timeout is `min(UPSTREAM_TIMEOUT, 30s)` (`emailTimeout` in `cmd/server/main.go`): keep the cap under
-  `outboxLeaseMargin`. The claim returns
-  the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes a row only while it is PENDING, has an
-  attempt to return and still holds that lease, so a late hand-back leaves another run's row alone. The three
-  outcome queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`) change a PENDING row only.
+- **The outbox is at-least-once.** `Outbox.Run` writes every outcome on a context of its own (`write`, with
+  `markTimeout`, 5 s): the mark SENT, the retry, the failure and the hand-back, so a cancelled run still
+  records a delivery or a failed try. A send that fails because the run's context is done was cut off, not
+  refused: it is handed back with the rest, its try unchanged, never retried or failed. A cancelled run lands
+  at most two writes in a row (an outcome, then the hand-back), and `Runner.Stop` waits `stopGrace` (two mark
+  timeouts plus 1 s, 11 s) after cancelling the runs, which with the 15 s drain stays under the pod's 30 s (tests
+  hold both). `main.go` closes the databases only after `Stop`: keep that order. A replica that dies before the
+  mark sends the email again after the lease.
+  The claim leases a batch for `OutboxLease` and counts a try per row; a run stops starting sends
+  `outboxLeaseMargin` before the lease ends and hands the rest back (`ReleaseEmails`: attempts - 1, due now), so
+  a hung email-service cannot burn the six tries. The margin assumes a send ends inside it, so the email client's
+  timeout is `min(UPSTREAM_TIMEOUT, 30s)` (`emailTimeout` in `cmd/server/main.go`): keep the cap under
+  `outboxLeaseMargin`. The claim returns the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes
+  a row only while it is PENDING, has an attempt to return and still holds that lease, so a late hand-back leaves
+  another run's row alone. The three outcome queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`)
+  change a PENDING row only.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   logged, never returned (`mapUpstreamErrorGeneric`).
 - **Logs.** Never log emails, names, balances, bodies or tokens. `userID` and `correlationID` are added

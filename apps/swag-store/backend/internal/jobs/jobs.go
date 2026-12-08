@@ -84,12 +84,13 @@ type LockStore interface {
 }
 
 // stopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
-// still have writes to land, each on a context of its own that outlives the cancellation: the outbox marks a delivered
-// email SENT (markTimeout) and then hands back the rows it did not try (markTimeout again), two writes one after the
-// other. The grace covers both, and a second more so that a run that takes all of its time still ends inside it; a
-// shorter one would have main close the database under a write that is still landing. It is no longer than that
-// either: main drains requests for up to 15 seconds before it calls Stop, and the process has to be done inside the
-// 30 seconds a pod is given.
+// still have writes to land, each on a context of its own that outlives the cancellation: an outcome (the outbox marks
+// a delivered email SENT, or writes the retry or the failure of a send, markTimeout) and then the hand-back of the
+// rows it did not try (markTimeout again), two writes one after the other. A send the cancellation cut off is handed
+// back without an outcome, so it is one. The grace covers both, and a second more so that a run that takes all of its
+// time still ends inside it; a shorter one would have main close the database under a write that is still landing. It
+// is no longer than that either: main drains requests for up to 15 seconds before it calls Stop, and the process has to
+// be done inside the 30 seconds a pod is given.
 const stopGrace = 2*markTimeout + time.Second
 
 // Runner starts and ticks the jobs.
@@ -208,8 +209,8 @@ var errSkip = errors.New("not due")
 // retryBackoff is the wait after attempt 1..5; a sixth failure is final.
 var retryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 2 * time.Hour, 12 * time.Hour}
 
-// markTimeout bounds the write that marks a delivered email SENT, and the one that hands back the rows a run left.
-// Each runs on a context of its own (see Outbox.Run).
+// markTimeout bounds each write of the outbox's outcomes: the mark of a delivered email SENT, the retry or the failure
+// of a send, and the hand-back of the rows a run left. Each runs on a context of its own (see Outbox.Run).
 const markTimeout = 5 * time.Second
 
 // outboxLeaseMargin is how long before its lease ends a batch stops starting sends: a send that begins later could
@@ -250,7 +251,8 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // The outbox is at-least-once. A row is marked SENT after its send, on a context that outlives a cancelled run
 // (markTimeout), so a shutdown does not leave a delivered row PENDING; but a replica that dies between the send and
 // the mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
-// email arrives twice; one is never lost without a trace (a FAILED row keeps its reason).
+// email arrives twice; one is never lost without a trace (a FAILED row keeps its reason). The retry and the failure
+// of a send are written the same way, on a context of their own.
 //
 // The batch is leased for repository.OutboxLease from its claim, and no send starts in the last outboxLeaseMargin
 // of it. A batch is up to 20 emails and a send can take the client's whole timeout, so a hung email service can
@@ -258,7 +260,9 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // the lease itself from running out under a send. The lease counted a try for every row it took, so the rows the
 // run stops before are handed back in one statement (ReleaseEmails, also on a context of its own): a row never
 // tried must not lose one of its six tries, or a service that hangs would fail emails after a few real sends. They
-// come due again at once, with their tries as they were.
+// come due again at once, with their tries as they were. The same holds when the run's context is cancelled (a
+// shutdown): no send starts after it, and a send that failed because the context is done was cut off, not refused,
+// so it was not tried either and goes back with the rest.
 func (o *Outbox) Run(ctx context.Context) error {
 	if o.sender == nil {
 		return nil
@@ -274,6 +278,10 @@ func (o *Outbox) Run(ctx context.Context) error {
 	}
 	stopAt := claimedAt.Add(repository.OutboxLease - outboxLeaseMargin)
 	for i, e := range emails {
+		if ctx.Err() != nil {
+			slog.WarnContext(ctx, "outbox_run_cancelled", "left", len(emails)-i)
+			return o.release(ctx, emails[i:])
+		}
 		if !o.now().Before(stopAt) {
 			slog.WarnContext(ctx, "outbox_lease_nearly_over", "left", len(emails)-i)
 			return o.release(ctx, emails[i:])
@@ -281,45 +289,53 @@ func (o *Outbox) Run(ctx context.Context) error {
 		r, err := notifications.Render(e.Template, e.Payload, o.common)
 		if err != nil {
 			slog.ErrorContext(ctx, "outbox_failed", "id", e.ID, "template", e.Template, "err", err)
-			if err := o.store.EmailFailed(ctx, e.ID, "render: "+err.Error()); err != nil {
+			if err := o.write(ctx, func(c context.Context) error { return o.store.EmailFailed(c, e.ID, "render: "+err.Error()) }); err != nil {
 				return err
 			}
 			continue
 		}
 		if err := o.sender.SendEmail(ctx, []string{e.To}, nil, nil, replyTo, r.Subject, r.HTML, nil); err != nil {
+			if ctx.Err() != nil {
+				// Cut off by the shutdown, not refused by the service: not a try. This row goes back with the
+				// rest.
+				slog.WarnContext(ctx, "outbox_run_cancelled", "left", len(emails)-i)
+				return o.release(ctx, emails[i:])
+			}
 			attempt := e.Attempts + 1
 			reason := sendFailure(err)
 			if attempt > len(retryBackoff) {
 				slog.ErrorContext(ctx, "outbox_failed", "id", e.ID, "template", e.Template, "attempts", attempt, "err", reason)
-				if err := o.store.EmailFailed(ctx, e.ID, reason); err != nil {
+				if err := o.write(ctx, func(c context.Context) error { return o.store.EmailFailed(c, e.ID, reason) }); err != nil {
 					return err
 				}
 				continue
 			}
 			slog.WarnContext(ctx, "outbox send failed; will retry", "id", e.ID, "attempt", attempt, "err", reason)
-			if err := o.store.EmailRetry(ctx, e.ID, o.now().Add(retryBackoff[attempt-1]), reason); err != nil {
+			retryAt := o.now().Add(retryBackoff[attempt-1])
+			if err := o.write(ctx, func(c context.Context) error { return o.store.EmailRetry(c, e.ID, retryAt, reason) }); err != nil {
 				return err
 			}
 			continue
 		}
 		slog.InfoContext(ctx, "outbox_sent", "id", e.ID, "template", e.Template)
-		if err := o.markSent(ctx, e.ID); err != nil {
+		if err := o.write(ctx, func(c context.Context) error { return o.store.EmailSent(c, e.ID) }); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// markSent marks a delivered email SENT. It does not take the run's context: that is cancelled at the shutdown
-// deadline, which can come right after the send, and the mark must still land.
-func (o *Outbox) markSent(ctx context.Context, id int64) error {
-	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+// write runs a store write on a context of its own, with markTimeout. It does not take the run's context, which is
+// cancelled at the shutdown deadline, and that can come right after a send: the mark of a delivered email, the retry
+// or the failure of a send, and the hand-back of the rows a run left must still land. A cancelled run lands at most
+// two of them in a row (an outcome, then the hand-back), which is what stopGrace is sized for.
+func (o *Outbox) write(ctx context.Context, fn func(context.Context) error) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
 	defer cancel()
-	return o.store.EmailSent(markCtx, id)
+	return fn(writeCtx)
 }
 
-// release hands back the rows the run did not try (see Run). Like the mark of a sent email it does not take the
-// run's context, which can be cancelled at the shutdown deadline.
+// release hands back the rows the run did not try (see Run).
 func (o *Outbox) release(ctx context.Context, left []repository.OutboxEmail) error {
 	ids := make([]int64, 0, len(left))
 	for _, e := range left {
@@ -328,9 +344,7 @@ func (o *Outbox) release(ctx context.Context, left []repository.OutboxEmail) err
 	// One claim, one lease: every row of the batch holds the same lease end. The store hands a row back only while
 	// it holds it, so a late release leaves a row another run has leased since alone.
 	leasedUntil := left[0].LeasedUntil
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
-	defer cancel()
-	return o.store.ReleaseEmails(writeCtx, ids, leasedUntil)
+	return o.write(ctx, func(c context.Context) error { return o.store.ReleaseEmails(c, ids, leasedUntil) })
 }
 
 // sendFailure is what the outbox logs and keeps for a failed send: the
