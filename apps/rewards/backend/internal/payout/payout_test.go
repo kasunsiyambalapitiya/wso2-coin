@@ -683,7 +683,8 @@ func TestRetry(t *testing.T) {
 		}
 	})
 
-	for name, leaseErr := range map[string]error{"unknown claim": repository.ErrNotFound, "already paid": repository.ErrAlreadyPaid} {
+	for name, leaseErr := range map[string]error{"unknown claim": repository.ErrNotFound, "already paid": repository.ErrAlreadyPaid,
+		"being sent": repository.ErrPaymentInProgress} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			r.store.leaseErr = leaseErr

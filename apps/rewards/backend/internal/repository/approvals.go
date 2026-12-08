@@ -21,7 +21,6 @@ import (
 	"database/sql"
 	"errors"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
@@ -318,12 +317,8 @@ func (s *Store) RejectClaim(ctx context.Context, claimID string, version int, d 
 // the reason and who decided, and the claimant's first name (the first word of the name their SUBMITTED event
 // holds). It carries no note, link, file or wallet.
 func rejectedEmail(c *Claim, d Decider) notifications.ClaimDecisionEmail {
-	first := ""
-	if words := strings.Fields(c.UserName); len(words) > 0 {
-		first = words[0]
-	}
 	return notifications.ClaimDecisionEmail{
-		ClaimNo: c.ClaimNo, FirstName: first, ActivityName: c.ActivityName, Coins: c.Coins,
+		ClaimNo: c.ClaimNo, FirstName: firstName(c.UserName), ActivityName: c.ActivityName, Coins: c.Coins,
 		Reason: c.DecisionReason, DeciderName: d.Name,
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"slices"
 	"sort"
@@ -516,4 +517,142 @@ type sentTo struct{ to []string }
 func (m *sentTo) SendEmail(_ context.Context, to, _, _, _ []string, _, _ string, _ []notifications.EmailAttachment) error {
 	m.to = append(m.to, to...)
 	return nil
+}
+
+// failedClaim sends a claim for the job tests, approves it and fails its payment with code; its current run of failures
+// is set to have begun at since (the clock of the store is not the test's to move).
+func failedClaim(t *testing.T, s *repository.Store, db *sql.DB, code string, since time.Time) *repository.Payment {
+	t.Helper()
+	ctx := context.Background()
+	c, err := s.InsertClaim(ctx, repository.NewClaim{
+		UserEmail: "sam@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
+		Note: "Did it.", WalletAddress: "0xAbC1",
+	}, nil, nil, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p, err := s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@wso2.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code == "" {
+		return p
+	}
+	if _, err := s.MarkFailed(ctx, p.ClaimID, code, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE rw_payments SET failed_since = ? WHERE claim_id = ?`, since.UTC(), p.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The failed-payments digest on MySQL: only payments that have been failing for 24 hours (to the second) are in it; one
+// email a day, whatever the number of runs; none for no such payment, or without an address to send to.
+func TestFailedDigest(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.EnableEmail()
+	ctx := context.Background()
+	captureLogs(t)
+	if err := s.SyncCatalog(ctx, fireMarshal); err != nil {
+		t.Fatal(err)
+	}
+	type digest struct {
+		to, dedupe string
+		items      []notifications.FailedPayment
+		raw        string
+	}
+	digests := func() []digest {
+		t.Helper()
+		rows, err := db.Query(`SELECT to_email, dedupe_key, CAST(payload_json AS CHAR) FROM rw_email_outbox WHERE template = 'payments_failed' ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []digest
+		for rows.Next() {
+			var d digest
+			if err := rows.Scan(&d.to, &d.dedupe, &d.raw); err != nil {
+				t.Fatal(err)
+			}
+			var payload notifications.PaymentsFailedDigest
+			if err := json.Unmarshal([]byte(d.raw), &payload); err != nil {
+				t.Fatal(err)
+			}
+			d.items = payload.Items
+			out = append(out, d)
+		}
+		return out
+	}
+	claimNos := func(d digest) []string {
+		var out []string
+		for _, it := range d.items {
+			out = append(out, it.ClaimNo)
+		}
+		return out
+	}
+	now := time.Date(2027, 3, 5, 3, 0, 0, 0, time.UTC)
+	run := func(to string, clock time.Time) {
+		t.Helper()
+		if err := FailedPaymentsDigest(s, to, func() time.Time { return clock })(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No payment at all, then a payment that is PENDING and one that failed an hour ago: nothing is queued.
+	run("po@wso2.com", now)
+	failedClaim(t, s, db, "", time.Time{})
+	recent := failedClaim(t, s, db, "service_unavailable", now.Add(-time.Hour))
+	run("po@wso2.com", now)
+	if got := digests(); len(got) != 0 {
+		t.Fatalf("a digest was queued with nothing failing for a day: %+v", got)
+	}
+
+	// One payment failing for 30 hours, one for exactly a day, one for a minute short of a day, and one that failed
+	// for 50 hours and was paid since (it is no longer failing).
+	old := failedClaim(t, s, db, "insufficient_funds", now.Add(-30*time.Hour))
+	exactly := failedClaim(t, s, db, "wallet_not_found", now.Add(-24*time.Hour))
+	almost := failedClaim(t, s, db, "rejected", now.Add(-24*time.Hour+time.Minute))
+	paid := failedClaim(t, s, db, "service_unavailable", now.Add(-50*time.Hour))
+	if _, err := s.MarkPaid(ctx, paid.ClaimID, "0xTreasury"); err != nil {
+		t.Fatal(err)
+	}
+
+	run("", now) // nobody to tell
+	if got := digests(); len(got) != 0 {
+		t.Fatalf("a digest was queued with no recipient: %+v", got)
+	}
+	run("po@wso2.com", now)
+	got := digests()
+	if len(got) != 1 {
+		t.Fatalf("%d digests, want 1: %+v", len(got), got)
+	}
+	// The longest-failing first, then the one of exactly a day; not the recent, the almost, or the paid.
+	if d := got[0]; d.to != "po@wso2.com" || d.dedupe != "payments_failed:2027-03-05" || !slices.Equal(claimNos(d), []string{old.ClaimNo, exactly.ClaimNo}) {
+		t.Fatalf("digest = %+v, want to po@wso2.com, dedupe payments_failed:2027-03-05, claims %s and %s", got[0], old.ClaimNo, exactly.ClaimNo)
+	}
+	if it := got[0].items[0]; it.Coins != 5 || it.FailureCode != "insufficient_funds" || !it.FailedSince.Equal(now.Add(-30*time.Hour)) {
+		t.Errorf("first line = %+v", it)
+	}
+	if strings.Contains(got[0].raw, "0xAbC1") || strings.Contains(got[0].raw, "sam@wso2.com") || strings.Contains(got[0].raw, "Sam") {
+		t.Errorf("the payload names the claimant or the wallet: %s", got[0].raw)
+	}
+
+	// Another run the same day queues nothing more, however the clock moved; the next day's does, and by then the
+	// payment that was a minute short of a day is in it.
+	run("po@wso2.com", now)
+	run("po@wso2.com", now.Add(time.Minute))
+	run("po@wso2.com", now.Add(10*time.Hour))
+	if n := len(digests()); n != 1 {
+		t.Fatalf("%d digests after more runs on the same day, want 1", n)
+	}
+	run("po@wso2.com", now.Add(24*time.Hour))
+	got = digests()
+	if len(got) != 2 || got[1].dedupe != "payments_failed:2027-03-06" ||
+		!slices.Equal(claimNos(got[1]), []string{old.ClaimNo, exactly.ClaimNo, almost.ClaimNo, recent.ClaimNo}) {
+		t.Fatalf("digests = %+v, want a second for the next day with all four failing payments (oldest first)", got)
+	}
 }

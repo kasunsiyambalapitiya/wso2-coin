@@ -155,6 +155,7 @@ func run() error {
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
 		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo, payer), repo, blobs),
 		admin:     handler.NewAdminCatalogHandler(repo),
+		payments:  handler.NewPaymentsHandler(repo, payer, coinsClient, treasury, cfg.TreasuryLowBalance),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))
@@ -163,8 +164,8 @@ func run() error {
 	var runner *jobs.Runner
 	if cfg.JobsEnabled {
 		common := notifications.Common{WebURL: cfg.WebURL, ContactEmail: cfg.PeopleOpsEmail}
-		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common}
-		// There is always a job (the outbox retention), so there is always a runner.
+		deps := jobDeps{Repo: repo, Blobs: blobs, InstallID: installID, Sender: mailer, Common: common, Payer: payer}
+		// There is always a job (the outbox retention and the payments), so there is always a runner.
 		jobList := backgroundJobs(cfg, deps)
 		// Job locks get their own pool: a job holds its lock connection while it works on the main pool,
 		// which may be as small as one connection.

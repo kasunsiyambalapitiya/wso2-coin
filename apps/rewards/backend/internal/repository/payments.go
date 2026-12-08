@@ -21,9 +21,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
@@ -36,6 +38,10 @@ const (
 
 // ErrAlreadyPaid refuses a retry of a payment that was paid (409 already_paid).
 var ErrAlreadyPaid = errors.New("payment already paid")
+
+// ErrPaymentInProgress refuses a retry of a payment a sender holds, whose lease has not ended (409
+// payment_in_progress): sending it again now could send the same reference twice at once.
+var ErrPaymentInProgress = errors.New("payment is being sent")
 
 // Payment is the payout of an approved claim, with the claim's own fields the payout and the People Operations list
 // need. Strings are "" for NULL; NextAttemptAt, FailedSince and PaidAt are nil for NULL. Amount and ToAddress are the
@@ -172,8 +178,13 @@ func (s *Store) DuePayments(ctx context.Context, now time.Time, limit int, lease
 
 // LeasePaymentByClaimNo takes the lease on the payment of the claim claimNo for a retry made by hand, until now +
 // lease, and returns it. A claim that does not exist or has no payment is ErrNotFound and a payment that was paid
-// is ErrAlreadyPaid, left as it is. The row is locked while it is read and leased, so a retry and the job do not
-// both take it. The lease does not count an attempt.
+// is ErrAlreadyPaid, left as it is. A PENDING payment whose lease has not ended is being sent (by the approval, the
+// retry job or an earlier retry) and is ErrPaymentInProgress, also left as it is; a PENDING one with no lease or a
+// lease that has ended is taken. A FAILED payment is taken whatever its next_attempt_at: the retry job leases a FAILED
+// row it is retrying without changing its status, so a retry cannot tell that lease from a back-off, and one made while
+// the job sends the same payment sends the same reference twice, which transaction-service answers with one move and one
+// replay. The row is locked while it is read and leased, so two retries do not both take it. The lease does not count
+// an attempt.
 func (s *Store) LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease time.Duration) (*Payment, error) {
 	var out *Payment
 	err := s.inTx(ctx, func(q *store.Queries) error {
@@ -182,10 +193,14 @@ func (s *Store) LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease
 		if err != nil {
 			return notFound(err)
 		}
-		if row.Status == store.RwPaymentsStatusPAID {
+		now := s.now().UTC()
+		switch {
+		case row.Status == store.RwPaymentsStatusPAID:
 			return ErrAlreadyPaid
+		case row.Status == store.RwPaymentsStatusPENDING && row.NextAttemptAt.Valid && row.NextAttemptAt.Time.After(now):
+			return ErrPaymentInProgress
 		}
-		leased := s.now().UTC().Add(lease)
+		leased := now.Add(lease)
 		if err := q.LeasePayments(ctx, store.LeasePaymentsParams{NextAttemptAt: nullTime(&leased), ClaimIds: []string{row.ClaimID}}); err != nil {
 			return err
 		}
@@ -203,23 +218,51 @@ func (s *Store) LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease
 // It touches a row that is not PAID and nothing else, so a second call, or a replica whose lease ran out finishing
 // a transfer another replica already settled, changes nothing and gets the row as it is. An unknown claim is
 // ErrNotFound. It returns the payment as it reads afterwards.
+//
+// The claim_paid email to the claimant is queued in the same transaction, only when this call changed the row, so
+// it exists exactly when the payment was recorded and never twice (nothing while email is off; an address that
+// cannot be used skips the email with a warning once the payment is stored, and never fails the payment).
 func (s *Store) MarkPaid(ctx context.Context, claimID, fromAddress string) (*Payment, error) {
 	var out *Payment
+	var skipped string // the problem with the claimant's address, when the email was skipped
 	err := s.inTx(ctx, func(q *store.Queries) error {
+		skipped = "" // a deadlock retry starts again
 		now := s.now().UTC()
-		if _, err := q.MarkPaymentPaid(ctx, store.MarkPaymentPaidParams{
+		changed, err := q.MarkPaymentPaid(ctx, store.MarkPaymentPaidParams{
 			FromAddress: nullStr(fromAddress), PaidAt: nullTime(&now), UpdatedAt: now, ClaimID: claimID,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
-		var err error
 		out, err = readPayment(ctx, q, claimID)
+		if err != nil || changed == 0 {
+			return err
+		}
+		skipped, err = s.enqueue(ctx, q, notifications.TemplateClaimPaid, out.UserEmail, paidEmail(out), notifications.TemplateClaimPaid+":"+out.ClaimID)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	logSkipped(ctx, notifications.TemplateClaimPaid, skipped) // only now that the payment is stored
 	return out, nil
+}
+
+// paidEmail is the payload of the claim_paid email for the payment p as it reads once paid: the claim, its coins and
+// the wallet they went to (the email shows its last four characters), and the claimant's first name. It carries no
+// note, link or file.
+func paidEmail(p *Payment) notifications.ClaimDecisionEmail {
+	return notifications.ClaimDecisionEmail{
+		ClaimNo: p.ClaimNo, FirstName: firstName(p.UserName), ActivityName: p.ActivityName, Coins: p.Amount, WalletAddress: p.ToAddress,
+	}
+}
+
+// firstName is the first word of a full name, or "" when there is none.
+func firstName(full string) string {
+	if words := strings.Fields(full); len(words) > 0 {
+		return words[0]
+	}
+	return ""
 }
 
 // MarkFailed settles an attempt that did not move the money: one more attempt, FAILED with code, and the next

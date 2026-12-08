@@ -23,6 +23,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/evidence"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/jobs"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -36,23 +37,30 @@ func simple(f func(ctx context.Context) error) func(context.Context, repository.
 // few minutes after the start still takes the job's lock, so replicas starting together do not all run it.
 const firstCleanup = 2 * time.Minute
 
-// jobStore is what the jobs read and write: the evidence cleanup's rows and the email outbox, to send from and to
-// delete from (repository.Store).
+// paymentBatch is how many due payments one run of payment_retry pays. RunDue leases the whole batch for payout.Lease
+// (2 minutes) and pays the rows one after another, each of which can take about 10 seconds when transaction-service
+// is slow, so a larger batch could outlive its own lease. The job runs every minute and payouts are low volume.
+const paymentBatch = 10
+
+// jobStore is what the jobs read and write: the evidence cleanup's rows, the email outbox, to send from and to
+// delete from, and the failing payments the digest reads (repository.Store).
 type jobStore interface {
 	jobs.OrphanStore
 	jobs.OutboxStore
 	jobs.RetentionStore
+	jobs.DigestStore
 }
 
 // jobDeps is what the jobs need: Repo the database, Blobs the evidence container, InstallID the database's install
-// id (the cleanup deletes only under its prefix), Sender the email service (nil when email is not configured) and
-// Common what the emails need besides their payload.
+// id (the cleanup deletes only under its prefix), Sender the email service (nil when email is not configured),
+// Common what the emails need besides their payload and Payer the payout service the retry job runs.
 type jobDeps struct {
 	Repo      jobStore
 	Blobs     *evidence.Client
 	InstallID string
 	Sender    notifications.Sender
 	Common    notifications.Common
+	Payer     *payout.Service
 }
 
 // backgroundJobs is the job table (backend-spec §9):
@@ -63,6 +71,11 @@ type jobDeps struct {
 //     turned off still hold an address and a name, and the 30 days are a promise about them. It takes its own lock.
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
+//   - payment_retry, every minute with its first run a minute after the start, pays the payments that are due (PENDING
+//     or FAILED with their next attempt come, or their lease ended). It exists whenever jobs are on: a payment
+//     recorded by an approval has to be paid whether or not email is set up.
+//   - payments_failed_digest, daily at 03:00 UTC, queues one email to REWARDS_PEOPLE_OPS_EMAIL about the payments
+//     that have been failing for a day (nothing without the address; nothing is queued while email is off).
 //
 // So there is always at least one job. A new job goes here and logs failures through apierror.LogSafe.
 func backgroundJobs(cfg *Config, d jobDeps) []jobs.Job {
@@ -77,5 +90,12 @@ func backgroundJobs(cfg *Config, d jobDeps) []jobs.Job {
 		cleanup := jobs.EvidenceCleanup(d.Repo, d.Blobs, d.InstallID, cfg.Evidence.OrphanTTL, time.Now)
 		list = append(list, jobs.Job{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(cleanup)})
 	}
+	list = append(list,
+		jobs.Job{Name: "payment_retry", Every: time.Minute, FirstAfter: time.Minute, Run: simple(func(ctx context.Context) error {
+			_, err := d.Payer.RunDue(ctx, paymentBatch)
+			return err
+		})},
+		jobs.Job{Name: "payments_failed_digest", Daily: &jobs.Daily{Hour: 3, Loc: time.UTC},
+			Run: simple(jobs.FailedPaymentsDigest(d.Repo, cfg.PeopleOpsEmail, time.Now))})
 	return list
 }

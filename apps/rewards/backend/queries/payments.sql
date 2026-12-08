@@ -48,9 +48,9 @@ ORDER BY next_attempt_at, claim_id LIMIT ? FOR UPDATE SKIP LOCKED;
 UPDATE rw_payments SET next_attempt_at = ? WHERE claim_id IN (sqlc.slice('claim_ids'));
 
 -- name: LockPaymentByClaimNo :one
--- The payment of the claim with this number, locked, for a manual retry. The subquery locks nothing: only the
--- payment's row is.
-SELECT claim_id, status FROM rw_payments
+-- The payment of the claim with this number, locked, for a manual retry, with the lease on it (next_attempt_at), which
+-- says whether a sender holds it. The subquery locks nothing: only the payment's row is.
+SELECT claim_id, status, next_attempt_at FROM rw_payments
 WHERE claim_id = (SELECT id FROM rw_claims WHERE claim_no = ?) FOR UPDATE;
 
 -- name: MarkPaymentPaid :execrows

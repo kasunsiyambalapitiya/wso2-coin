@@ -435,21 +435,22 @@ func (q *Queries) ListPaidPayments(ctx context.Context, arg ListPaidPaymentsPara
 }
 
 const lockPaymentByClaimNo = `-- name: LockPaymentByClaimNo :one
-SELECT claim_id, status FROM rw_payments
+SELECT claim_id, status, next_attempt_at FROM rw_payments
 WHERE claim_id = (SELECT id FROM rw_claims WHERE claim_no = ?) FOR UPDATE
 `
 
 type LockPaymentByClaimNoRow struct {
-	ClaimID string
-	Status  PaymentStatus
+	ClaimID       string
+	Status        PaymentStatus
+	NextAttemptAt sql.NullTime
 }
 
-// The payment of the claim with this number, locked, for a manual retry. The subquery locks nothing: only the
-// payment's row is.
+// The payment of the claim with this number, locked, for a manual retry, with the lease on it (next_attempt_at), which
+// says whether a sender holds it. The subquery locks nothing: only the payment's row is.
 func (q *Queries) LockPaymentByClaimNo(ctx context.Context, claimNo sql.NullString) (LockPaymentByClaimNoRow, error) {
 	row := q.db.QueryRowContext(ctx, lockPaymentByClaimNo, claimNo)
 	var i LockPaymentByClaimNoRow
-	err := row.Scan(&i.ClaimID, &i.Status)
+	err := row.Scan(&i.ClaimID, &i.Status, &i.NextAttemptAt)
 	return i, err
 }
 

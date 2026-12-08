@@ -127,14 +127,20 @@ user assertion in the request context so slog and the clients never import Gin.
   A claim's `payment` is told to the employee as PENDING or PAID only (a FAILED payment shows PENDING), and only for
   an APPROVED claim; the failure code is never in a claim body. Logs carry the claim number, the result and the code,
   never a wallet address, a balance or what transaction-service answered. Payout needs transaction-service with
-  transfer references (wso2-coin #56).
+  transfer references (wso2-coin #56). The `payment_retry` job pays what is due, 10 a run (`RunDue` leases the whole
+  batch for `payout.Lease`, 2 minutes, and pays one after another, so a larger batch could outlive it). People Operations'
+  retry by hand (`PaymentsHandler.Retry`, `LeasePaymentByClaimNo`) takes a FAILED payment or a PENDING one whose lease
+  has ended; a PENDING payment still under a lease is `ErrPaymentInProgress` (409 `payment_in_progress`). `MarkPaid`
+  queues the `claim_paid` email in its own transaction only when it changed the row.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
-- **Jobs.** Three jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
+- **Jobs.** Five jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
   MySQL `GET_LOCK` per job on its own small pool, one replica at a time. `email_outbox` (every 15 seconds) is built
   only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `email_outbox_retention` (hourly) is built
   whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
-  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. The two hourly jobs make their first
+  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. `payment_retry` (every minute, first run
+  a minute after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
+  date>` key) are built whenever jobs are on. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
   always at least one job, and `JOBS_ENABLED=false` turns them all off. A new job goes in `backgroundJobs`, uses the
   per-database lock through the runner and logs failures through `apierror.LogSafe`, as the runner does.

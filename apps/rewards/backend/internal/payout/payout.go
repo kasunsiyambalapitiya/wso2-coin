@@ -288,8 +288,9 @@ func (s *Service) RunDue(ctx context.Context, limit int) (int, error) {
 }
 
 // Retry pays the payment of claim claimNo now, for a retry made by hand. The repository takes its lease and refuses an
-// unknown claim (repository.ErrNotFound) and a payment that was paid (repository.ErrAlreadyPaid); the attempt is the
-// same as the job's, so it looks the reference up first when the payment has been tried before.
+// unknown claim (repository.ErrNotFound), a payment that was paid (repository.ErrAlreadyPaid) and one that is being
+// sent (repository.ErrPaymentInProgress); the attempt is the same as the job's, so it looks the reference up first
+// when the payment has been tried before.
 func (s *Service) Retry(ctx context.Context, claimNo string) (*repository.Payment, error) {
 	p, err := s.store.LeasePaymentByClaimNo(ctx, claimNo, Lease)
 	if err != nil {

@@ -19,6 +19,7 @@ package repository_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -343,6 +345,172 @@ func TestLeasePaymentByClaimNo(t *testing.T) {
 	}
 	if due, err := f.s.DuePayments(ctx, lease, 10, time.Minute); err != nil || len(due) != 2 {
 		t.Fatalf("due when the lease ends = %v, %v; want the two leased", claimIDs(due), err)
+	}
+}
+
+// A manual retry takes only a payment nobody is sending: FAILED (whatever its next attempt), or PENDING whose lease
+// has passed. A PENDING payment still under a lease (the approval's own attempt, the retry job's, or an earlier retry
+// by hand) is ErrPaymentInProgress and is left as it is, so the same reference is never sent twice at once.
+func TestLeasePaymentRefusesAPaymentBeingSent(t *testing.T) {
+	f := newPayFixture(t)
+	ctx := context.Background()
+	underLease, _ := f.approved()     // the approval's attempt holds it until t0+1m
+	passedLease, _ := f.approved()    // the same, but looked at after it ended
+	failedBackoff, fb := f.approved() // FAILED with its next attempt an hour away
+	lost, lp := f.approved()          // PENDING with no lease at all (a row nobody holds)
+
+	f.at(30 * time.Second)
+	before := f.payment(underLease.ID)
+	if p, err := f.s.LeasePaymentByClaimNo(ctx, underLease.ClaimNo, 2*time.Minute); !errors.Is(err, repository.ErrPaymentInProgress) || p != nil {
+		t.Fatalf("PENDING under its lease: %+v, %v; want ErrPaymentInProgress", p, err)
+	}
+	if after := f.payment(underLease.ID); !reflect.DeepEqual(after, before) {
+		t.Errorf("a refused lease changed the row: %+v", after)
+	}
+
+	f.at(10 * time.Minute)
+	if _, err := f.s.MarkFailed(ctx, fb.ClaimID, "service_unavailable", ptr(t0.Add(70*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE rw_payments SET next_attempt_at = NULL WHERE claim_id = ?`, lp.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+	lease := t0.Add(12 * time.Minute)
+	for name, c := range map[string]*repository.Claim{"PENDING with its lease passed": passedLease, "FAILED, next attempt in an hour": failedBackoff,
+		"PENDING with no lease": lost} {
+		p, err := f.s.LeasePaymentByClaimNo(ctx, c.ClaimNo, 2*time.Minute)
+		if err != nil || p.NextAttemptAt == nil || !p.NextAttemptAt.Equal(lease) {
+			t.Errorf("%s: %+v, %v; want it leased until %v", name, p, err, lease)
+		}
+	}
+
+	// What a retry just leased is being sent: a second retry by hand waits, and so does the job's claim.
+	f.at(11 * time.Minute)
+	if p, err := f.s.LeasePaymentByClaimNo(ctx, passedLease.ClaimNo, 2*time.Minute); !errors.Is(err, repository.ErrPaymentInProgress) || p != nil {
+		t.Errorf("a second retry under the first one's lease = %+v, %v; want ErrPaymentInProgress", p, err)
+	}
+	if due, err := f.s.DuePayments(ctx, f.now, 10, time.Minute); err != nil || !reflect.DeepEqual(claimIDs(due), []string{underLease.ID}) {
+		t.Errorf("due under the retry's lease = %v, %v; want only the payment nobody took (the first one)", claimIDs(due), err)
+	}
+}
+
+// The email to the claimant is queued in the transaction that marks the payment PAID, only when that call changed the
+// row: a repeat of MarkPaid, and a failure after the payment, queue nothing. It names the claim, the coins and the
+// wallet the coins went to, and nothing of the claim's evidence. A payment that failed first and was paid later
+// queues it then.
+func TestMarkPaidQueuesEmail(t *testing.T) {
+	f := newPayFixture(t)
+	f.s.EnableEmail()
+	logs := emailLogs(t) // the claims sent below have no approver address: their emails are skipped, with a warning
+	ctx := context.Background()
+	paidRows := func() []outboxRow { return outboxRows(t, f.db, "WHERE template = 'claim_paid'") }
+
+	c, p := f.approved()
+	if rows := paidRows(); len(rows) != 0 {
+		t.Fatalf("the approval queued %+v; only the payment does", rows)
+	}
+	if _, err := f.s.MarkFailed(ctx, p.ClaimID, "insufficient_funds", nil); err != nil {
+		t.Fatal(err)
+	}
+	if rows := paidRows(); len(rows) != 0 {
+		t.Fatalf("a failure queued %+v", rows)
+	}
+
+	if _, err := f.s.MarkPaid(ctx, p.ClaimID, "0xTreasury"); err != nil {
+		t.Fatal(err)
+	}
+	rows := paidRows()
+	if len(rows) != 1 {
+		t.Fatalf("%d claim_paid rows after the payment, want 1: %+v", len(rows), rows)
+	}
+	got := rows[0]
+	if got.To != claimant || got.Status != "PENDING" || got.Dedupe != "claim_paid:"+c.ID {
+		t.Fatalf("row = %+v, want to %s, PENDING, dedupe claim_paid:%s", got, claimant, c.ID)
+	}
+	var payload notifications.ClaimDecisionEmail
+	if err := json.Unmarshal([]byte(got.Payload), &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := notifications.ClaimDecisionEmail{ClaimNo: c.ClaimNo, FirstName: "Sam", ActivityName: c.ActivityName, Coins: c.Coins, WalletAddress: c.WalletAddress}
+	if payload != want {
+		t.Fatalf("payload = %+v, want %+v", payload, want)
+	}
+	for _, private := range []string{"Did it", "credly", "0xTreasury"} {
+		if strings.Contains(got.Payload, private) {
+			t.Errorf("the payload carries %q: %s", private, got.Payload)
+		}
+	}
+
+	// A repeat and a late failure change nothing, so they queue nothing.
+	if _, err := f.s.MarkPaid(ctx, p.ClaimID, "0xTreasury"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.MarkFailed(ctx, p.ClaimID, "service_unavailable", nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(paidRows()); n != 1 {
+		t.Fatalf("%d claim_paid rows after a repeat and a late failure, want 1", n)
+	}
+
+	// Eight settlements of one payment at once (two replicas finishing one transfer): one email.
+	_, q := f.approved()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := f.s.MarkPaid(ctx, q.ClaimID, "0xTreasury"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := len(outboxRows(t, f.db, "WHERE dedupe_key = 'claim_paid:"+q.ClaimID+"'")); n != 1 {
+		t.Fatalf("%d claim_paid rows for the claim after 8 parallel settlements, want 1", n)
+	}
+
+	// An unknown claim is ErrNotFound and queues nothing.
+	if _, err := f.s.MarkPaid(ctx, "0192f3c4-0000-7000-8000-00000000dead", "0xTreasury"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("MarkPaid of an unknown claim: %v", err)
+	}
+	if n := len(paidRows()); n != 2 {
+		t.Fatalf("%d claim_paid rows, want 2 (one per paid claim)", n)
+	}
+	if strings.Contains(logs.String(), "template=claim_paid") {
+		t.Errorf("a claim_paid email was skipped: %s", logs)
+	}
+}
+
+// A claimant whose address the outbox cannot take gets no email, and the payment is recorded all the same; the log
+// names the template and the problem, never the address.
+func TestMarkPaidSkipsAnUnusableAddress(t *testing.T) {
+	f := newPayFixture(t)
+	f.s.EnableEmail()
+	logs := emailLogs(t)
+	_, p := f.approved()
+	if _, err := f.db.Exec(`UPDATE rw_claims SET user_email = 'not an address' WHERE id = ?`, p.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+	paid, err := f.s.MarkPaid(context.Background(), p.ClaimID, "0xTreasury")
+	if err != nil || paid.Status != repository.PaymentPaid {
+		t.Fatalf("MarkPaid = %+v, %v; want the payment recorded", paid, err)
+	}
+	if n := len(outboxRows(t, f.db, "WHERE template = 'claim_paid'")); n != 0 {
+		t.Fatalf("%d claim_paid rows for an unusable address, want none", n)
+	}
+	assertSkipLog(t, logs.String(), "claim_paid", "not an address")
+}
+
+// While email is off nothing is queued, and a payment is marked paid all the same.
+func TestMarkPaidQueuesNothingWhileEmailIsOff(t *testing.T) {
+	f := newPayFixture(t)
+	_, p := f.approved()
+	paid, err := f.s.MarkPaid(context.Background(), p.ClaimID, "0xTreasury")
+	if err != nil || paid.Status != repository.PaymentPaid {
+		t.Fatalf("MarkPaid = %+v, %v", paid, err)
+	}
+	if n := outboxCount(t, f.db); n != 0 {
+		t.Fatalf("%d outbox rows while email is off, want none", n)
 	}
 }
 

@@ -30,8 +30,10 @@ import (
 
 // Template names, as stored in the outbox's template column.
 const (
-	TemplateClaimWaiting  = "claim_waiting"
-	TemplateClaimRejected = "claim_rejected"
+	TemplateClaimWaiting   = "claim_waiting"
+	TemplateClaimRejected  = "claim_rejected"
+	TemplateClaimPaid      = "claim_paid"
+	TemplatePaymentsFailed = "payments_failed"
 )
 
 // Common is what every email needs besides its payload.
@@ -66,6 +68,28 @@ type ClaimDecisionEmail struct {
 	WalletAddress string `json:"walletAddress"`
 }
 
+// FailedPayment is one line of the failed-payments digest: the claim, its coins, the failure code of its last
+// attempt and when its current run of failures began. It holds no name, address or wallet.
+type FailedPayment struct {
+	ClaimNo     string    `json:"claimNo"`
+	Coins       int       `json:"coins"`
+	FailureCode string    `json:"failureCode"`
+	FailedSince time.Time `json:"failedSince"`
+}
+
+// PaymentsFailedDigest is the payload of payments_failed, sent to People Operations once a day while payments have
+// been failing for over a day.
+type PaymentsFailedDigest struct {
+	Items []FailedPayment `json:"items"`
+}
+
+// PaymentsPath is where People Operations works the payments in One WSO2 (plan's call 15).
+const PaymentsPath = "/people-ops/rewards/payments"
+
+// maxDigestRows is how many payments the digest lists; the rest are counted. Payouts are low volume, so a digest
+// this long means the treasury or transaction-service has been down for a day, and the page has the whole list.
+const maxDigestRows = 50
+
 // ApproverClaimPath is where an approver reviews a claim in One WSO2 (plan's call 15).
 func ApproverClaimPath(claimNo string) string { return "/people-ops/rewards/approvals/" + claimNo }
 
@@ -97,6 +121,18 @@ func Render(template string, payload []byte, common Common) (Rendered, error) {
 			return Rendered{}, err
 		}
 		return RenderClaimRejectedEmail(d, common), nil
+	case TemplateClaimPaid:
+		var d ClaimDecisionEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderClaimPaidEmail(d, common), nil
+	case TemplatePaymentsFailed:
+		var d PaymentsFailedDigest
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderPaymentsFailedEmail(d, common), nil
 	default:
 		return Rendered{}, fmt.Errorf("notifications: unknown template %q", template)
 	}
@@ -152,6 +188,49 @@ func RenderClaimRejectedEmail(d ClaimDecisionEmail, c Common) Rendered {
 			"<!-- [GREETING] -->", greeting(d.FirstName),
 			"<!-- [REASON] -->", reasonBox(d.Reason),
 		},
+	})
+}
+
+// RenderClaimPaidEmail tells the employee their coins were paid, naming the wallet by its last four characters.
+func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
+	wallet := "your wallet"
+	if d.WalletAddress != "" {
+		wallet += " " + ShortWallet(d.WalletAddress)
+	}
+	return fill(TemplateClaimPaid, c, page{
+		subject:   "Your Rewards claim " + d.ClaimNo + " was paid",
+		heading:   "Claim paid",
+		link:      c.link(EmployeeClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "View your claim",
+		text: []string{
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+			"<!-- [ACTIVITY] -->", d.ActivityName,
+			"<!-- [COINS] -->", coinsText(d.Coins),
+			"<!-- [WALLET] -->", wallet,
+		},
+		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
+	})
+}
+
+// RenderPaymentsFailedEmail tells People Operations which payments have been failing for over a day, as a table of
+// the first maxDigestRows, and links to the payments page.
+func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
+	var count string
+	switch n := len(d.Items); n {
+	case 0:
+		count = "No Rewards payments are failing."
+	case 1:
+		count = "1 Rewards payment has been failing for over a day."
+	default:
+		count = strconv.Itoa(n) + " Rewards payments have been failing for over a day."
+	}
+	return fill(TemplatePaymentsFailed, c, page{
+		subject:   strings.TrimSuffix(count, "."),
+		heading:   "Payments failing",
+		link:      c.link(PaymentsPath),
+		linkLabel: "Open the payments page",
+		text:      []string{"<!-- [COUNT] -->", count},
+		html:      []string{"<!-- [ITEMS] -->", failedTable(d.Items)},
 	})
 }
 
@@ -246,6 +325,33 @@ func detailsTable(rows [][2]string) string {
 	return b.String()
 }
 
+// failedTable is a table of failing payments, one row each, the first maxDigestRows of them and a line for the
+// rest. A failure code is shown as words ("insufficient funds"); nothing in a row names a person or a wallet.
+func failedTable(items []FailedPayment) string {
+	if len(items) == 0 {
+		return ""
+	}
+	const cell = `padding:8px 14px; vertical-align:top;`
+	var b strings.Builder
+	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">`)
+	b.WriteString(`<tr style="` + mutedStyle + `"><td style="` + cell + `">Claim</td><td style="` + cell + `">Coins</td>` +
+		`<td style="` + cell + `">Reason</td><td style="` + cell + `">Failing since</td></tr>`)
+	for _, it := range items[:min(len(items), maxDigestRows)] {
+		since := ""
+		if !it.FailedSince.IsZero() {
+			since = it.FailedSince.UTC().Format("2 Jan 2006 15:04") + " UTC"
+		}
+		fmt.Fprintf(&b, `<tr><td style="%[1]s font-weight:bold;">%[2]s</td><td style="%[1]s">%[3]s</td><td style="%[1]s">%[4]s</td><td style="%[1]s">%[5]s</td></tr>`,
+			cell, escapeHTML(it.ClaimNo), escapeHTML(coinsText(it.Coins)),
+			escapeHTML(strings.ReplaceAll(it.FailureCode, "_", " ")), escapeHTML(since))
+	}
+	b.WriteString(`</table>`)
+	if more := len(items) - maxDigestRows; more > 0 {
+		b.WriteString(`<p style="` + paraStyle + `">` + escapeHTML("and "+strconv.Itoa(more)+" more are on the payments page.") + `</p>`)
+	}
+	return b.String()
+}
+
 // reasonBox shows the decider's reason with its line breaks, or nothing when there is none.
 func reasonBox(reason string) string {
 	if strings.TrimSpace(reason) == "" {
@@ -279,7 +385,7 @@ var templates = loadTemplates()
 func loadTemplates() map[string]string {
 	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
 	out := make(map[string]string)
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed} {
 		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
 	}
 	return out

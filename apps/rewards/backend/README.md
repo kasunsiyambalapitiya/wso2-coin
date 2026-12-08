@@ -22,18 +22,18 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`, and the treasury wallet: `/wallets/master/balance`, `/wallets/master/transfer`, `/transactions/{reference}`, `PUT /fake/treasury-balance`), HR Entity GraphQL, email-service (`POST /send-email`, and `GET /sent` for the last 50 emails it was given) and a token endpoint, on `127.0.0.1:8081` |
 | `cmd/seed` | `make seed`: loads the 16 activities of design §4 into an empty catalog, and does nothing to a catalog that has any category row, a retired one included (it prints `catalog: not empty, seed skipped`), so it never undoes a manager's edit; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, `POST /approvals/claims/{claimNo}/approval`, and the catalog management routes under `/admin` (`AdminCatalogHandler`); `NoStore` |
+| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, `POST /approvals/claims/{claimNo}/approval`, the catalog management routes under `/admin` (`AdminCatalogHandler`) and the People Operations payments under `/admin` (`PaymentsHandler`: the list, a retry by hand and the treasury); `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`), the treasury's `Transfer` (idempotent on its reference), `Transaction` (a lookup by reference), `MasterBalance` and `Treasury` (the master wallet's address), and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
 | `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SeedCatalog` (`SyncCatalog` is the same writes without the empty check, for test fixtures), the catalog management (`AdminCatalog`, `CatalogAudit`, `CreateCategory` and its two siblings, `UpdateCategory` and its two siblings, `MoveCatalogItem`, `RetireCatalogItem`, `RestoreCatalogItem`, `DeleteCatalogItem`), the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the approval transaction (`ApproveClaim`: the same `decide`, then the claim's payment row) and the payments (`rw_payments`: `DuePayments`, `LeasePaymentByClaimNo`, `MarkPaid`, `MarkFailed`, `PaymentsForClaims`, `ListPayments`, `FailedPaymentsSince`), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`, the field rules `CheckCategory`, `CheckSubcategory` and `CheckActivity`, and the id slugs `Slug` and `SlugCandidate`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`), rejects one (`Reject`) and approves one and pays it (`Approve`) |
-| `internal/payout` | Pays an approved claim from the treasury, once per claim: the transfer reference (`Reference`), the pinned-wallet check (`TreasuryGuard`), one attempt (`Pay`), the due payments (`RunDue`), a retry by hand (`Retry`), and the failure codes and their back-off |
+| `internal/payout` | Pays an approved claim from the treasury, once per claim: the transfer reference (`Reference`), the pinned-wallet check (`TreasuryGuard`), one attempt (`Pay`), the due payments (`RunDue`, what the `payment_retry` job runs), a retry by hand (`Retry`), and the failure codes and their back-off |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
 | `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
-| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it), `Outbox`, the email sender every 15 seconds, `OutboxRetention`, the hourly delete of settled emails, and `EvidenceCleanup`, the hourly cleanup (see Background jobs) |
-| `internal/notifications` | The email-service client (`NewEmailClient`, `SendEmail`, `Health`), the debug redirect (`WithDebugRedirect`) and Rewards' two email templates (`Render`); copied from the Swag Store, with Rewards' changes (see CLAUDE.md) |
+| `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it), `Outbox`, the email sender every 15 seconds, `OutboxRetention`, the hourly delete of settled emails, `EvidenceCleanup`, the hourly cleanup, and `FailedPaymentsDigest`, the daily email about payments that keep failing (see Background jobs) |
+| `internal/notifications` | The email-service client (`NewEmailClient`, `SendEmail`, `Health`), the debug redirect (`WithDebugRedirect`) and Rewards' four email templates (`Render`); copied from the Swag Store, with Rewards' changes (see CLAUDE.md) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
 
 ## Developer guide
@@ -120,7 +120,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
 | `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -129,7 +129,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
-| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent and no contact is shown |
+| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host |
@@ -193,7 +193,7 @@ admin endpoint reads the token again; the roles `GET /users/me` returns are a co
 
 | Role (`roles` in `/users/me`) | Held by a member of | What it reaches |
 |---|---|---|
-| `people_ops` | a group of `AUTH_PEOPLE_OPS_GROUPS` | `GET /approvals/waiting`; any claim but their own to open and reject; the queue holds the People Operations claims and the House claims of a House with no group |
+| `people_ops` | a group of `AUTH_PEOPLE_OPS_GROUPS` | `GET /approvals/waiting`; any claim but their own to open and reject; the queue holds the People Operations claims and the House claims of a House with no group; the payments: `GET /admin/payments`, `POST /admin/payments/{claimNo}/retry` and `GET /admin/treasury` |
 | `catalog_manager` | a group of `AUTH_CATALOG_MANAGER_GROUPS` | The `manage_catalog` permission: `GET /admin/catalog`, its audit, and the catalog writes under `/admin` (see Catalog management) |
 | `house_organizer` | a group of a House in `REWARDS_HOUSE_APPROVER_GROUPS` | That House's claims in their queue (`organizedHouseIds` lists the House ids) |
 
@@ -267,6 +267,9 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `POST /admin/activities/{id}/retirement` | Takes an activity off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `automatic_activity` | 60 a minute (`admin`) |
 | `POST /admin/activities/{id}/restoration` | Puts a retired activity back, `{version}`: 204; 404; 409 `version_conflict`, `parent_retired` or `automatic_activity` | 60 a minute (`admin`) |
 | `DELETE /admin/activities/{id}` | Removes an activity no claim used, `?version=`: 204; 404; 409 `version_conflict`, `in_use` or `automatic_activity` | 60 a minute (`admin`) |
+| `GET /admin/payments` | The payments, for People Operations only (403 without the group): the open ones (`PENDING` and `FAILED`) oldest first, or `?status=PENDING`, `FAILED` or `PAID` (newest first), with `?limit=&offset=`, as `{items, total, counts}` (`counts` has the three statuses); 400 for another status | |
+| `POST /admin/payments/{claimNo}/retry` | One attempt to pay the claim's payment now, People Operations only; answers the `AdminPayment` after the attempt (200 also when it failed again, with its `failureCode`); 400 for a bad claim number; 404; 409 `already_paid` or `payment_in_progress` (a sender holds it: try again in a minute) | 60 a minute (`admin`) |
+| `GET /admin/treasury` | The treasury wallet, People Operations only: `{walletAddress, balance, lowBalanceThreshold, low, pinState}`; `balance` is null unless `pinState` is `ok`; 503 `coins_unavailable` | |
 
 ### Details
 
@@ -391,8 +394,22 @@ the treasury, to the claim's wallet and for the claim's coins; any other transfe
 `insufficient_funds`, `wallet_not_found`, `treasury_mismatch`, `treasury_unavailable`, `not_registered`,
 `reference_conflict`, `service_unavailable` or `rejected`. `wallet_not_found`, `reference_conflict` and `rejected` wait for
 a person; the rest are tried again after 1 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours
-(the retry job comes with the People Operations payments page). Every outcome is logged as `payout_result` with the claim
+(the `payment_retry` job, below). Every outcome is logged as `payout_result` with the claim
 number, the result, the attempt number and the failure code, never a wallet address, a balance or a body.
+
+**Payments for People Operations.** `GET /admin/payments` lists the payments for People Operations: the open ones oldest first, with each one's
+claimant, wallet, coins, status, failure code, attempts, next attempt and when the current run of failures began; `counts` has the three
+statuses whatever the list is narrowed to. `POST /admin/payments/{claimNo}/retry` makes one attempt now (the same attempt as the job's, on a
+context that outlives the request) and answers the payment as the attempt left it; a payment that failed again is still a 200. The retry refuses
+a payment that was paid (409 `already_paid`) and one a sender holds (409 `payment_in_progress`, "This payment is being sent. Try again in a
+minute."): the approval's own attempt, the job's batch and an earlier retry hold a `PENDING` payment under a lease of 2 minutes (`payout.Lease`),
+and a retry that took it meanwhile could send the same reference twice at once. (transaction-service answers that with one move and one replay,
+so no coins are lost, but the retry would report a confusing result.) A `FAILED` payment is always taken: the job also holds the lease on a
+`FAILED` row it is retrying without changing its status, which a retry cannot tell from a back-off, so a retry made in those seconds sends the
+same reference twice, and the second is a replay. `GET /admin/treasury` shows the pinned wallet, its balance and `low` (the balance is under
+`REWARDS_TREASURY_LOW_BALANCE`; always false for 0), and `pinState` (the guard's state). The balance is returned only while the guard is `ok`
+and transaction-service reports the pinned wallet; if it reports another one, `pinState` is `mismatch` and there is no balance. The page's
+routes are `permPeopleOps`; the retry shares the `admin` bucket. The email link to the page is `/people-ops/rewards/payments`.
 
 ### The local fakes
 
@@ -479,18 +496,20 @@ a retired item, a `PUT` of the values the item has) log none.
 
 ## Emails
 
-Rewards sends two emails through the infra email-service (`POST /send-email`). Both are plain and short, carry no
-attachment, and carry no evidence content: no note, no link, no file, no wallet. The links in them are
-`REWARDS_WEB_URL` plus a path.
+Rewards sends four emails through the infra email-service (`POST /send-email`). They are plain and short, carry no
+attachment, and carry no evidence content: no note, no link, no file. The only part of a wallet in one is the last four
+characters in `claim_paid`. The links in them are `REWARDS_WEB_URL` plus a path.
 
 | Template | When | To | What it says |
 |---|---|---|---|
 | `claim_waiting` | A claim is sent | The approver it is routed to | The claim number, the employee, the activity, the coins and the date completed; why this approver got it (their lead, named organizer, People Operations or a House claim); a link to review it |
 | `claim_rejected` | A claim is rejected | The employee who sent it | The claim, the decider's name and the reason; a link to the claim |
+| `claim_paid` | A payment is recorded as paid | The employee who sent the claim | The claim, its coins and the last four characters of the wallet they went to ("We paid 10 coins … to your wallet …8F3A"); a link to the claim |
+| `payments_failed` | Daily at 03:00 UTC, when payments have been failing for over a day (`payments_failed_digest`) | `REWARDS_PEOPLE_OPS_EMAIL` | Each such payment's claim number, coins, failure code and the time its failures began (the first 50, and a count of the rest), and a link to `/people-ops/rewards/payments`; no name, address or wallet |
 
 **Recipients.** A claim to a lead or a named organizer is emailed to that person. A People Operations claim goes to
 `REWARDS_PEOPLE_OPS_EMAIL`. A House claim goes to its House's address in `REWARDS_HOUSE_APPROVER_EMAILS` when the
-House has an approver group, and to the People Operations address otherwise. The rejection goes to the employee.
+House has an approver group, and to the People Operations address otherwise. The rejection and the payment go to the employee, the digest to People Operations.
 Every email is sent from `EMAIL_FROM_ADDRESS`, with `REWARDS_PEOPLE_OPS_EMAIL` as its Reply-To and as the "Something
 wrong?" contact (left out when unset). Addresses are stored trimmed and lower-cased. An address that is missing or
 not one plain ASCII address of at most 320 characters is skipped: the claim or the rejection still goes through, and
@@ -506,8 +525,9 @@ email is off never gets an email, and no backlog is built to go out when it is s
 `REWARDS_PEOPLE_OPS_EMAIL` or a House with an approver group and no address.
 
 **Delivery.** An email is a row in `rw_email_outbox`, written in the transaction of the change that causes it (a new
-claim, a rejection), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
-key (`claim_waiting:<claim id>`) keeps a replayed step from queuing it twice. The `email_outbox` job sends the rows
+claim, a rejection, a payment recorded as paid), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
+key (`claim_waiting:<claim id>`, `claim_rejected:<claim id>`, `claim_paid:<claim id>`, `payments_failed:<UTC date>`) keeps a replayed step from queuing it twice. The payment's email is queued only by the
+call that changed the row to `PAID`, so a second settlement of one payment (two replicas finishing one transfer) queues none. The `email_outbox` job sends the rows
 (see Background jobs): a failed send is retried after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours, and the
 sixth failure is final (`FAILED`, with its reason: an HTTP status, a MySQL error number or the transport error text,
 never the service's reply). Only a send that was made counts as a failure: a row the job did not get to in a run
@@ -543,11 +563,12 @@ seconds, and read them there.
 
 ## Background jobs
 
-Three jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
+Five jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
 is set, so there is a sender). `email_outbox_retention` runs hourly, whenever jobs are on, with or without email.
-`evidence_cleanup` runs hourly, where evidence storage is set up. The two hourly jobs make their first run two minutes
+`evidence_cleanup` runs hourly, where evidence storage is set up. `payment_retry` runs every minute and
+`payments_failed_digest` daily at 03:00 UTC, whenever jobs are on. The two hourly jobs make their first run two minutes
 after the replica starts (Stage redeploys more often than hourly, so an hourly first tick might never come; that run
-takes the job's lock too). So with `JOBS_ENABLED` on there is always at least the retention, and `JOBS_ENABLED=false`
+takes the job's lock too). So with `JOBS_ENABLED` on there is always at least the retention and the two payment jobs, and `JOBS_ENABLED=false`
 turns all of them off on a replica. A MySQL `GET_LOCK` per job, taken on a connection from a small pool of its own,
 lets one replica run it at a time; `rw_job_state` keeps the last run and its status. MySQL user locks belong to the
 server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`): environments
@@ -578,6 +599,27 @@ row is never deleted, however old. It is a job of its own, with its own lock, so
 on, off or down. 500 an hour is 12,000 a day, far more than Rewards queues. It scans the table once an hour and
 needs no index for that. Its log line, `outbox_pruned`, carries `deleted`, a count,
 and is written only when something was deleted.
+
+### payment_retry
+
+Every minute (its first run a minute after the start), `RunDue` takes up to 10 due payments, `PENDING` or `FAILED` whose
+`next_attempt_at` has come (the longest overdue first, `FOR UPDATE SKIP LOCKED`), leases them for 2 minutes and pays them one after
+another, each as `Pay` does (the treasury check, a lookup of the reference when the payment was tried before, then the transfer). The
+batch is 10 and not more because every payment can take about 10 seconds when transaction-service is slow, and a batch that outlives its
+lease could be taken again by another replica; the job runs every minute and payouts are low volume. A payment that does not go through
+is `FAILED` with its code and its next attempt (1 minute, 5 minutes, 15 minutes, 1 hour, 3 hours, 6 hours, then every 12 hours; a
+`wallet_not_found`, `reference_conflict` or `rejected` waits for a person). A payment whose outcome could not be recorded is logged
+(`payout_unsettled`, by claim number) and keeps its lease, so it comes due again; the run then ends failed. The outcomes are logged by
+`payout` (`payout_result`), never with a wallet, a balance or a body.
+
+### payments_failed_digest
+
+Daily at 03:00 UTC (a replica that starts after 03:00 and has not run it today runs it once), it reads the `FAILED` payments whose
+current run of failures began 24 hours ago or earlier (`failed_since`) and queues one `payments_failed` email to
+`REWARDS_PEOPLE_OPS_EMAIL`, with the dedupe key `payments_failed:<UTC date>`, so a second run the same day (or another replica) queues
+no second one. It queues nothing when no payment has been failing that long, when `REWARDS_PEOPLE_OPS_EMAIL` is unset, and (as for every
+email) while email is off. A payment that is paid, or that fails for the first time, is not in it. The log line `payments_failed_digest`
+carries the number of payments.
 
 ### evidence_cleanup
 
@@ -673,7 +715,7 @@ first deploy, and again for each environment:
   database user needs `SELECT`, `INSERT` and `UPDATE` on `rw_payments` (an approval inserts the payment and the payout
   updates it; nothing deletes one), or an approval is a 500 and a payment is never recorded as paid. Set
   `REWARDS_TREASURY_WALLET_ADDRESS` to Rewards' master wallet and `REWARDS_TREASURY_LOW_BALANCE`; the service refuses to
-  start without the address. **Payout requires transaction-service with transfer references (wso2-coin #56) merged and
+  start without the address. The payments page, the retry job and the digest need no more than the table (`SELECT` and `UPDATE`); the paid email needs `INSERT` on `rw_email_outbox`, which the email setup above already gives. **Payout requires transaction-service with transfer references (wso2-coin #56) merged and
   deployed**: without it a transfer is not idempotent on its reference, so deploy this only after it. The shared OAuth2
   app must be Rewards' own client for the master wallet, and `GET /health/dependencies` must say `treasury: ok` before
   the first approval; `mismatch` means the address is not the wallet transaction-service maps to Rewards.
