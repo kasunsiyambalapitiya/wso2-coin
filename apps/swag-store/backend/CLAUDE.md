@@ -60,9 +60,13 @@ request context so slog and the clients never import Gin.
 - `CURSOR` is a MySQL reserved word: the job cursor column is `job_cursor`.
 - `swag_stock_alerts.pending_variant_id` is a generated column; the unique key on it allows one pending
   alert per user and variant.
-- Upstream clients (`coins`, `hr`, `notifications`) set `CheckRedirect: httpsec.RefuseRedirects` on both the
-  token client and the returned client (oauth2 does not copy it), so no redirect carries the bearer or the
-  user assertion to another origin; a 3xx takes the non-2xx path.
+- Upstream clients (`coins`, `hr`, `notifications`) are built with `httpsec.NewBearerClient`, never with x/oauth2's
+  `Config.Client`: oauth2's token source holds `context.Background()`, so a stalled token endpoint outlasts a
+  cancelled call (a shutdown) until the token call's own timeout. `NewBearerClient` keeps the token while valid,
+  fetches a new one on the call's context inside the client's timeout, and refuses redirects on the token call and
+  the service call, so none carries the client credentials, the bearer or the user assertion to another origin (a 3xx
+  takes the non-2xx path). A refused token fetch is returned as `token endpoint returned <status> (<code>)`, with no
+  response body or error_description: the store logs upstream errors as they are.
 - Integration tests skip unless `SWAG_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `repository`, `checkout` or `migrations`.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.

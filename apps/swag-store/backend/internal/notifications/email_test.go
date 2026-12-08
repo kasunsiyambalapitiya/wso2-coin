@@ -282,3 +282,92 @@ func TestEmailTokenEndpointRedirectIsNotFollowed(t *testing.T) {
 		t.Fatalf("the token redirect target was hit %d times", hits.Load())
 	}
 }
+
+// hangingTokenEndpoint answers nothing until the caller gives up, and counts the calls it got.
+func hangingTokenEndpoint(t *testing.T) (url string, calls *atomic.Int32) {
+	t.Helper()
+	calls = new(atomic.Int32)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	return srv.URL, calls
+}
+
+// The token is fetched on the send's context: a send that is cancelled (the outbox run, at a shutdown) stops waiting
+// for a stalled token endpoint at once, where the token source's own context (Background) kept it waiting for the
+// token call's whole timeout. The service is never called without a token.
+func TestSendEmailStopsWaitingForTheTokenWhenCancelled(t *testing.T) {
+	tokenURL, calls := hangingTokenEndpoint(t)
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the email service was called without a token")
+	}))
+	defer svc.Close()
+	c := NewEmailClient(EmailConfig{BaseURL: svc.URL, TokenURL: tokenURL, ClientID: "c", ClientSecret: "s",
+		FromAddress: "store@wso2.com", Timeout: time.Minute})
+
+	cctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	begun := time.Now()
+	err := c.SendEmail(cctx, []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
+	took := time.Since(begun)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want it to wrap context.Canceled", err)
+	}
+	if took > 2*time.Second {
+		t.Fatalf("the send took %v after its context was cancelled, want it to stop at once (the token call's timeout is %v)", took, tokenFetchTimeout)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("token endpoint calls = %d, want the one that was cut off", calls.Load())
+	}
+}
+
+// A stalled token fetch is bounded by the email timeout too, where it is shorter than the token call's own: the
+// client's Timeout covers the whole send, the token call included.
+func TestSendEmailTokenFetchIsBoundedByTheEmailTimeout(t *testing.T) {
+	tokenURL, _ := hangingTokenEndpoint(t)
+	c := NewEmailClient(EmailConfig{BaseURL: "http://127.0.0.1:1", TokenURL: tokenURL, ClientID: "c", ClientSecret: "s",
+		FromAddress: "store@wso2.com", Timeout: 200 * time.Millisecond})
+	begun := time.Now()
+	err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
+	took := time.Since(begun)
+	if err == nil {
+		t.Fatal("a send with no token was accepted")
+	}
+	if took > 2*time.Second {
+		t.Fatalf("the send took %v, want it cut off by the 200ms email timeout, not the token call's %v", took, tokenFetchTimeout)
+	}
+}
+
+// A valid token is kept: three sends fetch it once.
+func TestEmailTokenIsReusedWhileValid(t *testing.T) {
+	var tokens atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			tokens.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer svc-token" {
+			t.Errorf("Authorization = %q", got)
+		}
+		_, _ = io.WriteString(w, `{"status":"sent"}`)
+	}))
+	defer srv.Close()
+	c := NewEmailClient(EmailConfig{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s",
+		FromAddress: "store@wso2.com", Timeout: 5 * time.Second})
+	for range 3 {
+		if err := c.SendEmail(context.Background(), []string{"to@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := tokens.Load(); got != 1 {
+		t.Errorf("token fetches = %d, want 1", got)
+	}
+}

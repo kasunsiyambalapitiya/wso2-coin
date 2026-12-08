@@ -15,8 +15,9 @@
 // under the License.
 
 // Package httpsec guards calls to upstream services: every base URL must be
-// https, except a loopback host used for local fakes, and no call follows a
-// redirect.
+// https, except a loopback host used for local fakes, no call follows a
+// redirect, and a client that calls with a client-credentials bearer token
+// fetches the token on the call's own context (NewBearerClient).
 package httpsec
 
 import (
