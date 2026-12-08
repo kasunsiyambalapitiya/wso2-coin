@@ -176,18 +176,25 @@ func doGraphQL[T any](ctx context.Context, hc *http.Client, endpoint, query stri
 	return env.Data, nil
 }
 
-// fetchTimeout is how long a shared fetch may run: the fetcher's own timeout when it has one (the Client),
-// else defaultTimeout.
-func fetchTimeout(f any) time.Duration {
-	if t, ok := f.(interface{ Timeout() time.Duration }); ok && t.Timeout() > 0 {
-		return t.Timeout()
-	}
-	return defaultTimeout
-}
-
 // Fetcher is what Cache wraps (the Client, or a fake in tests).
 type Fetcher interface {
 	GetEmployee(ctx context.Context, email string) (*Employee, error)
+}
+
+// timeouter is the optional second method of a Fetcher: how long one call may take. The Client has it. A
+// wrapper around the Client (a metrics or retry decorator, say) must forward it, or the Cache falls back to
+// defaultTimeout.
+type timeouter interface{ Timeout() time.Duration }
+
+var _ timeouter = (*Client)(nil)
+
+// fetchTimeout is how long a shared fetch may run: the fetcher's own timeout when it has one (the Client),
+// else defaultTimeout.
+func fetchTimeout(f Fetcher) time.Duration {
+	if t, ok := f.(timeouter); ok && t.Timeout() > 0 {
+		return t.Timeout()
+	}
+	return defaultTimeout
 }
 
 // Cache keeps HR answers for ttl, keyed by lower-cased email. Concurrent

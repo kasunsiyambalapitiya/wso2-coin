@@ -48,67 +48,71 @@ const deleteEventKeyByClaim = `-- name: DeleteEventKeyByClaim :exec
 DELETE FROM rw_claim_event_keys WHERE claim_id = ?
 `
 
-// Frees the hackathon name a withdrawn claim held, so it can be claimed again (design §5.9).
+// Frees the hackathon name a withdrawn or rejected claim held, so it can be claimed again (design §5.9).
 func (q *Queries) DeleteEventKeyByClaim(ctx context.Context, claimID string) error {
 	_, err := q.db.ExecContext(ctx, deleteEventKeyByClaim, claimID)
 	return err
 }
 
 const getClaim = `-- name: GetClaim :one
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE id = ?
+SELECT c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.id = ?
 `
 
-func (q *Queries) GetClaim(ctx context.Context, id string) (Claim, error) {
+type GetClaimRow struct {
+	Claim    Claim
+	UserName sql.NullString
+}
+
+// Every read of a claim fills user_name, the claimant's name, from the claim's SUBMITTED event (NULL when it was
+// sent with no name): the claim has no column for it. A claim has one SUBMITTED event, written with it.
+func (q *Queries) GetClaim(ctx context.Context, id string) (GetClaimRow, error) {
 	row := q.db.QueryRowContext(ctx, getClaim, id)
-	var i Claim
+	var i GetClaimRow
 	err := row.Scan(
-		&i.ID,
-		&i.Seq,
-		&i.ClaimNo,
-		&i.UserEmail,
-		&i.UserID,
-		&i.ClientRequestID,
-		&i.ActivityID,
-		&i.ActivityName,
-		&i.CategoryName,
-		&i.SubcategoryName,
-		&i.Coins,
-		&i.ApproverKind,
-		&i.ApproverEmail,
-		&i.ApproverName,
-		&i.HouseID,
-		&i.HouseName,
-		&i.EventName,
-		&i.EventKey,
-		&i.DateCompleted,
-		&i.Note,
-		&i.WalletAddress,
-		&i.CountsTowardLimit,
-		&i.OrganizerEmail,
-		&i.Status,
-		&i.DecisionReason,
-		&i.DecidedByEmail,
-		&i.DecidedByName,
-		&i.DecidedAt,
-		&i.Version,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.Claim.ID,
+		&i.Claim.Seq,
+		&i.Claim.ClaimNo,
+		&i.Claim.UserEmail,
+		&i.Claim.UserID,
+		&i.Claim.ClientRequestID,
+		&i.Claim.ActivityID,
+		&i.Claim.ActivityName,
+		&i.Claim.CategoryName,
+		&i.Claim.SubcategoryName,
+		&i.Claim.Coins,
+		&i.Claim.ApproverKind,
+		&i.Claim.ApproverEmail,
+		&i.Claim.ApproverName,
+		&i.Claim.HouseID,
+		&i.Claim.HouseName,
+		&i.Claim.EventName,
+		&i.Claim.EventKey,
+		&i.Claim.DateCompleted,
+		&i.Claim.Note,
+		&i.Claim.WalletAddress,
+		&i.Claim.CountsTowardLimit,
+		&i.Claim.OrganizerEmail,
+		&i.Claim.Status,
+		&i.Claim.DecisionReason,
+		&i.Claim.DecidedByEmail,
+		&i.Claim.DecidedByName,
+		&i.Claim.DecidedAt,
+		&i.Claim.Version,
+		&i.Claim.CreatedAt,
+		&i.Claim.UpdatedAt,
+		&i.UserName,
 	)
 	return i, err
 }
 
 const getClaimByNo = `-- name: GetClaimByNo :one
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE user_email = ? AND claim_no = ?
+SELECT c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.user_email = ? AND c.claim_no = ?
 `
 
 type GetClaimByNoParams struct {
@@ -116,53 +120,57 @@ type GetClaimByNoParams struct {
 	ClaimNo   sql.NullString
 }
 
+type GetClaimByNoRow struct {
+	Claim    Claim
+	UserName sql.NullString
+}
+
 // The caller's claim with this number. Someone else's claim and an unknown number are the same no row.
-func (q *Queries) GetClaimByNo(ctx context.Context, arg GetClaimByNoParams) (Claim, error) {
+func (q *Queries) GetClaimByNo(ctx context.Context, arg GetClaimByNoParams) (GetClaimByNoRow, error) {
 	row := q.db.QueryRowContext(ctx, getClaimByNo, arg.UserEmail, arg.ClaimNo)
-	var i Claim
+	var i GetClaimByNoRow
 	err := row.Scan(
-		&i.ID,
-		&i.Seq,
-		&i.ClaimNo,
-		&i.UserEmail,
-		&i.UserID,
-		&i.ClientRequestID,
-		&i.ActivityID,
-		&i.ActivityName,
-		&i.CategoryName,
-		&i.SubcategoryName,
-		&i.Coins,
-		&i.ApproverKind,
-		&i.ApproverEmail,
-		&i.ApproverName,
-		&i.HouseID,
-		&i.HouseName,
-		&i.EventName,
-		&i.EventKey,
-		&i.DateCompleted,
-		&i.Note,
-		&i.WalletAddress,
-		&i.CountsTowardLimit,
-		&i.OrganizerEmail,
-		&i.Status,
-		&i.DecisionReason,
-		&i.DecidedByEmail,
-		&i.DecidedByName,
-		&i.DecidedAt,
-		&i.Version,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.Claim.ID,
+		&i.Claim.Seq,
+		&i.Claim.ClaimNo,
+		&i.Claim.UserEmail,
+		&i.Claim.UserID,
+		&i.Claim.ClientRequestID,
+		&i.Claim.ActivityID,
+		&i.Claim.ActivityName,
+		&i.Claim.CategoryName,
+		&i.Claim.SubcategoryName,
+		&i.Claim.Coins,
+		&i.Claim.ApproverKind,
+		&i.Claim.ApproverEmail,
+		&i.Claim.ApproverName,
+		&i.Claim.HouseID,
+		&i.Claim.HouseName,
+		&i.Claim.EventName,
+		&i.Claim.EventKey,
+		&i.Claim.DateCompleted,
+		&i.Claim.Note,
+		&i.Claim.WalletAddress,
+		&i.Claim.CountsTowardLimit,
+		&i.Claim.OrganizerEmail,
+		&i.Claim.Status,
+		&i.Claim.DecisionReason,
+		&i.Claim.DecidedByEmail,
+		&i.Claim.DecidedByName,
+		&i.Claim.DecidedAt,
+		&i.Claim.Version,
+		&i.Claim.CreatedAt,
+		&i.Claim.UpdatedAt,
+		&i.UserName,
 	)
 	return i, err
 }
 
 const getClaimByRequest = `-- name: GetClaimByRequest :one
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE user_email = ? AND client_request_id = ?
+SELECT c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.user_email = ? AND c.client_request_id = ?
 `
 
 type GetClaimByRequestParams struct {
@@ -170,42 +178,48 @@ type GetClaimByRequestParams struct {
 	ClientRequestID string
 }
 
+type GetClaimByRequestRow struct {
+	Claim    Claim
+	UserName sql.NullString
+}
+
 // The caller's claim sent with this clientRequestId: the replay of a send.
-func (q *Queries) GetClaimByRequest(ctx context.Context, arg GetClaimByRequestParams) (Claim, error) {
+func (q *Queries) GetClaimByRequest(ctx context.Context, arg GetClaimByRequestParams) (GetClaimByRequestRow, error) {
 	row := q.db.QueryRowContext(ctx, getClaimByRequest, arg.UserEmail, arg.ClientRequestID)
-	var i Claim
+	var i GetClaimByRequestRow
 	err := row.Scan(
-		&i.ID,
-		&i.Seq,
-		&i.ClaimNo,
-		&i.UserEmail,
-		&i.UserID,
-		&i.ClientRequestID,
-		&i.ActivityID,
-		&i.ActivityName,
-		&i.CategoryName,
-		&i.SubcategoryName,
-		&i.Coins,
-		&i.ApproverKind,
-		&i.ApproverEmail,
-		&i.ApproverName,
-		&i.HouseID,
-		&i.HouseName,
-		&i.EventName,
-		&i.EventKey,
-		&i.DateCompleted,
-		&i.Note,
-		&i.WalletAddress,
-		&i.CountsTowardLimit,
-		&i.OrganizerEmail,
-		&i.Status,
-		&i.DecisionReason,
-		&i.DecidedByEmail,
-		&i.DecidedByName,
-		&i.DecidedAt,
-		&i.Version,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.Claim.ID,
+		&i.Claim.Seq,
+		&i.Claim.ClaimNo,
+		&i.Claim.UserEmail,
+		&i.Claim.UserID,
+		&i.Claim.ClientRequestID,
+		&i.Claim.ActivityID,
+		&i.Claim.ActivityName,
+		&i.Claim.CategoryName,
+		&i.Claim.SubcategoryName,
+		&i.Claim.Coins,
+		&i.Claim.ApproverKind,
+		&i.Claim.ApproverEmail,
+		&i.Claim.ApproverName,
+		&i.Claim.HouseID,
+		&i.Claim.HouseName,
+		&i.Claim.EventName,
+		&i.Claim.EventKey,
+		&i.Claim.DateCompleted,
+		&i.Claim.Note,
+		&i.Claim.WalletAddress,
+		&i.Claim.CountsTowardLimit,
+		&i.Claim.OrganizerEmail,
+		&i.Claim.Status,
+		&i.Claim.DecisionReason,
+		&i.Claim.DecidedByEmail,
+		&i.Claim.DecidedByName,
+		&i.Claim.DecidedAt,
+		&i.Claim.Version,
+		&i.Claim.CreatedAt,
+		&i.Claim.UpdatedAt,
+		&i.UserName,
 	)
 	return i, err
 }
@@ -454,13 +468,11 @@ func (q *Queries) ListClaimLinks(ctx context.Context, claimID string) ([]string,
 }
 
 const listClaims = `-- name: ListClaims :many
-SELECT id, seq, claim_no, user_email, user_id, client_request_id, activity_id, activity_name, category_name,
-       subcategory_name, coins, approver_kind, approver_email, approver_name, house_id, house_name, event_name, event_key,
-       date_completed, note, wallet_address, counts_toward_limit, organizer_email, status, decision_reason,
-       decided_by_email, decided_by_name, decided_at, version, created_at, updated_at
-FROM rw_claims
-WHERE user_email = ? AND (? IS NULL OR status = ?)
-ORDER BY seq DESC
+SELECT c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+FROM rw_claims c
+LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
+WHERE c.user_email = ? AND (? IS NULL OR c.status = ?)
+ORDER BY c.seq DESC
 LIMIT ? OFFSET ?
 `
 
@@ -471,9 +483,14 @@ type ListClaimsParams struct {
 	Offset    int32
 }
 
+type ListClaimsRow struct {
+	Claim    Claim
+	UserName sql.NullString
+}
+
 // The caller's claims, newest first. seq grows with every insert, so it orders the list; it is not in the
 // (user_email, ...) indexes, but one user's rows are few. A NULL status lists every state.
-func (q *Queries) ListClaims(ctx context.Context, arg ListClaimsParams) ([]Claim, error) {
+func (q *Queries) ListClaims(ctx context.Context, arg ListClaimsParams) ([]ListClaimsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listClaims,
 		arg.UserEmail,
 		arg.Status,
@@ -485,41 +502,42 @@ func (q *Queries) ListClaims(ctx context.Context, arg ListClaimsParams) ([]Claim
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Claim
+	var items []ListClaimsRow
 	for rows.Next() {
-		var i Claim
+		var i ListClaimsRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.Seq,
-			&i.ClaimNo,
-			&i.UserEmail,
-			&i.UserID,
-			&i.ClientRequestID,
-			&i.ActivityID,
-			&i.ActivityName,
-			&i.CategoryName,
-			&i.SubcategoryName,
-			&i.Coins,
-			&i.ApproverKind,
-			&i.ApproverEmail,
-			&i.ApproverName,
-			&i.HouseID,
-			&i.HouseName,
-			&i.EventName,
-			&i.EventKey,
-			&i.DateCompleted,
-			&i.Note,
-			&i.WalletAddress,
-			&i.CountsTowardLimit,
-			&i.OrganizerEmail,
-			&i.Status,
-			&i.DecisionReason,
-			&i.DecidedByEmail,
-			&i.DecidedByName,
-			&i.DecidedAt,
-			&i.Version,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.Claim.ID,
+			&i.Claim.Seq,
+			&i.Claim.ClaimNo,
+			&i.Claim.UserEmail,
+			&i.Claim.UserID,
+			&i.Claim.ClientRequestID,
+			&i.Claim.ActivityID,
+			&i.Claim.ActivityName,
+			&i.Claim.CategoryName,
+			&i.Claim.SubcategoryName,
+			&i.Claim.Coins,
+			&i.Claim.ApproverKind,
+			&i.Claim.ApproverEmail,
+			&i.Claim.ApproverName,
+			&i.Claim.HouseID,
+			&i.Claim.HouseName,
+			&i.Claim.EventName,
+			&i.Claim.EventKey,
+			&i.Claim.DateCompleted,
+			&i.Claim.Note,
+			&i.Claim.WalletAddress,
+			&i.Claim.CountsTowardLimit,
+			&i.Claim.OrganizerEmail,
+			&i.Claim.Status,
+			&i.Claim.DecisionReason,
+			&i.Claim.DecidedByEmail,
+			&i.Claim.DecidedByName,
+			&i.Claim.DecidedAt,
+			&i.Claim.Version,
+			&i.Claim.CreatedAt,
+			&i.Claim.UpdatedAt,
+			&i.UserName,
 		); err != nil {
 			return nil, err
 		}
@@ -561,7 +579,7 @@ type WithdrawClaimParams struct {
 }
 
 // The state change of a withdrawal: one row when the claim was still WAITING at the version the caller read,
-// none when a parallel withdrawal (or, later, a decision) got there first. Naming updated_at keeps it on the
+// none when a parallel withdrawal or a rejection got there first. Naming updated_at keeps it on the
 // store's clock, as the WITHDRAWN event's time is.
 func (q *Queries) WithdrawClaim(ctx context.Context, arg WithdrawClaimParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, withdrawClaim, arg.UpdatedAt, arg.ID, arg.Version)

@@ -94,7 +94,10 @@ func (h *HealthHandler) result(ctx context.Context) map[string]string {
 			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.timeout)
 			defer cancel()
 			// Check runs in its own goroutine so the deadline holds even when it ignores pctx. The
-			// channel is buffered, so an abandoned Check can still finish and exit.
+			// channel is buffered, so an abandoned Check can still finish and exit. Such a Check is
+			// not stopped here: it lives until its own call ends (the clients' timeout, 25 s by
+			// default), not until h.timeout, so a hung dependency can leave a stuck goroutine per
+			// probe for each refresh until then.
 			done := make(chan string, 1)
 			go func() { done <- p.Check(pctx) }()
 			var state string

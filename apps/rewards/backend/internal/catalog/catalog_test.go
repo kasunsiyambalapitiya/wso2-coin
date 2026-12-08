@@ -16,7 +16,10 @@
 
 package catalog
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestResolveApprover(t *testing.T) {
 	lead := &Person{Email: "lead@wso2.com", Name: "Nimal Perera"}
@@ -105,6 +108,24 @@ func TestApproverValid(t *testing.T) {
 	for _, a := range []Approver{"", "lead", "BOGUS", "LEAD "} {
 		if a.Valid() {
 			t.Errorf("%q should not be valid", a)
+		}
+	}
+}
+
+// A slug is lower-case letters and digits in runs split by single hyphens, at most 64 characters (the width of
+// an id column).
+func TestValidSlug(t *testing.T) {
+	for _, ok := range []string{"fire-marshal", "a", "a1", "7", "house-roles", "a-b-c", "external-certification-2", strings.Repeat("a", 64)} {
+		if !ValidSlug(ok) {
+			t.Errorf("ValidSlug(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{
+		"", "Fire", "fire-Marshal", "a--b", "-a", "a-", "-", "a_b", "x_y", "Bad Slug", "a b", " a", "a ", "a\n", "a/b", "a.b",
+		"é", "ａ", strings.Repeat("a", 65), strings.Repeat("a", 63) + "-b",
+	} {
+		if ValidSlug(bad) {
+			t.Errorf("ValidSlug(%q) = true, want false", bad)
 		}
 	}
 }

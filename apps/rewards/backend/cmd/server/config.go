@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -232,6 +233,27 @@ func splitComma(s string) []string {
 	return out
 }
 
+// parseHouseGroups reads REWARDS_HOUSE_APPROVER_GROUPS: comma-separated houseId:group pairs, where the House id is
+// a whole number of at least 1 and a House id may repeat to give that House several groups. Empty items are
+// skipped, and an unset variable is an empty map. The error names the variable and the first bad pair.
+func parseHouseGroups(raw string) (map[int][]string, error) {
+	const name = "REWARDS_HOUSE_APPROVER_GROUPS"
+	out := map[int][]string{}
+	for _, pair := range splitComma(raw) {
+		idText, group, found := strings.Cut(pair, ":")
+		idText, group = strings.TrimSpace(idText), strings.TrimSpace(group)
+		// Atoi would accept a sign, so the text must also be all digits; Atoi still catches an overflow.
+		id, err := strconv.Atoi(idText)
+		if !found || group == "" || idText == "" || strings.Trim(idText, "0123456789") != "" || err != nil || id < 1 {
+			return nil, fmt.Errorf("%s must be comma-separated houseId:group pairs with a House id of 1 or more, got %q", name, pair)
+		}
+		if !slices.Contains(out[id], group) {
+			out[id] = append(out[id], group)
+		}
+	}
+	return out, nil
+}
+
 // loadConfig reads and checks every setting. The error names each variable
 // that is missing or malformed.
 func loadConfig(get func(string) string) (*Config, error) {
@@ -253,8 +275,15 @@ func loadConfig(get func(string) string) (*Config, error) {
 		ValidatorEnabled: e.boolOn("AUTH_TOKEN_VALIDATOR_ENABLED"),
 	}
 	c.Access = handler.AccessConfig{
-		AllowedDomains: splitComma(e.or("AUTH_ALLOWED_EMAIL_DOMAINS", "wso2.com")),
+		AllowedDomains:       splitComma(e.or("AUTH_ALLOWED_EMAIL_DOMAINS", "wso2.com")),
+		PeopleOpsGroups:      splitComma(e.str("AUTH_PEOPLE_OPS_GROUPS")),
+		CatalogManagerGroups: splitComma(e.str("AUTH_CATALOG_MANAGER_GROUPS")),
 	}
+	houseGroups, err := parseHouseGroups(e.str("REWARDS_HOUSE_APPROVER_GROUPS"))
+	if err != nil {
+		e.errs = append(e.errs, err)
+	}
+	c.Access.HouseGroups = houseGroups
 
 	c.DatabaseDSN = databaseDSN(e)
 	c.DBMaxOpenConns = e.count("DB_MAX_OPEN_CONNS", 10, 1)

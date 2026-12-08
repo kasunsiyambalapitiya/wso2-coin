@@ -197,3 +197,15 @@ func TestTokenEndpointRedirectIsNotFollowed(t *testing.T) {
 		t.Fatalf("the token redirect target was hit %d times", hits.Load())
 	}
 }
+
+// A zero or negative Timeout falls back to the 25 s default (a negative one would otherwise mean no timeout).
+func TestNewClientDefaultTimeout(t *testing.T) {
+	for _, in := range []time.Duration{0, -time.Second} {
+		if got := NewClient(Config{Timeout: in}).http.Timeout; got != 25*time.Second {
+			t.Errorf("Timeout %v: client timeout = %v, want 25s", in, got)
+		}
+	}
+	if got := NewClient(Config{Timeout: 7 * time.Second}).http.Timeout; got != 7*time.Second {
+		t.Errorf("configured client timeout = %v, want 7s", got)
+	}
+}

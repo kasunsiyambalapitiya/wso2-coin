@@ -18,6 +18,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -50,15 +51,18 @@ type app struct {
 	evidence  *handler.EvidenceHandler
 	employees *handler.EmployeesHandler
 	claims    *handler.ClaimsHandler
+	approvals *handler.ApprovalsHandler
 }
 
 // Rate limits, one bucket per name and user (backend-spec §3). An upload costs storage and bandwidth, so uploads
 // and their deletes share a small bucket; the organizer search is called as the user types; sending a claim
-// calls HR and transaction-service.
+// calls HR and transaction-service; the decisions on claims and the admin writes share one bucket, as the Swag
+// Store's admin writes do.
 var (
 	limitClaims   = &rateLimit{"claims", 10}
 	limitEvidence = &rateLimit{"evidence", 20}
 	limitSearch   = &rateLimit{"search", 60}
+	limitAdmin    = &rateLimit{"admin", 60}
 )
 
 // routeTable is the whole API except /health and /health/dependencies, which
@@ -66,10 +70,11 @@ var (
 // Each feature adds its rows here, with its permission and rate limit.
 func routeTable(a *app) []routeDef {
 	const (
-		get       = http.MethodGet
-		post      = http.MethodPost
-		del       = http.MethodDelete
-		permAuthn = handler.PermAuthenticated
+		get           = http.MethodGet
+		post          = http.MethodPost
+		del           = http.MethodDelete
+		permAuthn     = handler.PermAuthenticated
+		permPeopleOps = handler.PermPeopleOps
 	)
 	return []routeDef{
 		{get, "/users/me", permAuthn, nil, a.users.Me},
@@ -83,6 +88,11 @@ func routeTable(a *app) []routeDef {
 		{get, "/claims", permAuthn, nil, a.claims.List},
 		{get, "/claims/:claimNo", permAuthn, nil, a.claims.Get},
 		{post, "/claims/:claimNo/withdrawal", permAuthn, limitClaims, a.claims.Withdraw},
+		{get, "/approvals/queue", permAuthn, nil, a.approvals.Queue},
+		{get, "/approvals/waiting", permPeopleOps, nil, a.approvals.Waiting},
+		{get, "/approvals/decided", permAuthn, nil, a.approvals.Decided},
+		{get, "/approvals/claims/:claimNo", permAuthn, nil, a.approvals.Get},
+		{post, "/approvals/claims/:claimNo/rejection", permAuthn, limitAdmin, a.approvals.Reject},
 	}
 }
 
@@ -118,10 +128,23 @@ func newRouter(d routerDeps) *gin.Engine {
 	return r
 }
 
-// mount registers each route behind its permission guard and rate limit.
+// isPrivatePath is a route that answers other people's claims or the portal's admin work: every answer of its
+// chain, the guard's and the limiter's refusals included, is Cache-Control: no-store. The auth middleware's 401
+// and Gin's 404 and 405 are answered before the chain and carry none.
+func isPrivatePath(path string) bool {
+	return strings.HasPrefix(path, "/approvals/") || strings.HasPrefix(path, "/admin/")
+}
+
+// mount registers each route behind its permission guard and rate limit. A private route gets handler.NoStore
+// first, before the guard and the limiter, so the guard's 401 and 403 and the limiter's 429 carry the header as
+// the handler's answer does; its handler sets none of its own.
 func mount(r gin.IRoutes, guard *handler.AccessGuard, limiter *middleware.Limiter, table []routeDef) {
 	for _, rt := range table {
-		chain := []gin.HandlerFunc{guard.Require(rt.Perm)}
+		var chain []gin.HandlerFunc
+		if isPrivatePath(rt.Path) {
+			chain = append(chain, handler.NoStore())
+		}
+		chain = append(chain, guard.Require(rt.Perm))
 		if rt.Limit != nil {
 			chain = append(chain, limiter.Limit(rt.Limit.name, rt.Limit.perMinute))
 		}

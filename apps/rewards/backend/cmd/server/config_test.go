@@ -19,6 +19,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -171,6 +172,74 @@ func TestConfigLaunchDateAndWindow(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// The three role variables: comma lists of token groups, and the House groups as houseId:group pairs.
+func TestConfigApproverGroups(t *testing.T) {
+	env := baseEnv()
+	env["AUTH_PEOPLE_OPS_GROUPS"] = " po-a, po-b ,"
+	env["AUTH_CATALOG_MANAGER_GROUPS"] = "cat"
+	env["REWARDS_HOUSE_APPROVER_GROUPS"] = "3:house-phoenix-organizers, 4:house-griffin-organizers,3:phoenix-captains"
+	cfg, err := loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Access.PeopleOpsGroups, []string{"po-a", "po-b"}) {
+		t.Errorf("people ops groups = %q", cfg.Access.PeopleOpsGroups)
+	}
+	if !reflect.DeepEqual(cfg.Access.CatalogManagerGroups, []string{"cat"}) {
+		t.Errorf("catalog manager groups = %q", cfg.Access.CatalogManagerGroups)
+	}
+	wantHouses := map[int][]string{3: {"house-phoenix-organizers", "phoenix-captains"}, 4: {"house-griffin-organizers"}}
+	if !reflect.DeepEqual(cfg.Access.HouseGroups, wantHouses) {
+		t.Errorf("house groups = %v, want %v", cfg.Access.HouseGroups, wantHouses)
+	}
+
+	cfg, err = loadConfig(envFunc(baseEnv()))
+	if err != nil {
+		t.Fatalf("all three unset: %v", err)
+	}
+	if len(cfg.Access.PeopleOpsGroups) != 0 || len(cfg.Access.CatalogManagerGroups) != 0 || len(cfg.Access.HouseGroups) != 0 {
+		t.Errorf("all three unset gave groups: %+v", cfg.Access)
+	}
+}
+
+func TestConfigHouseApproverGroupsMalformed(t *testing.T) {
+	for _, raw := range []string{"3", "x:g", "0:g", "3:", "-1:g", "+3:g", "3.5:g", ":g", " :g", "3: ", "3:a,x:b", "99999999999999999999:g"} {
+		env := baseEnv()
+		env["REWARDS_HOUSE_APPROVER_GROUPS"] = raw
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_GROUPS") {
+			t.Errorf("%q: err = %v, want one naming REWARDS_HOUSE_APPROVER_GROUPS", raw, err)
+		}
+	}
+	// One bad variable does not hide another: both are named.
+	env := baseEnv()
+	env["REWARDS_HOUSE_APPROVER_GROUPS"] = "x:g"
+	env["REWARDS_LAUNCH_DATE"] = "soon"
+	if _, err := loadConfig(envFunc(env)); err == nil ||
+		!strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_GROUPS") || !strings.Contains(err.Error(), "REWARDS_LAUNCH_DATE") {
+		t.Errorf("err = %v, want both variables named", err)
+	}
+}
+
+func TestParseHouseGroups(t *testing.T) {
+	cases := map[string]map[int][]string{
+		"":                        {},
+		" , ":                     {},
+		"3:a":                     {3: {"a"}},
+		" 3 : a , 12:b ,":         {3: {"a"}, 12: {"b"}},
+		"3:a,3:a,3:b":             {3: {"a", "b"}},
+		"3:a,4:a":                 {3: {"a"}, 4: {"a"}},
+		"03:a":                    {3: {"a"}},
+		"3:ldap:house-organizers": {3: {"ldap:house-organizers"}},
+	}
+	for raw, want := range cases {
+		got, err := parseHouseGroups(raw)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("parseHouseGroups(%q) = %v, %v; want %v", raw, got, err, want)
+		}
+	}
+}
 
 func TestValidatorOffAllowedOnlyWithLoopbackUpstreams(t *testing.T) {
 	env := baseEnv()

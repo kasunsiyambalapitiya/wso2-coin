@@ -135,3 +135,19 @@ func TestDuplicateKey(t *testing.T) {
 		}
 	}
 }
+
+// The refusal names who decided in its fields; the error text is fixed, so a log line or a wrapped message
+// built from the error never carries the name.
+func TestAlreadyDecidedErrorHasNoName(t *testing.T) {
+	err := ErrAlreadyDecided{Outcome: "APPROVED", ByName: "Nimal Perera"}
+	if got := err.Error(); got != "claim already decided" || strings.Contains(got, "Nimal") {
+		t.Errorf("Error() = %q, want the fixed text without the name", got)
+	}
+	if got := fmt.Sprint(fmt.Errorf("reject: %w", err)); strings.Contains(got, "Nimal") || strings.Contains(got, "APPROVED") {
+		t.Errorf("a wrapped error carries the decision: %q", got)
+	}
+	var decided ErrAlreadyDecided
+	if !errors.As(fmt.Errorf("reject: %w", err), &decided) || decided.ByName != "Nimal Perera" || decided.Outcome != "APPROVED" {
+		t.Errorf("errors.As = %+v: the fields must survive wrapping", decided)
+	}
+}

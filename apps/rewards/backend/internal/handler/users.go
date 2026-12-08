@@ -34,14 +34,21 @@ type EmployeeLookup interface {
 	Lookup(ctx context.Context, email string) (*hr.Employee, error)
 }
 
+// NamedApprovers tells whether any claim names an address as its approver (repository.Store).
+type NamedApprovers interface {
+	IsNamedApprover(ctx context.Context, email string) (bool, error)
+}
+
 // UsersHandler serves GET /users/me.
 type UsersHandler struct {
-	hr EmployeeLookup
+	guard *AccessGuard
+	hr    EmployeeLookup
+	named NamedApprovers
 }
 
 // NewUsersHandler builds the handler.
-func NewUsersHandler(employees EmployeeLookup) *UsersHandler {
-	return &UsersHandler{hr: employees}
+func NewUsersHandler(guard *AccessGuard, employees EmployeeLookup, named NamedApprovers) *UsersHandler {
+	return &UsersHandler{guard: guard, hr: employees, named: named}
 }
 
 type houseJSON struct {
@@ -51,25 +58,35 @@ type houseJSON struct {
 
 // meResponse is backend-spec §6.2. The four HR fields are null when HR could not be read
 // (hrAvailable false); employeeStatus, leadName and house are also null for a gap in the record.
-// The lead's email is never sent: the form shows the lead's name only.
+// The lead's email is never sent: the form shows the lead's name only. roles, organizedHouseIds and
+// namedApprover come from the token's groups and the claims table, not from HR, so they are filled
+// whether or not HR answers; the two lists are never null.
 type meResponse struct {
-	Email          string     `json:"email"`
-	FirstName      string     `json:"firstName"`
-	LastName       string     `json:"lastName"`
-	HRAvailable    bool       `json:"hrAvailable"`
-	EmployeeStatus *string    `json:"employeeStatus"`
-	CanClaim       *bool      `json:"canClaim"`
-	LeadName       *string    `json:"leadName"`
-	House          *houseJSON `json:"house"`
+	Email             string     `json:"email"`
+	FirstName         string     `json:"firstName"`
+	LastName          string     `json:"lastName"`
+	HRAvailable       bool       `json:"hrAvailable"`
+	EmployeeStatus    *string    `json:"employeeStatus"`
+	CanClaim          *bool      `json:"canClaim"`
+	LeadName          *string    `json:"leadName"`
+	House             *houseJSON `json:"house"`
+	Roles             []string   `json:"roles"`
+	OrganizedHouseIDs []int      `json:"organizedHouseIds"`
+	NamedApprover     bool       `json:"namedApprover"`
 }
 
-// Me returns the caller and what HR says about them. It never fails because of HR: when the caller's own
-// lookup fails it answers 200 with hrAvailable false. A caller HR does not know is hrAvailable true, with
-// canClaim false. The lead's name is a second lookup that, when it fails, leaves leadName null.
+// Me returns the caller, their roles and what HR says about them. It never fails because of HR: when the
+// caller's own lookup fails it answers 200 with hrAvailable false. A caller HR does not know is hrAvailable
+// true, with canClaim false. The lead's name is a second lookup that, when it fails, leaves leadName null. The
+// roles are a convenience for the menu; every approver and admin endpoint checks the token again.
 func (h *UsersHandler) Me(c *gin.Context) {
 	ctx := c.Request.Context()
 	u := reqctx.UserFrom(ctx)
-	resp := meResponse{Email: u.Email, FirstName: u.FirstName, LastName: u.LastName}
+	resp := meResponse{
+		Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
+		Roles: h.guard.Roles(u), OrganizedHouseIDs: h.guard.OrganizedHouses(u),
+		NamedApprover: h.namedApprover(ctx, u.Email),
+	}
 	emp, err := h.hr.Lookup(ctx, u.Email)
 	if err != nil {
 		slog.WarnContext(ctx, "users/me: HR lookup failed", "err", apierror.LogSafe(err))
@@ -91,6 +108,18 @@ func (h *UsersHandler) Me(c *gin.Context) {
 		resp.LeadName = h.leadName(ctx, emp.ManagerEmail)
 	}
 	writeJSON(c, http.StatusOK, resp)
+}
+
+// namedApprover is true when any claim names email as its lead or organizer. A database error answers false and
+// is logged as a warning with its error number only: the menu entry is a convenience, so it is not worth a failed
+// /users/me, and the approver endpoints still decide by the claim itself.
+func (h *UsersHandler) namedApprover(ctx context.Context, email string) bool {
+	named, err := h.named.IsNamedApprover(ctx, email)
+	if err != nil {
+		slog.WarnContext(ctx, "users/me: named approver lookup failed", "err", apierror.LogSafe(err))
+		return false
+	}
+	return named
 }
 
 // leadName is the display name of the employee at managerEmail, or nil when there is no lead, HR has no

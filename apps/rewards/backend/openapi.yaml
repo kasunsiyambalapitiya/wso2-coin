@@ -2,7 +2,7 @@ openapi: "3.0.3"
 info:
   title: "Rewards API"
   version: "1.0.0"
-  description: "WSO2 Rewards backend: the activity catalog, coin claims with evidence, and claim tracking. The Choreo gateway validates the caller's token and passes it as x-jwt-assertion. Errors are {message, errorCode}; clients branch on errorCode only."
+  description: "WSO2 Rewards backend: the activity catalog, coin claims with evidence, claim tracking, and the approver queues. The Choreo gateway validates the caller's token and passes it as x-jwt-assertion. Errors are {message, errorCode}; clients branch on errorCode only."
 servers:
   - url: "/"
 security:
@@ -34,8 +34,8 @@ paths:
                 "$ref": "#/components/schemas/DependencyHealth"
   /users/me:
     get:
-      summary: "The signed-in user and what HR says about them"
-      description: "Used for the claim form's approver line only. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null."
+      summary: "The signed-in user, their roles and what HR says about them"
+      description: "Used for the claim form's approver line and the portal menu. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null. roles, organizedHouseIds and namedApprover do not depend on HR: roles and organizedHouseIds come from the token's groups, namedApprover from the claims table, and all three are filled when HR is down."
       responses:
         "200":
           description: "OK"
@@ -478,12 +478,256 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /approvals/queue:
+    get:
+      summary: "The waiting claims routed to the caller"
+      description: "The caller's approver queue: waiting claims sent to them by name (as the lead or as the organizer the employee picked), to a House whose group they are in, and, for People Operations, to People Operations or to a House that has no group, oldest first. Never the caller's own claim, whatever their roles. What they hold is read from the token and the claims table on every request. Narrow it with activityId, categoryId or both. total is the number of claims in the queue before paging. An item has no links, files or history (GET /approvals/claims/{claimNo} has those). Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - "$ref": "#/components/parameters/ActivityFilter"
+        - "$ref": "#/components/parameters/CategoryFilter"
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when the queue is empty"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalList"
+        "400":
+          description: "activityId or categoryId is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), or limit or offset is out of range (no errorCode, the message names the field); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/waiting:
+    get:
+      summary: "Every waiting claim but the caller's (People Operations)"
+      description: "Every waiting claim, whoever it is routed to, oldest first, except the caller's own. For People Operations only: a token without a People Operations group is 403, with no errorCode. The same filters, paging and item as GET /approvals/queue. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - "$ref": "#/components/parameters/ActivityFilter"
+        - "$ref": "#/components/parameters/CategoryFilter"
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when nothing waits"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalList"
+        "400":
+          description: "As GET /approvals/queue"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/decided:
+    get:
+      summary: "The claims the caller decided"
+      description: "The claims the caller approved or rejected, the newest decision first. total is the number before paging. Only limit and offset apply. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when the caller has decided nothing"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalList"
+        "400":
+          description: "limit or offset is out of range (no errorCode, the message names the field)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}:
+    get:
+      summary: "One claim, as its approver sees it"
+      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"); or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}/rejection:
+    post:
+      summary: "Reject a waiting claim with a reason"
+      description: "Rejects a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}) and the reason, 1 to 500 characters after trimming. One transaction moves the claim to REJECTED (its version goes up by one, and the decision time is set with the status), stores the reason and who decided it, gives back the yearly-limit slot it took (to the year of its dateCompleted, only if it took one, whatever the catalog says now), frees the hackathon name it held so it can be claimed again, and adds a REJECTED event by the caller to its history. Its files and links stay. The decision is final. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome REJECTED and the reason; canDecide is false. Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided. A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/RejectClaim"
+      responses:
+        "200":
+          description: "Rejected; status is REJECTED, decision holds the reason and who decided, and the history ends with a REJECTED event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits, the body is not JSON, has an unknown or mistyped field, or has no version of 1 or more (no errorCode; the service is not asked); or reason_required (the reason is empty after trimming) or reason_too_long (over 500 characters)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"), whatever roles they hold; or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_decided (somebody approved or rejected it first; the message names them when the token gave a name: \"This claim was already rejected by Nimal Perera.\", else \"This claim was already rejected.\" or \"…approved.\"); claim_withdrawn (\"The employee withdrew this claim.\"); state_conflict (the claim is still waiting but its version is no longer the one sent: \"This claim changed since you opened it. Reload it and try again.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
 components:
   securitySchemes:
     jwtAssertion:
       type: "apiKey"
       in: "header"
       name: "x-jwt-assertion"
+  parameters:
+    ActivityFilter:
+      name: "activityId"
+      in: "query"
+      required: false
+      description: "Only the claims for this activity. A catalog id: lower-case letters and digits in runs split by single hyphens, at most 64 characters. Absent or empty: no filter"
+      schema:
+        type: "string"
+        pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
+        maxLength: 64
+    CategoryFilter:
+      name: "categoryId"
+      in: "query"
+      required: false
+      description: "Only the claims for an activity of this category, retired activities included. A catalog id, as activityId. Absent or empty: no filter"
+      schema:
+        type: "string"
+        pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
+        maxLength: 64
+    PageLimit:
+      name: "limit"
+      in: "query"
+      required: false
+      description: "Page size, 1 to 100. Defaults to 50"
+      schema:
+        type: "integer"
+        minimum: 1
+        maximum: 100
+        default: 50
+    PageOffset:
+      name: "offset"
+      in: "query"
+      required: false
+      description: "Claims to skip, 0 or more. Defaults to 0"
+      schema:
+        type: "integer"
+        minimum: 0
+        default: 0
   responses:
     Error:
       description: "Error"
@@ -654,6 +898,23 @@ components:
           required:
             - "id"
             - "name"
+        roles:
+          type: "array"
+          description: "The caller's roles, from the token's groups, in this order when held: people_ops, catalog_manager, house_organizer. Empty for a plain employee, never null. Filled whether or not HR answers. A convenience for the menu: every approver and admin endpoint checks the token again"
+          items:
+            type: "string"
+            enum:
+              - "people_ops"
+              - "catalog_manager"
+              - "house_organizer"
+        organizedHouseIds:
+          type: "array"
+          description: "The ids of the Houses whose organizer group the caller is in, ascending. Empty when none, never null. Filled whether or not HR answers"
+          items:
+            type: "integer"
+        namedApprover:
+          type: "boolean"
+          description: "True when any claim names the caller as its lead or its organizer, which makes them an approver without holding any group. False when the claims table could not be read. Filled whether or not HR answers"
       required:
         - "email"
         - "firstName"
@@ -663,6 +924,9 @@ components:
         - "canClaim"
         - "leadName"
         - "house"
+        - "roles"
+        - "organizedHouseIds"
+        - "namedApprover"
     Wallet:
       type: "object"
       properties:
@@ -991,6 +1255,138 @@ components:
         - "items"
         - "total"
         - "counts"
+    ApprovalEmployee:
+      type: "object"
+      description: "The claimant, as an approver sees them"
+      properties:
+        name:
+          type: "string"
+          nullable: true
+          description: "The name the token gave when the claim was sent; null when it gave none"
+        email:
+          type: "string"
+      required:
+        - "name"
+        - "email"
+    ApprovalItem:
+      type: "object"
+      description: "A claim as an approver's list shows it. The approver is a kind and a name, never an email"
+      properties:
+        claimNo:
+          type: "string"
+          pattern: "^RW-[0-9]{4,}$"
+        status:
+          type: "string"
+          enum:
+            - "WAITING"
+            - "APPROVED"
+            - "REJECTED"
+            - "WITHDRAWN"
+        employee:
+          "$ref": "#/components/schemas/ApprovalEmployee"
+        activity:
+          "$ref": "#/components/schemas/ClaimActivity"
+        coins:
+          type: "integer"
+          description: "Fixed when the claim was sent"
+        dateCompleted:
+          type: "string"
+          format: "date"
+        eventName:
+          type: "string"
+          nullable: true
+          description: "The hackathon name as typed; null for other activities"
+        approver:
+          "$ref": "#/components/schemas/ClaimApprover"
+        # The ClaimDecision schema inline, as for ClaimSummary.decision: nullable needs an explicit type.
+        decision:
+          type: "object"
+          nullable: true
+          properties:
+            outcome:
+              type: "string"
+              enum:
+                - "APPROVED"
+                - "REJECTED"
+            reason:
+              type: "string"
+              nullable: true
+              description: "Set when rejected"
+            byName:
+              type: "string"
+              nullable: true
+            at:
+              type: "string"
+              format: "date-time"
+          required:
+            - "outcome"
+            - "reason"
+            - "byName"
+            - "at"
+        sentAt:
+          type: "string"
+          format: "date-time"
+          description: "When the employee sent the claim"
+        version:
+          type: "integer"
+          description: "Changes with every state change of the claim; a decision names the version it was made on"
+      required:
+        - "claimNo"
+        - "status"
+        - "employee"
+        - "activity"
+        - "coins"
+        - "dateCompleted"
+        - "eventName"
+        - "approver"
+        - "decision"
+        - "sentAt"
+        - "version"
+    ApprovalList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/ApprovalItem"
+        total:
+          type: "integer"
+          description: "Claims in the list before paging"
+      required:
+        - "items"
+        - "total"
+    ApprovalClaim:
+      description: "The Claim as its approver sees it, with its claimant, version and whether the caller can decide it now"
+      allOf:
+        - "$ref": "#/components/schemas/Claim"
+        - type: "object"
+          properties:
+            employee:
+              "$ref": "#/components/schemas/ApprovalEmployee"
+            version:
+              type: "integer"
+              description: "Changes with every state change of the claim; a decision names the version it was made on"
+            canDecide:
+              type: "boolean"
+              description: "True when the claim is waiting and the caller may approve or reject it: it is in their queue, or they are People Operations (never their own claim)"
+          required:
+            - "employee"
+            - "version"
+            - "canDecide"
+    RejectClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 1
+          description: "The claim's version as the caller opened it. A claim still waiting at another version is 409 state_conflict"
+        reason:
+          type: "string"
+          description: "Why the claim is rejected: 1 to 500 characters after trimming. The employee sees it"
+      required:
+        - "version"
+        - "reason"
     DependencyHealth:
       type: "object"
       description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"

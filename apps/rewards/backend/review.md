@@ -22,8 +22,14 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 
 - [ ] A limit change goes through the conditional quota update (`UPDATE … used < max`, and the guarded
       `used > 0` release), never a count.
-- [ ] Withdraw and reject (milestone 2) decrement the quota only when `counts_toward_limit` is set on the claim,
-      never by looking at the live catalog.
+- [ ] Withdraw and reject give the slot back through `releaseHolds`, by the claim's `counts_toward_limit`, never
+      by looking at the live catalog.
+- [ ] A route that reads someone else's claim goes through `approvals.MayView` (or `approvals.MayDecide` to
+      decide), not a role check of its own; a claim the caller may not reach is 404, as an unknown one is.
+- [ ] A decision checks the caller's own claim (403 `own_claim`, People Operations included) before the record
+      rule and the version. The reason is validated before the claim is read at all.
+- [ ] A change to `approvals.RoutedTo` or the routed queue's SQL changes the other too, and
+      `TestQueueMatchesRoutingRule` still covers it.
 - [ ] No handler returns an approver's email.
 - [ ] Every claim state change writes its event in the same transaction as the change.
 - [ ] No log line holds a note, link or file name (a blob is named by its upload id, never its path).
