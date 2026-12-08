@@ -425,9 +425,10 @@ claim, a rejection), so it exists exactly when the change was committed and a re
 key (`claim_waiting:<claim id>`) keeps a replayed step from queuing it twice. The `email_outbox` job sends the rows
 (see Background jobs): a failed send is retried after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours, and the
 sixth failure is final (`FAILED`, with its reason: an HTTP status, a MySQL error number or the transport error text,
-never the service's reply). Only a send that was made counts as a failure: a row the job did not get to in a run
-keeps its tries. The outbox is at-least-once: an email may very rarely arrive twice (a replica that stops between
-the send and the mark), and one is not lost without a `FAILED` row. A `SENT` or `FAILED` row is never changed again.
+never the service's reply). Only a send that was made counts as a failure: a row the job did not get to in a run (or
+whose send a shutdown cut off) keeps its tries. The outbox is at-least-once: an email may very rarely arrive twice (a
+replica that stops between the send and the mark), and one is not lost without a `FAILED` row. A `SENT` or `FAILED`
+row is never changed again.
 The `email_outbox_retention` job deletes `SENT` and `FAILED` rows created more than 30 days ago (they hold an
 address and a name), whether email is on or not. No log line holds an address, a subject or a body; the jobs log the
 outbox id and the template, or a count.
@@ -477,13 +478,16 @@ not stop in that time is given up on and logged.
 
 Each run claims up to 20 due rows, the one due longest ago first (`FOR UPDATE SKIP LOCKED`), and leases them for five
 minutes, counting the attempt, so a replica that stops mid-send leaves rows that come due again. It renders and sends
-each, marks it `SENT` (on a context that outlives a cancelled run, so a shutdown does not leave a delivered row
-pending), and retries or fails as described under Emails. A render failure (an unknown template, a payload that is
-not JSON) is `FAILED` at once. No send starts in the last minute of a lease, so a batch that runs long (a slow email
-service) does not reach the time its rows can be claimed again; the rows it did not get to are handed back in one
-statement, with the attempt the lease counted returned, and come due at once. The log lines carry the outbox id and
-the template: `outbox_sent`; `outbox_send_retry` and `outbox_failed`, which also carry `err`, the reason kept on the
-row; and `outbox_lease_nearly_over`, which carries `left`, the number of rows it did not start. Nothing else.
+each, marks it `SENT`, and retries or fails as described under Emails; those writes, and the hand-back below, run on a
+context of their own, so a shutdown does not leave a delivered row pending or lose a retry. A render failure (an
+unknown template, a payload that is not JSON) is `FAILED` at once. No send starts in the last minute of a lease, so a
+batch that runs long (a slow email service) does not reach the time its rows can be claimed again. A run that ends
+early, for that reason, because the server is shutting down or because the database fails, hands back every row it did
+not try, in one statement, with the attempt the lease counted returned, and they come due at once. A send that the
+shutdown cut off was not refused by the email service, so it is not a try either and goes back with them. The log
+lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and `outbox_failed`, which also carry
+`err`, the reason kept on the row; and `outbox_lease_nearly_over` and `outbox_run_cancelled`, which carry `left`, the
+number of rows it did not start. Nothing else.
 
 ### email_outbox_retention
 
