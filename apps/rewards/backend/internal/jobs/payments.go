@@ -33,10 +33,10 @@ const FailingFor = 24 * time.Hour
 // DigestStore is what the failed-payments digest reads and writes (repository.Store). FailedPaymentsSince returns
 // the FAILED payments whose current run of failures began at the given time or before, the longest first.
 // QueueEmail adds one outbox row; a dedupe key that is already there is ignored, and nothing is written while email
-// is off.
+// is off. queued says whether a row was written.
 type DigestStore interface {
 	FailedPaymentsSince(ctx context.Context, before time.Time) ([]repository.Payment, error)
-	QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) error
+	QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) (queued bool, err error)
 }
 
 // FailedPaymentsDigest is the daily job that emails People Operations (to) the payments that have been failing for
@@ -63,10 +63,16 @@ func FailedPaymentsDigest(store DigestStore, to string, now func() time.Time) fu
 			digest.Items = append(digest.Items, item)
 		}
 		dedupe := notifications.TemplatePaymentsFailed + ":" + at.UTC().Format(time.DateOnly)
-		if err := store.QueueEmail(ctx, notifications.TemplatePaymentsFailed, to, digest, dedupe); err != nil {
+		queued, err := store.QueueEmail(ctx, notifications.TemplatePaymentsFailed, to, digest, dedupe)
+		if err != nil {
 			return err
 		}
-		slog.InfoContext(ctx, "payments_failed_digest", "payments", len(digest.Items))
+		// Only a digest that was queued is logged: with email off (no EMAIL_BASE_URL), for an address the outbox
+		// cannot take, or for a day's digest that is already there, no row is written, and the line would read as if
+		// an email went out.
+		if queued {
+			slog.InfoContext(ctx, "payments_failed_digest", "payments", len(digest.Items))
+		}
 		return nil
 	}
 }

@@ -168,7 +168,7 @@ user assertion in the request context so slog and the clients never import Gin.
   whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
   off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. `payment_retry` (every 30 seconds, first run
   30 seconds after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
-  date>` key) are built whenever jobs are on. The two hourly jobs make their first
+  date>` key; it logs `payments_failed_digest` only when `Store.QueueEmail` reports a row written) are built whenever jobs are on. The two hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
    always at least one job, and `JOBS_ENABLED=false` turns them all off, `payment_retry` too: it is the only payer, so with jobs
   off on every replica no payment is made (approvals stay PENDING, a retry by hand only queues) until a replica runs the jobs

@@ -55,9 +55,9 @@ func (f *jobStub) FailedPaymentsSince(_ context.Context, before time.Time) ([]re
 	f.failedAsked = append(f.failedAsked, before)
 	return f.failing, nil
 }
-func (f *jobStub) QueueEmail(_ context.Context, template, to string, _ any, dedupe string) error {
+func (f *jobStub) QueueEmail(_ context.Context, template, to string, _ any, dedupe string) (bool, error) {
 	f.queued = append(f.queued, queuedEmail{template, to, dedupe})
-	return nil
+	return true, nil
 }
 
 // payStub is the payments store of the payout service: no payment is due, and it notes how many each of the retry

@@ -772,7 +772,8 @@ current run of failures began 24 hours ago or earlier (`failed_since`) and queue
 `REWARDS_PEOPLE_OPS_EMAIL`, with the dedupe key `payments_failed:<UTC date>`, so a second run the same day (or another replica) queues
 no second one. It queues nothing when no payment has been failing that long, when `REWARDS_PEOPLE_OPS_EMAIL` is unset, and (as for every
 email) while email is off. A payment that is paid, or that fails for the first time, is not in it. The log line `payments_failed_digest`
-carries the number of payments.
+carries the number of payments and is written only when a row was queued: not while email is off, not for an address the outbox
+cannot take, and not for a day's digest that is already there.
 
 ### evidence_cleanup
 

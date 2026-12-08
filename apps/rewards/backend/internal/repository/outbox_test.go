@@ -33,7 +33,7 @@ func TestEnqueueRefusesAnEmptyDedupeKey(t *testing.T) {
 			s.EnableEmail()
 		}
 		for _, to := range []string{"lead@wso2.com", "", "not an address"} {
-			err := s.QueueEmail(context.Background(), "claim_waiting", to, map[string]string{"claimNo": "RW-1"}, "")
+			_, err := s.QueueEmail(context.Background(), "claim_waiting", to, map[string]string{"claimNo": "RW-1"}, "")
 			if err == nil || !strings.Contains(err.Error(), "dedupe key") {
 				t.Errorf("email on = %v, to %q: err = %v, want a refusal naming the dedupe key", on, to, err)
 			}

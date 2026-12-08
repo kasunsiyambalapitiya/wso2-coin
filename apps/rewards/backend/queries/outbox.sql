@@ -16,8 +16,9 @@
 
 -- The email outbox (migration 0002): queueing, and the sender job's claim and outcomes.
 
--- name: EnqueueEmail :exec
--- A dedupe_key that is already there makes this a no-op, so a retried step never queues twice.
+-- name: EnqueueEmail :execrows
+-- A dedupe_key that is already there makes this a no-op, so a retried step never queues twice. The number of rows is 1
+-- for a new email and 0 for a no-op (the update leaves the row as it was, which MySQL does not count).
 INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key) VALUES (?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE id = id;
 

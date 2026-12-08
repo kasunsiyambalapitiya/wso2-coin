@@ -362,7 +362,7 @@ func TestOutboxRetentionOnMySQL(t *testing.T) {
 
 	queue := func(key string) int64 {
 		t.Helper()
-		if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, key+"@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+		if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, key+"@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
 			t.Fatal(err)
 		}
 		var id int64
@@ -451,7 +451,7 @@ func TestOutboxJobHandsBackRowsItNeverTriedOnMySQL(t *testing.T) {
 	ctx := context.Background()
 	for i := range 5 {
 		key := "claim_waiting:" + string(rune('a'+i))
-		if err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
+		if _, err := s.QueueEmail(ctx, notifications.TemplateClaimWaiting, "lead@wso2.com", notifications.ClaimWaitingEmail{ClaimNo: "RW-0001", ApproverKind: "LEAD"}, key); err != nil {
 			t.Fatal(err)
 		}
 	}

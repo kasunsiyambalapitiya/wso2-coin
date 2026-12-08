@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ type fakeDigest struct {
 	items    []repository.Payment
 	err      error
 	queueErr error
+	writes   bool // QueueEmail reports that a row was written; false, as when email is off or the dedupe key is taken
 
 	before   []time.Time
 	queued   []queuedEmail
@@ -48,13 +50,13 @@ func (f *fakeDigest) FailedPaymentsSince(_ context.Context, before time.Time) ([
 	return f.items, f.err
 }
 
-func (f *fakeDigest) QueueEmail(_ context.Context, template, to string, payload any, dedupe string) error {
+func (f *fakeDigest) QueueEmail(_ context.Context, template, to string, payload any, dedupe string) (bool, error) {
 	f.queueing++
 	if f.queueErr != nil {
-		return f.queueErr
+		return false, f.queueErr
 	}
 	f.queued = append(f.queued, queuedEmail{template, to, dedupe, payload})
-	return nil
+	return f.writes, nil
 }
 
 func failing(claimNo string, coins int, code string, since time.Time) repository.Payment {
@@ -67,7 +69,7 @@ func failing(claimNo string, coins int, code string, since time.Time) repository
 func TestFailedPaymentsDigestQueuesOneEmailForTheDay(t *testing.T) {
 	captureLogs(t)
 	since := time.Date(2027, 3, 3, 8, 0, 0, 0, time.UTC)
-	store := &fakeDigest{items: []repository.Payment{
+	store := &fakeDigest{writes: true, items: []repository.Payment{
 		failing("RW-0012", 150, "insufficient_funds", since), failing("RW-0007", 1, "wallet_not_found", since.Add(time.Hour)),
 	}}
 	// The clock is 23:30 on 5 March in UTC-5, which is 04:30 on 6 March UTC: the day is the UTC one, as the job's schedule is.
@@ -85,6 +87,32 @@ func TestFailedPaymentsDigestQueuesOneEmailForTheDay(t *testing.T) {
 	}}}
 	if len(store.queued) != 1 || !reflect.DeepEqual(store.queued[0], want) {
 		t.Fatalf("queued %+v, want %+v", store.queued, want)
+	}
+}
+
+// The log line says a digest was queued only when a row was written: the store writes nothing while email is off
+// (no EMAIL_BASE_URL), for an address it cannot use, or for a dedupe key already there, and a line that read as if a
+// digest went out each day would mislead the person reading the log of a replica that sends none. The count is all
+// the line carries, and no address.
+func TestFailedPaymentsDigestLogsOnlyWhatWasQueued(t *testing.T) {
+	now := func() time.Time { return time.Date(2027, 3, 5, 3, 0, 0, 0, time.UTC) }
+	items := []repository.Payment{failing("RW-0012", 5, "rejected", now()), failing("RW-0013", 6, "rejected", now())}
+	for name, writes := range map[string]bool{"a row was queued": true, "nothing was queued": false} {
+		logs := captureLogs(t)
+		store := &fakeDigest{items: items, writes: writes}
+		if err := FailedPaymentsDigest(store, "po@wso2.com", now)(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		line := logs.String()
+		if got := strings.Contains(line, "payments_failed_digest"); got != writes {
+			t.Errorf("%s: log %q, digest line %v, want %v", name, line, got, writes)
+		}
+		if writes && !strings.Contains(line, "payments=2") {
+			t.Errorf("%s: log %q, want the count of payments", name, line)
+		}
+		if strings.Contains(line, "@") {
+			t.Errorf("%s: the log names an address: %q", name, line)
+		}
 	}
 }
 
