@@ -11,8 +11,10 @@ outbox job are Rewards' own. Rewards-only so far, to carry over when the copies 
 `httpsec.RefuseRedirects` (both upstream clients refuse redirects, on the token client too; the email client's two
 included), the `hr.Cache` shared fetch that outlives its first caller, the health probe deadline that holds when a
 probe ignores its context, and in the email path recipients lower-cased before they are stored and no queueing while
-email is off (`repository.enqueue`), and the debug redirect's replacement of the Reply-To, and of the body's
-"Something wrong? Contact" line, by the debug addresses.
+email is off (`repository.enqueue`), the debug redirect's replacement of the Reply-To, and of the body's
+"Something wrong? Contact" line, by the debug addresses, and the email client's `tokenTransport` (the token is
+fetched on the send's own context, so a cancelled send does not wait for a token endpoint that does not answer;
+x/oauth2's token source keeps the context it was built with).
 
 ## Layout and layering
 
@@ -89,7 +91,9 @@ user assertion in the request context so slog and the clients never import Gin.
   `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
   the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
-  `stopGrace` (6 s, longer than the 5 s `markTimeout` of the outbox's mark) before `main` closes the database. User
+  `stopGrace` (`2*markTimeout + 1 s` = 11 s: a cancelled outbox run can still write twice in a row, the mark of an
+  email it had just delivered and the hand-back of the rows it did not try, each up to `markTimeout`) before `main`
+  closes the database. User
   locks are server-wide, so the lock name carries the database
   (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the migrate lock
   `rewards_migrate` stays server-wide.

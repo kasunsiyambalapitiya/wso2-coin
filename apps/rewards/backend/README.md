@@ -481,9 +481,10 @@ server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE
 whose databases share one MySQL server never block each other's jobs.
 
 On a shutdown the server stops starting runs and waits for the ones in progress until its 15-second deadline (shared
-with the draining of requests). Runs still going then are cancelled, and it waits up to six seconds more for them (a
-delivered email's mark has five), so the database is not closed under a write that is still landing; a run that does
-not stop in that time is given up on and logged.
+with the draining of requests). Runs still going then are cancelled, and it waits up to eleven seconds more for them
+(a cancelled outbox run can still write twice in a row, the mark of an email it had just delivered and the hand-back
+of the rows it did not try, five seconds each), so the database is not closed under a write that is still landing; a
+run that does not stop in that time is given up on and logged.
 
 ### email_outbox
 
@@ -498,7 +499,8 @@ reason, because the server is shutting down or because the database fails, hands
 statement, with the attempt the lease counted returned, and they come due at once. A send that the shutdown cut off
 was not refused by the email service, so it is not a try either and goes back with them. The email client's own
 timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
-`UPSTREAM_TIMEOUT` says. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
+`UPSTREAM_TIMEOUT` says, and it covers the call for the client-credentials token too; that call also stops when the
+send is cancelled, so a shutdown does not wait for a token endpoint that does not answer. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
 `outbox_failed`, which also carry `err`, the reason kept on the row; `outbox_lease_nearly_over` and
 `outbox_run_cancelled`, which carry `left`, the number of rows it did not start; and `outbox_skipped`, which carries
 `reason` (`claim_not_waiting`). Nothing else.

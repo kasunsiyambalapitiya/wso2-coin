@@ -32,6 +32,21 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
+// Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns. A cancelled
+// outbox run can still need two writes one after the other, each with its own markTimeout: the mark of the email whose
+// send had just finished, then the hand-back of the rows it did not try. A grace for one write let the second one be
+// cut off, and the untried rows then waited out their lease with a try counted. The grace keeps a margin over both
+// writes, so a pair that takes all of its time still finishes inside it.
+func TestStopGraceCoversTwoWritesInARow(t *testing.T) {
+	want := 2*markTimeout + time.Second
+	if stopGrace < want {
+		t.Errorf("stopGrace = %v, want at least %v (two marks of %v and a second)", stopGrace, want, markTimeout)
+	}
+	if NewRunner(nil).grace != stopGrace {
+		t.Errorf("a runner's grace = %v, want stopGrace %v", NewRunner(nil).grace, stopGrace)
+	}
+}
+
 func TestLastScheduled(t *testing.T) {
 	colombo, _ := time.LoadLocation("Asia/Colombo")
 	d := Daily{Hour: 8, Minute: 0, Loc: colombo}
