@@ -208,7 +208,10 @@ func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Pa
 		tx, err := s.coins.Transaction(ctx, p.Reference)
 		switch {
 		case err != nil:
-			return s.fail(ctx, p, CodeServiceUnavailable, err)
+			// The code of the refusal, as a transfer's is (FailureCode): a 403 or a 400 on the lookup is not "service
+			// unavailable", and People Operations should see the cause. The attempt still stops here, since the coins
+			// may have moved.
+			return s.fail(ctx, p, FailureCode(err), err)
 		case tx != nil:
 			return s.settle(ctx, p, found{tx.Reference, tx.FromAddress, tx.ToAddress, tx.Amount}, resultPaid)
 		}

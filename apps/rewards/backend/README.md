@@ -484,7 +484,9 @@ is exactly its claim's (the table refuses any other, and `Pay` checks it again: 
 `FAILED` with `rejected`, logged as `payout_bad_reference` with the claim number, and sends nothing, since an empty
 reference would make transaction-service invent its own and so make the transfer not idempotent). The first attempt sends the
 transfer; an attempt that follows a recorded attempt first looks the reference up (`GET /transactions/{reference}`), because
-the recorded one may have moved the coins without Rewards hearing of it. An attempt that died before it recorded anything
+the recorded one may have moved the coins without Rewards hearing of it; a lookup that fails stops the attempt (nothing is
+sent) and is recorded with the same code a transfer's failure gets (a 403 is `not_registered`, a 400 `rejected`, a timeout, a 5xx
+or a 401 `service_unavailable`). An attempt that died before it recorded anything
 is not counted, so the next one sends the transfer straight away, which is safe: transaction-service resolves a used
 reference first and answers it as a replay. A transfer found, or answered, under the reference is accepted only if it was
 answered under the reference that was sent, is from the treasury, to the claim's wallet and for the claim's coins; any

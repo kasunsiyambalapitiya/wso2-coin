@@ -410,6 +410,47 @@ func TestPayLookupErrorRetries(t *testing.T) {
 	}
 }
 
+// A lookup that is refused is recorded with the code of its refusal, the one a transfer's refusal gets (FailureCode),
+// not always service_unavailable: a 403 on GET /transactions/{reference} (the app may transfer but not read) is
+// not_registered and a 400 is rejected, so People Operations sees the real cause. The attempt still stops before the
+// transfer, since the coins may have moved. What a code allows is the code's: a refusal that is rejected is not
+// retried by itself, the others wait out their back-off.
+func TestPayLookupErrorIsRecordedWithItsOwnCode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err       error
+		code      string
+		retriedIn time.Duration // 0: not retried by itself
+	}{
+		"401 unauthorized":    {apierror.New(http.StatusUnauthorized, []byte(`{"message":"no"}`)), CodeServiceUnavailable, 5 * time.Minute},
+		"403 forbidden":       {apierror.New(http.StatusForbidden, []byte(`{"message":"no"}`)), CodeNotRegistered, 5 * time.Minute},
+		"400 bad request":     {apierror.New(http.StatusBadRequest, []byte(`{"message":"bad reference"}`)), CodeRejected, 0},
+		"422 unprocessable":   {apierror.New(http.StatusUnprocessableEntity, []byte(`{}`)), CodeRejected, 0},
+		"429 too many":        {apierror.New(http.StatusTooManyRequests, nil), CodeServiceUnavailable, 5 * time.Minute},
+		"502 bad gateway":     {apierror.New(http.StatusBadGateway, []byte("bad gateway")), CodeServiceUnavailable, 5 * time.Minute},
+		"a network error":     {errors.New("dial tcp: connection refused"), CodeServiceUnavailable, 5 * time.Minute},
+		"a wrapped 403 error": {fmt.Errorf("coins: GET /transactions/x: %w", apierror.New(http.StatusForbidden, nil)), CodeNotRegistered, 5 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			captureLogs(t)
+			r := newRig(t, payment(1))
+			r.coins.transaction = func(string) (*coins.Transaction, error) { return nil, tc.err }
+			got, err := r.svc.Pay(context.Background(), payment(1))
+			if err != nil {
+				t.Fatalf("Pay: %v", err)
+			}
+			if got.Status != repository.PaymentFailed || got.FailureCode != tc.code {
+				t.Fatalf("payment = %+v, want FAILED with %s", got, tc.code)
+			}
+			if tc.retriedIn == 0 && got.NextAttemptAt != nil || tc.retriedIn != 0 && !sameTime(got.NextAttemptAt, at(tc.retriedIn)) {
+				t.Errorf("next attempt = %v, want in %v", got.NextAttemptAt, tc.retriedIn)
+			}
+			if len(r.coins.transfers) != 0 {
+				t.Error("a payment whose lookup was refused was sent: the coins may have moved")
+			}
+		})
+	}
+}
+
 func TestPayLookupFoundMatches(t *testing.T) {
 	r := newRig(t, payment(1))
 	// The ledger writes the addresses in lower case and the amount with nine decimals; neither matters.

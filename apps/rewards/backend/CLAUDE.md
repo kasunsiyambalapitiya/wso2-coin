@@ -152,7 +152,9 @@ user assertion in the request context so slog and the clients never import Gin.
   never reaches a request, and the approval stands whatever the payout does (M4). Every transfer carries
   `payout.Reference(claimID)` (`rewards:claim:<id>`, one per claim), which transaction-service records, so a repeat is
   a replay and never moves coins twice; an attempt that follows a recorded attempt looks the reference up first (an attempt
-  that died before it recorded anything is not counted, and a transfer under a used reference is replayed in any case).
+  that died before it recorded anything is not counted, and a transfer under a used reference is replayed in any case; a
+  lookup that fails stops the attempt and is recorded with `FailureCode(err)`, as a transfer's failure is, so a 403 or a 400
+  is not hidden as `service_unavailable`).
   `Pay` sends nothing unless the payment's reference is `payout.Reference(claimID)` (`payout_bad_reference`, FAILED
   `rejected`; an empty one would make transaction-service invent its own and so lose the idempotency), the table refuses any
   other (`ck_payments_reference`, compared as binary: `ascii_bin` ignores trailing spaces), and an answer, to a transfer or a
