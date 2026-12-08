@@ -84,9 +84,13 @@ type LockStore interface {
 }
 
 // stopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
-// still have a write to land: the outbox marks a delivered email SENT on a context of its own, which gives it
-// markTimeout. The grace is a little longer than that.
-const stopGrace = markTimeout + time.Second
+// still have writes to land, each on a context of its own that outlives the cancellation: the outbox marks a delivered
+// email SENT (markTimeout) and then hands back the rows it did not try (markTimeout again), two writes one after the
+// other. The grace covers both, and a second more so that a run that takes all of its time still ends inside it; a
+// shorter one would have main close the database under a write that is still landing. It is no longer than that
+// either: main drains requests for up to 15 seconds before it calls Stop, and the process has to be done inside the
+// 30 seconds a pod is given.
+const stopGrace = 2*markTimeout + time.Second
 
 // Runner starts and ticks the jobs.
 type Runner struct {
@@ -136,8 +140,9 @@ func (r *Runner) Start(ctx context.Context, jobs []Job) {
 // progress to finish, so an outbox send can record that it was sent. When
 // ctx ends first, it cancels those runs and waits once more, for at most the
 // grace: a cancelled run still has to finish what it was in the middle of (the
-// outbox marks a delivered email SENT), and the caller closes the database as
-// soon as Stop returns. A run still going after that is given up on and logged.
+// outbox marks a delivered email SENT and hands back the rows it did not try),
+// and the caller closes the database as soon as Stop returns. A run still going
+// after that is given up on and logged.
 func (r *Runner) Stop(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {

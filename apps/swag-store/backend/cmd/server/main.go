@@ -215,8 +215,10 @@ func run() error {
 	defer cancel()
 	err = srv.Shutdown(shutdownCtx)
 	if runner != nil {
-		// Within the same deadline, then a short grace for the marks of delivered emails. The deferred closes
-		// of the databases run after this returns, so no mark meets a closed pool.
+		// Within the same deadline, then a short grace for the writes a cancelled run still lands (the mark of a
+		// delivered email and the hand-back of the rows it did not try). The deferred closes of the databases run
+		// after this returns, so no write meets a closed pool. The 15 s drain above and that grace stay under the
+		// pod's 30 s (jobs.TestStopGraceCoversTheWholeFinalisation).
 		runner.Stop(shutdownCtx)
 	}
 	return err

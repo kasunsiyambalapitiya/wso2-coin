@@ -541,11 +541,24 @@ func TestRunnerStopGivesUpOnARunThatIgnoresItsContext(t *testing.T) {
 	}
 }
 
-// The grace outlasts the write it exists for: the mark of a delivered email has markTimeout, and Stop must wait
-// longer than that, or the database can still close under it.
-func TestRunnerGraceCoversTheMark(t *testing.T) {
-	if got := NewRunner(&fakeLocks{}).grace; got < markTimeout+time.Second {
-		t.Fatalf("grace = %v, want at least the %v mark timeout plus a second", got, markTimeout)
+// Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns, so the grace must
+// cover the longest run of writes a cancelled run still lands, each on a context of its own: a cancelled outbox run can
+// need two of them one after the other, the mark of the email whose send had just finished (markTimeout) and then the
+// hand-back of the rows it did not try (markTimeout again). With a grace for one write the second was cut off and the
+// untried rows waited out their lease with a try counted. The grace keeps a margin over the two, so a run that takes
+// all of its time still finishes inside it, and it is no longer than that: main drains requests for up to 15 seconds
+// and then calls Stop, and the process must be done inside the 30 seconds a pod is given.
+func TestStopGraceCoversTheWholeFinalisation(t *testing.T) {
+	const drain, podGrace = 15 * time.Second, 30 * time.Second // cmd/server/main.go, and the platform's termination grace
+	longest := 2 * markTimeout
+	if want := longest + time.Second; stopGrace < want {
+		t.Errorf("stopGrace = %v, want at least %v (the two writes, %v, and a second)", stopGrace, want, longest)
+	}
+	if drain+stopGrace >= podGrace {
+		t.Errorf("the drain (%v) and stopGrace (%v) add up to %v, want under the %v a pod is given", drain, stopGrace, drain+stopGrace, podGrace)
+	}
+	if got := NewRunner(&fakeLocks{}).grace; got != stopGrace {
+		t.Errorf("a runner's grace = %v, want stopGrace %v", got, stopGrace)
 	}
 }
 

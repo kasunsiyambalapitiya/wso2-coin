@@ -29,8 +29,9 @@ request context so slog and the clients never import Gin.
   job sends them. No email shows a wallet balance or address.
 - **The outbox is at-least-once.** `Outbox.Run` marks a row SENT on a context of its own (`markTimeout`, 5 s),
   so a cancelled run still records a delivery; a replica that dies before the mark sends the email again after
-  the lease. `Runner.Stop` waits `stopGrace` (mark timeout plus 1 s) after cancelling the runs, and `main.go`
-  closes the databases only after `Stop`: keep that order. The claim leases a batch for `OutboxLease` and counts
+  the lease. `Runner.Stop` waits `stopGrace` (two mark timeouts plus 1 s, 11 s: the mark, then the
+  hand-back) after cancelling the runs, which with the 15 s drain stays under the pod's 30 s (a test holds
+  both), and `main.go` closes the databases only after `Stop`: keep that order. The claim leases a batch for `OutboxLease` and counts
   a try per row; a run stops starting sends `outboxLeaseMargin` before the lease ends and hands the rest back
   (`ReleaseEmails`: attempts - 1, due now), so a hung email-service cannot burn the six tries. The claim returns
   the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes a row only while it is PENDING, has an

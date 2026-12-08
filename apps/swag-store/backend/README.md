@@ -58,8 +58,10 @@ them one at a time.
   mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
   email arrives twice; one is never lost without a trace (a `FAILED` row keeps its reason).
 - **Shutdown.** On SIGTERM the jobs stop starting runs and the runs in progress finish. If they outlast the
-  15 s shutdown deadline, they are cancelled and the process waits up to 6 s more, so a delivered email's
-  mark (on its own context, 5 s limit) lands before the database is closed.
+  15 s shutdown deadline, they are cancelled and the process waits up to 11 s more, so both writes a
+  cancelled run can still make land before the database is closed: the mark of a delivered email and, right
+  after it, the hand-back of the rows it did not try (each on its own context, 5 s limit). That is 26 s in
+  all, inside the 30 s a pod is given.
 - **Retries.** The claim counts a try for every row it leases. A failed send is retried after 1 min, 5 min,
   30 min, 2 h and 12 h; the sixth failure is final. No send starts in the last minute of the lease: the rows
   the run did not reach are handed back at once with the try the lease counted, so a slow or hung
