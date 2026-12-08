@@ -174,6 +174,10 @@ type Claim struct {
 	Links    []string
 	Evidence []Upload
 	History  []Event
+
+	// Payment is the claim's payout, set only on an approved claim that has one (every approval writes it); nil for
+	// every other claim. Every read fills it in one place: withParts for one claim, attachPayments for a list.
+	Payment *Payment
 }
 
 // InsertClaim stores a checked claim in one transaction (backend-spec §8.1 step 8), in this order:
@@ -447,7 +451,7 @@ func (s *Store) ClaimByRequest(ctx context.Context, email, requestID string) (*C
 // claims email has in each state. status is "" for every state or one of claims.Status*; it narrows items and
 // total, not counts. counts always has all four states; total is the size of the list before paging, so it is
 // counts[status] (or the sum of all four) as read here. An item has no links, files or history: they are
-// ClaimDetail's.
+// ClaimDetail's. An approved item has its payment.
 func (s *Store) ListClaims(ctx context.Context, email, status string, limit, offset int) (items []Claim, total int, counts map[string]int, err error) {
 	rows, err := s.q.CountClaimsByStatus(ctx, email)
 	if err != nil {
@@ -475,6 +479,9 @@ func (s *Store) ListClaims(ctx context.Context, email, status string, limit, off
 	for _, r := range list {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
 	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, nil, err
+	}
 	return items, total, counts, nil
 }
 
@@ -501,7 +508,7 @@ func readClaim(ctx context.Context, q *store.Queries, id string) (*Claim, error)
 	return withParts(ctx, q, claimFromRow(row.Claim, row.UserName))
 }
 
-// withParts fills c with its links, files and history, which are in their own tables.
+// withParts fills c with its links, files, history and payment, which are in their own tables.
 func withParts(ctx context.Context, q *store.Queries, c *Claim) (*Claim, error) {
 	var err error
 	if c.Links, err = q.ListClaimLinks(ctx, c.ID); err != nil {
@@ -520,6 +527,9 @@ func withParts(ctx context.Context, q *store.Queries, c *Claim) (*Claim, error) 
 	}
 	for _, e := range events {
 		c.History = append(c.History, Event{Type: string(e.Type), ActorEmail: e.ActorEmail, ActorName: e.ActorName.String, At: e.At})
+	}
+	if c.Payment, err = paymentOf(ctx, q, c); err != nil {
+		return nil, err
 	}
 	return c, nil
 }

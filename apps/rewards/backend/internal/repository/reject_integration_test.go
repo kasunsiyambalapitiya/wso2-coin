@@ -19,7 +19,6 @@ package repository_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -43,27 +42,6 @@ var (
 // reject rejects c at the version it was read at, as d.
 func reject(s *repository.Store, c *repository.Claim, d repository.Decider) (*repository.Claim, error) {
 	return s.RejectClaim(context.Background(), c.ID, c.Version, d, rejectReason)
-}
-
-// fakeApprove is an approval until Task 16 writes the real one: the status, the decider and the time in one
-// statement (ck_claims_decided), and the event.
-func fakeApprove(t *testing.T, db *sql.DB, c *repository.Claim, d repository.Decider) {
-	t.Helper()
-	if _, err := db.Exec(`UPDATE rw_claims SET status = 'APPROVED', version = version + 1, decided_by_email = ?,
-		decided_by_name = ?, decided_at = UTC_TIMESTAMP(6) WHERE id = ?`, d.Email, nullIfEmpty(d.Name), c.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO rw_claim_events (claim_id, type, actor_email, actor_name, at)
-		VALUES (?, 'APPROVED', ?, ?, UTC_TIMESTAMP(6))`, c.ID, d.Email, nullIfEmpty(d.Name)); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func nullIfEmpty(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
 }
 
 // A rejection sets the status, the reason, the decider and the decision time in one statement, bumps the
@@ -235,9 +213,9 @@ func TestRejectRefusals(t *testing.T) {
 	rejected := sendAs(t, s, claimant, "external-certification", "2027-03-02")
 	withdrawn := sendAs(t, s, claimant, "external-certification", "2027-04-02")
 	named := sendAs(t, s, claimant, "hackathon-take-part", "2027-03-02")
-	fakeApprove(t, db, approved, nimal)
-	fakeApprove(t, db, approvedNoName, repository.Decider{Email: "po@wso2.com"})
-	fakeApprove(t, db, named, nimal)
+	mustApprove(t, s, approved, nimal)
+	mustApprove(t, s, approvedNoName, repository.Decider{Email: "po@wso2.com"})
+	mustApprove(t, s, named, nimal)
 	if _, err := reject(s, rejected, nimal); err != nil {
 		t.Fatal(err)
 	}
@@ -287,9 +265,9 @@ func TestRejectRefusals(t *testing.T) {
 
 // The refusal names who decided, but its error text never does: the name stays in the field.
 func TestRejectRefusalCarriesTheName(t *testing.T) {
-	db, s := openClaims(t)
+	_, s := openClaims(t)
 	c := sendAs(t, s, claimant, "external-certification", "2027-03-02")
-	fakeApprove(t, db, c, kamal)
+	mustApprove(t, s, c, kamal)
 	_, err := s.RejectClaim(context.Background(), c.ID, 1, nimal, rejectReason)
 	var decided repository.ErrAlreadyDecided
 	if !errors.As(err, &decided) || decided.Outcome != claims.StatusApproved || decided.ByName != "Kamal Silva" {

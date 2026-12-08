@@ -80,6 +80,9 @@ func (s *Store) RoutedQueue(ctx context.Context, f QueueFilter) ([]Claim, int, e
 	for _, r := range rows {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
 	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, err
+	}
 	return items, int(total), nil
 }
 
@@ -103,6 +106,9 @@ func (s *Store) WaitingQueue(ctx context.Context, f QueueFilter) ([]Claim, int, 
 	for _, r := range rows {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
 	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, err
+	}
 	return items, int(total), nil
 }
 
@@ -122,6 +128,9 @@ func (s *Store) DecidedBy(ctx context.Context, email string, limit, offset int) 
 	items := make([]Claim, 0, len(rows))
 	for _, r := range rows {
 		items = append(items, *claimFromRow(r.Claim, r.UserName))
+	}
+	if err := attachPayments(ctx, s.q, items); err != nil {
+		return nil, 0, err
 	}
 	return items, int(total), nil
 }
@@ -228,6 +237,44 @@ func decide(ctx context.Context, q *store.Queries, claimID string, version int, 
 		return store.Claim{}, err
 	}
 	return row, nil
+}
+
+// ApproveClaim approves the waiting claim claimID, which the decider saw at version, and writes its payment in one
+// transaction, in this order:
+//
+//  1. decide it APPROVED (decide: the refusals, the one conditional UPDATE, the APPROVED event by d);
+//  2. insert its payment, PENDING, for the claim's coins to the claim's wallet, under reference (the transfer's
+//     caller reference, "rewards:claim:" and the claim id), due in lease: the approval's own attempt holds the row
+//     for that long, so the retry job leaves it alone.
+//
+// An approved claim keeps what it holds, its yearly slot and its hackathon name (it is a count of waiting and
+// approved claims), so releaseHolds is not called. The claim is approved exactly when its payment exists: the
+// refusals are RejectClaim's (ErrAlreadyDecided with who and how, ErrClaimWithdrawn, ErrStateConflict, ErrNotFound),
+// each leaves nothing behind, and two approvals or an approval and a rejection at once leave one winner and at most
+// one payment. The claim is read back in the same transaction, as an approver sees it, with the payment (also the
+// second result), which the caller pays after the commit.
+func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d Decider, reference string, lease time.Duration) (*Claim, *Payment, error) {
+	var out *Claim
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		now := s.now().UTC()
+		row, err := decide(ctx, q, claimID, version, claims.StatusApproved, d, "", now)
+		if err != nil {
+			return err
+		}
+		next := now.Add(lease)
+		if err := q.InsertPayment(ctx, store.InsertPaymentParams{
+			ClaimID: row.ID, Reference: reference, Amount: row.Coins, ToAddress: row.WalletAddress,
+			NextAttemptAt: nullTime(&next), CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		out, err = readClaim(ctx, q, row.ID)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, out.Payment, nil
 }
 
 // RejectClaim rejects the waiting claim claimID, which the decider saw at version, with reason (already checked
