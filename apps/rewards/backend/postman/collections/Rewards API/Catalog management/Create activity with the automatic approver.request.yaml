@@ -1,0 +1,28 @@
+$kind: http-request
+description: 'AUTOMATIC is for the system''s tenure activities and is never chosen here: 400 approver_not_allowed.'
+method: POST
+url: '{{baseUrl}}/admin/activities'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "subcategoryId": "{{adminSubcategoryId}}",
+      "name": "Postman automatic",
+      "hint": "Ask your lead",
+      "coins": 1,
+      "maxPerYear": 2,
+      "limitText": null,
+      "approver": "AUTOMATIC",
+      "hackathon": false
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is approver_not_allowed', () => pm.expect(pm.response.json().errorCode).to.equal('approver_not_allowed'));
+  language: text/javascript
+order: 13000

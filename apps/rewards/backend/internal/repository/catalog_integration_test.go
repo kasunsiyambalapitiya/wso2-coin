@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
@@ -50,7 +51,7 @@ func TestMigrationsApplyOnEmptyDB(t *testing.T) {
 	}
 	tables := []string{"rw_categories", "rw_subcategories", "rw_activities", "rw_claims", "rw_claim_links",
 		"rw_claim_events", "rw_claim_quota", "rw_claim_event_keys", "rw_evidence_files", "rw_job_state", "rw_install",
-		"rw_email_outbox", "rw_applied_migrations"}
+		"rw_email_outbox", "rw_catalog_audit", "rw_applied_migrations"}
 	for _, name := range tables {
 		engine := scalar[string](t, db, `SELECT engine FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, name)
 		collation := scalar[string](t, db, `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, name)
@@ -508,5 +509,219 @@ func TestSyncCatalogRefusesDanglingParents(t *testing.T) {
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`); n != 0 {
 		t.Errorf("a refused seed left %d categories behind", n)
+	}
+}
+
+// SeedCatalog fills an empty catalog and then leaves it alone: a second call, with a seed that differs, writes
+// nothing, retires nothing and adds no audit row. Any category row makes the catalog non-empty, a retired one and
+// one a manager made included (an audit row does too: TestSeedCatalogSkipsACatalogThatOnceHadItems).
+func TestSeedCatalogSkipsNonEmpty(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	s := repository.New(db)
+
+	seeded, err := s.SeedCatalog(ctx, fullSeed())
+	if err != nil || !seeded {
+		t.Fatalf("seed of an empty catalog = %v, %v, want true", seeded, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities`); n != 5 {
+		t.Fatalf("%d activities after the seed, want 5", n)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != 0 {
+		t.Errorf("the seed wrote %d audit rows, want none (seeded items start at version 0)", n)
+	}
+	tree, err := s.AdminCatalog(ctx)
+	if err != nil || len(tree) != 3 {
+		t.Fatalf("seeded catalog = %d categories, %v; want 3", len(tree), err)
+	}
+	if tree[0].Version != 0 {
+		t.Errorf("a seeded category is at version %d, want 0", tree[0].Version)
+	}
+
+	// The second call has a changed name and a coin value, an extra activity and a category fewer.
+	next := fullSeed()
+	next.Categories = next.Categories[:2]
+	next.Subcategories = next.Subcategories[:3]
+	next.Activities = append(next.Activities[:3:3], repository.SeedActivity{
+		ID: "extra", SubcategoryID: "z-sub", Name: "Extra", Coins: 1, Approver: catalog.ApproverLead})
+	next.Activities[0].Name, next.Activities[0].Coins = "Renamed", 99
+	if seeded, err = s.SeedCatalog(ctx, next); err != nil || seeded {
+		t.Fatalf("seed of a non-empty catalog = %v, %v, want false and no error", seeded, err)
+	}
+	got, err := s.Activity(ctx, "z-act")
+	if err != nil || got.Name != "Zeta act" || got.Coins != 10 {
+		t.Errorf("z-act after the skipped seed = %+v, %v; want it untouched", got, err)
+	}
+	if _, err := s.Activity(ctx, "extra"); !errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("extra after the skipped seed: err = %v, want ErrNotFound", err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories WHERE active`) + scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities WHERE active`); n != 8 {
+		t.Errorf("%d active categories and activities after the skipped seed, want 3 + 5", n)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != 0 {
+		t.Errorf("the skipped seed wrote %d audit rows", n)
+	}
+
+	// A catalog whose only category is retired, or was made by a manager, is not empty either.
+	for name, prepare := range map[string]func(db *sql.DB, s *repository.Store){
+		"only a retired category": func(db *sql.DB, _ *repository.Store) {
+			if _, err := db.Exec(`INSERT INTO rw_categories (id, name, caption, sort_order, active) VALUES ('old', 'Old', 'Gone', 1, FALSE)`); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"made by a manager": func(_ *sql.DB, s *repository.Store) {
+			if _, err := s.CreateCategory(ctx, repository.Actor{Email: "m@example.com"}, catalog.CategoryFields{Name: "Made", Caption: "By hand"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		db := testdb.Open(t)
+		s := repository.New(db)
+		prepare(db, s)
+		if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || seeded {
+			t.Errorf("%s: seed = %v, %v, want false and no error", name, seeded, err)
+		}
+		if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities`); n != 0 {
+			t.Errorf("%s: the skipped seed left %d activities", name, n)
+		}
+	}
+}
+
+// A catalog that once had an item is not seeded, though it has no category now: the audit rows outlive the items
+// they describe, and the seed would give a seeded item the slug of a deleted one, so the new item would start at the
+// deleted item's version with its history attached. The catalog here is one a manager emptied (every activity,
+// sub-category and category deleted, as the reviewer's scenario has it), and one with only an audit row left (the
+// state the first leaves, reached by deleting the rows by hand). A catalog that never had an item is seeded, and its
+// seeded items start at version 0 with no history.
+func TestSeedCatalogSkipsACatalogThatOnceHadItems(t *testing.T) {
+	ctx := context.Background()
+	manager := repository.Actor{Email: "m@example.com"}
+	for name, prepare := range map[string]func(db *sql.DB, s *repository.Store){
+		"every item deleted by a manager": func(_ *sql.DB, s *repository.Store) {
+			c, err := s.CreateCategory(ctx, manager, catalog.CategoryFields{Name: "House"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc, err := s.CreateSubcategory(ctx, manager, c.ID, catalog.SubcategoryFields{Name: "Roles"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := s.CreateActivity(ctx, manager, sc.ID, catalog.ActivityFields{Name: "Captain", Coins: 5, Approver: catalog.ApproverLead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteCatalogItem(ctx, manager, catalog.KindActivity, a.ID, a.Version); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteCatalogItem(ctx, manager, catalog.KindSubcategory, sc.ID, sc.Version); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteCatalogItem(ctx, manager, catalog.KindCategory, c.ID, c.Version); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"only an audit row": func(db *sql.DB, _ *repository.Store) {
+			if _, err := db.Exec(`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, before_json, after_json)
+				VALUES ('CATEGORY', 'house', 'deleted', 'm@example.com', '{"name": "House"}', NULL)`); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := testdb.Open(t)
+			s := repository.New(db)
+			prepare(db, s)
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`); n != 0 {
+				t.Fatalf("test setup: %d categories, want none", n)
+			}
+			audits := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`)
+			if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || seeded {
+				t.Fatalf("seed = %v, %v, want false and no error", seeded, err)
+			}
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`) + scalar[int](t, db, `SELECT COUNT(*) FROM rw_subcategories`) +
+				scalar[int](t, db, `SELECT COUNT(*) FROM rw_activities`); n != 0 {
+				t.Errorf("the skipped seed left %d rows", n)
+			}
+			if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != audits {
+				t.Errorf("the skipped seed wrote %d audit rows", n-audits)
+			}
+		})
+	}
+
+	// A catalog that never had an item is seeded, at version 0 with no history.
+	db := testdb.Open(t)
+	s := repository.New(db)
+	if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || !seeded {
+		t.Fatalf("seed of a new catalog = %v, %v, want true", seeded, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_catalog_audit`); n != 0 {
+		t.Errorf("the seed wrote %d audit rows", n)
+	}
+}
+
+// SeedCatalog refuses a seed that SyncCatalog would, before it reads the catalog, so a bad seed is an error on an
+// empty catalog and on a full one alike, and nothing is written.
+func TestSeedCatalogRefusesABadSeed(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	s := repository.New(db)
+
+	bad := fullSeed()
+	bad.Activities = append(bad.Activities, repository.SeedActivity{ID: "stray", SubcategoryID: "nope", Name: "Stray", Coins: 1, Approver: catalog.ApproverLead})
+	if seeded, err := s.SeedCatalog(ctx, bad); err == nil || seeded {
+		t.Errorf("a seed with a dangling parent = %v, %v, want false and an error", seeded, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`); n != 0 {
+		t.Errorf("a refused seed left %d categories behind", n)
+	}
+	if _, err := s.SeedCatalog(ctx, fullSeed()); err != nil {
+		t.Fatal(err)
+	}
+	if seeded, err := s.SeedCatalog(ctx, bad); err == nil || seeded {
+		t.Errorf("a bad seed on a non-empty catalog = %v, %v, want false and an error", seeded, err)
+	}
+}
+
+// SeedCatalog takes the database's category lock, as every write to the set of categories does, so it cannot read an
+// empty catalog while a manager's create of the first category is under way and then seed over it. With the lock
+// held elsewhere it waits, and refuses with ErrCategorySetBusy when the wait is over, writing nothing; once the lock
+// is free it seeds. (The wait is shortened to a second; the server's is 10.)
+func TestSeedCatalogTakesTheCategoryLock(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.SetCategoryWait(1)
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	name := catalogSetLock(t, conn)
+	var got sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 0)`, name).Scan(&got); err != nil || got.Int64 != 1 {
+		t.Fatalf("test could not take the lock: %v, %v", got, err)
+	}
+
+	start := time.Now()
+	if seeded, err := s.SeedCatalog(ctx, fullSeed()); !errors.Is(err, repository.ErrCategorySetBusy) || seeded {
+		t.Fatalf("seed under a held category lock = %v, %v, want ErrCategorySetBusy", seeded, err)
+	}
+	if waited := time.Since(start); waited < 900*time.Millisecond || waited > 8*time.Second {
+		t.Errorf("the seed waited %v for the lock, want about the one second asked", waited)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories`); n != 0 {
+		t.Errorf("a refused seed left %d categories behind", n)
+	}
+
+	if _, err := conn.ExecContext(ctx, `SELECT RELEASE_LOCK(?)`, name); err != nil {
+		t.Fatal(err)
+	}
+	if seeded, err := s.SeedCatalog(ctx, fullSeed()); err != nil || !seeded {
+		t.Fatalf("seed once the lock is free = %v, %v, want true", seeded, err)
+	}
+	// The lock is let go when the seed is over: a create of a category (which takes it) goes straight through.
+	if _, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "After the seed"}); err != nil {
+		t.Errorf("create after the seed: %v", err)
 	}
 }

@@ -144,6 +144,7 @@ func run() error {
 		employees: handler.NewEmployeesHandler(directory),
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
 		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo), repo, blobs),
+		admin:     handler.NewAdminCatalogHandler(repo),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))

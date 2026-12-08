@@ -32,6 +32,12 @@ VALUES (sqlc.arg(id), sqlc.arg(user_email), sqlc.arg(user_id), sqlc.arg(client_r
 -- Naming updated_at keeps it at the insert time: the claim number is part of sending, not a change.
 UPDATE rw_claims SET claim_no = ?, updated_at = updated_at WHERE id = ?;
 
+-- name: LockActivityForClaim :one
+-- The activity's rules as the send transaction needs them, read again under a shared lock: a retire, an edit and a
+-- delete all take the row's exclusive lock, so each of them is either committed before this read (and seen) or waits
+-- until the send commits. No row: the activity was deleted.
+SELECT active, max_per_year, event_group FROM rw_activities WHERE id = ? FOR SHARE;
+
 -- name: GetClaim :one
 -- Every read of a claim fills user_name, the claimant's name, from the claim's SUBMITTED event (NULL when it was
 -- sent with no name): the claim has no column for it. A claim has one SUBMITTED event, written with it.

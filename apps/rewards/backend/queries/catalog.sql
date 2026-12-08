@@ -14,8 +14,8 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; written
--- only by cmd/seed through the repository's SyncCatalog.
+-- Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; filled once by
+-- cmd/seed through the repository's SeedCatalog, then written by the catalog managers (catalog_admin.sql).
 
 -- name: ListCatalogRows :many
 -- Every active activity under an active sub-category under an active category, in shelf order. A category
@@ -38,6 +38,13 @@ FROM rw_activities a
 JOIN rw_subcategories s ON s.id = a.subcategory_id
 JOIN rw_categories c ON c.id = s.category_id
 WHERE a.id = ?;
+
+-- name: CatalogEverHadItems :one
+-- Whether the catalog has, or ever had, an item: a category row, a retired one included, or a row of the catalog
+-- audit, which outlives the item it describes (a delete leaves its rows). The seed fills only a catalog that never
+-- had one: a seed over a catalog whose items were all deleted would give a new item the slug of a deleted one, and so
+-- its history and a version above 0.
+SELECT EXISTS (SELECT 1 FROM rw_categories) OR EXISTS (SELECT 1 FROM rw_catalog_audit) AS used;
 
 -- name: UpsertCategory :exec
 -- The upserts name each value once and repeat it by name in the UPDATE part, because VALUES() in an

@@ -663,6 +663,11 @@ func TestSubmitBuildsTheClaim(t *testing.T) {
 	if got.EventGroup != "hackathon" || got.EventName != "WSO2 Hackathon, 2027" || got.EventKey != "wso2 hackathon 2027" || got.MaxPerYear != nil {
 		t.Fatalf("hackathon claim = %+v", got)
 	}
+	// The name as the request carried it goes along too: the send transaction applies the event-name rule to it when the
+	// activity's hackathon switch changed after the service read it.
+	if got.EventNameAsSent == nil || *got.EventNameAsSent != "  WSO2 Hackathon, 2027 " {
+		t.Fatalf("EventNameAsSent = %v, want the name as typed", got.EventNameAsSent)
+	}
 	w = newWorld()
 	if _, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal")); err != nil {
 		t.Fatal(err)
@@ -691,8 +696,11 @@ func TestSubmitReplay(t *testing.T) {
 		t.Fatal("a replay ran more than the lookup")
 	}
 
+	// An activity retired or changed after the winner's send committed is the same: the winner's claim exists (a change
+	// of the hackathon switch makes an event-name rule refuse the repeat).
 	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached,
-		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
 		w := newWorld()
 		w.claims.insertErr, w.claims.afterInsert = lost, first
 		got, replayed, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -702,7 +710,8 @@ func TestSubmitReplay(t *testing.T) {
 	}
 
 	// The same refusals for a request nobody else sent are the refusal itself.
-	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
 		w := newWorld()
 		w.claims.insertErr = refusal
 		_, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))

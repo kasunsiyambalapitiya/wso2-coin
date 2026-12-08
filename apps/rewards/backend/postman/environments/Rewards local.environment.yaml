@@ -35,3 +35,8 @@ values:
   enabled: true
   type: default
   description: family_name claim
+- key: userGroups
+  value: rewards-catalog-managers
+  enabled: true
+  type: default
+  description: groups claim, a comma list; must hold a group of the service's AUTH_CATALOG_MANAGER_GROUPS (the .env.example value is rewards-catalog-managers) for the Catalog management requests. Empty = an employee only

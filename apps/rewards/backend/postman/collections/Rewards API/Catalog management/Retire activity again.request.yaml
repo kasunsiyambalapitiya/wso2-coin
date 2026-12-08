@@ -1,0 +1,24 @@
+$kind: http-request
+description: 'The activity is retired already: the same 204, whatever the version, with no new history entry (a second click or a retry).'
+method: POST
+url: '{{baseUrl}}/admin/activities/:id/retirement'
+pathVariables:
+- key: id
+  value: '{{adminActivityId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminActivityVersion}}
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 204', () => pm.response.to.have.status(204));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('No body', () => pm.expect(pm.response.text()).to.equal(''));
+  language: text/javascript
+order: 23000

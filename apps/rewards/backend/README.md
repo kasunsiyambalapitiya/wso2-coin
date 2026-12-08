@@ -20,13 +20,13 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `cmd/server` | Composition root: config, DB, handlers, route table, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them in `rw_applied_migrations` |
 | `cmd/fakes` | `make fakes`: local fakes of transaction-service (`/wallets/me`), HR Entity GraphQL, email-service (`POST /send-email`, and `GET /sent` for the last 50 emails it was given) and a token endpoint, on `127.0.0.1:8081` |
-| `cmd/seed` | `make seed`: the 16 activities of design §4, upserted by slug (idempotent; a slug no longer listed is set inactive, never deleted); with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container |
+| `cmd/seed` | `make seed`: loads the 16 activities of design §4 into a catalog that never had an item, and does nothing to a catalog that has any category row, a retired one included, or any catalog audit row (it prints `catalog: has or had items, seed skipped`), so it never undoes a manager's edit or gives a new item a deleted one's slug; with a local Azurite (`EVIDENCE_ACCOUNT_KEY`) it also creates the evidence container, on every run |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
-| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`; `NoStore` |
+| `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, and the catalog management routes under `/admin` (`AdminCatalogHandler`); `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`) and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SyncCatalog`, the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
-| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SeedCatalog` (`SyncCatalog` is the same writes without the empty check, for test fixtures), the catalog management (`AdminCatalog`, `CatalogAudit`, `CreateCategory` and its two siblings, `UpdateCategory` and its two siblings, `MoveCatalogItem`, `RetireCatalogItem`, `RestoreCatalogItem`, `DeleteCatalogItem`), the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) and the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`, the field rules `CheckCategory`, `CheckSubcategory` and `CheckActivity`, and the id slugs `Slug` and `SlugCandidate`) |
 | `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`) and rejects one (`Reject`) |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
@@ -44,7 +44,7 @@ cp .env.example .env
 docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
   -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
-DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # the catalog; safe to run again
+DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills a catalog that never had an item; one with a category or an audit row is left as it is
 make fakes            # in another terminal: fakes on 127.0.0.1:8081
 go run ./cmd/server   # or: make build && ./server
 curl http://localhost:8080/health/dependencies
@@ -99,10 +99,13 @@ employee, change `email`; the fakes' special names are listed under "API surface
 
 ### Postman
 
-`postman/collections/Rewards API` is a Postman v3 collection that covers every route (28 requests, with a test on each).
-Use it with the `Rewards local` environment in `postman/environments`. With `mintLocalToken=true` and an empty
-`jwtAssertion`, the collection builds an unsigned token from `userEmail`, `userId`, `userFirstName` and
-`userLastName`, so it works only against a service started with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints only
+`postman/collections/Rewards API` is a Postman v3 collection that covers the employee routes and every catalog
+management route (65 requests, with a test on each). Use it with the `Rewards local` environment in
+`postman/environments`. With `mintLocalToken=true` and an empty `jwtAssertion`, the collection builds an unsigned
+token from `userEmail`, `userId`, `userFirstName`, `userLastName` and `userGroups` (a comma list, the token's `groups`
+claim: the Catalog management folder needs a group of the service's `AUTH_CATALOG_MANAGER_GROUPS`, and the
+environment's `rewards-catalog-managers` is the value of `.env.example`), so it works only against a service started
+with `AUTH_TOKEN_VALIDATOR_ENABLED=false`. It mints only
 when `baseUrl` is `localhost`, `127.0.0.1` or `[::1]`: any other host stops the request with an error.
 The collection sends only `x-jwt-assertion`: use it against a local service, or one reached directly with a real
 `jwtAssertion` and `mintLocalToken=false`. Through the Choreo gateway the client must send a bearer access token,
@@ -110,7 +113,10 @@ which the collection does not.
 The folders are in end-to-end order: catalog, wallets, an evidence upload (`postman/fixtures/evidence-sample.pdf`,
 553 bytes), a claim for `external-certification` and its replay, the claim listed, read and withdrawn (twice, the
 second is 409 `state_conflict`), the rule refusals (`date_before_launch`, `event_name_required`,
-`event_already_claimed`, a malformed claim number) and the yearly limits. Responses fill the ids the next requests need
+`event_already_claimed`, a malformed claim number) and the yearly limits. The Catalog management folder (after Catalog)
+makes two categories, two sub-categories and two activities of its own, with names that carry a new suffix on every
+run, edits, moves, retires, restores and deletes them, reads their history and checks that the seeded catalog is as
+it was; a run leaves nothing behind but the history, so it can be repeated. Responses fill the ids the next requests need
 (the collection variables `claimNo`, `evidenceId`, `walletAddress` and others; the environment holds only the inputs,
 so a run leaves the tracked environment file unchanged), so a full run passes on a freshly seeded database with the
 fakes and Azurite running, and can be repeated.
@@ -122,7 +128,8 @@ postman collection run "postman/collections/Rewards API" -e "postman/environment
 postman collection lint "postman/collections/Rewards API"
 ```
 
-Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 9: wait a minute between runs.
+Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 9; the catalog writes share the
+admin limit of 60 a minute with the decisions, and the Catalog management folder uses 33: wait a minute between runs.
 Without Azurite the two uploads answer 503 `evidence_not_configured` and the claim requests that follow fail.
 When a route changes, update `openapi.yaml` and the matching request file.
 `.postman/` is git-ignored: linking the folder to a Postman workspace writes your own workspace id there.
@@ -133,7 +140,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `make test-integration` | Integration tests on real MySQL (`REWARDS_TEST_DATABASE_URL`, a user that may create databases) |
 | `make generate` | `sqlc generate` (output in `internal/store` is committed) |
 | `make migrate` | Applies new migrations. Needs schema-owner rights |
-| `make seed` | Loads or updates the activity catalog. Idempotent. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container |
+| `make seed` | Fills an activity catalog that never had an item only: a catalog that has any category, or any catalog audit row, is left as it is. With `EVIDENCE_ACCOUNT_URL` and `EVIDENCE_ACCOUNT_KEY` set (Azurite) it also creates the evidence container, whether or not it seeded |
 | `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
@@ -149,8 +156,9 @@ matter.
 
 - **New environment (an empty database):** run `resources/dbscripts/schema.sql` once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql`. It creates every table, records each
-  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only into
-  an empty catalog). A second run changes nothing.
+  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only when the database has no category yet; it
+  reads the categories only, where `make seed` also reads the catalog audit, which a new database has none of). Run
+  it on a new database only: a second run changes nothing while the catalog still has a category.
 - **Existing environment (made from an earlier `schema.sql`):** run the files of `resources/dbscripts/migrations/` that
   are not applied yet, in the order of their numbers, each once,
   `mysql -u <schema owner> -p <database> < resources/dbscripts/migrations/<file>.sql`. A file is
@@ -241,8 +249,10 @@ Azure or the email service: an outage or a missing role cannot stop the service 
 Accounts come only from the company directory (there is no self sign-up), so the `email` in the gateway's
 `x-jwt-assertion` is authoritative. A token whose `email_verified` claim is false (JSON `false`, or the string
 `"false"` in any case) is refused with 401, and the log says only `email not verified`. A token without the claim
-is accepted, because the gateway may leave it out. Any other value (`null`, `true`, a number, an object) counts as
-not false. The same 401 message is used for every refusal, and no log line holds an email.
+is accepted, because the gateway may leave it out, and the first one after each process start logs a WARN (once,
+with no email, user id or token). Any other value (`null`, `true`, a number, an object) counts as not false, and a
+`null` counts as sent, so it logs no WARN. The same 401 message is used for every refusal, and no log line holds an
+email.
 
 ## Roles
 
@@ -254,7 +264,7 @@ admin endpoint reads the token again; the roles `GET /users/me` returns are a co
 | Role (`roles` in `/users/me`) | Held by a member of | What it reaches |
 |---|---|---|
 | `people_ops` | a group of `AUTH_PEOPLE_OPS_GROUPS` | `GET /approvals/waiting`; any claim but their own to open and reject; the queue holds the People Operations claims and the House claims of a House with no group |
-| `catalog_manager` | a group of `AUTH_CATALOG_MANAGER_GROUPS` | The `manage_catalog` permission; no route needs it yet |
+| `catalog_manager` | a group of `AUTH_CATALOG_MANAGER_GROUPS` | The `manage_catalog` permission: `GET /admin/catalog`, its audit, and the catalog writes under `/admin` (see Catalog management) |
 | `house_organizer` | a group of a House in `REWARDS_HOUSE_APPROVER_GROUPS` | That House's claims in their queue (`organizedHouseIds` lists the House ids) |
 
 Two kinds of approver hold no group: the lead a Lead claim goes to and the organizer the employee picked. A claim
@@ -306,6 +316,26 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
+| `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
+| `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
+| `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption}`: 201 `AdminCategory`; 400 `name_required`, `name_too_long` or `caption_too_long` | 60 a minute (`admin`) |
+| `PUT /admin/categories/{id}` | Replaces a category's `{version, name, caption}`: 200 `AdminCategory`; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `POST /admin/categories/{id}/move` | Swaps a category with its neighbour, `{direction: "up" \| "down"}`: 204; 404 | 60 a minute (`admin`) |
+| `POST /admin/categories/{id}/retirement` | Takes a category off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `has_active_children` | 60 a minute (`admin`) |
+| `POST /admin/categories/{id}/restoration` | Puts a retired category back, `{version}`: 204; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `DELETE /admin/categories/{id}` | Removes a category with no child at all, `?version=`: 204; 404; 409 `version_conflict` or `has_children` | 60 a minute (`admin`) |
+| `POST /admin/subcategories` | Adds a sub-category at the end of its category with `{categoryId, name}`: 201 `AdminSubcategory`; 404 unknown category; 409 `parent_retired` | 60 a minute (`admin`) |
+| `PUT /admin/subcategories/{id}` | Replaces a sub-category's `{version, name}`: 200 `AdminSubcategory`; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `POST /admin/subcategories/{id}/move` | Swaps a sub-category with its neighbour in its category, `{direction}`: 204; 404 | 60 a minute (`admin`) |
+| `POST /admin/subcategories/{id}/retirement` | Takes a sub-category off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `has_active_children` | 60 a minute (`admin`) |
+| `POST /admin/subcategories/{id}/restoration` | Puts a retired sub-category back, `{version}`: 204; 404; 409 `version_conflict` or `parent_retired` | 60 a minute (`admin`) |
+| `DELETE /admin/subcategories/{id}` | Removes a sub-category with no activity at all, `?version=`: 204; 404; 409 `version_conflict` or `has_children` | 60 a minute (`admin`) |
+| `POST /admin/activities` | Adds an activity at the end of its sub-category with `{subcategoryId, name, hint, coins, maxPerYear, limitText, approver, hackathon}`: 201 `AdminActivity`; 400 `approver_not_allowed` (and the other field codes); 404 unknown sub-category; 409 `parent_retired` | 60 a minute (`admin`) |
+| `PUT /admin/activities/{id}` | Replaces an activity's `{version, …}` fields: 200 `AdminActivity`; 404; 409 `version_conflict` or `automatic_activity` | 60 a minute (`admin`) |
+| `POST /admin/activities/{id}/move` | Swaps an activity with its neighbour in its sub-category, `{direction}`: 204; 404; 409 `automatic_activity` | 60 a minute (`admin`) |
+| `POST /admin/activities/{id}/retirement` | Takes an activity off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `automatic_activity` | 60 a minute (`admin`) |
+| `POST /admin/activities/{id}/restoration` | Puts a retired activity back, `{version}`: 204; 404; 409 `version_conflict`, `parent_retired` or `automatic_activity` | 60 a minute (`admin`) |
+| `DELETE /admin/activities/{id}` | Removes an activity no claim used, `?version=`: 204; 404; 409 `version_conflict`, `in_use` or `automatic_activity` | 60 a minute (`admin`) |
 
 ### Details
 
@@ -368,7 +398,7 @@ they may not open and an unknown number are the same 404, never a 403. `canDecid
 and the caller may decide it.
 
 `POST /approvals/claims/{claimNo}/rejection` takes `{version, reason}` (`version` of 1 or more, as `GET` returned it; an
-unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the admin writes will share. The
+unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the catalog writes share. The
 reason is trimmed and must be 1 to 500 characters (`reason_required`, `reason_too_long`: 400, checked before the claim is
 read). The caller's own claim is 403 `own_claim`, whatever their roles; a claim they may not decide, even one they may
 still view because they decided it, and an unknown number are the same 404. One transaction (`RejectClaim`) moves the
@@ -379,6 +409,24 @@ the second is 409 `already_decided` with the first decider's name in the message
 already rejected by Nimal Perera."), a claim the employee withdrew meanwhile is 409 `claim_withdrawn`, and a claim still
 waiting at another version is 409 `state_conflict`. The answer is the claim as `GET /approvals/claims/{claimNo}` returns it,
 with `decision` and `canDecide: false`. The decision is final.
+
+The catalog routes under `/admin/catalog` and `/admin/{categories,subcategories,activities}` need the Catalog Manager
+group (`AUTH_CATALOG_MANAGER_GROUPS`, `PermManageCatalog`); People Operations alone is 403. A create answers 201 with
+the item and a `PUT` 200 with the item as it is now, both with an empty list of children (read the tree again for
+those); a move, retirement, restoration and delete answer 204 and no body, and a retire of a retired item or a restore
+of an active one is 204 too, as a change is. A `PUT`, retirement, restoration or delete names the `version` it read
+(0 for a seeded item no one has written; missing or negative is 400, in the body or, for a delete, in `?version=`),
+and a move names none. A path id or a parent id in a body that is not a catalog id is 400 before the database is asked.
+A create or `PUT` that leaves out a field the contract requires (an activity's `hint`, `maxPerYear`, `limitText` or
+`hackathon`, a category's `caption`) is 400 with no code and names the field; the first three take `null` for none. A
+field a rule refuses is 400 with its own code (`name_required`, `name_too_long`, `caption_too_long`,
+`hint_too_long`, `limit_text_too_long`, `coins_out_of_range`, `max_per_year_out_of_range`, `approver_not_allowed`); an
+unknown item or parent is 404; a stale version is 409 `version_conflict`, and the other refusals are 409 with their codes
+(`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write that takes the
+database's category lock (a create or a delete of any item, or a move, retire or restore of a category) and cannot
+get it within 10 seconds is 503 `catalog_busy` ("The catalog is busy. Try again in a moment."); nothing was written. Each write that changes something logs `catalog_changed` with the item's
+`kind`, `id` and the audit `action`, never a name or an address; a write that changed nothing logs none (see Catalog
+management).
 
 ### The local fakes
 
@@ -391,6 +439,90 @@ has none. The directory query behind `GET /employees` lists ten people of every 
 The email fake (set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL` in `.env`) accepts
 `POST /send-email` and sends nothing: `GET /sent` returns the last 50 emails it was given, oldest first, as
 `{subject, to, html}`.
+
+## Catalog management
+
+Catalog Managers (`AUTH_CATALOG_MANAGER_GROUPS`) change the catalog through the `/admin` routes above; nothing else
+writes it after the first seed. `make seed` fills a catalog that **never had an item** only: a database with any category
+row, a retired one included, or any row in the catalog audit, is left exactly as it is and the run prints
+`catalog: has or had items, seed skipped`, so it can never undo a manager's edit, retire what they added, or give a new
+item the slug of one a manager deleted (it would start with that item's history, at its version). A catalog whose items
+were all deleted has no category but still has its audit rows, so it is not seeded again. A change to the seed in `cmd/seed` therefore does not reach a catalog that
+already has rows; the manager makes it.
+
+**Items.** A category holds sub-categories and a sub-category holds activities, each in a shelf order that the claim
+form follows. An item's id is the slug of its name when it is made (lower-case ASCII, accents dropped, other characters
+as hyphens, at most 55 characters; a slug that is taken, or that a deleted item had, gets `-2` to `-20`, then eight hex
+digits; a name with no Latin letter gets `category-`, `subcategory-` or `activity-` and eight hex digits), and it never
+changes: a rename keeps the id. A deleted item's id is never given to another item.
+An item never changes its parent either; to move an activity, retire it and add it again. The fields and their limits:
+a name of 1 to 120 characters (200 for an activity), a category's caption of at most 200, an activity's hint of at most
+300, its limit wording of at most 60, coins from 1 to 10,000, a yearly limit from 1 to 127 or none, an approver of any
+kind but `AUTOMATIC`, and `hackathon`. A create and a `PUT` carry every one of them (a `PUT` replaces them all): a field
+left out is 400, and `hint`, `maxPerYear` and `limitText` take `null` for none. Tenure activities are `AUTOMATIC`: the
+system adds them, and every write to one is 409 `automatic_activity`. A change never touches a claim already sent: a
+claim keeps the name, coins, approver and limit it was sent with. A yearly limit added to an activity (or the hackathon
+switch turned on) counts claims from the day it is set: claims already sent that year are not counted against it.
+
+**Versions and the audit.** Every write adds one row to `rw_catalog_audit` (who, when, the item's fields before and
+after as JSON), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
+move is the one write that also touches other rows, below). The number of
+an item's rows is its version: a seeded item no one has written is at 0, and a `PUT`, retirement, restoration or delete
+names the version it read, so a write made since is 409 `version_conflict` and nobody overwrites a change they did not
+see. A move names none. A `PUT` that gives the item the values it already has changes nothing: it is the same 200 with
+the item at its current version, writes no audit row, spends no version and is not logged. The history outlives the
+items it describes: a deleted item's rows stay, and since its slug is never given again, a new item always starts at
+version 1 with a history of its own. `GET /admin/catalog/audit` lists it, newest first. The table holds the history to
+its shape: `action` is one of the seven words the code writes, and `before` is NULL exactly for a create and `after`
+exactly for a delete (the checks `ck_catalog_audit_action`, `ck_catalog_audit_before_json` and
+`ck_catalog_audit_after_json`).
+
+**What a write does, in order.** One transaction, in this order: take the locks (below), read the item, check the
+version, check the rules that need the rows (a retire needs no active child, a restore needs an active parent, a delete
+needs no child at all, or for an activity no claim), write, audit. A move locks the whole sibling set, renumbers it 1 to
+N in its current order and swaps places: an active item with the nearest **active** sibling before it or after it, so
+the retired rows between them stay where they are (they show only under "Show retired", and one click should be one
+visible step), a retired item with the sibling next to it. An item with no sibling to swap with (the first moved up, the
+last moved down, an active one with only retired rows beyond it) changes nothing, writes no audit row and is not logged,
+and the answer is the same 204. A move is audited on the moved item only: one `moved_up` or `moved_down` row. The
+renumbering of its siblings (the swap partner and every row whose place changes, an AUTOMATIC activity's included) is
+not a change to them: they get no audit row and their version does not change. Their name, fields and active flag are
+as they were; the place belongs to the shelf. So when a delete left a gap, the moved item's own row can show the same
+place before and after, since the renumbering closed the gap, and the history of the siblings does not show their
+change of place. A retire of a retired item and a restore of an active one are the same, whatever the
+version. Retire from the bottom up and restore from the top down; delete only what has nothing under it.
+
+**Locks.** Writes take their locks in one order, so two of them never wait for each other in a circle: the category set's
+named lock, then the parent's row (`FOR UPDATE`), then the siblings (a move), then the item's own row. A write skips a
+step it has no use for and never reorders them. The named lock is a MySQL user lock,
+`rewards:<the first 16 hex characters of SHA2(DATABASE(), 256)>:catalog-categories` (43 characters, so one database does
+not hold up another on the same server), taken by a move, retire or restore of a **category** (categories have no parent
+row to lock, so it serialises the set) and by every **create and every delete, of any kind**. The creates and deletes
+take it because a new item's id is checked against the audit (a deleted item's id is never given to another) and a
+create and a delete of the same id under two parents lock different rows: without the lock the create could count no
+audit row, wait for the delete, succeed when it commits and start above version 1 with the old item's history. An edit
+of any item's fields, and the move, retire and restore of a sub-category or an activity, do not take it. A
+write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothing; the caller tries again. `make seed`
+takes it too, so it cannot read an empty catalog while a manager creates the first category and then seed over it. The
+lock belongs to the connection, which is dropped, not pooled, if its release fails.
+
+**A delete, a retire or an edit and a claim at the same moment.** The service reads the activity before it stores a
+claim, so a write to the activity can commit in between. The send's transaction therefore reads the activity again, first
+of all, under a shared lock (`SELECT ... FOR SHARE`), and a retire, an edit and a delete hold the row exclusively, so
+each is either before the send, which sees it, or waits until the send has committed. The send then applies the
+activity as it is now, with the rules a send made just after the change would meet and so with the answers they already
+have: a retired or deleted activity is 409 `activity_inactive`; a yearly limit that was added, changed or removed is the
+one the claim is counted under (409 `limit_reached` when it is used up, no slot when there is none any more); a hackathon
+switch turned on needs an event name (400 `event_name_required`; 409 `event_already_claimed` when the name is held), and
+one turned off takes none (400 `event_name_not_allowed`). Nothing is stored for a refusal, and the same claim can be sent
+again. A change to the name, coins, hint or approver is not applied: the claim keeps the snapshot it was sent with. A delete looks for claims while it holds the row exclusively, and the claim's foreign key holds it shared, so the
+two are serial too: either the claim got there first and the delete is 409 `in_use`, or the row is gone and the send is
+409 `activity_inactive`. None is a 500, and nothing is left behind. An activity a claim used can only be retired, which
+leaves its claims in the queues and decidable.
+
+**Logs.** A write that changed something logs one `catalog_changed` line with the item's `kind`, `id` and the audit
+`action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
+a retired item, a `PUT` of the values the item has) log none.
 
 ## Emails
 
@@ -577,9 +709,20 @@ first deploy, and again for each environment:
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
   M1 table. An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
   changed file that was already applied would not run again and nothing would notice.
-- **Database.** `make migrate` runs before each deploy with schema-owner rights; the service's own database user
-  has DML only. The service refuses to start unless the newest migration is applied and `rw_install` holds the
-  install id (`0001` makes it). The service user needs `SELECT` on `rw_install`.
+- **Database grants (once per environment; confirm them in each).** `make migrate` runs before each deploy with
+  schema-owner rights (`0003` creates `rw_catalog_audit`), and the service refuses to start unless the newest migration
+  is applied and `rw_install` holds the install id (`0001` makes it). The service's own database user has DML only:
+  `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
+  `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
+  as the schema owner; without the writes a catalog write is a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
+  never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send read its activity again
+  under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
+  user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a
+  first claim for the same activity) from any other foreign key failure: without it MySQL leaves the constraint name out
+  of the error, the send cannot recognise the foreign key and the answer is a 500. The grants of each environment have
+  not been checked: confirm them (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants are under Email. `make seed` is for a new, empty
+  database only; on one that has, or had, a catalog it does nothing. The category lock needs no privilege (see Catalog
+  management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
   for its own upload endpoint, so confirm it for this one.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.

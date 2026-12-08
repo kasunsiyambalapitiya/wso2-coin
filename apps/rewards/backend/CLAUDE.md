@@ -29,8 +29,10 @@ user assertion in the request context so slog and the clients never import Gin.
 
 - **Auth.** Accounts come only from the company directory, so the token's `email` is authoritative. A token whose
   `email_verified` is false is refused (401, logged as `email not verified`); a token without the claim is
-  accepted, because the gateway may leave it out. The claim's type never fails the parse (`emailVerified`).
-  Rewards-only: the Swag Store's copy of the middleware has no such check.
+  accepted, because the gateway may leave it out, and the first one per process logs a WARN (`sync.Once`
+  `warnNoEmailVerifiedOnce`, which tests reset; no email, user id or token; a JSON null counts as sent, so no WARN).
+  The claim's type never fails the parse (`emailVerified`). The Swag Store's copy has the same check and, on its
+  hardening branch, the same WARN: fix them in both places.
 - **Permissions.** Every route names one `handler.Perm*`; an unknown permission is refused. `PermAuthenticated`
   is any valid token from an allowed email domain. `PermPeopleOps` and `PermManageCatalog` need a token group of
   `AUTH_PEOPLE_OPS_GROUPS` or `AUTH_CATALOG_MANAGER_GROUPS`. Groups come only from the token's `groups` claim,
@@ -80,6 +82,64 @@ user assertion in the request context so slog and the clients never import Gin.
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
+- **Catalog.** The tables are `rw_categories`, `rw_subcategories`, `rw_activities` and the audit `rw_catalog_audit`.
+  An item's version is its number of audit rows (`CountAudits`, read under the item's row lock): a seeded item is at
+  0, a write names the version it read, and a stale one is `ErrVersionConflict` (409). Every catalog write goes
+  through `catalogTx` (or `categorySetTx` for a write to the set of categories) and, in one transaction, takes its
+  locks, checks the version, writes and writes its audit row; never write a catalog row another way (the seed
+  apart, below), and never edit or delete an audit row. The locks are taken in this order and a write skips a
+  step it has no use for, never reorders: (1) the category lock, a MySQL user lock named
+  `rewards:<16 hex of SHA2(DATABASE())>:catalog-categories` (43 characters; per database, as the job locks are), for
+  a move, retire or restore of a **category** and for every **create and every delete of an item of any kind** (it
+  waits 10 s, then `ErrCategorySetBusy`, 503 `catalog_busy`; an edit takes none, by design, and nor does a move,
+  retire or restore of a sub-category or an activity). The creates and deletes take it so that a create never takes the
+  slug of an item whose delete is uncommitted: the two lock different parent rows and share no row, so without it the
+  create counts no audit row, waits on the deleted row, succeeds when the delete commits and starts at a version
+  above 1 with the old item's history (`newSlug`). The seed takes it too (`SeedCatalog`, which is no catalog write
+  but must not read an empty catalog while a first category is being made); (2) the parent's row `FOR UPDATE`; (3) the
+  siblings (a move locks the whole set, renumbers 1…N and swaps, not just the pair: an **active** item swaps with the
+  nearest active sibling, passing over retired ones, which keep their place in the numbering, and a retired item with
+  its neighbour; `moveTarget`; the move is audited on the moved item only: renumbering the siblings, AUTOMATIC rows
+  included, writes no audit row for them and does not change their version, so it is not a write to an AUTOMATIC
+  activity, and a moved item's row can show the same place before and after when a delete left a gap); (4) the
+  item's own row. A write that takes them in another order can deadlock with
+  the others. An item never changes its parent or its id. AUTOMATIC
+  activities (tenure) are read-only: every write to one is `ErrAutomaticActivity`. A catalog edit never changes a
+  claim already sent (the claim keeps its snapshot). A delete checks `IsActivityClaimed` while it
+  holds the activity's row, and a claim insert holds that row shared (its foreign key), so a delete and a first
+  claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. A retire or an edit and a
+  send are serial too: `InsertClaim` starts with `lockActivity`, which reads the activity again under `FOR SHARE`
+  (`LockActivityForClaim`; a retire, an edit and a delete take the row exclusively) and returns the claim as the activity
+  is now, with the rules the service applies and so with no new answer: a retired or missing activity is
+  `ErrActivityInactive`; the yearly limit as it is now is the one `takeSlot` counts under (`ErrLimitReached`, no slot and
+  no `counts_toward_limit` when there is none); a changed hackathon group gets `claims.CheckEventName` applied to
+  `NewClaim.EventNameAsSent`, the name the request carried (`event_name_required` for a group switched on with no name,
+  `event_name_not_allowed` for a group switched off with one, `ErrEventClaimed` for a name that is held). A name, coins,
+  hint or approver change is not applied (the claim keeps its snapshot). `submit.afterRefusal` replays a claim this
+  request already stored before it reports any of these. The yearly limit added to an activity, or the hackathon switch
+  turned on, counts claims from that day on: claims already sent that year are not counted (decided: not backfilled, not
+  refused). The foreign-key answer is told by the
+  foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
+  1452 alone, so any other foreign key violation stays a logged 500. `MoveCatalogItem`, `RetireCatalogItem`,
+  `RestoreCatalogItem` and the three `Update*` return `changed`, and the handler logs `catalog_changed` only for a
+  change (a retire of a retired item is the same 204; a move with no active sibling to swap with is the same 204; a
+  `PUT` that leaves the row as it was, which `catalogWrite.written` finds by comparing the snapshots before and
+  after, is the same 200 with the item at its current version, no audit row and no version spent). A create or
+  `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
+  (`nullableField` tells a field left out from a null). A deleted item's slug is never given to another: `newSlug`
+  treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
+  always at version 1. `SlugCandidate` returns
+  `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
+  table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed
+  (`ck_catalog_audit_*`, in `0003`): a new action needs a new migration.
+- **Catalog seed.** `make seed` (`cmd/seed`, `Store.SeedCatalog`) fills a catalog that **never had an item** and does
+  nothing to one that has any category row, a retired or manager-made one included, or any `rw_catalog_audit` row
+  (`CatalogEverHadItems`: the audit outlives the items it describes, so a catalog a manager emptied is not seeded, or
+  a seeded item would take a deleted item's slug, its history and its version). The check and the writes run under
+  the category lock, so a seed cannot overtake a create of the first category. It never upserts over a manager's
+  edit, never retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the
+  seed does not reach a catalog that already has, or had, rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
+  tests' fixtures; `cmd/seed` must not call it.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
 - **Jobs.** Three jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
@@ -164,7 +224,9 @@ user assertion in the request context so slog and the clients never import Gin.
 5. Add the request, with its `pm.test` assertions, to `postman/collections/Rewards API` (one `*.request.yaml` per
    request, folders in end-to-end order). Run it from this directory against a local stack (fakes, Azurite,
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`
-   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs.
+   (README, "Postman"). Sending and withdrawing share 10 a minute, so wait a minute between runs. A request for a
+   role's route needs the role's group in the environment's `userGroups` (the server's `AUTH_*_GROUPS`; the local
+   server needs `AUTH_CATALOG_MANAGER_GROUPS=rewards-catalog-managers` for the Catalog management folder).
 
 ## Gotchas
 

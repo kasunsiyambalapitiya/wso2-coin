@@ -14,11 +14,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Command seed loads the activity catalog of design §4 (make seed). It is idempotent: it upserts every
-// category, sub-category and activity by slug, so a second run changes nothing and a changed name or coin
-// value is picked up. It never deletes: a slug that is no longer listed is set inactive, so claims sent
-// earlier still point at it. Run it after make migrate, with the same database settings. With a local Azurite
-// (EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY) it also creates the evidence container.
+// Command seed loads the activity catalog of design §4 (make seed) into a database that has none: it fills a
+// catalog that never had an item and nothing else. A catalog that has any category, a retired one included, or any
+// catalog audit row (a manager deleted every item, but the audit stays) is left exactly as it is and the run says
+// so, because from the day a catalog manager can edit the catalog a second run would undo their edits (a name or a
+// coin value), retire what they added and give a new item the slug, history and version of a deleted one. Nothing
+// is upserted, retired or deleted after the first run; the catalog changes through the admin API. Run it after make migrate, with the same database
+// settings. With a local Azurite (EVIDENCE_ACCOUNT_URL and EVIDENCE_ACCOUNT_KEY) it also creates the evidence
+// container, which it does on every run.
 package main
 
 import (
@@ -26,6 +29,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -71,8 +75,6 @@ var subcategories = []repository.SeedSubcategory{
 // perYear is a yearly limit; nil (no limit) is the common case.
 func perYear(n int) *int { return &n }
 
-const hackathonGroup = "hackathon" // both hackathon rows: one claim per hackathon (design §5.9)
-
 var activities = []repository.SeedActivity{
 	{ID: "house-role", SubcategoryID: "house-roles", Name: "House Captain or Committee role (for the year)",
 		Coins: 5, MaxPerYear: perYear(1), Approver: catalog.ApproverHouseOrPeopleOps},
@@ -82,9 +84,9 @@ var activities = []repository.SeedActivity{
 		Coins: 10, Approver: catalog.ApproverLead},
 	{ID: "hackathon-take-part", SubcategoryID: "hackathons", Name: "Take part in a hackathon",
 		Hint:  `Won it? Claim "Win a hackathon" instead. One claim per hackathon.`,
-		Coins: 8, Approver: catalog.ApproverPeopleOps, EventGroup: hackathonGroup},
+		Coins: 8, Approver: catalog.ApproverPeopleOps, EventGroup: catalog.HackathonGroup},
 	{ID: "hackathon-win", SubcategoryID: "hackathons", Name: "Win a hackathon",
-		Coins: 10, Approver: catalog.ApproverPeopleOps, EventGroup: hackathonGroup},
+		Coins: 10, Approver: catalog.ApproverPeopleOps, EventGroup: catalog.HackathonGroup},
 	{ID: "volunteer", SubcategoryID: "volunteering", Name: "Take part in a CSR, community, environmental or blood donation activity",
 		Coins: 5, Approver: catalog.ApproverOrganizer},
 	{ID: "mentor", SubcategoryID: "mentoring", Name: "Mentor students or a community group",
@@ -143,19 +145,25 @@ func run() error {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := seed(ctx, repository.New(db)); err != nil {
+	if _, err := seed(ctx, repository.New(db), os.Stdout); err != nil {
 		return err
 	}
 	return evidenceContainer(ctx, os.Getenv)
 }
 
-// seed writes the catalog and prints what it holds.
-func seed(ctx context.Context, s *repository.Store) error {
-	if err := s.SyncCatalog(ctx, repository.CatalogSeed{Categories: categories, Subcategories: subcategories, Activities: activities}); err != nil {
-		return err
+// seed fills a catalog that never had an item and says what it did on w: what it loaded, or that the catalog has or
+// had items. It reports whether it loaded anything.
+func seed(ctx context.Context, s *repository.Store, w io.Writer) (seeded bool, err error) {
+	seeded, err = s.SeedCatalog(ctx, repository.CatalogSeed{Categories: categories, Subcategories: subcategories, Activities: activities})
+	switch {
+	case err != nil:
+		return false, err
+	case !seeded:
+		_, err = fmt.Fprintln(w, "catalog: has or had items, seed skipped")
+	default:
+		_, err = fmt.Fprintf(w, "catalog: seeded %d categories, %d sub-categories, %d activities\n", len(categories), len(subcategories), len(activities))
 	}
-	fmt.Printf("catalog: %d categories, %d sub-categories, %d activities\n", len(categories), len(subcategories), len(activities))
-	return nil
+	return seeded, err
 }
 
 // evidenceContainer creates the evidence container in the local emulator. It runs only with

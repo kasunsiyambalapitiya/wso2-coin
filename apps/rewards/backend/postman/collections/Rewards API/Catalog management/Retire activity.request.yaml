@@ -1,0 +1,27 @@
+$kind: http-request
+description: 'Takes the activity off the claim form: 204, one version up. A claim sent for it before would stay and could still be decided.'
+method: POST
+url: '{{baseUrl}}/admin/activities/:id/retirement'
+pathVariables:
+- key: id
+  value: '{{adminActivityId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminActivityVersion}}
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 204', () => pm.response.to.have.status(204));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('No body', () => pm.expect(pm.response.text()).to.equal(''));
+    if (pm.response.code === 204) {
+      pm.collectionVariables.set('adminActivityVersion', String(Number(pm.collectionVariables.get('adminActivityVersion')) + 1));
+    }
+  language: text/javascript
+order: 22000

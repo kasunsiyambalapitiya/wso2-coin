@@ -39,7 +39,7 @@ var (
 	// ErrEvidenceNotUsable: an upload is not the caller's, is already attached, or is older than the orphan TTL
 	// (400 evidence_not_usable).
 	ErrEvidenceNotUsable = errors.New("evidence not usable")
-	// ErrActivityInactive: the activity was retired (409 activity_inactive).
+	// ErrActivityInactive: the activity was retired, or deleted while the claim was being sent (409 activity_inactive).
 	ErrActivityInactive = errors.New("activity inactive")
 	// ErrDuplicateRequest: the caller already has a claim with this clientRequestId, which a parallel send of the
 	// same request committed first. The caller reads that claim (ClaimByRequest) and replays it.
@@ -65,6 +65,21 @@ const (
 	keyClaimRequest = "uq_claims_request"
 	keyPrimary      = "PRIMARY"
 )
+
+// The foreign keys that point at rw_activities from the claim's own writes: the claim insert and the yearly count
+// (fkConstraint reads them from the message of error 1452).
+const (
+	fkClaimsActivity = "fk_claims_activity"
+	fkQuotaActivity  = "fk_claim_quota_activity"
+)
+
+// activityGone reports whether err is the foreign key violation of a claim for an activity that is no longer there (a
+// delete got in between the read that checked it and the send). Any other foreign key violation, and the number
+// alone, is not: it is an error like any other.
+func activityGone(err error) bool {
+	c := fkConstraint(err)
+	return c == fkClaimsActivity || c == fkQuotaActivity
+}
 
 // Event types of a claim's history (rw_claim_events.type).
 const (
@@ -108,6 +123,11 @@ type NewClaim struct {
 	EventGroup string // "" unless the activity has one (hackathon)
 	EventName  string // as typed, trimmed
 	EventKey   string // claims.EventKey(EventName)
+
+	// EventNameAsSent is the event name the request carried, whatever the activity then took (nil: none). The send
+	// transaction reads the activity again, and when its hackathon group is no longer the one the claim was checked
+	// under it applies the event-name rule (claims.CheckEventName) to this, as the service would have.
+	EventNameAsSent *string
 
 	DateCompleted  time.Time
 	Note           string
@@ -163,20 +183,29 @@ type Claim struct {
 
 // InsertClaim stores a checked claim in one transaction (backend-spec §8.1 step 8), in this order:
 //
-//  1. lock the uploads named in evidenceIDs; each must be the caller's, unattached and younger than orphanTTL,
+//  1. read the activity again under a shared lock (lockActivity) and apply it as it is now: it is ErrActivityInactive
+//     when it was retired or deleted since the caller read it; a yearly limit or a hackathon group that changed since
+//     is the one the claim is stored and counted under, with the rules the service applies (ErrLimitReached in step 3,
+//     the event-name errors of claims.CheckEventName, ErrEventClaimed in step 7);
+//  2. lock the uploads named in evidenceIDs; each must be the caller's, unattached and younger than orphanTTL,
 //     else ErrEvidenceNotUsable;
-//  2. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
-//  3. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
+//  3. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
+//  4. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
 //     ErrDuplicateRequest;
-//  4. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
+//  5. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
 //     address is skipped, with a warning once the claim is stored, so the email can never fail the send);
-//  5. insert the links, attach the uploads and write the SUBMITTED event;
-//  6. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
+//  6. insert the links, attach the uploads and write the SUBMITTED event;
+//  7. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
 //     number of the claim that holds the name.
 //
-// Any refusal rolls everything back, the queued email included, so the uploads stay usable for a corrected send
-// and nobody is emailed about a claim that does not exist. The claim is read back in the same transaction, with
-// its links, files and history.
+// The caller read the activity before the transaction, and a retire, an edit or a delete can commit in between. Step 1
+// is what keeps a send from landing on a retired activity, or under a limit or a hackathon rule that was changed after
+// the caller checked it: those writes take the row's exclusive lock, so each is before the send (seen by step 1, and
+// its rules applied: the answers are the ones the rules already have) or waits for it. A delete that gets in first leaves no row; the foreign keys of steps 3 and 4 (fk_claim_quota_activity,
+// fk_claims_activity, MySQL 1452) stay as the last guard and are ErrActivityInactive too, told by the name of the
+// constraint; any other foreign key violation is an ordinary error. Any refusal rolls everything back, the queued
+// email included, so the uploads stay usable for a corrected send and nobody is emailed about a claim that does not
+// exist. The claim is read back in the same transaction, with its links, files and history.
 func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
 	if (n.EventGroup == "") != (n.EventKey == "") {
 		return nil, errors.New("repository: a claim has an event key exactly when its activity has an event group")
@@ -187,6 +216,11 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		skipped = "" // a deadlock retry starts again
 		now := s.now().UTC()
+		n := n // a deadlock retry starts from the claim as it was handed in, not as the last try adjusted it
+		n, err := lockActivity(ctx, q, n)
+		if err != nil {
+			return err
+		}
 		if err := lockUploads(ctx, q, n.UserEmail, evidenceIDs, now.Add(-orphanTTL)); err != nil {
 			return err
 		}
@@ -235,6 +269,14 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		out, err = readClaim(ctx, q, id)
 		return err
 	})
+	if activityGone(err) {
+		// The activity was deleted after lockActivity found it: not possible while its shared lock is held, so this
+		// is the last guard. The foreign key fires in the quota upsert for a limited activity and in the claim insert
+		// for any other, so the whole transaction's error is read, not one statement's, and told by the
+		// constraint's name: another foreign key violation is not this. Nothing is left behind: the transaction
+		// rolled back.
+		return nil, ErrActivityInactive
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -331,6 +373,37 @@ func releaseHolds(ctx context.Context, q *store.Queries, row store.Claim) error 
 		return q.DeleteEventKeyByClaim(ctx, row.ID)
 	}
 	return nil
+}
+
+// lockActivity reads n's activity again, with a shared lock that holds until the send transaction ends, and returns n
+// as it is for the activity now. Gone or retired is ErrActivityInactive. A yearly limit that differs from n's is the
+// one the claim is counted under (takeSlot then refuses it with ErrLimitReached when it is used up, and a claim for an
+// activity with no limit any more takes no slot and does not count toward one). A hackathon group that differs gets
+// the event-name rule of the new group applied to the name the request carried (claims.CheckEventName, as the service
+// does: a name is required for a group, and not accepted without one), and the name key is taken, or not, under it.
+// The errors are the ones those rules already have, so a send that raced an edit answers as one made just after it.
+// A change to anything else (name, coins, hint, approver) does not matter here: the claim keeps the snapshot it was
+// sent with (design D6).
+func lockActivity(ctx context.Context, q *store.Queries, n NewClaim) (NewClaim, error) {
+	row, err := q.LockActivityForClaim(ctx, n.ActivityID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return n, ErrActivityInactive
+	}
+	if err != nil {
+		return n, err
+	}
+	if !row.Active {
+		return n, ErrActivityInactive
+	}
+	n.MaxPerYear = int16Ptr(row.MaxPerYear)
+	if group := row.EventGroup.String; group != n.EventGroup { // NULL reads as ""
+		name, key, err := claims.CheckEventName(group, n.EventNameAsSent)
+		if err != nil {
+			return n, err
+		}
+		n.EventGroup, n.EventName, n.EventKey = group, name, key
+	}
+	return n, nil
 }
 
 // lockUploads locks the caller's uploads among ids and refuses the send unless every id is one of them, not yet

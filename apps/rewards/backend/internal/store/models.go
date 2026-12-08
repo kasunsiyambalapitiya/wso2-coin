@@ -102,6 +102,49 @@ func (ns NullApproverKind) Value() (driver.Value, error) {
 	return string(ns.ApproverKind), nil
 }
 
+type CatalogEntityType string
+
+const (
+	RwCatalogAuditEntityTypeCATEGORY    CatalogEntityType = "CATEGORY"
+	RwCatalogAuditEntityTypeSUBCATEGORY CatalogEntityType = "SUBCATEGORY"
+	RwCatalogAuditEntityTypeACTIVITY    CatalogEntityType = "ACTIVITY"
+)
+
+func (e *CatalogEntityType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = CatalogEntityType(s)
+	case string:
+		*e = CatalogEntityType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for CatalogEntityType: %T", src)
+	}
+	return nil
+}
+
+type NullCatalogEntityType struct {
+	CatalogEntityType CatalogEntityType
+	Valid             bool // Valid is true if CatalogEntityType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullCatalogEntityType) Scan(value interface{}) error {
+	if value == nil {
+		ns.CatalogEntityType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.CatalogEntityType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullCatalogEntityType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.CatalogEntityType), nil
+}
+
 type ClaimEventType string
 
 const (
@@ -248,6 +291,18 @@ type Activity struct {
 	Active        bool
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+type CatalogAudit struct {
+	ID         int64
+	EntityType CatalogEntityType
+	EntityID   string
+	Action     string
+	ActorEmail string
+	ActorName  sql.NullString
+	At         time.Time
+	BeforeJson sql.NullString
+	AfterJson  sql.NullString
 }
 
 type Category struct {
