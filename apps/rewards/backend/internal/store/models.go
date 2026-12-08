@@ -102,6 +102,49 @@ func (ns NullApproverKind) Value() (driver.Value, error) {
 	return string(ns.ApproverKind), nil
 }
 
+type CatalogEntityType string
+
+const (
+	RwCatalogAuditEntityTypeCATEGORY    CatalogEntityType = "CATEGORY"
+	RwCatalogAuditEntityTypeSUBCATEGORY CatalogEntityType = "SUBCATEGORY"
+	RwCatalogAuditEntityTypeACTIVITY    CatalogEntityType = "ACTIVITY"
+)
+
+func (e *CatalogEntityType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = CatalogEntityType(s)
+	case string:
+		*e = CatalogEntityType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for CatalogEntityType: %T", src)
+	}
+	return nil
+}
+
+type NullCatalogEntityType struct {
+	CatalogEntityType CatalogEntityType
+	Valid             bool // Valid is true if CatalogEntityType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullCatalogEntityType) Scan(value interface{}) error {
+	if value == nil {
+		ns.CatalogEntityType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.CatalogEntityType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullCatalogEntityType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.CatalogEntityType), nil
+}
+
 type ClaimEventType string
 
 const (
@@ -190,6 +233,92 @@ func (ns NullClaimStatus) Value() (driver.Value, error) {
 	return string(ns.ClaimStatus), nil
 }
 
+type EmailStatus string
+
+const (
+	RwEmailOutboxStatusPENDING EmailStatus = "PENDING"
+	RwEmailOutboxStatusSENT    EmailStatus = "SENT"
+	RwEmailOutboxStatusFAILED  EmailStatus = "FAILED"
+)
+
+func (e *EmailStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailStatus(s)
+	case string:
+		*e = EmailStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailStatus: %T", src)
+	}
+	return nil
+}
+
+type NullEmailStatus struct {
+	EmailStatus EmailStatus
+	Valid       bool // Valid is true if EmailStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailStatus), nil
+}
+
+type PaymentStatus string
+
+const (
+	RwPaymentsStatusPENDING PaymentStatus = "PENDING"
+	RwPaymentsStatusPAID    PaymentStatus = "PAID"
+	RwPaymentsStatusFAILED  PaymentStatus = "FAILED"
+)
+
+func (e *PaymentStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = PaymentStatus(s)
+	case string:
+		*e = PaymentStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for PaymentStatus: %T", src)
+	}
+	return nil
+}
+
+type NullPaymentStatus struct {
+	PaymentStatus PaymentStatus
+	Valid         bool // Valid is true if PaymentStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullPaymentStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.PaymentStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.PaymentStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullPaymentStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.PaymentStatus), nil
+}
+
 type Activity struct {
 	ID            string
 	SubcategoryID string
@@ -205,6 +334,18 @@ type Activity struct {
 	Active        bool
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+type CatalogAudit struct {
+	ID         int64
+	EntityType CatalogEntityType
+	EntityID   string
+	Action     string
+	ActorEmail string
+	ActorName  sql.NullString
+	At         time.Time
+	BeforeJson sql.NullString
+	AfterJson  sql.NullString
 }
 
 type Category struct {
@@ -281,6 +422,20 @@ type ClaimQuota struct {
 	Used       int8
 }
 
+type EmailOutbox struct {
+	ID            int64
+	Template      string
+	ToEmail       string
+	PayloadJson   json.RawMessage
+	Status        EmailStatus
+	Attempts      int32
+	NextAttemptAt time.Time
+	LastError     sql.NullString
+	DedupeKey     string
+	CreatedAt     time.Time
+	SentAt        sql.NullTime
+}
+
 type EvidenceFile struct {
 	ID          string
 	OwnerEmail  string
@@ -304,6 +459,23 @@ type JobState struct {
 	JobCursor  sql.NullString
 	LastRunAt  sql.NullTime
 	LastStatus sql.NullString
+}
+
+type Payment struct {
+	ClaimID       string
+	Reference     string
+	Amount        int32
+	ToAddress     string
+	FromAddress   sql.NullString
+	Status        PaymentStatus
+	FailureCode   sql.NullString
+	Attempts      int32
+	NextAttemptAt sql.NullTime
+	LeasedUntil   sql.NullTime
+	FailedSince   sql.NullTime
+	PaidAt        sql.NullTime
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type Subcategory struct {

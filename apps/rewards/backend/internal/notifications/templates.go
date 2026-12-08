@@ -1,0 +1,440 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package notifications
+
+import (
+	"cmp"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Template names, as stored in the outbox's template column.
+const (
+	TemplateClaimWaiting   = "claim_waiting"
+	TemplateClaimRejected  = "claim_rejected"
+	TemplateClaimPaid      = "claim_paid"
+	TemplatePaymentsFailed = "payments_failed"
+)
+
+// Common is what every email needs besides its payload.
+type Common struct {
+	WebURL       string // REWARDS_WEB_URL, e.g. https://one.example; links are WebURL + a path
+	ContactEmail string // REWARDS_PEOPLE_OPS_EMAIL, shown under "Something wrong?"; "" leaves that line out
+}
+
+// ClaimWaitingEmail is the payload of claim_waiting, sent to the approver. It names the claim and the
+// employee and nothing of the evidence: no note, link or file. DateCompleted is shown as it is, so the sender
+// formats it as "2 Jan 2006" (UTC). ApproverKind is the kind the claim recorded (LEAD, ORGANIZER, PEOPLE_OPS
+// or HOUSE_OR_PEOPLE_OPS); HouseName is set for a House claim when HR gave the House a name.
+type ClaimWaitingEmail struct {
+	ClaimNo       string `json:"claimNo"`
+	EmployeeName  string `json:"employeeName"`
+	ActivityName  string `json:"activityName"`
+	Coins         int    `json:"coins"`
+	DateCompleted string `json:"dateCompleted"`
+	ApproverKind  string `json:"approverKind"`
+	HouseName     string `json:"houseName"`
+}
+
+// ClaimDecisionEmail is the payload of the emails to the employee about a decision. claim_rejected shows the
+// reason and the decider. Wallet is for the payment email and is what that email shows of the wallet, ShortWallet of
+// its address (an ellipsis and the last four characters), never the address: the outbox keeps a payload for 30 days, and
+// a payload holds what the template needs and no wallet. "" leaves the wallet unnamed.
+type ClaimDecisionEmail struct {
+	ClaimNo      string `json:"claimNo"`
+	FirstName    string `json:"firstName"`
+	ActivityName string `json:"activityName"`
+	Coins        int    `json:"coins"`
+	Reason       string `json:"reason"`
+	DeciderName  string `json:"deciderName"`
+	Wallet       string `json:"wallet"`
+}
+
+// FailedPayment is one line of the failed-payments digest: the claim, its coins, the failure code of its last
+// attempt and when its current run of failures began. It holds no name, address or wallet.
+type FailedPayment struct {
+	ClaimNo     string    `json:"claimNo"`
+	Coins       int       `json:"coins"`
+	FailureCode string    `json:"failureCode"`
+	FailedSince time.Time `json:"failedSince"`
+}
+
+// PaymentsFailedDigest is the payload of payments_failed, sent to People Operations once a day while payments have
+// been failing for over a day.
+type PaymentsFailedDigest struct {
+	Items []FailedPayment `json:"items"`
+}
+
+// PaymentsPath is where People Operations works the payments in One WSO2 (plan's call 15).
+const PaymentsPath = "/people-ops/rewards/payments"
+
+// maxDigestRows is how many payments the digest lists; the rest are counted. Payouts are low volume, so a digest
+// this long means the treasury or transaction-service has been down for a day, and the page has the whole list.
+const maxDigestRows = 50
+
+// ApproverClaimPath is where an approver reviews a claim in One WSO2 (plan's call 15).
+func ApproverClaimPath(claimNo string) string { return "/people-ops/rewards/approvals/" + claimNo }
+
+// EmployeeClaimPath is where an employee reads their own claim in One WSO2.
+func EmployeeClaimPath(claimNo string) string { return "/rewards/claims/" + claimNo }
+
+// ShortWallet is how an email names a wallet: an ellipsis and the last four characters, upper-cased.
+func ShortWallet(addr string) string {
+	r := []rune(addr)
+	return "…" + strings.ToUpper(string(r[max(0, len(r)-4):]))
+}
+
+// Rendered is a filled-in email.
+type Rendered struct{ Subject, HTML string }
+
+// Render decodes payload (JSON of the template's payload type) and fills the
+// template. An unknown template or bad JSON is an error.
+func Render(template string, payload []byte, common Common) (Rendered, error) {
+	switch template {
+	case TemplateClaimWaiting:
+		var d ClaimWaitingEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderClaimWaitingEmail(d, common), nil
+	case TemplateClaimRejected:
+		var d ClaimDecisionEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderClaimRejectedEmail(d, common), nil
+	case TemplateClaimPaid:
+		var d ClaimDecisionEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderClaimPaidEmail(d, common), nil
+	case TemplatePaymentsFailed:
+		var d PaymentsFailedDigest
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderPaymentsFailedEmail(d, common), nil
+	default:
+		return Rendered{}, fmt.Errorf("notifications: unknown template %q", template)
+	}
+}
+
+func decodePayload(template string, payload []byte, v any) error {
+	if err := json.Unmarshal(payload, v); err != nil {
+		return fmt.Errorf("notifications: decode %s payload: %w", template, err)
+	}
+	return nil
+}
+
+// RenderClaimWaitingEmail tells the approver a claim waits for a decision and links to it.
+func RenderClaimWaitingEmail(d ClaimWaitingEmail, c Common) Rendered {
+	return fill(TemplateClaimWaiting, c, page{
+		subject:   "Rewards claim " + d.ClaimNo + " is waiting for your decision",
+		heading:   "Claim waiting",
+		link:      c.link(ApproverClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "Review the claim",
+		text: []string{
+			"<!-- [EMPLOYEE_NAME] -->", cmp.Or(d.EmployeeName, "An employee"),
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+		},
+		html: []string{
+			"<!-- [DETAILS] -->", detailsTable([][2]string{
+				{"Activity", d.ActivityName},
+				{"Coins", coinsText(d.Coins)},
+				{"Completed", d.DateCompleted},
+			}),
+			"<!-- [WHY] -->", approverReason(d),
+		},
+	})
+}
+
+// RenderClaimRejectedEmail tells the employee the claim was rejected and why.
+func RenderClaimRejectedEmail(d ClaimDecisionEmail, c Common) Rendered {
+	decidedBy := ""
+	if d.DeciderName != "" {
+		decidedBy = " by " + d.DeciderName
+	}
+	return fill(TemplateClaimRejected, c, page{
+		subject:   "Your Rewards claim " + d.ClaimNo + " was rejected",
+		heading:   "Claim rejected",
+		link:      c.link(EmployeeClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "View your claim",
+		text: []string{
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+			"<!-- [ACTIVITY] -->", d.ActivityName,
+			"<!-- [COINS] -->", coinsText(d.Coins),
+			"<!-- [DECIDED_BY] -->", decidedBy,
+		},
+		html: []string{
+			"<!-- [GREETING] -->", greeting(d.FirstName),
+			"<!-- [REASON] -->", reasonBox(d.Reason),
+		},
+	})
+}
+
+// RenderClaimPaidEmail tells the employee their coins were paid, naming the wallet by its last four characters (the
+// payload's Wallet, already shortened).
+func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
+	wallet := "your wallet"
+	if d.Wallet != "" {
+		wallet += " " + d.Wallet
+	}
+	return fill(TemplateClaimPaid, c, page{
+		subject:   "Your Rewards claim " + d.ClaimNo + " was paid",
+		heading:   "Claim paid",
+		link:      c.link(EmployeeClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "View your claim",
+		text: []string{
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+			"<!-- [ACTIVITY] -->", d.ActivityName,
+			"<!-- [COINS] -->", coinsText(d.Coins),
+			"<!-- [WALLET] -->", wallet,
+		},
+		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
+	})
+}
+
+// RenderPaymentsFailedEmail tells People Operations which payments have been failing for over a day, as a table of
+// the first maxDigestRows, and links to the payments page.
+func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
+	var count string
+	switch n := len(d.Items); n {
+	case 0:
+		count = "No Rewards payments are failing."
+	case 1:
+		count = "1 Rewards payment has been failing for over a day."
+	default:
+		count = strconv.Itoa(n) + " Rewards payments have been failing for over a day."
+	}
+	return fill(TemplatePaymentsFailed, c, page{
+		subject:   strings.TrimSuffix(count, "."),
+		heading:   "Payments failing",
+		link:      c.link(PaymentsPath),
+		linkLabel: "Open the payments page",
+		text:      []string{"<!-- [COUNT] -->", count},
+		html:      []string{"<!-- [ITEMS] -->", failedTable(d.Items)},
+	})
+}
+
+// page is one email's values. text values are plain and escaped by fill; html
+// values are markup already built from escaped values.
+type page struct {
+	subject, heading, link, linkLabel string
+	text, html                        []string
+}
+
+func fill(name string, c Common, p page) Rendered {
+	subject := strings.Join(strings.Fields(p.subject), " ") // no line breaks in a header
+	pairs := []string{
+		"<!-- [SUBJECT] -->", escapeHTML(subject),
+		"<!-- [HEADING] -->", escapeHTML(p.heading),
+		"<!-- [LINK_URL] -->", escapeHTML(p.link),
+		"<!-- [LINK_LABEL] -->", escapeHTML(p.linkLabel),
+		"<!-- [HOME_URL] -->", escapeHTML(c.link("/rewards")),
+		"<!-- [CONTACT_LINE] -->", contactLine(c.ContactEmail),
+		"<!-- [YEAR] -->", strconv.Itoa(time.Now().UTC().Year()),
+	}
+	for i := 0; i+1 < len(p.text); i += 2 {
+		pairs = append(pairs, p.text[i], escapeHTML(p.text[i+1]))
+	}
+	pairs = append(pairs, p.html...)
+	return Rendered{Subject: subject, HTML: strings.NewReplacer(pairs...).Replace(templates[name])}
+}
+
+func (c Common) link(path string) string { return strings.TrimRight(c.WebURL, "/") + path }
+
+const (
+	paraStyle  = `margin:0 0 16px;`
+	mutedStyle = `color:#8a8f98; font-size:12px;`
+	// boxStyle is the shaded box the details table and the reason share.
+	boxStyle = `margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;`
+)
+
+// contactLine is the "Something wrong?" line under the button, or nothing when no address is given. It mirrors the
+// contact paragraph of the Swag Store's layout, so both apps' emails end alike. Production names one address
+// (REWARDS_PEOPLE_OPS_EMAIL); the debug redirect names the debug addresses (pointContactAt), as one link and a list.
+func contactLine(emails ...string) string {
+	if len(emails) == 0 || (len(emails) == 1 && emails[0] == "") {
+		return ""
+	}
+	return `<p style="margin:32px 0 0; padding-top:16px; border-top:1px solid #e8eaed; color:#8a8f98; font-size:13px; line-height:19px;">` +
+		`Something wrong? Contact <a href="mailto:` + escapeHTML(strings.Join(emails, ",")) + `" style="color:#ff7300;">` +
+		escapeHTML(strings.Join(emails, ", ")) + `</a>.</p>`
+}
+
+// contactLineRE finds the paragraph contactLine writes. The redirect's test renders real emails through it, so a
+// change to the line that it no longer matches fails there.
+var contactLineRE = regexp.MustCompile(`<p [^>]*>Something wrong\? Contact .*?</p>`)
+
+// pointContactAt replaces the contact line of an email body, when it has one, by a line naming addrs. A body with no
+// contact line is returned as it is.
+func pointContactAt(htmlBody string, addrs []string) string {
+	return contactLineRE.ReplaceAllStringFunc(htmlBody, func(string) string { return contactLine(addrs...) })
+}
+
+// greeting is "Hi Sam," or, with no first name, "Hi,".
+func greeting(firstName string) string {
+	name := strings.TrimSpace(firstName)
+	if name != "" {
+		name = " " + name
+	}
+	return `<p style="` + paraStyle + `">` + escapeHTML("Hi"+name+",") + `</p>`
+}
+
+// approverReason is the line that says why this approver got the claim, from the kind the claim recorded.
+// A kind it does not know gets no line.
+func approverReason(d ClaimWaitingEmail) string {
+	var s string
+	switch d.ApproverKind {
+	case "LEAD":
+		s = "You are getting this because you are the employee's lead."
+	case "ORGANIZER":
+		s = "You are getting this because the employee named you as the organizer."
+	case "HOUSE_OR_PEOPLE_OPS":
+		s = "It is a House claim."
+		if d.HouseName != "" {
+			s = "It is a House claim (" + d.HouseName + ")."
+		}
+	case "PEOPLE_OPS":
+		s = "People Operations decides this claim."
+	default:
+		return ""
+	}
+	return `<p style="` + paraStyle + `">` + escapeHTML(s) + `</p>`
+}
+
+// detailsTable is a box of label and value rows. A row with no value is left out.
+func detailsTable(rows [][2]string) string {
+	var b strings.Builder
+	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">`)
+	for _, row := range rows {
+		if row[1] == "" {
+			continue
+		}
+		fmt.Fprintf(&b, `<tr><td style="padding:8px 14px; width:110px; color:#8a8f98; vertical-align:top;">%s</td><td style="padding:8px 14px; font-weight:bold;">%s</td></tr>`,
+			row[0], escapeHTML(row[1]))
+	}
+	b.WriteString(`</table>`)
+	return b.String()
+}
+
+// failedTable is a table of failing payments, one row each, the first maxDigestRows of them and a line for the
+// rest. A failure code is shown as words ("insufficient funds"); nothing in a row names a person or a wallet.
+func failedTable(items []FailedPayment) string {
+	if len(items) == 0 {
+		return ""
+	}
+	const cell = `padding:8px 14px; vertical-align:top;`
+	var b strings.Builder
+	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">`)
+	b.WriteString(`<tr style="` + mutedStyle + `"><td style="` + cell + `">Claim</td><td style="` + cell + `">Coins</td>` +
+		`<td style="` + cell + `">Reason</td><td style="` + cell + `">Failing since</td></tr>`)
+	for _, it := range items[:min(len(items), maxDigestRows)] {
+		since := ""
+		if !it.FailedSince.IsZero() {
+			since = it.FailedSince.UTC().Format("2 Jan 2006 15:04") + " UTC"
+		}
+		fmt.Fprintf(&b, `<tr><td style="%[1]s font-weight:bold;">%[2]s</td><td style="%[1]s">%[3]s</td><td style="%[1]s">%[4]s</td><td style="%[1]s">%[5]s</td></tr>`,
+			cell, escapeHTML(it.ClaimNo), escapeHTML(coinsText(it.Coins)),
+			escapeHTML(strings.ReplaceAll(it.FailureCode, "_", " ")), escapeHTML(since))
+	}
+	b.WriteString(`</table>`)
+	if more := len(items) - maxDigestRows; more > 0 {
+		b.WriteString(`<p style="` + paraStyle + `">` + escapeHTML("and "+strconv.Itoa(more)+" more are on the payments page.") + `</p>`)
+	}
+	return b.String()
+}
+
+// reasonBox shows the decider's reason with its line breaks, or nothing when there is none.
+func reasonBox(reason string) string {
+	if strings.TrimSpace(reason) == "" {
+		return ""
+	}
+	text := strings.ReplaceAll(strings.ReplaceAll(reason, "\r\n", "\n"), "\r", "\n")
+	return `<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">` +
+		`<tr><td style="padding:12px 14px;"><span style="` + mutedStyle + `">Reason</span><br />` +
+		strings.ReplaceAll(escapeHTML(text), "\n", "<br />") + `</td></tr></table>`
+}
+
+// coinsText formats an amount as "<n> coins" ("1 coin" for one).
+func coinsText(n int) string {
+	if n == 1 {
+		return "1 coin"
+	}
+	return strconv.Itoa(n) + " coins"
+}
+
+// wso2LogoURL is WSO2's own public asset host. Mail clients strip data: URI
+// images, so the logo must be a URL.
+const wso2LogoURL = "https://wso2.cachefly.net/wso2/sites/all/image_resources/logos/WSO2-Logo-White.png"
+
+//go:embed templates/*.html
+var templateFS embed.FS
+
+// templates holds each email as a full document: the layout with the logo
+// baked in and the template's own content in place of <!-- [CONTENT] -->.
+var templates = loadTemplates()
+
+func loadTemplates() map[string]string {
+	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
+	out := make(map[string]string)
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed} {
+		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
+	}
+	return out
+}
+
+// readTemplate reads an embedded file without its licence header comment,
+// which has no place in a sent email.
+func readTemplate(name string) string {
+	b, err := templateFS.ReadFile("templates/" + name + ".html")
+	if err != nil {
+		panic(fmt.Sprintf("notifications: missing template %s: %v", name, err))
+	}
+	s := string(b)
+	if strings.HasPrefix(s, "<!--") {
+		if end := strings.Index(s, "-->"); end >= 0 && strings.Contains(s[:end], "Copyright") {
+			s = strings.TrimLeft(s[end+len("-->"):], "\r\n")
+		}
+	}
+	return s
+}
+
+// escapeHTML HTML-escapes s and writes every non-ASCII rune as a numeric
+// character reference. email-service does not reliably keep non-ASCII bytes
+// (they arrive as "?"); an entity is pure ASCII and every mail client decodes it.
+func escapeHTML(s string) string {
+	var b strings.Builder
+	for _, r := range html.EscapeString(s) {
+		if r > 127 {
+			b.WriteString("&#")
+			b.WriteString(strconv.Itoa(int(r)))
+			b.WriteByte(';')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}

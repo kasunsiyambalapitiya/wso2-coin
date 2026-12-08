@@ -160,3 +160,165 @@ func TestCanBuy(t *testing.T) {
 		t.Error("nil employee may buy")
 	}
 }
+
+// A redirect would carry the HR bearer and the query to another origin, so the client stops at the 3xx (307
+// would resend the POST). It then takes the ordinary non-2xx path.
+func TestGraphQLRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		t.Errorf("redirect followed to %s with auth=%q", r.URL.Path, r.Header.Get("Authorization"))
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		http.Redirect(w, r, other.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{BaseURL: srv.URL + "/graphql", TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s"})
+	_, err := c.GetEmployee(ctx(), "you@wso2.com")
+	if err == nil {
+		t.Fatal("a redirect answer was accepted")
+	}
+	if got := apierror.Status(err); got != http.StatusTemporaryRedirect {
+		t.Fatalf("status = %d (%v), want 307 through the non-2xx path", got, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the redirect target was hit %d times", hits.Load())
+	}
+}
+
+// A token endpoint that redirects would carry the client credentials on (307 resends the POST body).
+func TestHRTokenEndpointRedirectIsNotFollowed(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer other.Close()
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	defer tokens.Close()
+	hrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("HR was called without a token")
+	}))
+	defer hrSrv.Close()
+
+	c := NewClient(Config{BaseURL: hrSrv.URL + "/graphql", TokenURL: tokens.URL + "/token", ClientID: "c", ClientSecret: "s"})
+	if _, err := c.GetEmployee(ctx(), "you@wso2.com"); err == nil {
+		t.Fatal("a redirecting token endpoint was accepted")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the token redirect target was hit %d times", hits.Load())
+	}
+}
+
+// ctxFetcher holds GetEmployee until release is closed and records the context it ran under.
+type ctxFetcher struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+
+	mu       sync.Mutex
+	ctx      context.Context
+	ctxErr   error
+	deadline bool
+}
+
+func (f *ctxFetcher) GetEmployee(ctx context.Context, _ string) (*Employee, error) {
+	f.calls.Add(1)
+	f.started <- struct{}{}
+	<-f.release
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ctx, f.ctxErr = ctx, ctx.Err()
+	_, f.deadline = ctx.Deadline()
+	return &Employee{EmployeeStatus: "Active"}, ctx.Err()
+}
+
+// One request that goes away mid-fetch must not fail the fetch for the others: the shared fetch runs under a
+// context no caller can cancel, with its own timeout, and each caller still leaves early when its own
+// context ends.
+func TestCacheFirstCallerCancelled(t *testing.T) {
+	f := &ctxFetcher{started: make(chan struct{}, 4), release: make(chan struct{})}
+	cache := NewCache(f, time.Hour)
+
+	first, cancel := context.WithCancel(reqctx.WithCorrelationID(context.Background(), "cid-1"))
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := cache.Lookup(first, "You@wso2.com")
+		firstDone <- err
+	}()
+	<-f.started
+
+	type result struct {
+		emp *Employee
+		err error
+	}
+	secondDone := make(chan result, 1)
+	go func() {
+		e, err := cache.Lookup(context.Background(), "you@wso2.com")
+		secondDone <- result{e, err}
+	}()
+	time.Sleep(30 * time.Millisecond) // the second caller joins the fetch that is running
+
+	cancel()
+	select {
+	case err := <-firstDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the caller that went away got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a caller whose context ended kept waiting for the fetch")
+	}
+
+	close(f.release)
+	select {
+	case r := <-secondDone:
+		if r.err != nil || r.emp == nil || r.emp.EmployeeStatus != "Active" {
+			t.Fatalf("the second caller got %+v, %v", r.emp, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second caller never got an answer")
+	}
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("the fetch ran %d times, want 1", n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ctxErr != nil {
+		t.Fatalf("the shared fetch saw its context end: %v", f.ctxErr)
+	}
+	if !f.deadline {
+		t.Error("the shared fetch has no timeout")
+	}
+	if reqctx.CorrelationID(f.ctx) != "cid-1" {
+		t.Error("the shared fetch lost the first caller's correlation id")
+	}
+	// The fetch finished, so the next lookup is served from the cache.
+	if e, err := cache.Lookup(context.Background(), "you@wso2.com"); err != nil || e == nil || f.calls.Load() != 1 {
+		t.Fatalf("the answer was not kept: %+v, %v, %d calls", e, err, f.calls.Load())
+	}
+}
+
+// The fetch timeout is the client's own, or 25 s for a fetcher that has none.
+func TestFetchTimeout(t *testing.T) {
+	if got := NewClient(Config{}).Timeout(); got != 25*time.Second {
+		t.Errorf("default client timeout = %v", got)
+	}
+	if got := NewClient(Config{Timeout: 7 * time.Second}).Timeout(); got != 7*time.Second {
+		t.Errorf("configured client timeout = %v", got)
+	}
+	if got := fetchTimeout(&countingFetcher{}); got != 25*time.Second {
+		t.Errorf("a fetcher without a timeout = %v", got)
+	}
+	if got := fetchTimeout(NewClient(Config{Timeout: 7 * time.Second})); got != 7*time.Second {
+		t.Errorf("the client's timeout = %v", got)
+	}
+}

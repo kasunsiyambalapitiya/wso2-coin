@@ -72,7 +72,7 @@ func nullInt16(p *int) sql.NullInt16 {
 	if p == nil {
 		return sql.NullInt16{}
 	}
-	return sql.NullInt16{Int16: int16(*p), Valid: true} // #nosec G115 -- SyncCatalog checks 1..127 first
+	return sql.NullInt16{Int16: int16(*p), Valid: true} // #nosec G115 -- SyncCatalog and CheckActivity check 1..127 first
 }
 
 // Catalog returns every active category with its active sub-categories and activities, in shelf order
@@ -189,48 +189,87 @@ func (cs CatalogSeed) check() error {
 
 // SyncCatalog makes the database hold exactly the seed's catalog, by slug, in one transaction: every listed
 // row is inserted or updated (and set active), every row not listed is set inactive. It never deletes, so
-// claims keep their activity, and a second run with the same seed changes no row.
+// claims keep their activity, and a second run with the same seed changes no row. cmd/seed does not use it: it
+// would undo a manager's edit (SeedCatalog).
 func (s *Store) SyncCatalog(ctx context.Context, seed CatalogSeed) error {
 	if err := seed.check(); err != nil {
 		return err
 	}
-	return s.inTx(ctx, func(q *store.Queries) error {
-		catIDs := make([]string, 0, len(seed.Categories))
-		for i, c := range seed.Categories {
-			catIDs = append(catIDs, c.ID)
-			if err := q.UpsertCategory(ctx, store.UpsertCategoryParams{
-				ID: c.ID, Name: c.Name, Caption: c.Caption, SortOrder: int32(i + 1), // #nosec G115 -- the seed has a few dozen rows
-			}); err != nil {
-				return fmt.Errorf("category %s: %w", c.ID, err)
+	return s.inTx(ctx, func(q *store.Queries) error { return syncCatalog(ctx, q, seed) })
+}
+
+// SeedCatalog loads the seed into a catalog that never had an item, and otherwise does nothing: from the day a
+// manager can edit the catalog, a run of cmd/seed must not undo their work or retire what they added, and must not
+// give a new item the slug of one a manager deleted (it would start with that item's audit history, at its
+// version). The check and the writes (those of SyncCatalog) are one transaction, run under the database's category
+// lock that every write to the set of categories takes (catalog_admin_lock.go), so a seed cannot read an empty
+// catalog while a manager's create of the first category is under way and then seed over it; ErrCategorySetBusy when
+// the lock is not free in time. A retired or manager-made category counts as a catalog, and so does an audit row,
+// which outlives the item it describes: only a database with no category row and no catalog audit row is seeded. No
+// audit row is written: a seeded item starts at version 0. seeded is false when the catalog was not new. An invalid
+// seed is an error either way.
+func (s *Store) SeedCatalog(ctx context.Context, seed CatalogSeed) (seeded bool, err error) {
+	if err := seed.check(); err != nil {
+		return false, err
+	}
+	err = s.withCategoryLock(ctx, func(conn *sql.Conn) error {
+		return s.inTxOn(ctx, conn, func(q *store.Queries) error {
+			seeded = false // inTx runs this again after a deadlock
+			used, err := q.CatalogEverHadItems(ctx)
+			if err != nil {
+				return err
 			}
-		}
-		subIDs := make([]string, 0, len(seed.Subcategories))
-		for i, sc := range seed.Subcategories {
-			subIDs = append(subIDs, sc.ID)
-			if err := q.UpsertSubcategory(ctx, store.UpsertSubcategoryParams{
-				ID: sc.ID, CategoryID: sc.CategoryID, Name: sc.Name, SortOrder: int32(i + 1), // #nosec G115 -- as above
-			}); err != nil {
-				return fmt.Errorf("sub-category %s: %w", sc.ID, err)
+			if used.Bool {
+				return nil // it has, or had, an item: skip
 			}
-		}
-		actIDs := make([]string, 0, len(seed.Activities))
-		for i, a := range seed.Activities {
-			actIDs = append(actIDs, a.ID)
-			if err := q.UpsertActivity(ctx, store.UpsertActivityParams{
-				ID: a.ID, SubcategoryID: a.SubcategoryID, Name: a.Name, Hint: nullStr(a.Hint),
-				Coins: int32(a.Coins), MaxPerYear: nullInt16(a.MaxPerYear), LimitText: nullStr(a.LimitText), // #nosec G115 -- check() bounds coins
-				Approver: store.ActivityApprover(a.Approver), EventGroup: nullStr(a.EventGroup),
-				Automatic: a.Approver == catalog.ApproverAutomatic, SortOrder: int32(i + 1), // #nosec G115 -- as above
-			}); err != nil {
-				return fmt.Errorf("activity %s: %w", a.ID, err)
+			if err := syncCatalog(ctx, q, seed); err != nil {
+				return err
 			}
-		}
-		if err := q.RetireActivities(ctx, actIDs); err != nil {
-			return err
-		}
-		if err := q.RetireSubcategories(ctx, subIDs); err != nil {
-			return err
-		}
-		return q.RetireCategories(ctx, catIDs)
+			seeded = true
+			return nil
+		})
 	})
+	return seeded && err == nil, err
+}
+
+// syncCatalog is the writes of SyncCatalog and SeedCatalog, in the caller's transaction, for a seed that check
+// accepted.
+func syncCatalog(ctx context.Context, q *store.Queries, seed CatalogSeed) error {
+	catIDs := make([]string, 0, len(seed.Categories))
+	for i, c := range seed.Categories {
+		catIDs = append(catIDs, c.ID)
+		if err := q.UpsertCategory(ctx, store.UpsertCategoryParams{
+			ID: c.ID, Name: c.Name, Caption: c.Caption, SortOrder: int32(i + 1), // #nosec G115 -- the seed has a few dozen rows
+		}); err != nil {
+			return fmt.Errorf("category %s: %w", c.ID, err)
+		}
+	}
+	subIDs := make([]string, 0, len(seed.Subcategories))
+	for i, sc := range seed.Subcategories {
+		subIDs = append(subIDs, sc.ID)
+		if err := q.UpsertSubcategory(ctx, store.UpsertSubcategoryParams{
+			ID: sc.ID, CategoryID: sc.CategoryID, Name: sc.Name, SortOrder: int32(i + 1), // #nosec G115 -- as above
+		}); err != nil {
+			return fmt.Errorf("sub-category %s: %w", sc.ID, err)
+		}
+	}
+	actIDs := make([]string, 0, len(seed.Activities))
+	for i, a := range seed.Activities {
+		actIDs = append(actIDs, a.ID)
+		if err := q.UpsertActivity(ctx, store.UpsertActivityParams{
+			ID: a.ID, SubcategoryID: a.SubcategoryID, Name: a.Name, Hint: nullStr(a.Hint),
+			Coins: int32(a.Coins), MaxPerYear: nullInt16(a.MaxPerYear), LimitText: nullStr(a.LimitText), // #nosec G115 -- check() bounds coins
+			Approver: store.ActivityApprover(a.Approver), EventGroup: nullStr(a.EventGroup),
+			Automatic: a.Approver == catalog.ApproverAutomatic, SortOrder: int32(i + 1), // #nosec G115 -- as above
+		}); err != nil {
+			return fmt.Errorf("activity %s: %w", a.ID, err)
+		}
+	}
+	if err := q.RetireActivities(ctx, actIDs); err != nil {
+		return err
+	}
+	if err := q.RetireSubcategories(ctx, subIDs); err != nil {
+		return err
+	}
+	return q.RetireCategories(ctx, catIDs)
 }

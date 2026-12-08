@@ -11,6 +11,21 @@ import (
 	"strings"
 )
 
+const catalogEverHadItems = `-- name: CatalogEverHadItems :one
+SELECT EXISTS (SELECT 1 FROM rw_categories) OR EXISTS (SELECT 1 FROM rw_catalog_audit) AS used
+`
+
+// Whether the catalog has, or ever had, an item: a category row, a retired one included, or a row of the catalog
+// audit, which outlives the item it describes (a delete leaves its rows). The seed fills only a catalog that never
+// had one: a seed over a catalog whose items were all deleted would give a new item the slug of a deleted one, and so
+// its history and a version above 0.
+func (q *Queries) CatalogEverHadItems(ctx context.Context) (sql.NullBool, error) {
+	row := q.db.QueryRowContext(ctx, catalogEverHadItems)
+	var used sql.NullBool
+	err := row.Scan(&used)
+	return used, err
+}
+
 const getActivity = `-- name: GetActivity :one
 SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption,
        s.id AS subcategory_id, s.name AS subcategory_name,
@@ -109,8 +124,8 @@ type ListCatalogRowsRow struct {
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; written
-// only by cmd/seed through the repository's SyncCatalog.
+// Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; filled once by
+// cmd/seed through the repository's SeedCatalog, then written by the catalog managers (catalog_admin.sql).
 // Every active activity under an active sub-category under an active category, in shelf order. A category
 // or sub-category with no active activity has no row, so the catalog never shows an empty shelf.
 func (q *Queries) ListCatalogRows(ctx context.Context) ([]ListCatalogRowsRow, error) {

@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -133,27 +134,58 @@ func TestSeedIsConsistent(t *testing.T) {
 	}
 }
 
-// TestSeedIsIdempotent loads the real seed twice into a migrated database: the second run changes nothing.
-func TestSeedIsIdempotent(t *testing.T) {
+// TestSeedCatalogFirstRunOnly loads the real seed into an empty database, then runs it again after a manager
+// has edited an activity: the second run is skipped, so the edit stays and nothing is retired.
+func TestSeedCatalogFirstRunOnly(t *testing.T) {
 	ctx := context.Background()
 	s := repository.New(testdb.Open(t))
-	for run := 1; run <= 2; run++ {
-		if err := seed(ctx, s); err != nil {
-			t.Fatalf("run %d: %v", run, err)
-		}
+
+	var out bytes.Buffer
+	seeded, err := seed(ctx, s, &out)
+	if err != nil || !seeded {
+		t.Fatalf("first run = %v, %v, want seeded", seeded, err)
+	}
+	if want := "catalog: seeded 6 categories, 15 sub-categories, 16 activities\n"; out.String() != want {
+		t.Errorf("first run printed %q, want %q", out.String(), want)
+	}
+	count := func() (categories, activities int) {
+		t.Helper()
 		tree, err := s.Catalog(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := 0
 		for _, c := range tree {
 			for _, sc := range c.Subcategories {
-				n += len(sc.Activities)
+				activities += len(sc.Activities)
 			}
 		}
-		if len(tree) != 6 || n != 16 {
-			t.Fatalf("run %d: catalog has %d categories and %d activities, want 6 and 16", run, len(tree), n)
-		}
+		return len(tree), activities
+	}
+	if c, a := count(); c != 6 || a != 16 {
+		t.Fatalf("catalog has %d categories and %d activities, want 6 and 16", c, a)
+	}
+
+	fm := activity(t, "fire-marshal")
+	if _, _, err := s.UpdateActivity(ctx, repository.Actor{Email: "manager@example.com", Name: "Manager"}, "fire-marshal", 0, catalog.ActivityFields{
+		Name: fm.Name, Hint: fm.Hint, LimitText: fm.LimitText, Coins: 7, MaxPerYear: fm.MaxPerYear, Approver: fm.Approver,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	seeded, err = seed(ctx, s, &out)
+	if err != nil || seeded {
+		t.Fatalf("second run = %v, %v, want skipped", seeded, err)
+	}
+	if want := "catalog: has or had items, seed skipped\n"; out.String() != want {
+		t.Errorf("second run printed %q, want %q", out.String(), want)
+	}
+	got, err := s.Activity(ctx, "fire-marshal")
+	if err != nil || got.Coins != 7 {
+		t.Errorf("fire-marshal after the second run = %+v, %v, want coins 7 kept", got, err)
+	}
+	if c, a := count(); c != 6 || a != 16 {
+		t.Errorf("after the second run the catalog has %d categories and %d activities, want 6 and 16 (nothing retired)", c, a)
 	}
 }
 

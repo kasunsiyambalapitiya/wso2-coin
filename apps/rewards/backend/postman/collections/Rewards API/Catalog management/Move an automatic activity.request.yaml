@@ -1,0 +1,24 @@
+$kind: http-request
+description: 'An automatic activity never moves: 409 automatic_activity.'
+method: POST
+url: '{{baseUrl}}/admin/activities/:id/move'
+pathVariables:
+- key: id
+  value: 'tenure-3-months'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "direction": "up"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 409', () => pm.response.to.have.status(409));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is automatic_activity', () => pm.expect(pm.response.json().errorCode).to.equal('automatic_activity'));
+  language: text/javascript
+order: 19000

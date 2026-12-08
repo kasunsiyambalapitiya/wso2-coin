@@ -20,11 +20,13 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,6 +38,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 )
 
 func init() { gin.SetMode(gin.TestMode) }
@@ -56,6 +59,44 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /claims/:claimNo":             handler.PermAuthenticated,
 	"POST /claims/:claimNo/withdrawal": handler.PermAuthenticated,
 	"GET /users/me/limits":             handler.PermAuthenticated,
+
+	// Milestone 2: the approver side. The queue, the decided list and one claim are open to any employee and
+	// answer by the record rule (a lead's or an organizer's queue is not a group); the list of every waiting
+	// claim is People Operations'.
+	"GET /approvals/queue":           handler.PermAuthenticated,
+	"GET /approvals/waiting":         handler.PermPeopleOps,
+	"GET /approvals/decided":         handler.PermAuthenticated,
+	"GET /approvals/claims/:claimNo": handler.PermAuthenticated,
+	// A decision is the record rule too: the service refuses a claim the caller may not decide with a 404.
+	"POST /approvals/claims/:claimNo/rejection": handler.PermAuthenticated,
+	"POST /approvals/claims/:claimNo/approval":  handler.PermAuthenticated,
+
+	// Catalog management: every route is the catalog manager's. A person who is only People Operations is refused.
+	"GET /admin/catalog":                        handler.PermManageCatalog,
+	"GET /admin/catalog/audit":                  handler.PermManageCatalog,
+	"POST /admin/categories":                    handler.PermManageCatalog,
+	"PUT /admin/categories/:id":                 handler.PermManageCatalog,
+	"POST /admin/categories/:id/move":           handler.PermManageCatalog,
+	"POST /admin/categories/:id/retirement":     handler.PermManageCatalog,
+	"POST /admin/categories/:id/restoration":    handler.PermManageCatalog,
+	"DELETE /admin/categories/:id":              handler.PermManageCatalog,
+	"POST /admin/subcategories":                 handler.PermManageCatalog,
+	"PUT /admin/subcategories/:id":              handler.PermManageCatalog,
+	"POST /admin/subcategories/:id/move":        handler.PermManageCatalog,
+	"POST /admin/subcategories/:id/retirement":  handler.PermManageCatalog,
+	"POST /admin/subcategories/:id/restoration": handler.PermManageCatalog,
+	"DELETE /admin/subcategories/:id":           handler.PermManageCatalog,
+	"POST /admin/activities":                    handler.PermManageCatalog,
+	"PUT /admin/activities/:id":                 handler.PermManageCatalog,
+	"POST /admin/activities/:id/move":           handler.PermManageCatalog,
+	"POST /admin/activities/:id/retirement":     handler.PermManageCatalog,
+	"POST /admin/activities/:id/restoration":    handler.PermManageCatalog,
+	"DELETE /admin/activities/:id":              handler.PermManageCatalog,
+
+	// Payments: People Operations only. A catalog manager who is not People Operations is refused.
+	"GET /admin/payments":                 handler.PermPeopleOps,
+	"POST /admin/payments/:claimNo/retry": handler.PermPeopleOps,
+	"GET /admin/treasury":                 handler.PermPeopleOps,
 }
 
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
@@ -67,6 +108,33 @@ var expectedLimits = map[string]rateLimit{
 	"DELETE /evidence/:id":             {"evidence", 20},
 	"POST /claims":                     {"claims", 10},
 	"POST /claims/:claimNo/withdrawal": {"claims", 10},
+
+	// Decisions share one bucket with the admin writes (backend-spec §3).
+	"POST /approvals/claims/:claimNo/rejection": {"admin", 60},
+	"POST /approvals/claims/:claimNo/approval":  {"admin", 60},
+
+	// The catalog writes share that bucket; the tree and the history are reads and have no limit.
+	"POST /admin/categories":                    {"admin", 60},
+	"PUT /admin/categories/:id":                 {"admin", 60},
+	"POST /admin/categories/:id/move":           {"admin", 60},
+	"POST /admin/categories/:id/retirement":     {"admin", 60},
+	"POST /admin/categories/:id/restoration":    {"admin", 60},
+	"DELETE /admin/categories/:id":              {"admin", 60},
+	"POST /admin/subcategories":                 {"admin", 60},
+	"PUT /admin/subcategories/:id":              {"admin", 60},
+	"POST /admin/subcategories/:id/move":        {"admin", 60},
+	"POST /admin/subcategories/:id/retirement":  {"admin", 60},
+	"POST /admin/subcategories/:id/restoration": {"admin", 60},
+	"DELETE /admin/subcategories/:id":           {"admin", 60},
+	"POST /admin/activities":                    {"admin", 60},
+	"PUT /admin/activities/:id":                 {"admin", 60},
+	"POST /admin/activities/:id/move":           {"admin", 60},
+	"POST /admin/activities/:id/retirement":     {"admin", 60},
+	"POST /admin/activities/:id/restoration":    {"admin", 60},
+	"DELETE /admin/activities/:id":              {"admin", 60},
+
+	// A retry by hand is an admin write; the list and the treasury are reads.
+	"POST /admin/payments/:claimNo/retry": {"admin", 60},
 }
 
 func gin2openapi(path string) string {
@@ -129,13 +197,24 @@ func TestRouteRateLimitsMatchSpec(t *testing.T) {
 	}
 }
 
+// quietGuard is a guard whose three role settings are all set, so NewAccessGuard logs no startup warning
+// into a test's output. po and cat are the groups matrixToken tokens carry for People Operations and Catalog
+// Manager; no route needs a House organizer yet.
+func quietGuard() *handler.AccessGuard {
+	return handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"},
+		PeopleOpsGroups: []string{"po"}, CatalogManagerGroups: []string{"cat"}, HouseGroups: map[int][]string{3: {"h3"}}})
+}
+
 func TestRoutesBuild(t *testing.T) {
+	prev := slog.Default() // the request logger's lines stay out of the test output
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	defer slog.SetDefault(prev)
 	defer func() {
 		if v := recover(); v != nil {
 			t.Fatalf("route table panics in Gin: %v", v)
 		}
 	}()
-	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: quietGuard(),
 		limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
 	for _, path := range []string{"/health", "/health/dependencies"} {
 		rec := httptest.NewRecorder()
@@ -161,7 +240,7 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 		"panics":  {func(*gin.Context) { panic("auth broke") }, http.StatusInternalServerError},
 	} {
 		buf.Reset()
-		r := newRouter(routerDeps{auth: tc.auth, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+		r := newRouter(routerDeps{auth: tc.auth, guard: quietGuard(),
 			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
 		rec := httptest.NewRecorder()
 		func() {
@@ -184,6 +263,7 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 type openapiSchema struct {
 	Type       string                   `yaml:"type"`
 	Nullable   bool                     `yaml:"nullable"`
+	Enum       []any                    `yaml:"enum"`
 	Properties map[string]openapiSchema `yaml:"properties"`
 	Required   []string                 `yaml:"required"`
 	AllOf      []any                    `yaml:"allOf"`
@@ -265,31 +345,219 @@ func TestOpenAPINullablePropertiesCarryAType(t *testing.T) {
 	}
 }
 
+// /users/me carries the caller's roles and the two approver facts, all required; the two lists are never null.
+func TestOpenAPIMeCarriesRoles(t *testing.T) {
+	me := loadOpenAPI(t).Components.Schemas["Me"]
+	for prop, typ := range map[string]string{"roles": "array", "organizedHouseIds": "array", "namedApprover": "boolean"} {
+		ps, ok := me.Properties[prop]
+		if !ok || ps.Type != typ || ps.Nullable {
+			t.Errorf("Me.%s = %+v, want a non-nullable %s", prop, ps, typ)
+		}
+		if !slices.Contains(me.Required, prop) {
+			t.Errorf("Me.%s is not required", prop)
+		}
+	}
+}
+
+// catalogCodes is every response a catalog route documents, by the rules of its handler: the success it answers, the
+// guard's 401 and 403, the fixed 500, a 400 for all but the tree, and for a write the 413 (it has a body, but a
+// DELETE), the limiter's 429, a 404 for an item or a parent, a 409 for a refusal of the store and the 503 of the
+// category lock for the writes that take it (every create and delete, and the move, retirement and restoration of a
+// category).
+func catalogCodes(method, path string) []string {
+	codes := []string{"401", "403", "500"}
+	add := func(c ...string) { codes = append(codes, c...) }
+	switch {
+	case path == "/admin/catalog":
+		return append(codes, "200")
+	case path == "/admin/catalog/audit":
+		return append(codes, "200", "400")
+	}
+	add("400", "429")
+	byID := strings.Contains(path, "{id}")
+	switch {
+	case method == http.MethodPost && !byID:
+		add("201", "413")
+	case method == http.MethodPut:
+		add("200", "413")
+	case method == http.MethodDelete:
+		add("204")
+	default:
+		add("204", "413") // move, retirement, restoration
+	}
+	if byID || path != "/admin/categories" {
+		add("404")
+	}
+	// A 409 is a stale version or a rule of the store; only a create of a category, and the move of a category or a
+	// sub-category (no version, no rule), have none.
+	if path != "/admin/categories" && !(strings.HasSuffix(path, "/move") && !strings.HasPrefix(path, "/admin/activities")) {
+		add("409")
+	}
+	// The category lock: every create and every delete, of any kind (a create never takes the slug of an item whose
+	// delete is under way), and the move, retirement and restoration of a category; no edit, and no move, retirement
+	// or restoration of a sub-category or an activity.
+	creates := method == http.MethodPost && !byID
+	if creates || method == http.MethodDelete || (strings.HasPrefix(path, "/admin/categories") && method != http.MethodPut) {
+		add("503")
+	}
+	return codes
+}
+
+// isPaymentsPath is a payments route: the payments' list and retry, and the treasury.
+func isPaymentsPath(path string) bool {
+	return strings.HasPrefix(path, "/admin/payments") || path == "/admin/treasury"
+}
+
+// Every catalog route documents the answers its handler gives (the codes' text is in the descriptions), and each 503
+// is the one shared catalog_busy response.
+func TestOpenAPICatalogRoutesDocumentTheirAnswers(t *testing.T) {
+	doc := loadOpenAPI(t)
+	checked := 0
+	for _, r := range routeTable(&app{}) {
+		if !strings.HasPrefix(r.Path, "/admin/") || isPaymentsPath(r.Path) {
+			continue
+		}
+		path := gin2openapi(r.Path)
+		op, ok := doc.Paths[path][strings.ToLower(r.Method)]
+		if !ok {
+			continue // TestEveryRegisteredRouteIsInOpenAPI says so
+		}
+		want := catalogCodes(r.Method, path)
+		for _, code := range want {
+			if _, ok := op.Responses[code]; !ok {
+				t.Errorf("%s %s documents no %s", r.Method, path, code)
+			}
+		}
+		for code := range op.Responses {
+			if !slices.Contains(want, code) {
+				t.Errorf("%s %s documents %s, which its handler never answers", r.Method, path, code)
+			}
+		}
+		if busy, ok := op.Responses["503"].(map[string]any); ok && busy["$ref"] != "#/components/responses/CatalogBusy" {
+			t.Errorf("%s %s documents its 503 as %v, want the shared CatalogBusy response", r.Method, path, busy)
+		}
+		checked++
+	}
+	if checked != 20 {
+		t.Errorf("checked %d catalog routes, want 20", checked)
+	}
+	if !strings.Contains(readDoc(t, "../../openapi.yaml"), "catalog_busy") {
+		t.Error("openapi.yaml does not document catalog_busy")
+	}
+}
+
+// paymentsCodes is every response a payments route documents, by the rules of its handler: the success it answers, the
+// guard's 401 and 403, the fixed 500, and what each route adds: the list a 400 for a bad status or page; the retry a 400
+// for a bad claim number, the limiter's 429, a 404 and a 409 (already_paid, payment_in_progress), and no 413, as it
+// reads no body; the treasury a 503 coins_unavailable.
+var paymentsCodes = map[string][]string{
+	"GET /admin/payments":                  {"200", "400", "401", "403", "500"},
+	"POST /admin/payments/{claimNo}/retry": {"200", "400", "401", "403", "404", "409", "429", "500"},
+	"GET /admin/treasury":                  {"200", "401", "403", "500", "503"},
+}
+
+// Every payments route documents the answers its handler gives, and the 409 of the retry names both of its codes.
+func TestOpenAPIPaymentRoutesDocumentTheirAnswers(t *testing.T) {
+	doc := loadOpenAPI(t)
+	checked := 0
+	for _, r := range routeTable(&app{}) {
+		if !isPaymentsPath(r.Path) {
+			continue
+		}
+		key := r.Method + " " + gin2openapi(r.Path)
+		op, ok := doc.Paths[gin2openapi(r.Path)][strings.ToLower(r.Method)]
+		if !ok {
+			continue // TestEveryRegisteredRouteIsInOpenAPI says so
+		}
+		want, ok := paymentsCodes[key]
+		if !ok {
+			t.Errorf("%s has no row in paymentsCodes", key)
+			continue
+		}
+		for _, code := range want {
+			if _, ok := op.Responses[code]; !ok {
+				t.Errorf("%s documents no %s", key, code)
+			}
+		}
+		for code := range op.Responses {
+			if !slices.Contains(want, code) {
+				t.Errorf("%s documents %s, which its handler never answers", key, code)
+			}
+		}
+		checked++
+	}
+	if checked != len(paymentsCodes) {
+		t.Errorf("checked %d payments routes, want %d", checked, len(paymentsCodes))
+	}
+	spec := readDoc(t, "../../openapi.yaml")
+	for _, text := range []string{"already_paid", "payment_in_progress", "This payment is being sent. Try again in a minute.", "coins_unavailable"} {
+		if !strings.Contains(spec, text) {
+			t.Errorf("openapi.yaml does not document %q", text)
+		}
+	}
+	// The payment's failure codes are the payout's, no more and no fewer, and null: a PENDING or PAID payment carries a
+	// null failureCode, and a strict OpenAPI 3.0.3 validator refuses a null that a nullable enum does not list.
+	codes := []string{payout.CodeInsufficientFunds, payout.CodeWalletNotFound, payout.CodeTreasuryMismatch, payout.CodeTreasuryUnavailable,
+		payout.CodeNotRegistered, payout.CodeReferenceConflict, payout.CodeServiceUnavailable, payout.CodeRejected}
+	failureCode := loadOpenAPI(t).Components.Schemas["AdminPayment"].Properties["failureCode"]
+	listed := map[string]bool{}
+	for _, v := range failureCode.Enum {
+		if v == nil {
+			listed["null"] = true
+			continue
+		}
+		listed["code:"+fmt.Sprint(v)] = true
+	}
+	for _, code := range codes {
+		if !listed["code:"+code] {
+			t.Errorf("openapi.yaml's AdminPayment.failureCode does not list %q", code)
+		}
+	}
+	if !listed["null"] || !failureCode.Nullable {
+		t.Errorf("openapi.yaml's AdminPayment.failureCode is nullable: %v, lists null: %v; want both", failureCode.Nullable, listed["null"])
+	}
+	if len(listed) != len(codes)+1 {
+		t.Errorf("openapi.yaml's AdminPayment.failureCode lists %d values, want the %d codes and null", len(listed), len(codes))
+	}
+}
+
 // --- permission matrix through the real auth middleware and guard ---
 
 var matrixKey, _ = rsa.GenerateKey(rand.Reader, 2048)
 
-func matrixToken(t *testing.T, email string) string {
+func matrixToken(t *testing.T, email string, groups ...string) string {
 	t.Helper()
-	s, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"iss": "https://issuer.example", "aud": "rewards", "exp": time.Now().Add(time.Hour).Unix(),
 		"email": email, "userid": "u-" + email,
-	}).SignedString(matrixKey)
+	}
+	if len(groups) > 0 {
+		claims["groups"] = groups
+	}
+	s, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(matrixKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
-func TestRoutePermissionMatrix(t *testing.T) {
-	auth := middleware.Auth(middleware.AuthConfig{Issuer: "https://issuer.example", Audiences: []string{"rewards"},
+// matrixAuth is the real auth middleware, checking against matrixKey.
+func matrixAuth() gin.HandlerFunc {
+	return middleware.Auth(middleware.AuthConfig{Issuer: "https://issuer.example", Audiences: []string{"rewards"},
 		ClockSkew: 30 * time.Second, ValidatorEnabled: true},
 		func(*jwt.Token) (any, error) { return &matrixKey.PublicKey, nil })
-	guard := handler.NewAccessGuard(handler.AccessConfig{AllowedDomains: []string{"wso2.com"}})
+}
 
-	// Every handler is replaced with a stub: this test is about the guard. The
-	// probe row keeps the matrix meaningful while the table is still empty.
-	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil})
+func TestRoutePermissionMatrix(t *testing.T) {
+	auth := matrixAuth()
+	guard := quietGuard()
+
+	// Every handler is replaced with a stub: this test is about the guard. The probe rows keep the matrix
+	// meaningful for the permissions no route uses yet.
+	table := append(routeTable(&app{}),
+		routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil},
+		routeDef{http.MethodGet, "/probe-people-ops", handler.PermPeopleOps, nil, nil},
+		routeDef{http.MethodGet, "/probe-manage-catalog", handler.PermManageCatalog, nil, nil})
 	for i := range table {
 		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusTeapot) }
 	}
@@ -298,14 +566,18 @@ func TestRoutePermissionMatrix(t *testing.T) {
 	mount(r, guard, middleware.NewLimiter(), table)
 
 	tokens := map[string]string{
-		"none":     "",
-		"outsider": matrixToken(t, "x@partner.com"),
-		"employee": matrixToken(t, "you@wso2.com"),
+		"none":      "",
+		"outsider":  matrixToken(t, "x@partner.com", "po", "cat"),
+		"employee":  matrixToken(t, "you@wso2.com"),
+		"peopleOps": matrixToken(t, "po@wso2.com", "po"),
+		"catalog":   matrixToken(t, "cat@wso2.com", "cat"),
 	}
-	want := map[string]int{
-		"none":     http.StatusUnauthorized,
-		"outsider": http.StatusForbidden,
-		"employee": http.StatusTeapot,
+	// What each WSO2 token holds. The expected status of every row follows from its Perm: 418 (the stub) when
+	// the token holds it, else 403 with no errorCode. A route added to the table later is covered the same way.
+	holds := map[string][]handler.Permission{
+		"employee":  {handler.PermAuthenticated},
+		"peopleOps": {handler.PermAuthenticated, handler.PermPeopleOps},
+		"catalog":   {handler.PermAuthenticated, handler.PermManageCatalog},
 	}
 	for _, rt := range table {
 		path := regexp.MustCompile(`:[A-Za-z]+`).ReplaceAllString(rt.Path, "0192f3a4-5b6c-7d8e-9f01-23456789abcd")
@@ -316,12 +588,89 @@ func TestRoutePermissionMatrix(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, req)
-			if rec.Code != want[who] {
-				t.Errorf("%s %s as %s: %d, want %d", rt.Method, rt.Path, who, rec.Code, want[who])
+			want := http.StatusForbidden
+			switch {
+			case who == "none":
+				want = http.StatusUnauthorized
+			case slices.Contains(holds[who], rt.Perm):
+				want = http.StatusTeapot
 			}
-			if who == "outsider" && !strings.Contains(rec.Body.String(), `"errorCode":"not_wso2"`) {
+			if rec.Code != want {
+				t.Errorf("%s %s (%v) as %s: %d, want %d", rt.Method, rt.Path, rt.Perm, who, rec.Code, want)
+			}
+			switch {
+			case who == "outsider" && !strings.Contains(rec.Body.String(), `"errorCode":"not_wso2"`):
 				t.Errorf("%s %s as outsider: body %s, want not_wso2", rt.Method, rt.Path, rec.Body)
+			case who != "outsider" && want == http.StatusForbidden && strings.Contains(rec.Body.String(), "errorCode"):
+				t.Errorf("%s %s as %s: body %s, want no errorCode", rt.Method, rt.Path, who, rec.Body)
 			}
 		}
+	}
+}
+
+// Every /approvals/ and /admin/ answer carries Cache-Control: no-store: the guard's refusals (401, 403 for a
+// foreign domain or a missing permission), the limiter's 429 and the handler's own answer, which sets no header
+// of its own. A route outside the two prefixes is left alone, so /catalog keeps its own header.
+func TestPrivateRoutesAreNotCached(t *testing.T) {
+	var logs bytes.Buffer // the guard logs every refusal this test provokes
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	guard := quietGuard()
+	probe := &rateLimit{"probe", 2}
+	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/admin/probe-limited", handler.PermAuthenticated, probe, nil})
+	for i := range table {
+		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	}
+	withAuth, noAuth := gin.New(), gin.New()
+	withAuth.Use(matrixAuth())
+	mount(withAuth, guard, middleware.NewLimiter(), table)
+	mount(noAuth, guard, middleware.NewLimiter(), table) // no user in the context: the guard's 401
+
+	serve := func(r *gin.Engine, rt routeDef, token string) *httptest.ResponseRecorder {
+		path := regexp.MustCompile(`:[A-Za-z]+`).ReplaceAllString(rt.Path, "RW-0012")
+		req := httptest.NewRequest(rt.Method, path, nil)
+		if token != "" {
+			req.Header.Set("x-jwt-assertion", token)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	holder := matrixToken(t, "all@wso2.com", "po", "cat")    // holds every permission
+	employee := matrixToken(t, "you@wso2.com")               // holds none but PermAuthenticated
+	outsider := matrixToken(t, "x@partner.com", "po", "cat") // refused by the domain, whatever it holds
+	private := 0
+	for i, rt := range table {
+		if !strings.HasPrefix(rt.Path, "/approvals/") && !strings.HasPrefix(rt.Path, "/admin/") {
+			if rec := serve(withAuth, rt, holder); rec.Header().Get("Cache-Control") != "" {
+				t.Errorf("%s %s sets Cache-Control %q; only /approvals/ and /admin/ routes are no-store", rt.Method, rt.Path, rec.Header().Get("Cache-Control"))
+			}
+			continue
+		}
+		private++
+		check := func(who string, rec *httptest.ResponseRecorder, status int) {
+			t.Helper()
+			if rec.Code != status || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s as %s: %d with Cache-Control %q, want %d with no-store", rt.Method, rt.Path, who, rec.Code,
+					rec.Header().Get("Cache-Control"), status)
+			}
+		}
+		check("the handler's answer", serve(withAuth, rt, holder), http.StatusNoContent)
+		check("a foreign domain", serve(withAuth, rt, outsider), http.StatusForbidden)
+		check("no user", serve(noAuth, rt, ""), http.StatusUnauthorized)
+		if rt.Perm != handler.PermAuthenticated {
+			check("a token without the permission", serve(withAuth, rt, employee), http.StatusForbidden)
+		}
+		if rt.Limit != nil { // a user of its own, so the bucket is fresh: the burst is the limit, the next is refused
+			user := matrixToken(t, "limited"+strconv.Itoa(i)+"@wso2.com", "po", "cat")
+			for n := 0; n < rt.Limit.perMinute; n++ {
+				check("within the limit", serve(withAuth, rt, user), http.StatusNoContent)
+			}
+			check("over the limit", serve(withAuth, rt, user), http.StatusTooManyRequests)
+		}
+	}
+	if private < 6 {
+		t.Errorf("only %d private routes were checked; the probe and the five approver routes are the least", private)
 	}
 }

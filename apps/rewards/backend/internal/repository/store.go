@@ -24,6 +24,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -34,9 +35,10 @@ import (
 
 // MySQL error numbers the repository handles.
 const (
-	errDuplicateEntry = 1062
-	errDeadlock       = 1213
-	errLockWait       = 1205
+	errDuplicateEntry  = 1062
+	errDeadlock        = 1213
+	errLockWait        = 1205
+	errNoReferencedRow = 1452 // a child row names a parent that does not exist ("Cannot add or update a child row")
 )
 
 // txRetries is how often a transaction is retried after a deadlock.
@@ -52,11 +54,17 @@ type Store struct {
 	locks *sql.DB // job locks; db until UseLockPool
 	q     *store.Queries
 	now   func() time.Time
+	// categoryWait is how many seconds a write to the set of categories waits for the category lock
+	// (categorySetWait; a test shortens it).
+	categoryWait int
+
+	// emailOn is whether enqueue writes outbox rows (EnableEmail). It starts off.
+	emailOn atomic.Bool
 }
 
 // New wraps db.
 func New(db *sql.DB) *Store {
-	return &Store{db: db, locks: db, q: store.New(db), now: time.Now}
+	return &Store{db: db, locks: db, q: store.New(db), now: time.Now, categoryWait: categorySetWait}
 }
 
 // UseLockPool takes job locks on connections from pool instead of the main
@@ -67,10 +75,21 @@ func (s *Store) UseLockPool(pool *sql.DB) { s.locks = pool }
 // DB exposes the pool (health probe, job locks).
 func (s *Store) DB() *sql.DB { return s.db }
 
+// txStarter is what a transaction begins on: the pool, or one connection of it (*sql.DB and *sql.Conn).
+type txStarter interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
 // inTx runs fn in a READ COMMITTED transaction and retries it up to txRetries times on a deadlock or
 // lock-wait timeout (retryTx).
 func (s *Store) inTx(ctx context.Context, fn func(q *store.Queries) error) error {
-	return retryTx(ctx, func() error { return s.tryTx(ctx, fn) })
+	return s.inTxOn(ctx, s.db, fn)
+}
+
+// inTxOn is inTx on a connection of the caller's choosing, for a transaction that must run on the connection
+// that holds a user lock (the catalog's category lock).
+func (s *Store) inTxOn(ctx context.Context, on txStarter, fn func(q *store.Queries) error) error {
+	return retryTx(ctx, func() error { return s.tryTx(ctx, on, fn) })
 }
 
 // txBackoff is the first wait between two tries; the n-th retry waits n times as long.
@@ -94,8 +113,8 @@ func retryTx(ctx context.Context, try func() error) error {
 	}
 }
 
-func (s *Store) tryTx(ctx context.Context, fn func(q *store.Queries) error) (err error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+func (s *Store) tryTx(ctx context.Context, on txStarter, fn func(q *store.Queries) error) (err error) {
+	tx, err := on.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -128,6 +147,27 @@ func isRetryable(err error) bool {
 }
 
 func isDuplicate(err error) bool { return mysqlNumber(err) == errDuplicateEntry }
+
+// fkConstraint returns the foreign key a no-referenced-row error (MySQL 1452) is about: "fk_claims_activity" for
+// "Cannot add or update a child row: a foreign key constraint fails (`db`.`rw_claims`, CONSTRAINT `fk_claims_activity`
+// FOREIGN KEY …)". It is "" for any other error, 1451 (a parent that a row still names cannot go) included, for a
+// message that names no constraint, and for nil. The message holds table and constraint names only, never a value.
+func fkConstraint(err error) string {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) || me.Number != errNoReferencedRow {
+		return ""
+	}
+	const marker = "CONSTRAINT `"
+	i := strings.LastIndex(me.Message, marker)
+	if i < 0 {
+		return ""
+	}
+	name, _, closed := strings.Cut(me.Message[i+len(marker):], "`")
+	if !closed {
+		return ""
+	}
+	return name
+}
 
 // duplicateKey returns the index a duplicate-entry error is about, without its table: "uq_claims_request" for
 // "Duplicate entry '…' for key 'rw_claims.uq_claims_request'". It is "" for any other error, and for nil. The

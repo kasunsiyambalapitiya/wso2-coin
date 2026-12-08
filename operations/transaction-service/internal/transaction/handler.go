@@ -114,8 +114,12 @@ func (h *Handler) transfer(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(r.Context(), w, err)
 		return
 	}
-	w.Header().Set("Location", "/transactions/"+res.Reference)
-	response.WriteJSON(w, http.StatusCreated, res)
+	if res.Idempotent {
+		response.WriteJSON(w, http.StatusOK, res.Response)
+		return
+	}
+	w.Header().Set("Location", "/transactions/"+res.Response.Reference)
+	response.WriteJSON(w, http.StatusCreated, res.Response)
 }
 
 // payments collects a coin payment from a user-owned wallet into a treasury wallet

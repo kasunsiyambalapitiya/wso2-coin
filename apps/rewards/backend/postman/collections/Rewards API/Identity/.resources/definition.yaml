@@ -1,0 +1,3 @@
+$kind: collection
+description: 'The signed-in user, as HR sees them. The claim form shows the approver line from it.'
+order: 2000

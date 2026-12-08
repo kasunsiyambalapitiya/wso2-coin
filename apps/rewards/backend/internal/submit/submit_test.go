@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/approvals"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/coins"
@@ -662,6 +663,11 @@ func TestSubmitBuildsTheClaim(t *testing.T) {
 	if got.EventGroup != "hackathon" || got.EventName != "WSO2 Hackathon, 2027" || got.EventKey != "wso2 hackathon 2027" || got.MaxPerYear != nil {
 		t.Fatalf("hackathon claim = %+v", got)
 	}
+	// The name as the request carried it goes along too: the send transaction applies the event-name rule to it when the
+	// activity's hackathon switch changed after the service read it.
+	if got.EventNameAsSent == nil || *got.EventNameAsSent != "  WSO2 Hackathon, 2027 " {
+		t.Fatalf("EventNameAsSent = %v, want the name as typed", got.EventNameAsSent)
+	}
 	w = newWorld()
 	if _, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal")); err != nil {
 		t.Fatal(err)
@@ -690,8 +696,11 @@ func TestSubmitReplay(t *testing.T) {
 		t.Fatal("a replay ran more than the lookup")
 	}
 
+	// An activity retired or changed after the winner's send committed is the same: the winner's claim exists (a change
+	// of the hackathon switch makes an event-name rule refuse the repeat).
 	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached,
-		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
 		w := newWorld()
 		w.claims.insertErr, w.claims.afterInsert = lost, first
 		got, replayed, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -701,7 +710,8 @@ func TestSubmitReplay(t *testing.T) {
 	}
 
 	// The same refusals for a request nobody else sent are the refusal itself.
-	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
 		w := newWorld()
 		w.claims.insertErr = refusal
 		_, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -749,6 +759,74 @@ func TestSubmitLogs(t *testing.T) {
 	for _, secret := range []string{"wso2.com", "Passed the exam", "credly", "Nimal", "Sam", myWallet} {
 		if strings.Contains(out, secret) {
 			t.Errorf("log holds %q:\n%s", secret, out)
+		}
+	}
+}
+
+// quietLogs keeps a test's log lines (claim_submitted and the like) out of the test output.
+func quietLogs(t *testing.T) {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
+
+// The claim carries the address its approver is emailed at (NotifyTo), resolved by Deps.Recipients from the
+// approver the claim recorded: the lead or organizer by name, the House's mailing list for a House with a group,
+// People Operations' address for the rest.
+func TestSubmitNotifyTo(t *testing.T) {
+	quietLogs(t)
+	recipients := approvals.Recipients{
+		PeopleOps:     "people-ops@example.com",
+		HouseEmails:   map[int]string{3: "house-3@example.com"},
+		GroupedHouses: map[int]bool{3: true},
+	}
+	for name, tc := range map[string]struct {
+		activity   string
+		recipients approvals.Recipients
+		mutate     func(*Request)
+		want       string
+	}{
+		"lead": {"external-certification", recipients, nil, "lead@wso2.com"}, // the world's lead (newWorld)
+		"named organizer": {"volunteer", recipients, func(r *Request) { r.OrganizerEmail = strPtr("Amaya@wso2.com") },
+			"amaya@wso2.com"}, // an employee of the world (newWorld), by the lower-cased address
+		"people ops":                  {"green-office-lead", recipients, nil, "people-ops@example.com"},
+		"organizer left blank":        {"volunteer", recipients, nil, "people-ops@example.com"},
+		"House with a group":          {"house-role", recipients, nil, "house-3@example.com"},
+		"House with no group":         {"house-role", approvals.Recipients{PeopleOps: "people-ops@example.com"}, nil, "people-ops@example.com"},
+		"people ops with no address":  {"green-office-lead", approvals.Recipients{}, nil, ""},
+		"lead, no People Ops address": {"external-certification", approvals.Recipients{}, nil, "lead@wso2.com"},
+	} {
+		w := newWorld()
+		w.svc.deps.Recipients = tc.recipients
+		req := request(tc.activity)
+		if tc.mutate != nil {
+			tc.mutate(&req)
+		}
+		if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := w.onlyInsert(t).claim.NotifyTo; got != tc.want {
+			t.Errorf("%s: NotifyTo = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// Existing Deps constructions leave Recipients out: a nil one means nobody is notified, and the send goes on.
+func TestSubmitNilRecipients(t *testing.T) {
+	quietLogs(t)
+	w := newWorld()
+	if w.svc.deps.Recipients != nil {
+		t.Fatal("newWorld sets Recipients; this test needs the zero value")
+	}
+	for _, activity := range []string{"external-certification", "green-office-lead", "house-role"} {
+		w.claims.inserted = nil
+		if _, replayed, err := w.svc.Submit(context.Background(), you, request(activity)); err != nil || replayed {
+			t.Fatalf("%s: Submit = %v, %v with no Recipients", activity, replayed, err)
+		}
+		if got := w.onlyInsert(t).claim.NotifyTo; got != "" {
+			t.Errorf("%s: NotifyTo = %q with no Recipients, want none", activity, got)
 		}
 	}
 }

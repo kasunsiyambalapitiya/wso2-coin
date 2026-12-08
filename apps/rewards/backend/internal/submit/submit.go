@@ -113,14 +113,22 @@ type Claims interface {
 	InsertClaim(ctx context.Context, c repository.NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*repository.Claim, error)
 }
 
+// Recipients says which address the email about a new claim goes to, from the approver the claim recorded
+// ("" for none). approvals.Recipients is the real one.
+type Recipients interface {
+	For(catalog.Resolved) string
+}
+
 // Deps is what the service reads and writes through. OrphanTTL is EVIDENCE_ORPHAN_TTL: an upload older than this
-// can no longer be sent.
+// can no longer be sent. A nil Recipients means nobody is notified: the claim carries no NotifyTo and is sent as
+// usual, which keeps every Deps that leaves it out working.
 type Deps struct {
 	Activities Activities
 	Employees  Employees
 	Directory  Directory
 	Wallets    Wallets
 	Claims     Claims
+	Recipients Recipients
 	OrphanTTL  time.Duration
 }
 
@@ -155,7 +163,8 @@ type checked struct {
 // Submit sends user's claim and returns it. replayed is true when a claim with this clientRequestId already
 // existed, or a parallel send of the same request stored it first: that claim is returned and nothing else is
 // done. Refusals are *claims.Error, *InvalidError, the errors of this package and the repository's
-// ErrActivityInactive, ErrEvidenceNotUsable, ErrLimitReached and ErrEventClaimed.
+// ErrActivityInactive, ErrEvidenceNotUsable, ErrLimitReached and ErrEventClaimed, and the *claims.Error of an event-name
+// rule that the activity, changed since it was read, makes apply.
 func (s *Service) Submit(ctx context.Context, user *reqctx.User, req Request) (claim *repository.Claim, replayed bool, err error) {
 	email := normEmail(user.Email)
 	requestID := strings.ToLower(strings.TrimSpace(req.ClientRequestID))
@@ -200,11 +209,14 @@ func (s *Service) Submit(ctx context.Context, user *reqctx.User, req Request) (c
 		UserEmail: email, UserID: user.UserID, UserName: fullName(user.FirstName, user.LastName), ClientRequestID: requestID,
 		ActivityID: a.ID, ActivityName: a.Name, CategoryName: a.CategoryName, SubcategoryName: a.SubcategoryName,
 		Coins: a.Coins, MaxPerYear: a.MaxPerYear, Approver: approver,
-		EventGroup: a.EventGroup, EventName: c.eventName, EventKey: c.eventKey,
+		EventGroup: a.EventGroup, EventName: c.eventName, EventKey: c.eventKey, EventNameAsSent: req.EventName,
 		DateCompleted: c.date, Note: c.note, WalletAddress: c.wallet,
 	}
 	if c.organizerEmail != nil {
 		n.OrganizerEmail = *c.organizerEmail
+	}
+	if s.deps.Recipients != nil {
+		n.NotifyTo = s.deps.Recipients.For(approver)
 	}
 	stored, err := s.deps.Claims.InsertClaim(ctx, n, c.evidenceIDs, req.Links, s.deps.OrphanTTL)
 	if err != nil {
@@ -369,7 +381,12 @@ func (s *Service) checkWallet(ctx context.Context, wallet string) error {
 func (s *Service) afterRefusal(ctx context.Context, n repository.NewClaim, err error) (*repository.Claim, bool, error) {
 	var held repository.ErrEventClaimed
 	dupRequest := errors.Is(err, repository.ErrDuplicateRequest)
-	if dupRequest || errors.Is(err, repository.ErrLimitReached) || errors.Is(err, repository.ErrEvidenceNotUsable) || errors.As(err, &held) {
+	// A refusal that a parallel send of the same request could have caused (it took the slot, the hackathon name or
+	// the uploads, or its claim was stored before the activity was retired or changed, which makes the event-name rule
+	// of the activity as it is now refuse the repeat) is first checked against the claim that request may have stored.
+	var rule *claims.Error
+	if dupRequest || errors.Is(err, repository.ErrLimitReached) || errors.Is(err, repository.ErrEvidenceNotUsable) || errors.As(err, &held) ||
+		errors.Is(err, repository.ErrActivityInactive) || errors.As(err, &rule) {
 		prev, lookupErr := s.byRequest(ctx, n.UserEmail, n.ClientRequestID)
 		if lookupErr != nil || prev != nil {
 			return s.replay(ctx, prev, lookupErr)

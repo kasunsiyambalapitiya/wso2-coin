@@ -1,0 +1,24 @@
+$kind: http-request
+description: 'The history outlives the item: the deleted category''s entries are still listed, newest first: deleted, restored, retired, updated, created.'
+method: GET
+url: '{{baseUrl}}/admin/catalog/audit?entityType=CATEGORY&entityId={{adminCategoryId}}'
+queryParams:
+- key: entityType
+  value: 'CATEGORY'
+- key: entityId
+  value: '{{adminCategoryId}}'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    const audit = pm.response.json();
+    pm.test('The whole life of the category is there', () => {
+      pm.expect(audit.items.map((e) => e.action)).to.eql(['deleted', 'restored', 'retired', 'updated', 'created']);
+      pm.expect(audit.total).to.equal(5);
+    });
+    pm.test('A delete has no after', () => {
+      pm.expect(audit.items[0].after).to.equal(null);
+      pm.expect(audit.items[0].before.name).to.equal('Postman category ' + pm.collectionVariables.get('adminSuffix'));
+    });
+  language: text/javascript
+order: 36000

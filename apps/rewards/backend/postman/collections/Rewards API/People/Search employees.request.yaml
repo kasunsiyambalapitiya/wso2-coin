@@ -1,0 +1,34 @@
+$kind: http-request
+description: 'Finds the person to name as organizer on a claim. q is matched, in any case, against the start of a first name, a last name, a full name or an email. At most 10 people, never the caller, 60 requests a minute. With the local fakes, jane finds jane.doe; against real HR, change q.'
+method: GET
+url: '{{baseUrl}}/employees?q=jane'
+queryParams:
+- key: q
+  value: 'jane'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    const people = pm.response.json();
+    pm.test('At most 10 people', () => pm.expect(people).to.be.an('array').with.lengthOf.at.most(10));
+    pm.test('Each person has an email, a first name and a last name, and nothing else', () => {
+      people.forEach((p) => {
+        pm.expect(p).to.have.all.keys('email', 'firstName', 'lastName');
+        pm.expect(p.email).to.equal(p.email.toLowerCase());
+      });
+    });
+    pm.test('The caller is not listed', () => {
+      const me = (pm.variables.get('userEmail') || '').toLowerCase();
+      pm.expect(people.map((p) => p.email)).to.not.include(me);
+    });
+    // Every check above holds for an empty list, so name the one person the fakes return for q=jane.
+    if (pm.variables.get('mintLocalToken') === 'true' && (pm.variables.get('userEmail') || '').toLowerCase() !== 'jane.doe@wso2.com') {
+      pm.test('The fakes list jane.doe for q=jane', () => {
+        const jane = people.find((p) => p.email === 'jane.doe@wso2.com');
+        pm.expect(jane, 'jane.doe in the list').to.be.an('object');
+        pm.expect(jane.firstName).to.equal('Jane');
+        pm.expect(jane.lastName).to.equal('Doe');
+      });
+    }
+  language: text/javascript
+order: 1000

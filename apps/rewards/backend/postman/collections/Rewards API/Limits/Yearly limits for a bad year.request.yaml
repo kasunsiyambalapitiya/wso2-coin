@@ -1,0 +1,18 @@
+$kind: http-request
+description: 'year is a whole number from 2000 to 2100: 400 with no errorCode.'
+method: GET
+url: '{{baseUrl}}/users/me/limits?year=1999'
+queryParams:
+- key: year
+  value: '1999'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 400', () => pm.response.to.have.status(400));
+    pm.test('Error has a message and no errorCode', () => {
+      const body = pm.response.json();
+      pm.expect(body.message).to.be.a('string').and.not.be.empty;
+      pm.expect(body.errorCode).to.be.undefined;
+    });
+  language: text/javascript
+order: 2000

@@ -31,7 +31,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/sync/singleflight"
 
@@ -86,19 +85,16 @@ type Client struct {
 
 // NewClient builds the client. It never contacts anything when built.
 func NewClient(cfg Config) *Client {
-	cc := clientcredentials.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes}
-	// Neither client follows a redirect: the token call would carry the client credentials to
-	// another origin and the service call the bearer. oauth2 builds its own client from the
-	// token one, so CheckRedirect is set on the returned client explicitly.
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
-		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
-	hc := cc.Client(tokenCtx)
-	hc.CheckRedirect = httpsec.RefuseRedirects
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	hc.Timeout = timeout
+	// The token is fetched on the call's own context and inside the call's timeout (httpsec.NewBearerClient), and
+	// neither call follows a redirect: the token call would carry the client credentials to another origin and the
+	// service call the bearer.
+	hc := httpsec.NewBearerClient(clientcredentials.Config{
+		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes,
+	}, timeout, tokenFetchTimeout)
 	return &Client{http: hc, baseURL: cfg.BaseURL, timeout: timeout}
 }
 
@@ -176,18 +172,25 @@ func doGraphQL[T any](ctx context.Context, hc *http.Client, endpoint, query stri
 	return env.Data, nil
 }
 
-// fetchTimeout is how long a shared fetch may run: the fetcher's own timeout when it has one (the Client),
-// else defaultTimeout.
-func fetchTimeout(f any) time.Duration {
-	if t, ok := f.(interface{ Timeout() time.Duration }); ok && t.Timeout() > 0 {
-		return t.Timeout()
-	}
-	return defaultTimeout
-}
-
 // Fetcher is what Cache wraps (the Client, or a fake in tests).
 type Fetcher interface {
 	GetEmployee(ctx context.Context, email string) (*Employee, error)
+}
+
+// timeouter is the optional second method of a Fetcher: how long one call may take. The Client has it. A
+// wrapper around the Client (a metrics or retry decorator, say) must forward it, or the Cache falls back to
+// defaultTimeout.
+type timeouter interface{ Timeout() time.Duration }
+
+var _ timeouter = (*Client)(nil)
+
+// fetchTimeout is how long a shared fetch may run: the fetcher's own timeout when it has one (the Client),
+// else defaultTimeout.
+func fetchTimeout(f Fetcher) time.Duration {
+	if t, ok := f.(timeouter); ok && t.Timeout() > 0 {
+		return t.Timeout()
+	}
+	return defaultTimeout
 }
 
 // Cache keeps HR answers for ttl, keyed by lower-cased email. Concurrent

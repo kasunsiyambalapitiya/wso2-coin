@@ -1,0 +1,24 @@
+$kind: http-request
+description: 'A category with an active sub-category cannot be retired: 409 has_active_children. Retire from the bottom up.'
+method: POST
+url: '{{baseUrl}}/admin/categories/:id/retirement'
+pathVariables:
+- key: id
+  value: '{{adminCategoryId}}'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "version": {{adminCategoryVersion}}
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 409', () => pm.response.to.have.status(409));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    pm.test('errorCode is has_active_children', () => pm.expect(pm.response.json().errorCode).to.equal('has_active_children'));
+  language: text/javascript
+order: 21000

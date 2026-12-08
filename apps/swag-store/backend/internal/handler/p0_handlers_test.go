@@ -62,13 +62,11 @@ func TestHealthDependenciesCachedFor10s(t *testing.T) {
 }
 
 func TestHealthDependenciesFailureIs503AndProbesTimeOut(t *testing.T) {
-	old := probeTimeout
-	probeTimeout = 50 * time.Millisecond
-	defer func() { probeTimeout = old }()
 	h := NewHealthHandler([]Probe{
 		{Name: "treasury", Check: func(context.Context) string { return "mismatch" }},
 		{Name: "hrEntity", Check: func(ctx context.Context) string { <-ctx.Done(); return StatusError }},
 	})
+	h.timeout = 50 * time.Millisecond
 	start := time.Now()
 	rec := do(testRouter(nil, http.MethodGet, "/x", h.Dependencies), http.MethodGet, "/x", "")
 	if rec.Code != http.StatusServiceUnavailable || time.Since(start) > time.Second {
@@ -77,6 +75,24 @@ func TestHealthDependenciesFailureIs503AndProbesTimeOut(t *testing.T) {
 	body := decode[map[string]string](t, rec)
 	if body["treasury"] != "mismatch" || body["hrEntity"] != "error" {
 		t.Fatalf("body = %v", body)
+	}
+}
+
+// A probe that ignores its context (a cold oauth2 token fetch runs on its own background context) must not
+// hold the health answer past the probe deadline: the deadline records an error and the answer goes out.
+func TestHealthProbeThatIgnoresItsContextCannotOverrunTheDeadline(t *testing.T) {
+	h := NewHealthHandler([]Probe{
+		{Name: "stuck", Check: func(context.Context) string { time.Sleep(time.Second); return StatusOK }},
+		{Name: "fast", Check: func(context.Context) string { return StatusOK }},
+	})
+	h.timeout = 50 * time.Millisecond
+	start := time.Now()
+	got := h.result(context.Background())
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Fatalf("result took %v with a 50ms probe timeout", took)
+	}
+	if got["stuck"] != StatusError || got["fast"] != StatusOK {
+		t.Fatalf("result = %v, want stuck=error fast=ok", got)
 	}
 }
 

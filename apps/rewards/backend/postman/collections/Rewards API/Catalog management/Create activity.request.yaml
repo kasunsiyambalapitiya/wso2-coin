@@ -1,0 +1,48 @@
+$kind: http-request
+description: 'Adds an activity at the end of the sub-category made above: 201, active, not claimed, at version 1. Saves adminActivityId and its version.'
+method: POST
+url: '{{baseUrl}}/admin/activities'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "subcategoryId": "{{adminSubcategoryId}}",
+      "name": "Postman activity {{adminSuffix}}",
+      "hint": "Ask your lead",
+      "coins": 3,
+      "maxPerYear": 2,
+      "limitText": null,
+      "approver": "LEAD",
+      "hackathon": false
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
+    if (pm.response.code === 201) {
+      const a = pm.response.json();
+      pm.collectionVariables.set('adminActivityId', a.id);
+      pm.collectionVariables.set('adminActivityVersion', String(a.version));
+      pm.test('The activity is new, with the fields sent', () => {
+        pm.expect(a.id).to.equal('postman-activity-' + pm.collectionVariables.get('adminSuffix'));
+        pm.expect(a.subcategoryId).to.equal(pm.collectionVariables.get('adminSubcategoryId'));
+        pm.expect(a.coins).to.equal(3);
+        pm.expect(a.maxPerYear).to.equal(2);
+        pm.expect(a.approver).to.equal('LEAD');
+        pm.expect(a.hint).to.equal('Ask your lead');
+        pm.expect(a.limitText).to.equal(null);
+        pm.expect(a.hackathon).to.equal(false);
+      });
+      pm.test('It is active, not automatic, not claimed, at version 1', () => {
+        pm.expect(a.active).to.equal(true);
+        pm.expect(a.automatic).to.equal(false);
+        pm.expect(a.claimed).to.equal(false);
+        pm.expect(a.version).to.equal(1);
+      });
+    }
+  language: text/javascript
+order: 11000

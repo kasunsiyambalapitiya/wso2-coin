@@ -1,0 +1,27 @@
+$kind: http-request
+description: 'The payments of one status, here PAID, newest first. Each was recorded paid, so it has a paidAt and no failure code.'
+method: GET
+url: '{{baseUrl}}/admin/payments?status=PAID&limit=20'
+queryParams:
+- key: status
+  value: 'PAID'
+- key: limit
+  value: '20'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 200', () => pm.response.to.have.status(200));
+    const list = pm.response.json();
+    pm.test('Every payment listed is PAID, with a paidAt and no failure code, newest first', () => {
+      pm.expect(list.items).to.be.an('array');
+      pm.expect(list.total).to.equal(list.counts.PAID);
+      list.items.forEach((p) => {
+        pm.expect(p.status).to.equal('PAID');
+        pm.expect(p.paidAt).to.be.a('string');
+        pm.expect(p.failureCode).to.equal(null);
+      });
+      const times = list.items.map((p) => Date.parse(p.paidAt));
+      pm.expect(times).to.eql([...times].sort((a, b) => b - a));
+    });
+  language: text/javascript
+order: 2000

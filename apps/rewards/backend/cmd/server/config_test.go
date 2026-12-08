@@ -17,13 +17,19 @@
 package main
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
 func baseEnv() map[string]string {
@@ -41,6 +47,8 @@ func baseEnv() map[string]string {
 		"TRANSACTION_SERVICE_BASE_URL": "https://ts.example",
 		"HR_ENTITY_BASE_URL":           "https://hr.example/graphql",
 		"REWARDS_LAUNCH_DATE":          "2027-01-01",
+
+		"REWARDS_TREASURY_WALLET_ADDRESS": "0x7265776172647374726561737572790000000001",
 	}
 }
 
@@ -91,7 +99,7 @@ func TestLoadConfigNamesEveryMissingVar(t *testing.T) {
 	}
 	for _, v := range []string{"AUTH_JWKS_ENDPOINT", "AUTH_ISSUER", "AUTH_AUDIENCE", "OAUTH2_CLIENT_ID",
 		"OAUTH2_CLIENT_SECRET", "OAUTH2_TOKEN_URL", "TRANSACTION_SERVICE_BASE_URL", "HR_ENTITY_BASE_URL",
-		"REWARDS_LAUNCH_DATE", "DB_HOST"} {
+		"REWARDS_LAUNCH_DATE", "DB_HOST", "REWARDS_TREASURY_WALLET_ADDRESS"} {
 		if !strings.Contains(err.Error(), v) {
 			t.Errorf("error does not name %s: %v", v, err)
 		}
@@ -120,6 +128,53 @@ func TestLoadConfigRejectsMalformed(t *testing.T) {
 		if _, err := loadConfig(envFunc(env)); err == nil {
 			t.Errorf("%s: loaded", name)
 		}
+	}
+}
+
+// The treasury wallet is the one Rewards pays from, so the server refuses to start without it (it would otherwise
+// pay from whatever wallet transaction-service reports). The low-balance warning is a whole number of coins, 1000
+// unless set, 0 for none.
+func TestConfigTreasury(t *testing.T) {
+	cfg, err := loadConfig(envFunc(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TreasuryWallet != "0x7265776172647374726561737572790000000001" || cfg.TreasuryLowBalance != 1000 {
+		t.Errorf("defaults: wallet %q, low balance %d", cfg.TreasuryWallet, cfg.TreasuryLowBalance)
+	}
+
+	for name, unset := range map[string]string{"unset": "", "blank": "  \t"} {
+		env := baseEnv()
+		env["REWARDS_TREASURY_WALLET_ADDRESS"] = unset
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_TREASURY_WALLET_ADDRESS is required") {
+			t.Errorf("%s address: err = %v, want REWARDS_TREASURY_WALLET_ADDRESS is required", name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		value string
+		want  int
+		bad   bool
+	}{
+		{"0", 0, false}, {"1", 1, false}, {" 2500 ", 2500, false},
+		{"-1", 0, true}, {"1.5", 0, true}, {"1000 coins", 0, true}, {"many", 0, true},
+	} {
+		env := baseEnv()
+		env["REWARDS_TREASURY_LOW_BALANCE"] = tc.value
+		cfg, err := loadConfig(envFunc(env))
+		switch {
+		case tc.bad && (err == nil || !strings.Contains(err.Error(), "REWARDS_TREASURY_LOW_BALANCE must be a whole number of at least 0")):
+			t.Errorf("low balance %q: err = %v, want REWARDS_TREASURY_LOW_BALANCE refused", tc.value, err)
+		case !tc.bad && (err != nil || cfg.TreasuryLowBalance != tc.want):
+			t.Errorf("low balance %q: %+v, %v; want %d", tc.value, cfg, err, tc.want)
+		}
+	}
+
+	// Both at once: each variable is named, the address is not echoed.
+	env := baseEnv()
+	env["REWARDS_TREASURY_WALLET_ADDRESS"], env["REWARDS_TREASURY_LOW_BALANCE"] = "", "-1"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_TREASURY_WALLET_ADDRESS") || !strings.Contains(err.Error(), "REWARDS_TREASURY_LOW_BALANCE") {
+		t.Errorf("both bad: err = %v, want both variables named", err)
 	}
 }
 
@@ -171,6 +226,430 @@ func TestConfigLaunchDateAndWindow(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// The three role variables: comma lists of token groups, and the House groups as houseId:group pairs.
+func TestConfigApproverGroups(t *testing.T) {
+	env := baseEnv()
+	env["AUTH_PEOPLE_OPS_GROUPS"] = " po-a, po-b ,"
+	env["AUTH_CATALOG_MANAGER_GROUPS"] = "cat"
+	env["REWARDS_HOUSE_APPROVER_GROUPS"] = "3:house-phoenix-organizers, 4:house-griffin-organizers,3:phoenix-captains"
+	cfg, err := loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Access.PeopleOpsGroups, []string{"po-a", "po-b"}) {
+		t.Errorf("people ops groups = %q", cfg.Access.PeopleOpsGroups)
+	}
+	if !reflect.DeepEqual(cfg.Access.CatalogManagerGroups, []string{"cat"}) {
+		t.Errorf("catalog manager groups = %q", cfg.Access.CatalogManagerGroups)
+	}
+	wantHouses := map[int][]string{3: {"house-phoenix-organizers", "phoenix-captains"}, 4: {"house-griffin-organizers"}}
+	if !reflect.DeepEqual(cfg.Access.HouseGroups, wantHouses) {
+		t.Errorf("house groups = %v, want %v", cfg.Access.HouseGroups, wantHouses)
+	}
+
+	cfg, err = loadConfig(envFunc(baseEnv()))
+	if err != nil {
+		t.Fatalf("all three unset: %v", err)
+	}
+	if len(cfg.Access.PeopleOpsGroups) != 0 || len(cfg.Access.CatalogManagerGroups) != 0 || len(cfg.Access.HouseGroups) != 0 {
+		t.Errorf("all three unset gave groups: %+v", cfg.Access)
+	}
+}
+
+func TestConfigHouseApproverGroupsMalformed(t *testing.T) {
+	for _, raw := range []string{"3", "x:g", "0:g", "3:", "-1:g", "+3:g", "3.5:g", ":g", " :g", "3: ", "3:a,x:b", "99999999999999999999:g"} {
+		env := baseEnv()
+		env["REWARDS_HOUSE_APPROVER_GROUPS"] = raw
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_GROUPS") {
+			t.Errorf("%q: err = %v, want one naming REWARDS_HOUSE_APPROVER_GROUPS", raw, err)
+		}
+	}
+	// One bad variable does not hide another: both are named.
+	env := baseEnv()
+	env["REWARDS_HOUSE_APPROVER_GROUPS"] = "x:g"
+	env["REWARDS_LAUNCH_DATE"] = "soon"
+	if _, err := loadConfig(envFunc(env)); err == nil ||
+		!strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_GROUPS") || !strings.Contains(err.Error(), "REWARDS_LAUNCH_DATE") {
+		t.Errorf("err = %v, want both variables named", err)
+	}
+}
+
+func TestParseHouseGroups(t *testing.T) {
+	cases := map[string]map[int][]string{
+		"":                        {},
+		" , ":                     {},
+		"3:a":                     {3: {"a"}},
+		" 3 : a , 12:b ,":         {3: {"a"}, 12: {"b"}},
+		"3:a,3:a,3:b":             {3: {"a", "b"}},
+		"3:a,4:a":                 {3: {"a"}, 4: {"a"}},
+		"03:a":                    {3: {"a"}},
+		"3:ldap:house-organizers": {3: {"ldap:house-organizers"}},
+	}
+	for raw, want := range cases {
+		got, err := parseHouseGroups(raw)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("parseHouseGroups(%q) = %v, %v; want %v", raw, got, err, want)
+		}
+	}
+}
+
+// emailEnv is baseEnv with email switched on.
+func emailEnv() map[string]string {
+	env := baseEnv()
+	env["EMAIL_BASE_URL"] = "https://email.example"
+	env["EMAIL_FROM_ADDRESS"] = "rewards@example.com"
+	env["REWARDS_WEB_URL"] = "https://one.example"
+	return env
+}
+
+// Email is optional and off by default: no base URL, nothing else needed.
+func TestConfigEmailOffByDefault(t *testing.T) {
+	cfg, err := loadConfig(envFunc(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Email.BaseURL != "" || cfg.EmailFromAddress != "" || cfg.WebURL != "" || cfg.PeopleOpsEmail != "" ||
+		len(cfg.EmailDebug) != 0 || len(cfg.HouseApproverEmails) != 0 {
+		t.Fatalf("email defaults: %+v", cfg)
+	}
+}
+
+// With EMAIL_BASE_URL set the sender address and the link base are required, and every problem is named at once.
+func TestConfigEmail(t *testing.T) {
+	cfg, err := loadConfig(envFunc(emailEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Email.BaseURL != "https://email.example" || cfg.EmailFromAddress != "rewards@example.com" || cfg.WebURL != "https://one.example" {
+		t.Fatalf("email: %+v", cfg)
+	}
+	if cfg.Email.TokenURL != cfg.OAuth2TokenURL || cfg.Email.ClientID != "cid" || cfg.Email.ClientSecret != "secret" {
+		t.Fatalf("email must use the shared OAuth2 app: %+v", cfg.Email)
+	}
+
+	env := baseEnv()
+	env["EMAIL_BASE_URL"] = "https://email.example"
+	_, err = loadConfig(envFunc(env))
+	if err == nil || !strings.Contains(err.Error(), "EMAIL_FROM_ADDRESS") || !strings.Contains(err.Error(), "REWARDS_WEB_URL") {
+		t.Fatalf("a base URL without a from address or a web URL: err = %v, want both named", err)
+	}
+
+	for name, tc := range map[string]struct{ key, value, want string }{
+		"http web url":          {"REWARDS_WEB_URL", "http://one.example", "REWARDS_WEB_URL"},
+		"web url without host":  {"REWARDS_WEB_URL", "one.example", "REWARDS_WEB_URL"},
+		"web url with password": {"REWARDS_WEB_URL", "https://user:pw@one.example", "REWARDS_WEB_URL"},
+		"http email service":    {"EMAIL_BASE_URL", "http://email.example", "EMAIL_BASE_URL"},
+		"empty from address":    {"EMAIL_FROM_ADDRESS", " ", "EMAIL_FROM_ADDRESS"},
+		"empty web url":         {"REWARDS_WEB_URL", "", "REWARDS_WEB_URL"},
+	} {
+		env := emailEnv()
+		env[tc.key] = tc.value
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to name %s", name, err, tc.want)
+		}
+	}
+
+	// A web URL is checked whenever it is set, and loopback http is fine for a local run.
+	env = baseEnv()
+	env["REWARDS_WEB_URL"] = "http://one.example"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_WEB_URL") {
+		t.Errorf("http web url with email off: err = %v, want it named", err)
+	}
+	env = emailEnv()
+	env["REWARDS_WEB_URL"] = "http://localhost:3000"
+	env["EMAIL_BASE_URL"] = "http://127.0.0.1:8081"
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.WebURL != "http://localhost:3000" {
+		t.Errorf("loopback http: %v, %v", cfg, err)
+	}
+}
+
+// EMAIL_FROM_ADDRESS goes through the one address rule (the outbox's and the other recipient settings'): one plain
+// ASCII address. A setting the email service would refuse stops startup instead of failing every send. The error
+// names the variable and never the value. A good address is kept as written, since the service matches its
+// pre-approved sender and the case of it is not ours to change.
+func TestConfigEmailFromAddressIsChecked(t *testing.T) {
+	for name, bad := range map[string]string{
+		"not an address":   "rewards-at-wso2",
+		"two addresses":    "rewards@example.com, other@example.com",
+		"a display name":   "Rewards <rewards@example.com>",
+		"a quoted name":    `"Rewards" rewards@example.com`,
+		"non-ASCII":        "rëwards@example.com",
+		"no domain":        "rewards@",
+		"a trailing token": "rewards@example.com;secret",
+	} {
+		env := emailEnv()
+		env["EMAIL_FROM_ADDRESS"] = bad
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "EMAIL_FROM_ADDRESS") {
+			t.Errorf("%s: err = %v, want EMAIL_FROM_ADDRESS named", name, err)
+			continue
+		}
+		for _, leak := range []string{bad, "rewards@example.com", "secret", "Rewards"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s: the error echoes %q: %v", name, leak, err)
+			}
+		}
+	}
+
+	env := emailEnv()
+	env["EMAIL_FROM_ADDRESS"] = " Rewards@example.com "
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.EmailFromAddress != "Rewards@example.com" {
+		t.Errorf("a good address: %q, %v; want it kept as written, trimmed", cfg.EmailFromAddress, err)
+	}
+
+	// With email off the setting is not read at all, so a leftover bad value does not stop startup.
+	env = baseEnv()
+	env["EMAIL_FROM_ADDRESS"] = "not an address"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("email off with a leftover EMAIL_FROM_ADDRESS: %v", err)
+	}
+}
+
+// REWARDS_WEB_URL is the base of the links: a path is added to it, so a query or a fragment would swallow the
+// path. It is refused whenever it is set, as EVIDENCE_ACCOUNT_URL refuses a query.
+func TestConfigWebURLTakesNoQueryOrFragment(t *testing.T) {
+	for name, bad := range map[string]string{
+		"a query":          "https://one.example/?lang=en",
+		"a fragment":       "https://one.example/#top",
+		"a path and query": "https://one.example/rewards?x=1",
+		"an empty query":   "https://one.example/?",
+		"an empty hash":    "https://one.example/#",
+	} {
+		for _, env := range []map[string]string{emailEnv(), baseEnv()} { // email on, and off
+			env["REWARDS_WEB_URL"] = bad
+			_, err := loadConfig(envFunc(env))
+			if err == nil || !strings.Contains(err.Error(), "REWARDS_WEB_URL") || !strings.Contains(err.Error(), "query") {
+				t.Errorf("%s: err = %v, want REWARDS_WEB_URL refused for its query or fragment", name, err)
+			}
+		}
+	}
+	for _, good := range []string{"https://one.example", "https://one.example/", "https://one.example/rewards"} {
+		env := emailEnv()
+		env["REWARDS_WEB_URL"] = good
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("REWARDS_WEB_URL=%q: %v", good, err)
+		}
+	}
+}
+
+// The email service joins the loopback rule of a run with the token validator off.
+func TestConfigEmailAndTheLoopbackRule(t *testing.T) {
+	env := emailEnv()
+	env["AUTH_TOKEN_VALIDATOR_ENABLED"] = "false"
+	env["TRANSACTION_SERVICE_BASE_URL"] = "http://localhost:8081"
+	env["HR_ENTITY_BASE_URL"] = "http://127.0.0.1:8081/graphql"
+	env["OAUTH2_TOKEN_URL"] = "http://localhost:8081/token"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EMAIL_BASE_URL") {
+		t.Fatalf("a remote email service with the validator off: err = %v, want EMAIL_BASE_URL named", err)
+	}
+	env["EMAIL_BASE_URL"] = "http://127.0.0.1:8081"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Fatalf("a loopback email service with the validator off: %v", err)
+	}
+}
+
+// The recipients: addresses are trimmed and lower-cased at load; the mailing list of People Operations and of the
+// Houses is optional (startup warns); a malformed one stops startup without echoing the address.
+func TestConfigEmailRecipients(t *testing.T) {
+	env := emailEnv()
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "  People-Ops@EXAMPLE.com "
+	env["REWARDS_HOUSE_APPROVER_EMAILS"] = "3:Phoenix@example.com, 4:griffin@EXAMPLE.com"
+	env["EMAIL_DEBUG_RECIPIENTS"] = "Dev@example.com, ,qa@example.com"
+	cfg, err := loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PeopleOpsEmail != "people-ops@example.com" {
+		t.Errorf("people ops = %q", cfg.PeopleOpsEmail)
+	}
+	if want := map[int]string{3: "phoenix@example.com", 4: "griffin@example.com"}; !reflect.DeepEqual(cfg.HouseApproverEmails, want) {
+		t.Errorf("house emails = %v, want %v", cfg.HouseApproverEmails, want)
+	}
+	if want := []string{"dev@example.com", "qa@example.com"}; !reflect.DeepEqual(cfg.EmailDebug, want) {
+		t.Errorf("debug recipients = %q, want %q", cfg.EmailDebug, want)
+	}
+
+	// An address the outbox would skip on every event stops startup too: non-ASCII, parentheses, brackets, a
+	// backslash and control characters (the outbox's rule is repository.UsableAddress, the same one).
+	for _, bad := range []string{
+		"people-ops", "@example.com", "people-ops@", "a@b@example.com", "people ops@example.com", "a@example.com,b@example.com",
+		"péople-ops@example.com", "people(ops)@example.com", "people[ops]@example.com", `people\ops@example.com`,
+		"people-ops\x01@example.com", "people-ops\x7f@example.com", "people-ops\x00@example.com",
+	} {
+		env := emailEnv()
+		env["REWARDS_PEOPLE_OPS_EMAIL"] = bad
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_PEOPLE_OPS_EMAIL") || strings.Contains(err.Error(), bad) {
+			t.Errorf("%q: err = %v, want REWARDS_PEOPLE_OPS_EMAIL named and the value not echoed", bad, err)
+		}
+	}
+	for _, bad := range []string{"3:phoenix@example.com,3:x@example.com", "3:nope"} {
+		env := emailEnv()
+		env["REWARDS_HOUSE_APPROVER_EMAILS"] = bad
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_EMAILS") {
+			t.Errorf("%q: err = %v, want REWARDS_HOUSE_APPROVER_EMAILS named", bad, err)
+		}
+	}
+}
+
+func TestParseHouseEmails(t *testing.T) {
+	good := map[string]map[int]string{
+		"":                                     {},
+		" , ":                                  {},
+		"3:Phoenix@example.com":                {3: "phoenix@example.com"},
+		" 3 : phoenix@example.com , 12:b@c.d,": {3: "phoenix@example.com", 12: "b@c.d"},
+		"03:a@b.c":                             {3: "a@b.c"},
+	}
+	for raw, want := range good {
+		got, err := parseHouseEmails(raw)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("parseHouseEmails(%q) = %v, %v; want %v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{
+		// An address the outbox would skip on every event is refused at startup.
+		"3:léad@example.com", "3:house(3)@example.com", "3:house[3]@example.com", `3:house\3@example.com`,
+		"3:house\x01@example.com", "3:house\x7f@example.com",
+		"3:phoenix@example.com,3:x@example.com", // one address per House
+		"3:a@b.c,3:a@b.c",                       // a House named twice is an error even when the address is the same
+		"3:nope", "3", "3:", ":a@b.c", "x:a@b.c", "0:a@b.c", "-1:a@b.c", "+3:a@b.c", "3.5:a@b.c", "99999999999999999999:a@b.c",
+		"3:a@b.c,4",
+		"3:" + strings.Repeat("a", 320) + "@example.com", // longer than the outbox column
+	} {
+		got, err := parseHouseEmails(raw)
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_EMAILS") {
+			t.Errorf("parseHouseEmails(%.40q) = %v, %v; want an error naming the variable", raw, got, err)
+		}
+		if err != nil && strings.Contains(raw, "@") && strings.Contains(err.Error(), "@") {
+			t.Errorf("parseHouseEmails(%.40q) echoed an address: %v", raw, err)
+		}
+	}
+}
+
+// EMAIL_DEBUG_RECIPIENTS goes through the same address rule as the other recipient settings: a debug address the
+// outbox would skip is refused at startup, naming the variable and the item's position, never the address.
+func TestConfigDebugRecipientsAreChecked(t *testing.T) {
+	for _, bad := range []string{
+		"dev@example.com,nobody", "léad@example.com", "dev@example.com, a b@example.com", "dev(x)@example.com", `dev\x@example.com`,
+		"dev@example.com,<qa@example.com>", "dev\x01@example.com", "dev@example.com,@example.com",
+	} {
+		for _, emailOn := range []bool{true, false} {
+			env := baseEnv()
+			if emailOn {
+				env = emailEnv()
+			}
+			env["EMAIL_DEBUG_RECIPIENTS"] = bad
+			_, err := loadConfig(envFunc(env))
+			if err == nil || !strings.Contains(err.Error(), "EMAIL_DEBUG_RECIPIENTS") {
+				t.Errorf("%q (email on %v): err = %v, want EMAIL_DEBUG_RECIPIENTS named", bad, emailOn, err)
+				continue
+			}
+			if strings.Contains(err.Error(), "@") || strings.Contains(err.Error(), "example.com") {
+				t.Errorf("%q: the error echoes an address: %v", bad, err)
+			}
+		}
+	}
+	env := emailEnv()
+	env["EMAIL_DEBUG_RECIPIENTS"] = " Dev@EXAMPLE.com , ,qa@example.com,"
+	if cfg, err := loadConfig(envFunc(env)); err != nil || !reflect.DeepEqual(cfg.EmailDebug, []string{"dev@example.com", "qa@example.com"}) {
+		t.Errorf("good addresses: %+v, %v", cfg, err)
+	}
+}
+
+// Startup says what the recipient settings leave undelivered, but only when email is on (with it off nothing is
+// queued, and the server says so once): People Operations with no address, and a House that has an approver group
+// but no address, whose claims then go to the People Operations address, or to nobody when that is unset too.
+func TestWarnMissingRecipients(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	warnings := func() []string {
+		var out []string
+		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+		buf.Reset()
+		return out
+	}
+
+	cfg := &Config{Access: handler.AccessConfig{HouseGroups: map[int][]string{3: {"g3"}, 4: {"g4"}, 5: {"g5"}}},
+		HouseApproverEmails: map[int]string{4: "griffin@example.com"}}
+
+	// Email off: nothing to warn about, however much is missing.
+	warnMissingRecipients(cfg)
+	if got := warnings(); len(got) != 0 {
+		t.Errorf("email is off, yet warned: %q", got)
+	}
+
+	// Email on, People Operations unset: one warning for it and one for each House without an address, and the
+	// Houses' say that nobody is emailed (there is no People Operations address to fall back to).
+	cfg.Email.BaseURL = "https://email.example"
+	warnMissingRecipients(cfg)
+	got := warnings()
+	if len(got) != 3 || !strings.Contains(got[0], "REWARDS_PEOPLE_OPS_EMAIL") {
+		t.Fatalf("warnings = %q, want one for People Operations and one each for Houses 3 and 5", got)
+	}
+	for i, id := range []string{"houseId=3", "houseId=5"} {
+		line := got[i+1]
+		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, id) || !strings.Contains(line, "nobody") ||
+			strings.Contains(line, "go to the People Operations address") {
+			t.Errorf("warning %q: want %s and that nobody is emailed, not that the claims go to People Operations", line, id)
+		}
+	}
+	if strings.Contains(strings.Join(got, "\n"), "houseId=4") || strings.Contains(strings.Join(got, "\n"), "@") {
+		t.Errorf("warnings = %q: House 4 has an address; no warning holds one", got)
+	}
+
+	// Email on, People Operations set: only the Houses, and their claims go to the People Operations address.
+	cfg.PeopleOpsEmail = "people-ops@example.com"
+	warnMissingRecipients(cfg)
+	got = warnings()
+	if len(got) != 2 {
+		t.Fatalf("warnings = %q, want one each for Houses 3 and 5", got)
+	}
+	for _, line := range got {
+		if !strings.Contains(line, "go to the People Operations address") || strings.Contains(line, "nobody") || strings.Contains(line, "@") {
+			t.Errorf("warning %q: want that the claims go to the People Operations address, with no address shown", line)
+		}
+	}
+
+	// Everything set: no warning.
+	cfg.HouseApproverEmails = map[int]string{3: "a@example.com", 4: "b@example.com", 5: "c@example.com"}
+	warnMissingRecipients(cfg)
+	if got := warnings(); len(got) != 0 {
+		t.Errorf("everything set, yet warned: %q", got)
+	}
+
+	// An address for a House with no approver group is never used (People Operations decides that House's claims,
+	// and the House's own address is only for a House with a group): the warning names the House, in order, and
+	// never the address.
+	cfg.HouseApproverEmails = map[int]string{3: "a@example.com", 4: "b@example.com", 5: "c@example.com", 9: "nine@example.com", 7: "seven@example.com"}
+	warnMissingRecipients(cfg)
+	got = warnings()
+	if len(got) != 2 {
+		t.Fatalf("warnings = %q, want one each for Houses 7 and 9, which have an address and no group", got)
+	}
+	for i, id := range []string{"houseId=7", "houseId=9"} {
+		line := got[i]
+		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, id) || !strings.Contains(line, "REWARDS_HOUSE_APPROVER_GROUPS") ||
+			!strings.Contains(line, "never used") || strings.Contains(line, "@") {
+			t.Errorf("warning %q: want %s, the group setting named, that the address is never used, and no address", line, id)
+		}
+	}
+
+	// With email off nothing is queued, so that is not said either.
+	cfg.Email.BaseURL = ""
+	warnMissingRecipients(cfg)
+	if got := warnings(); len(got) != 0 {
+		t.Errorf("email is off, yet warned: %q", got)
+	}
+}
 
 func TestValidatorOffAllowedOnlyWithLoopbackUpstreams(t *testing.T) {
 	env := baseEnv()
@@ -344,5 +823,25 @@ func TestEvidenceConfigChecks(t *testing.T) {
 	}
 	if cfg.Evidence.MaxUploadBytes != 1048576 || cfg.Evidence.OrphanTTL != 2*time.Hour {
 		t.Fatalf("limits = %+v", cfg.Evidence)
+	}
+}
+
+// The address rule of the settings is the outbox's own (repository.UsableAddress): startup accepts an address
+// exactly when the outbox would queue mail to it, so a configured mailbox is never skipped on every event.
+func TestMailAddressIsTheOutboxsRule(t *testing.T) {
+	for _, raw := range []string{
+		"lead@example.com", "  People-Ops@EXAMPLE.com ", "o'brien+tag@example.com", "a@b",
+		"", "   ", "nobody", "@example.com", "lead@", "a@b@c", "a@b.c,d@e.f", "le ad@example.com", "lead\t@example.com", "mailto:a@b.c",
+		"<a@b.c>", `"a"@b.c`, "léad@example.com", "É@example.com", "a(b)@c.d", "a[b]@c.d", `a\b@c.d`, "a\x00b@c.d", "a\x01b@c.d", "a\x7f@c.d",
+		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 252) + ".co", // 320
+		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 253) + ".co", // 321
+	} {
+		got, ok := mailAddress(raw)
+		if want := repository.UsableAddress(strings.ToLower(strings.TrimSpace(raw))); ok != want {
+			t.Errorf("mailAddress(%.40q) ok = %v, but the outbox's rule says %v", raw, ok, want)
+		}
+		if got != strings.ToLower(strings.TrimSpace(raw)) {
+			t.Errorf("mailAddress(%.40q) = %q, want it trimmed and lower-cased", raw, got)
+		}
 	}
 }

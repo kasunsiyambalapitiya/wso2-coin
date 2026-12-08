@@ -2,7 +2,7 @@ openapi: "3.0.3"
 info:
   title: "Rewards API"
   version: "1.0.0"
-  description: "WSO2 Rewards backend: the activity catalog, coin claims with evidence, and claim tracking. The Choreo gateway validates the caller's token and passes it as x-jwt-assertion. Errors are {message, errorCode}; clients branch on errorCode only."
+  description: "WSO2 Rewards backend: the activity catalog and its management, coin claims with evidence, claim tracking, and the approver queues. The Choreo gateway validates the caller's token and passes it as x-jwt-assertion. Errors are {message, errorCode}; clients branch on errorCode only."
 servers:
   - url: "/"
 security:
@@ -34,8 +34,8 @@ paths:
                 "$ref": "#/components/schemas/DependencyHealth"
   /users/me:
     get:
-      summary: "The signed-in user and what HR says about them"
-      description: "Used for the claim form's approver line only. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null."
+      summary: "The signed-in user, their roles and what HR says about them"
+      description: "Used for the claim form's approver line and the portal menu. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null. roles, organizedHouseIds and namedApprover do not depend on HR: roles and organizedHouseIds come from the token's groups, namedApprover from the claims table, and all three are filled when HR is down."
       responses:
         "200":
           description: "OK"
@@ -336,7 +336,7 @@ paths:
           "$ref": "#/components/responses/Error"
     post:
       summary: "Send a claim"
-      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
+      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. The transaction reads the activity again under a shared lock and applies it as it is then, so a retire, an edit or a delete of the activity at the same moment is either before the send (and the send is answered as one made just after it: activity_inactive, limit_reached under a lowered limit, or the event-name errors for a hackathon switch turned on or off) or after it. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
       requestBody:
         required: true
         content:
@@ -371,7 +371,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
         "409":
-          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired)"
+          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired or deleted, including while the claim was being sent)"
           content:
             application/json:
               schema:
@@ -478,15 +478,1355 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /approvals/queue:
+    get:
+      summary: "The waiting claims routed to the caller"
+      description: "The caller's approver queue: waiting claims sent to them by name (as the lead or as the organizer the employee picked), to a House whose group they are in, and, for People Operations, to People Operations or to a House that has no group, oldest first. Never the caller's own claim, whatever their roles. What they hold is read from the token and the claims table on every request. Narrow it with activityId, categoryId or both. total is the number of claims in the queue before paging. An item has no links, files or history (GET /approvals/claims/{claimNo} has those). Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - "$ref": "#/components/parameters/ActivityFilter"
+        - "$ref": "#/components/parameters/CategoryFilter"
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when the queue is empty"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalList"
+        "400":
+          description: "activityId or categoryId is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), or limit or offset is out of range (no errorCode, the message names the field); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/waiting:
+    get:
+      summary: "Every waiting claim but the caller's (People Operations)"
+      description: "Every waiting claim, whoever it is routed to, oldest first, except the caller's own. For People Operations only: a token without a People Operations group is 403, with no errorCode. The same filters, paging and item as GET /approvals/queue. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - "$ref": "#/components/parameters/ActivityFilter"
+        - "$ref": "#/components/parameters/CategoryFilter"
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when nothing waits"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalList"
+        "400":
+          description: "As GET /approvals/queue"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/decided:
+    get:
+      summary: "The claims the caller decided"
+      description: "The claims the caller approved or rejected, the newest decision first. total is the number before paging. Only limit and offset apply. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when the caller has decided nothing"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalList"
+        "400":
+          description: "limit or offset is out of range (no errorCode, the message names the field)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}:
+    get:
+      summary: "One claim, as its approver sees it"
+      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"); or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}/rejection:
+    post:
+      summary: "Reject a waiting claim with a reason"
+      description: "Rejects a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}) and the reason, 1 to 500 characters after trimming. One transaction moves the claim to REJECTED (its version goes up by one, and the decision time is set with the status), stores the reason and who decided it, gives back the yearly-limit slot it took (to the year of its dateCompleted, only if it took one, whatever the catalog says now), frees the hackathon name it held so it can be claimed again, and adds a REJECTED event by the caller to its history. Its files and links stay. The decision is final. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome REJECTED and the reason; canDecide is false. Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided. A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/RejectClaim"
+      responses:
+        "200":
+          description: "Rejected; status is REJECTED, decision holds the reason and who decided, and the history ends with a REJECTED event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits, the body is not JSON, has an unknown or mistyped field, or has no version of 1 or more (no errorCode; the service is not asked); or reason_required (the reason is empty after trimming) or reason_too_long (over 500 characters)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"), whatever roles they hold; or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_decided (somebody approved or rejected it first; the message names them when the token gave a name: \"This claim was already rejected by Nimal Perera.\", else \"This claim was already rejected.\" or \"…approved.\"); claim_withdrawn (\"The employee withdrew this claim.\"); state_conflict (the claim is still waiting but its version is no longer the one sent: \"This claim changed since you opened it. Reload it and try again.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}/approval:
+    post:
+      summary: "Approve a waiting claim"
+      description: "Approves a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}); there is no reason. One transaction moves the claim to APPROVED (its version goes up by one, and the decision time is set with the status), stores who decided it, adds an APPROVED event by the caller to its history and writes the claim's payment, PENDING, for the claim's coins to the wallet the claim names. The claim keeps the yearly-limit slot and the hackathon name it holds. The decision is final. Nothing is paid in this request: the payment is written PENDING and due at once, and the retry job (payment_retry, every 30 seconds) pays it from Rewards' treasury wallet within a minute, so the call answers at once whatever transaction-service is doing and no gateway timeout can leave the approver unsure. The transfer carries a reference made from the claim (one per claim), so a repeat of it never moves the coins twice. The approval stands whatever the payout does later: a payment that does not go through (the treasury is low or not confirmed, transaction-service is down) is tried again by itself or by People Operations. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome APPROVED and no reason, canDecide false, and payment PENDING with paidAt null; later reads show PAID with its time once the job has paid it (a payment that failed is PENDING too). Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided (\"This claim was already approved by Nimal Perera.\", else \"This claim was already approved.\"). A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes. Needs transaction-service with transfer references (wso2-coin #56)."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ApproveClaim"
+      responses:
+        "200":
+          description: "Approved; status is APPROVED, decision holds who decided, payment is PENDING (the retry job pays it after the answer), and the history ends with an APPROVED event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits, the body is not JSON, has an unknown or mistyped field (a reason is one), or has no version of 1 or more (no errorCode; the service is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"), whatever roles they hold; or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_decided (somebody approved or rejected it first; the message names them when the token gave a name: \"This claim was already approved by Nimal Perera.\", else \"This claim was already approved.\" or \"…rejected.\"); claim_withdrawn (\"The employee withdrew this claim.\"); state_conflict (the claim is still waiting at another version than the body names: \"This claim changed since you opened it. Reload it and try again.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/catalog:
+    get:
+      summary: "The whole catalog, for its managers"
+      description: "Every category with its sub-categories and activities, retired ones too, in shelf order (the order of the claim form). Each item carries the version a write must name (the number of its change-history rows: 0 for a seeded item no one has written), and each activity says whether a claim ever used it (claimed: it can be retired but not deleted), whether it is a hackathon activity and whether it is automatic (tenure: no write is allowed). Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      responses:
+        "200":
+          description: "OK; categories is an empty array when there is none"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminCatalog"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/catalog/audit:
+    get:
+      summary: "The catalog's change history"
+      description: "Every write to the catalog, newest first: who made it, when, and the item's fields before and after (before is null for a create, after for a delete). A move is listed on the moved item only; the siblings that it renumbers have no entry. Narrow it to one kind with entityType, to one item with entityType and entityId, or to an id of any kind with entityId alone; leave both out for the whole catalog. total is the number of entries that match before paging. The history outlives the items it describes, so a deleted item's changes are still listed. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - name: "entityType"
+          in: "query"
+          required: false
+          description: "Only the changes to items of this kind. Exactly CATEGORY, SUBCATEGORY or ACTIVITY; absent or empty: every kind"
+          schema:
+            type: "string"
+            enum:
+              - "CATEGORY"
+              - "SUBCATEGORY"
+              - "ACTIVITY"
+        - name: "entityId"
+          in: "query"
+          required: false
+          description: "Only the changes to the item with this id. A catalog id, as in a path; absent or empty: every item"
+          schema:
+            type: "string"
+            pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
+            maxLength: 64
+        - "$ref": "#/components/parameters/PageLimit"
+        - name: "offset"
+          in: "query"
+          required: false
+          description: "Entries to skip, 0 or more. Defaults to 0"
+          schema:
+            type: "integer"
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: "OK; items is an empty array when nothing matches"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AuditList"
+        "400":
+          description: "entityType is not CATEGORY, SUBCATEGORY or ACTIVITY, entityId is not a catalog id, or limit or offset is out of range (no errorCode, the message names the field); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/categories:
+    post:
+      summary: "Add a category"
+      description: "Adds a category at the end of the shelf. Its id is the slug of its name (lower-case ASCII, accents dropped, other characters as hyphens; a slug that is taken, or that a deleted item had, gets -2 up to -20, then eight hex digits, so an id is never given to a second item; a name with no Latin letter gets category- and eight hex digits). The name is trimmed and must be 1 to 120 characters, the caption at most 200. The answer is the new category with no sub-categories. A write to the set of categories takes the database's category lock, as does every create and delete of any kind; one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CreateCategory"
+      responses:
+        "201":
+          description: "Created; the answer is the new category, at version 1 (its change history starts with this create)"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminCategory"
+        "400":
+          description: "a body that is not JSON, has an unknown or mistyped field or leaves out the caption (no errorCode; the store is not asked); or a field a rule refuses, with its own code: name_required, name_too_long or caption_too_long"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/categories/{id}:
+    put:
+      summary: "Edit a category"
+      description: "Replaces the name (1 to 120 characters after trimming) and the caption (at most 200) of the category. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the category sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. The answer is the category as it is now, at its new version, with no children (read the tree again for them). A body that gives the category the values it already has changes nothing: the answer is the same 200 with the category at its current version, with no history entry and no new version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/EditCategory"
+      responses:
+        "200":
+          description: "OK; the answer is the category as it is now"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminCategory"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON, has an unknown or mistyped field or leaves out the caption, or a missing, negative or non-integer version (no errorCode; the store is not asked); or name_required, name_too_long or caption_too_long"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict: the category was written since the caller read it (\"Someone changed this category. Reload to see their change.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+    delete:
+      summary: "Delete a category"
+      description: "Removes the category for good, only when it has no sub-category at all, a retired one included (409 has_children). Delete the items under it first. The change history of the item stays. A delete of any kind takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+        - "$ref": "#/components/parameters/CatalogVersionQuery"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id, or a version that is missing, negative or not an integer (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the category was written since the caller read it); has_children (it still has a sub-category, retired or not)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/categories/{id}/move:
+    post:
+      summary: "Move a category up or down"
+      description: "Swaps the category with a sibling, among the other categories. An active one swaps with the nearest active sibling before it (up) or after it (down) and passes over the retired categories in between, which keep their place (they are on the screen only with Show retired, so one click is one visible step); a retired one swaps with the sibling next to it, whatever that is. One with no sibling to swap with (the first moved up, the last moved down, or an active one with only retired siblings beyond it) stays where it is, with no history entry, and the answer is 204 as for a move. A move names no version: it changes the place, which an edit does not carry. It is recorded in the history on the moved item only: the siblings that the renumbering gives another place (an automatic activity among them) get no history entry and keep their version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/MoveCatalogItem"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a direction that is not exactly \"up\" or \"down\" (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/categories/{id}/retirement:
+    post:
+      summary: "Retire a category"
+      description: "Takes the category off the claim form. A category with an active sub-category cannot be retired, so retire from the bottom up. A category that is retired already stays so, and the answer is 204 as for a retirement, whatever the version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CatalogVersion"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the category was written since the caller read it); has_active_children (it still has an active sub-category)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/categories/{id}/restoration:
+    post:
+      summary: "Restore a category"
+      description: "Puts a retired category back on the claim form. A category that is active already stays so, and the answer is 204 as for a restoration, whatever the version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CatalogVersion"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the category was written since the caller read it)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/subcategories:
+    post:
+      summary: "Add a sub-category"
+      description: "Adds a sub-category at the end of its category. Its id is the slug of its name, as for a category (an id a deleted sub-category had is not given again). The name is trimmed and must be 1 to 120 characters. The answer is the new sub-category with no activities. An unknown category is 404, a retired one 409 parent_retired. A create, and a delete of any kind, takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CreateSubcategory"
+      responses:
+        "201":
+          description: "Created; the answer is the new sub-category, at version 1 (its change history starts with this create)"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminSubcategory"
+        "400":
+          description: "a body that is not JSON or has an unknown or mistyped field, or a categoryId that is not a catalog id (no errorCode; the store is not asked); or a name the rules refuse: name_required or name_too_long"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          description: "The category does not exist"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "409":
+          description: "parent_retired: the category is retired (\"This sub-category's category is retired. Restore it first.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/subcategories/{id}:
+    put:
+      summary: "Edit a sub-category"
+      description: "Replaces the name (1 to 120 characters after trimming) of the sub-category. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the sub-category sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. The answer is the sub-category as it is now, at its new version, with no children (read the tree again for them). A body that gives the sub-category the name it already has changes nothing: the answer is the same 200 with the sub-category at its current version, with no history entry and no new version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/EditSubcategory"
+      responses:
+        "200":
+          description: "OK; the answer is the sub-category as it is now"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminSubcategory"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked); or name_required or name_too_long"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict: the sub-category was written since the caller read it (\"Someone changed this sub-category. Reload to see their change.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+    delete:
+      summary: "Delete a sub-category"
+      description: "Removes the sub-category for good, only when it has no activity at all, a retired one included (409 has_children). Delete the items under it first. The change history of the item stays. A delete of any kind takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. The version is in the query, since a DELETE has no body. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+        - "$ref": "#/components/parameters/CatalogVersionQuery"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id, or a version that is missing, negative or not an integer (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the sub-category was written since the caller read it); has_children (it still has an activity, retired or not)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/subcategories/{id}/move:
+    post:
+      summary: "Move a sub-category up or down"
+      description: "Swaps the sub-category with a sibling, among the other sub-categories of its category. An active one swaps with the nearest active sibling before it (up) or after it (down) and passes over the retired sub-categories in between, which keep their place (they are on the screen only with Show retired, so one click is one visible step); a retired one swaps with the sibling next to it, whatever that is. One with no sibling to swap with (the first moved up, the last moved down, or an active one with only retired siblings beyond it) stays where it is, with no history entry, and the answer is 204 as for a move. A move names no version: it changes the place, which an edit does not carry. It is recorded in the history on the moved item only: the siblings that the renumbering gives another place (an automatic activity among them) get no history entry and keep their version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/MoveCatalogItem"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a direction that is not exactly \"up\" or \"down\" (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/subcategories/{id}/retirement:
+    post:
+      summary: "Retire a sub-category"
+      description: "Takes the sub-category off the claim form. A sub-category with an active activity cannot be retired, so retire from the bottom up. A sub-category that is retired already stays so, and the answer is 204 as for a retirement, whatever the version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CatalogVersion"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the sub-category was written since the caller read it); has_active_children (it still has an active activity)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/subcategories/{id}/restoration:
+    post:
+      summary: "Restore a sub-category"
+      description: "Puts a retired sub-category back on the claim form. Under a retired category it is refused (409 parent_retired), so restore from the top down. A sub-category that is active already stays so, and the answer is 204 as for a restoration, whatever the version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CatalogVersion"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the sub-category was written since the caller read it); parent_retired (the category is retired)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/activities:
+    post:
+      summary: "Add an activity"
+      description: "Adds an activity at the end of its sub-category. Its id is the slug of its name, as for a category (an id a deleted activity had is not given again). The texts are trimmed; the name is 1 to 200 characters, the hint at most 300 and the limit wording at most 60 (a blank hint or limit wording is stored as none), coins 1 to 10,000, maxPerYear 1 to 127 or null for no yearly limit. approver is any kind but AUTOMATIC, which the system adds (tenure) and no write can set. hackathon puts the activity in the hackathon group, where a claim counts once per hackathon. The answer is the new activity. An unknown sub-category is 404, a retired one 409 parent_retired. A create, and a delete of any kind, takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CreateActivity"
+      responses:
+        "201":
+          description: "Created; the answer is the new activity, at version 1 (its change history starts with this create)"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminActivity"
+        "400":
+          description: "a body that is not JSON, has an unknown or mistyped field or leaves out hint, maxPerYear, limitText or hackathon (null is a value for the first three), or a subcategoryId that is not a catalog id (no errorCode; the store is not asked); or a field a rule refuses, with its own code: name_required, name_too_long, hint_too_long, limit_text_too_long, coins_out_of_range, max_per_year_out_of_range or approver_not_allowed"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          description: "The sub-category does not exist"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "409":
+          description: "parent_retired: the sub-category is retired (\"This activity's sub-category is retired. Restore it first.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/activities/{id}:
+    put:
+      summary: "Edit an activity"
+      description: "Replaces every editable field of the activity (name, hint, coins, maxPerYear, limitText, approver, hackathon), under the same rules as a create; there is no partial update. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the activity sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. A yearly limit added to an activity (or the hackathon switch turned on) counts claims from the day it is set: claims already sent that year are not counted. The answer is the activity as it is now, at its new version. A body that gives the activity the values it already has changes nothing: the answer is the same 200 with the activity at its current version, with no history entry and no new version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/EditActivity"
+      responses:
+        "200":
+          description: "OK; the answer is the activity as it is now"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminActivity"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON, has an unknown or mistyped field or leaves out hint, maxPerYear, limitText or hackathon (null is a value for the first three), or a missing, negative or non-integer version (no errorCode; the store is not asked); or a field a rule refuses, with its own code: name_required, name_too_long, hint_too_long, limit_text_too_long, coins_out_of_range, max_per_year_out_of_range or approver_not_allowed"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict: the activity was written since the caller read it (\"Someone changed this activity. Reload to see their change.\"); automatic_activity: the activity is automatic (tenure) and refuses every write, whatever the body: it is decided before the field rules, so the activity read from the tree and sent back unchanged is 409 and not a 400 approver_not_allowed"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+    delete:
+      summary: "Delete an activity"
+      description: "Removes the activity for good, only when no claim ever used it; one that was used can only be retired (409 in_use). The change history of the item stays. The version is in the query, since a DELETE has no body. A delete of any kind takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+        - "$ref": "#/components/parameters/CatalogVersionQuery"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id, or a version that is missing, negative or not an integer (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the activity was written since the caller read it); in_use (a claim used the activity); automatic_activity (the activity is automatic and refuses every write)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/CatalogBusy"
+  /admin/activities/{id}/move:
+    post:
+      summary: "Move an activity up or down"
+      description: "Swaps the activity with a sibling, among the other activities of its sub-category. An active one swaps with the nearest active sibling before it (up) or after it (down) and passes over the retired activities in between, which keep their place (they are on the screen only with Show retired, so one click is one visible step); a retired one swaps with the sibling next to it, whatever that is. One with no sibling to swap with (the first moved up, the last moved down, or an active one with only retired siblings beyond it) stays where it is, with no history entry, and the answer is 204 as for a move. A move names no version: it changes the place, which an edit does not carry. It is recorded in the history on the moved item only: the siblings that the renumbering gives another place (an automatic activity among them) get no history entry and keep their version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/MoveCatalogItem"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a direction that is not exactly \"up\" or \"down\" (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "automatic_activity: the activity is automatic (tenure) and refuses every write"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/activities/{id}/retirement:
+    post:
+      summary: "Retire an activity"
+      description: "Takes the activity off the claim form and the limit list. Any active activity can be retired, claimed or not; its row stays, so the claims sent for it stay in the queues and can still be decided. An activity that is retired already stays so, and the answer is 204 as for a retirement, whatever the version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CatalogVersion"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the activity was written since the caller read it); automatic_activity (the activity is automatic and refuses every write)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/activities/{id}/restoration:
+    post:
+      summary: "Restore an activity"
+      description: "Puts a retired activity back on the claim form. Under a retired sub-category it is refused (409 parent_retired), so restore from the top down. An activity that is active already stays so, and the answer is 204 as for a restoration, whatever the version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      parameters:
+        - "$ref": "#/components/parameters/CatalogId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CatalogVersion"
+      responses:
+        "204":
+          "$ref": "#/components/responses/CatalogDone"
+        "400":
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON or has an unknown or mistyped field, or a missing, negative or non-integer version (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "version_conflict (the activity was written since the caller read it); parent_retired (the sub-category is retired); automatic_activity (the activity is automatic and refuses every write)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/payments:
+    get:
+      summary: "The payments, for People Operations"
+      description: "The payments of approved claims. Without status, the open ones (PENDING and FAILED), oldest first, which is what People Operations works from; with status PENDING or FAILED, that one of them; with PAID, the paid ones, newest first. total is the number of payments in that list before paging, and counts has the number in each status whatever the list is narrowed to. A payment is PENDING until its first attempt ends, then PAID or FAILED; a FAILED one carries the failureCode of its last attempt and, when the payout tries it again by itself, the time of that attempt (nextAttemptAt, null when only a person retries it: wallet_not_found, reference_conflict and rejected). A payment the treasury guard holds (the treasury is not confirmed: treasury_mismatch, or treasury_unavailable) is FAILED with that code but is not an attempt: its attempts stay as they were, its nextAttemptAt is a minute away each time, and the job pays it as soon as the guard passes, so it needs no retry by hand. failedSince is when the current run of failures began, a hold included. walletAddress is the wallet the claim named, which the coins go to; the wallet that paid is not returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      parameters:
+        - name: "status"
+          in: "query"
+          required: false
+          description: "PENDING, FAILED or PAID. Absent or empty: the open payments, PENDING and FAILED. Anything else (a lower-case spelling included) is 400"
+          schema:
+            type: "string"
+            enum:
+              - "PENDING"
+              - "FAILED"
+              - "PAID"
+        - "$ref": "#/components/parameters/PageLimit"
+        - "$ref": "#/components/parameters/PageOffset"
+      responses:
+        "200":
+          description: "OK; items is an empty array when there is none"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminPaymentList"
+        "400":
+          description: "status is not PENDING, FAILED or PAID, or limit or offset is out of range (no errorCode, the message names the field); the store is not asked"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/payments/{claimNo}/retry:
+    post:
+      summary: "Queue a payment for the retry job"
+      description: "Queues the claim's payment for the retry job: it makes the payment due now (its nextAttemptAt becomes the time of the call) and the job, which runs every 30 seconds, makes the attempt within a minute. Nothing is paid in this request, so it answers at once whatever transaction-service is doing. The attempt is the one the job always makes: it first looks the claim's transfer reference up when the payment has been tried before, so coins never move twice. This also takes a FAILED payment that waits for a person (wallet_not_found, reference_conflict or rejected, whose nextAttemptAt is null) or sits in a long back-off. The answer is the payment as it now stands, 200: its status and failureCode are what they were (a FAILED payment stays FAILED until the job has tried it) and its nextAttemptAt is about now; read the claim or GET /admin/payments again for the outcome. A repeat before the job runs is the same 200. A payment that was paid is 409 already_paid (\"This payment was already paid.\"), and one the job is sending (its lease has not ended, PENDING or FAILED alike) is 409 payment_in_progress (\"This payment is being sent. Try again in a minute.\"); neither is changed. A payment nobody holds is queued whatever its status and its back-off. A number that is no claim's, and a claim with no payment, are the same 404. There is no request body. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the admin writes. Needs transaction-service with transfer references (wso2-coin #56)."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      responses:
+        "200":
+          description: "The payment as queued: its status and failureCode as they were, and nextAttemptAt about now"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/AdminPayment"
+        "400":
+          description: "claimNo is not RW- and at least four digits (no errorCode; the store is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_paid (the payment was paid); payment_in_progress (the retry job is sending the payment: try again in a minute)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/treasury:
+    get:
+      summary: "The treasury wallet and its balance, for People Operations"
+      description: "The wallet Rewards pays from (walletAddress, the pinned REWARDS_TREASURY_WALLET_ADDRESS), its balance, the threshold under which it is called low (REWARDS_TREASURY_LOW_BALANCE, a whole number of coins; 0 turns the warning off) and whether it is (low: the balance is under the threshold; false while balance is null and for a threshold of 0). pinState is the treasury guard's last result: ok (transaction-service reports the pinned wallet as Rewards' own), mismatch (it reports another wallet: payments are held), error (the last check failed: payments are held) or unknown (not checked yet; the call runs the check when it is due, so this is rare). A held payment sends nothing and is no failed attempt: it keeps its attempts, is tried again every minute and is paid at the first run after the guard passes. pinState is also mismatch when the wallet transaction-service reports now is not the pinned one, whatever the guard last saw. The call reads that wallet itself, and when it disagrees with the guard's state (another wallet while the guard was ok, or the pinned wallet while it was mismatch, error or unknown) it makes the guard check again at once, so the payments stop, or go on, then and not at the guard's next check. balance is a decimal string, and null unless pinState is ok and the wallet reported is the pinned one: the balance of another wallet is never returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      responses:
+        "200":
+          description: "OK"
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Treasury"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+        "503":
+          description: "transaction-service failed or answered a balance that is no decimal (errorCode coins_unavailable)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
 components:
   securitySchemes:
     jwtAssertion:
       type: "apiKey"
       in: "header"
       name: "x-jwt-assertion"
+  parameters:
+    ActivityFilter:
+      name: "activityId"
+      in: "query"
+      required: false
+      description: "Only the claims for this activity. A catalog id: lower-case letters and digits in runs split by single hyphens, at most 64 characters. Absent or empty: no filter"
+      schema:
+        type: "string"
+        pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
+        maxLength: 64
+    CategoryFilter:
+      name: "categoryId"
+      in: "query"
+      required: false
+      description: "Only the claims for an activity of this category, retired activities included. A catalog id, as activityId. Absent or empty: no filter"
+      schema:
+        type: "string"
+        pattern: "^$|^[a-z0-9]+(-[a-z0-9]+)*$"
+        maxLength: 64
+    PageLimit:
+      name: "limit"
+      in: "query"
+      required: false
+      description: "Page size, 1 to 100. Defaults to 50"
+      schema:
+        type: "integer"
+        minimum: 1
+        maximum: 100
+        default: 50
+    PageOffset:
+      name: "offset"
+      in: "query"
+      required: false
+      description: "Claims to skip, 0 or more. Defaults to 0"
+      schema:
+        type: "integer"
+        minimum: 0
+        default: 0
+    CatalogId:
+      name: "id"
+      in: "path"
+      required: true
+      description: "The item's id, its slug: lower-case letters and digits in runs split by single hyphens, at most 64 characters. Anything else is 400 before the store is asked"
+      schema:
+        type: "string"
+        pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+        maxLength: 64
+    CatalogVersionQuery:
+      name: "version"
+      in: "query"
+      required: true
+      description: "The version the caller read: the number of the item's change-history rows, 0 for a seeded item no one has written. Missing, negative or not an integer is 400. Another write since then is 409 version_conflict"
+      schema:
+        type: "integer"
+        minimum: 0
   responses:
     Error:
       description: "Error"
+      content:
+        application/json:
+          schema:
+            "$ref": "#/components/schemas/ErrorPayload"
+    CatalogDone:
+      description: "Done; no body"
+      headers:
+        Cache-Control:
+          schema:
+            type: "string"
+            enum:
+              - "no-store"
+    CatalogBusy:
+      description: "catalog_busy: another write that takes the database's category lock (a create or a delete of any item, or a move, retire or restore of a category) held it for 10 seconds (\"The catalog is busy. Try again in a moment.\"). Nothing was written; try again"
+      headers:
+        Cache-Control:
+          schema:
+            type: "string"
+            enum:
+              - "no-store"
       content:
         application/json:
           schema:
@@ -512,6 +1852,15 @@ components:
         - "ORGANIZER_OR_PEOPLE_OPS"
         - "AUTOMATIC"
       description: "Who reviews the activity's claims. AUTOMATIC activities (tenure) are never claimed"
+    ClaimableApprover:
+      type: "string"
+      enum:
+        - "LEAD"
+        - "PEOPLE_OPS"
+        - "HOUSE_OR_PEOPLE_OPS"
+        - "ORGANIZER"
+        - "ORGANIZER_OR_PEOPLE_OPS"
+      description: "Who reviews the activity's claims, for a catalog write: every kind of Approver but AUTOMATIC, which the system adds (tenure) and no write can set (400 approver_not_allowed)"
     CatalogActivity:
       type: "object"
       properties:
@@ -654,6 +2003,23 @@ components:
           required:
             - "id"
             - "name"
+        roles:
+          type: "array"
+          description: "The caller's roles, from the token's groups, in this order when held: people_ops, catalog_manager, house_organizer. Empty for a plain employee, never null. Filled whether or not HR answers. A convenience for the menu: every approver and admin endpoint checks the token again"
+          items:
+            type: "string"
+            enum:
+              - "people_ops"
+              - "catalog_manager"
+              - "house_organizer"
+        organizedHouseIds:
+          type: "array"
+          description: "The ids of the Houses whose organizer group the caller is in, ascending. Empty when none, never null. Filled whether or not HR answers"
+          items:
+            type: "integer"
+        namedApprover:
+          type: "boolean"
+          description: "True when any claim names the caller as its lead or its organizer, which makes them an approver without holding any group. False when the claims table could not be read. Filled whether or not HR answers"
       required:
         - "email"
         - "firstName"
@@ -663,6 +2029,9 @@ components:
         - "canClaim"
         - "leadName"
         - "house"
+        - "roles"
+        - "organizedHouseIds"
+        - "namedApprover"
     Wallet:
       type: "object"
       properties:
@@ -816,6 +2185,23 @@ components:
         - "reason"
         - "byName"
         - "at"
+    ClaimPayment:
+      type: "object"
+      description: "Where an approved claim's coins are. A payment that failed is PENDING too: the coins are on the way until People Operations has dealt with it. Nothing else of the payment is returned"
+      properties:
+        status:
+          type: "string"
+          enum:
+            - "PENDING"
+            - "PAID"
+        paidAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the coins arrived; null while PENDING"
+      required:
+        - "status"
+        - "paidAt"
     ClaimEvidence:
       type: "object"
       properties:
@@ -915,6 +2301,25 @@ components:
             - "reason"
             - "byName"
             - "at"
+        # The ClaimPayment schema inline, as for decision: nullable needs an explicit type.
+        payment:
+          type: "object"
+          nullable: true
+          description: "Set for an APPROVED claim only; null for every other state. A payment that failed is PENDING too"
+          properties:
+            status:
+              type: "string"
+              enum:
+                - "PENDING"
+                - "PAID"
+            paidAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the coins arrived; null while PENDING"
+          required:
+            - "status"
+            - "paidAt"
         createdAt:
           type: "string"
           format: "date-time"
@@ -931,6 +2336,7 @@ components:
         - "approver"
         - "eventName"
         - "decision"
+        - "payment"
         - "createdAt"
         - "updatedAt"
     Claim:
@@ -991,19 +2397,719 @@ components:
         - "items"
         - "total"
         - "counts"
+    ApprovalEmployee:
+      type: "object"
+      description: "The claimant, as an approver sees them"
+      properties:
+        name:
+          type: "string"
+          nullable: true
+          description: "The name the token gave when the claim was sent; null when it gave none"
+        email:
+          type: "string"
+      required:
+        - "name"
+        - "email"
+    ApprovalItem:
+      type: "object"
+      description: "A claim as an approver's list shows it. The approver is a kind and a name, never an email"
+      properties:
+        claimNo:
+          type: "string"
+          pattern: "^RW-[0-9]{4,}$"
+        status:
+          type: "string"
+          enum:
+            - "WAITING"
+            - "APPROVED"
+            - "REJECTED"
+            - "WITHDRAWN"
+        employee:
+          "$ref": "#/components/schemas/ApprovalEmployee"
+        activity:
+          "$ref": "#/components/schemas/ClaimActivity"
+        coins:
+          type: "integer"
+          description: "Fixed when the claim was sent"
+        dateCompleted:
+          type: "string"
+          format: "date"
+        eventName:
+          type: "string"
+          nullable: true
+          description: "The hackathon name as typed; null for other activities"
+        approver:
+          "$ref": "#/components/schemas/ClaimApprover"
+        # The ClaimDecision schema inline, as for ClaimSummary.decision: nullable needs an explicit type.
+        decision:
+          type: "object"
+          nullable: true
+          properties:
+            outcome:
+              type: "string"
+              enum:
+                - "APPROVED"
+                - "REJECTED"
+            reason:
+              type: "string"
+              nullable: true
+              description: "Set when rejected"
+            byName:
+              type: "string"
+              nullable: true
+            at:
+              type: "string"
+              format: "date-time"
+          required:
+            - "outcome"
+            - "reason"
+            - "byName"
+            - "at"
+        # The ClaimPayment schema inline, as for decision: nullable needs an explicit type.
+        payment:
+          type: "object"
+          nullable: true
+          description: "Set for an APPROVED claim only; null for every other state. A payment that failed is PENDING too"
+          properties:
+            status:
+              type: "string"
+              enum:
+                - "PENDING"
+                - "PAID"
+            paidAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the coins arrived; null while PENDING"
+          required:
+            - "status"
+            - "paidAt"
+        sentAt:
+          type: "string"
+          format: "date-time"
+          description: "When the employee sent the claim"
+        version:
+          type: "integer"
+          description: "Changes with every state change of the claim; a decision names the version it was made on"
+      required:
+        - "claimNo"
+        - "status"
+        - "employee"
+        - "activity"
+        - "coins"
+        - "dateCompleted"
+        - "eventName"
+        - "approver"
+        - "decision"
+        - "payment"
+        - "sentAt"
+        - "version"
+    ApprovalList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/ApprovalItem"
+        total:
+          type: "integer"
+          description: "Claims in the list before paging"
+      required:
+        - "items"
+        - "total"
+    ApprovalClaim:
+      description: "The Claim as its approver sees it, with its claimant, version and whether the caller can decide it now"
+      allOf:
+        - "$ref": "#/components/schemas/Claim"
+        - type: "object"
+          properties:
+            employee:
+              "$ref": "#/components/schemas/ApprovalEmployee"
+            version:
+              type: "integer"
+              description: "Changes with every state change of the claim; a decision names the version it was made on"
+            canDecide:
+              type: "boolean"
+              description: "True when the claim is waiting and the caller may approve or reject it: it is in their queue, or they are People Operations (never their own claim)"
+          required:
+            - "employee"
+            - "version"
+            - "canDecide"
+    RejectClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 1
+          description: "The claim's version as the caller opened it. A claim still waiting at another version is 409 state_conflict"
+        reason:
+          type: "string"
+          description: "Why the claim is rejected: 1 to 500 characters after trimming. The employee sees it"
+      required:
+        - "version"
+        - "reason"
+    ApproveClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 1
+          description: "The claim's version as the caller opened it. A claim still waiting at another version is 409 state_conflict"
+      required:
+        - "version"
+    AdminActivity:
+      type: "object"
+      description: "An activity as its catalog manager sees it: retired ones too, with the version a write must name"
+      properties:
+        id:
+          type: "string"
+          description: "The slug made from the name when it was created"
+        subcategoryId:
+          type: "string"
+        name:
+          type: "string"
+        hint:
+          type: "string"
+          nullable: true
+        coins:
+          type: "integer"
+        maxPerYear:
+          type: "integer"
+          nullable: true
+          description: "Yearly limit, null when there is none"
+        limitText:
+          type: "string"
+          nullable: true
+          description: "Overrides the UI's limit wording when set"
+        approver:
+          "$ref": "#/components/schemas/Approver"
+        hackathon:
+          type: "boolean"
+          description: "In the hackathon group: a claim counts once per hackathon"
+        automatic:
+          type: "boolean"
+          description: "Added by the system (tenure). Every write to it is 409 automatic_activity"
+        active:
+          type: "boolean"
+          description: "False when retired: off the claim form"
+        claimed:
+          type: "boolean"
+          description: "True when a claim ever used the activity. It can then be retired but not deleted (409 in_use). The answer to a write that creates or edits an activity carries it too"
+        version:
+          type: "integer"
+          minimum: 0
+          description: "The number of the activity's change-history rows; 0 for a seeded activity no one has written"
+      required:
+        - "id"
+        - "subcategoryId"
+        - "name"
+        - "hint"
+        - "coins"
+        - "maxPerYear"
+        - "limitText"
+        - "approver"
+        - "hackathon"
+        - "automatic"
+        - "active"
+        - "claimed"
+        - "version"
+    AdminSubcategory:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        categoryId:
+          type: "string"
+        name:
+          type: "string"
+        active:
+          type: "boolean"
+        version:
+          type: "integer"
+          minimum: 0
+        activities:
+          type: "array"
+          description: "In shelf order. Empty in the answer to a write: read GET /admin/catalog for the children"
+          items:
+            "$ref": "#/components/schemas/AdminActivity"
+      required:
+        - "id"
+        - "categoryId"
+        - "name"
+        - "active"
+        - "version"
+        - "activities"
+    AdminCategory:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        name:
+          type: "string"
+        caption:
+          type: "string"
+        active:
+          type: "boolean"
+        version:
+          type: "integer"
+          minimum: 0
+        subcategories:
+          type: "array"
+          description: "In shelf order. Empty in the answer to a write: read GET /admin/catalog for the children"
+          items:
+            "$ref": "#/components/schemas/AdminSubcategory"
+      required:
+        - "id"
+        - "name"
+        - "caption"
+        - "active"
+        - "version"
+        - "subcategories"
+    AdminCatalog:
+      type: "object"
+      properties:
+        categories:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/AdminCategory"
+      required:
+        - "categories"
+    CreateCategory:
+      type: "object"
+      additionalProperties: false
+      properties:
+        name:
+          type: "string"
+          description: "1 to 120 characters after trimming"
+        caption:
+          type: "string"
+          description: "At most 200 characters after trimming; may be empty"
+      required:
+        - "name"
+        - "caption"
+    EditCategory:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 0
+          description: "The category's version as the caller read it"
+        name:
+          type: "string"
+          description: "1 to 120 characters after trimming"
+        caption:
+          type: "string"
+          description: "At most 200 characters after trimming; may be empty"
+      required:
+        - "version"
+        - "name"
+        - "caption"
+    CreateSubcategory:
+      type: "object"
+      additionalProperties: false
+      properties:
+        categoryId:
+          type: "string"
+          description: "The category it goes under, which never changes"
+        name:
+          type: "string"
+          description: "1 to 120 characters after trimming"
+      required:
+        - "categoryId"
+        - "name"
+    EditSubcategory:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 0
+          description: "The sub-category's version as the caller read it"
+        name:
+          type: "string"
+          description: "1 to 120 characters after trimming"
+      required:
+        - "version"
+        - "name"
+    CreateActivity:
+      type: "object"
+      additionalProperties: false
+      properties:
+        subcategoryId:
+          type: "string"
+          description: "The sub-category it goes under, which never changes"
+        name:
+          type: "string"
+          description: "1 to 200 characters after trimming"
+        hint:
+          type: "string"
+          nullable: true
+          description: "At most 300 characters after trimming; null or blank for none"
+        coins:
+          type: "integer"
+          minimum: 1
+          maximum: 10000
+        maxPerYear:
+          type: "integer"
+          nullable: true
+          minimum: 1
+          maximum: 127
+          description: "Claims allowed a year; null for no yearly limit"
+        limitText:
+          type: "string"
+          nullable: true
+          description: "Wording for the limit, at most 60 characters after trimming; null or blank for the default wording"
+        approver:
+          "$ref": "#/components/schemas/ClaimableApprover"
+        hackathon:
+          type: "boolean"
+      required:
+        - "subcategoryId"
+        - "name"
+        - "hint"
+        - "coins"
+        - "maxPerYear"
+        - "limitText"
+        - "approver"
+        - "hackathon"
+    EditActivity:
+      type: "object"
+      additionalProperties: false
+      description: "Every editable field: an edit replaces them all (no partial update)"
+      properties:
+        version:
+          type: "integer"
+          minimum: 0
+          description: "The activity's version as the caller read it"
+        name:
+          type: "string"
+          description: "1 to 200 characters after trimming"
+        hint:
+          type: "string"
+          nullable: true
+          description: "At most 300 characters after trimming; null or blank for none"
+        coins:
+          type: "integer"
+          minimum: 1
+          maximum: 10000
+        maxPerYear:
+          type: "integer"
+          nullable: true
+          minimum: 1
+          maximum: 127
+          description: "Claims allowed a year; null for no yearly limit"
+        limitText:
+          type: "string"
+          nullable: true
+          description: "Wording for the limit, at most 60 characters after trimming; null or blank for the default wording"
+        approver:
+          "$ref": "#/components/schemas/ClaimableApprover"
+        hackathon:
+          type: "boolean"
+      required:
+        - "version"
+        - "name"
+        - "hint"
+        - "coins"
+        - "maxPerYear"
+        - "limitText"
+        - "approver"
+        - "hackathon"
+    MoveCatalogItem:
+      type: "object"
+      additionalProperties: false
+      properties:
+        direction:
+          type: "string"
+          enum:
+            - "up"
+            - "down"
+      required:
+        - "direction"
+    CatalogVersion:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 0
+          description: "The item's version as the caller read it"
+      required:
+        - "version"
+    AuditEntry:
+      type: "object"
+      description: "One change to the catalog"
+      properties:
+        id:
+          type: "integer"
+          format: "int64"
+        entityType:
+          type: "string"
+          enum:
+            - "CATEGORY"
+            - "SUBCATEGORY"
+            - "ACTIVITY"
+        entityId:
+          type: "string"
+          description: "The item's id"
+        action:
+          type: "string"
+          enum:
+            - "created"
+            - "updated"
+            - "moved_up"
+            - "moved_down"
+            - "retired"
+            - "restored"
+            - "deleted"
+        actorName:
+          type: "string"
+          nullable: true
+          description: "The name the actor's token gave; null when it gave none"
+        actorEmail:
+          type: "string"
+        at:
+          type: "string"
+          format: "date-time"
+        before:
+          type: "object"
+          nullable: true
+          additionalProperties: false
+          description: "The item's fields as they were before the change; null for a create. The keys depend on entityType, and every key of the kind is always there: a CATEGORY has name, caption, active and sortOrder; a SUBCATEGORY has name, active and sortOrder; an ACTIVITY has name, hint, limitText, coins, maxPerYear, approver, hackathon, active and sortOrder (a hint, limitText or maxPerYear the activity does not have is null). active and sortOrder are the state of the item itself, which a retire, a restore and a move change; sortOrder is its place among its siblings, counted from 1."
+          properties:
+            name:
+              type: "string"
+            caption:
+              type: "string"
+            hint:
+              type: "string"
+              nullable: true
+            limitText:
+              type: "string"
+              nullable: true
+            coins:
+              type: "integer"
+            maxPerYear:
+              type: "integer"
+              nullable: true
+            approver:
+              "$ref": "#/components/schemas/ClaimableApprover"
+            hackathon:
+              type: "boolean"
+            active:
+              type: "boolean"
+            sortOrder:
+              type: "integer"
+        after:
+          type: "object"
+          nullable: true
+          additionalProperties: false
+          description: "The item's fields as they were after the change; null for a delete. The keys are those of before."
+          properties:
+            name:
+              type: "string"
+            caption:
+              type: "string"
+            hint:
+              type: "string"
+              nullable: true
+            limitText:
+              type: "string"
+              nullable: true
+            coins:
+              type: "integer"
+            maxPerYear:
+              type: "integer"
+              nullable: true
+            approver:
+              "$ref": "#/components/schemas/ClaimableApprover"
+            hackathon:
+              type: "boolean"
+            active:
+              type: "boolean"
+            sortOrder:
+              type: "integer"
+      required:
+        - "id"
+        - "entityType"
+        - "entityId"
+        - "action"
+        - "actorName"
+        - "actorEmail"
+        - "at"
+        - "before"
+        - "after"
+    AuditList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/AuditEntry"
+        total:
+          type: "integer"
+          description: "The number of entries that match, before paging"
+      required:
+        - "items"
+        - "total"
     DependencyHealth:
       type: "object"
-      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable)"
+      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable; treasury also unknown or mismatch). email is not_configured while EMAIL_BASE_URL is unset"
       properties:
         database:
           type: "string"
         transactionService:
           type: "string"
+        treasury:
+          type: "string"
+          description: "ok when transaction-service reports REWARDS_TREASURY_WALLET_ADDRESS as Rewards' own wallet. mismatch when it reports another wallet: no coins are paid until it matches. error when the check failed, unknown before the first one. Anything but ok makes the answer 503"
         hrEntity:
           type: "string"
         evidence:
           type: "string"
           description: "ok, not_configured, or key_unavailable when read URLs cannot be signed (no delegation key)"
+        email:
+          type: "string"
+          description: "ok or error, or not_configured when EMAIL_BASE_URL is unset (no email is queued then)"
+    AdminPayment:
+      type: "object"
+      description: "A payment as People Operations sees it. The wallet that paid is not returned"
+      properties:
+        claimNo:
+          type: "string"
+          pattern: "^RW-[0-9]{4,}$"
+        employee:
+          "$ref": "#/components/schemas/ApprovalEmployee"
+        activityName:
+          type: "string"
+        coins:
+          type: "integer"
+        walletAddress:
+          type: "string"
+          description: "The wallet the claim named, which the coins go to"
+        reference:
+          type: "string"
+          description: "The transfer's caller reference, rewards:claim: and the claim's id; transaction-service records it, so one claim is never paid twice"
+        status:
+          type: "string"
+          enum:
+            - "PENDING"
+            - "PAID"
+            - "FAILED"
+        failureCode:
+          type: "string"
+          nullable: true
+          enum:
+            - "insufficient_funds"
+            - "wallet_not_found"
+            - "treasury_mismatch"
+            - "treasury_unavailable"
+            - "not_registered"
+            - "reference_conflict"
+            - "service_unavailable"
+            - "rejected"
+            - null
+          description: "Why the last attempt did not pay, or, for treasury_mismatch and treasury_unavailable, why the treasury guard holds the payment (no attempt is made); set exactly while status is FAILED, null otherwise (null is in the enum for a strict OpenAPI 3.0.3 validator, which refuses a null that a nullable enum does not list). Never what transaction-service answered"
+        attempts:
+          type: "integer"
+          description: "The attempts that ended. A hold by the treasury guard is not one: a payment held for hours has the attempts it had before"
+        nextAttemptAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the retry job next takes the payment: the approval's time for a PENDING one, the back-off of a FAILED one (a minute after each hold, for a payment the treasury guard holds), or the time of a retry by hand (which makes it due now); null when none is planned (only a person retries it). It says nothing about whether a payment is being sent right now: a retry made while one is answers 409 payment_in_progress"
+        failedSince:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the current run of failures began, a hold by the treasury guard included; null unless FAILED"
+        paidAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When it was paid; null unless PAID"
+        approvedAt:
+          type: "string"
+          format: "date-time"
+        approvedByName:
+          type: "string"
+          nullable: true
+          description: "Who approved the claim, as the token named them; null when it gave no name"
+      required:
+        - "claimNo"
+        - "employee"
+        - "activityName"
+        - "coins"
+        - "walletAddress"
+        - "reference"
+        - "status"
+        - "failureCode"
+        - "attempts"
+        - "nextAttemptAt"
+        - "failedSince"
+        - "paidAt"
+        - "approvedAt"
+        - "approvedByName"
+    AdminPaymentList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/AdminPayment"
+        total:
+          type: "integer"
+          description: "Payments in the list before paging"
+        counts:
+          type: "object"
+          description: "How many payments there are in each status, whatever the list is narrowed to"
+          properties:
+            PENDING:
+              type: "integer"
+            FAILED:
+              type: "integer"
+            PAID:
+              type: "integer"
+          required:
+            - "PENDING"
+            - "FAILED"
+            - "PAID"
+      required:
+        - "items"
+        - "total"
+        - "counts"
+    Treasury:
+      type: "object"
+      properties:
+        walletAddress:
+          type: "string"
+          description: "The pinned treasury wallet"
+        balance:
+          type: "string"
+          nullable: true
+          description: "A decimal string; null unless pinState is ok and transaction-service reports the pinned wallet"
+        lowBalanceThreshold:
+          type: "integer"
+          description: "Whole coins; 0 turns the warning off"
+        low:
+          type: "boolean"
+          description: "The balance is under the threshold; false while balance is null"
+        pinState:
+          type: "string"
+          enum:
+            - "ok"
+            - "mismatch"
+            - "error"
+            - "unknown"
+      required:
+        - "walletAddress"
+        - "balance"
+        - "lowBalanceThreshold"
+        - "low"
+        - "pinState"
     EvidenceUpload:
       type: "object"
       properties:

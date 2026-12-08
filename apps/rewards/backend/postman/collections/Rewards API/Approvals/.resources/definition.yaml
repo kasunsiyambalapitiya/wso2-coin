@@ -1,0 +1,3 @@
+$kind: collection
+description: 'A claim sent with a link only, read and approved by its lead (a token of its own), the refusals (the claimant''s own claim, a second approval). Approving queues the payment; the Payments folder follows it. Admin writes and decisions share a limit of 60 a minute per user.'
+order: 7400

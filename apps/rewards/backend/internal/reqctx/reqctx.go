@@ -28,7 +28,7 @@ type User struct {
 	UserID    string
 	FirstName string
 	LastName  string
-	Groups    []string // the token's groups claim; parsed for milestone 2's approver roles, unused in milestone 1
+	Groups    []string // the token's groups claim; the only source of approver and admin roles
 }
 
 type (

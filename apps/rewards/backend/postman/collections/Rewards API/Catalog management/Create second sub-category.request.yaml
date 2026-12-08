@@ -1,0 +1,29 @@
+$kind: http-request
+description: 'A second sub-category in the same category, for Move sub-category to swap with. Saves adminSubcategory2Id and its version.'
+method: POST
+url: '{{baseUrl}}/admin/subcategories'
+headers:
+- key: Content-Type
+  value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "categoryId": "{{adminCategoryId}}",
+      "name": "Postman drawer {{adminSuffix}}"
+    }
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 201', () => pm.response.to.have.status(201));
+    if (pm.response.code === 201) {
+      const s = pm.response.json();
+      pm.collectionVariables.set('adminSubcategory2Id', s.id);
+      pm.collectionVariables.set('adminSubcategory2Version', String(s.version));
+      pm.test('The sub-category is new, at version 1', () => {
+        pm.expect(s.id).to.equal('postman-drawer-' + pm.collectionVariables.get('adminSuffix'));
+        pm.expect(s.version).to.equal(1);
+      });
+    }
+  language: text/javascript
+order: 8000
