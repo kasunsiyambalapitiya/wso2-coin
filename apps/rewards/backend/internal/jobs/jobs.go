@@ -99,11 +99,13 @@ type LockStore interface {
 
 // stopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
 // still have writes to land, each on a context of its own that outlives the cancellation: the outbox marks a delivered
-// email SENT (markTimeout) and then hands back the rows it did not try (markTimeout again), and the payout records the
-// outcome of a transfer (payout.SettleTimeout, the longer of the two). Two writes can follow one another, so the grace
-// covers two of the longest, and a second more so that a pair that takes all of its time still ends inside it; a
-// shorter one would have main close the database under a write that is still landing.
-const stopGrace = 2*max(markTimeout, payout.SettleTimeout) + time.Second
+// email SENT (markTimeout) and then hands back the rows it did not try (markTimeout again), two writes one after the
+// other, and the payout records the outcome of a transfer (payout.SettleTimeout, one write: the run stops before the
+// next payment). The grace covers the longest of those, and a second more so that a run that takes all of its time
+// still ends inside it; a shorter one would have main close the database under a write that is still landing. It is
+// no longer than that either: main drains requests for up to 15 seconds before it calls Stop, and the process has to
+// be done inside the 30 seconds a pod is given.
+const stopGrace = max(2*markTimeout, payout.SettleTimeout) + time.Second
 
 // Runner starts and ticks the jobs.
 type Runner struct {

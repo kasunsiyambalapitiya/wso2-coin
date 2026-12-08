@@ -754,11 +754,11 @@ server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE
 whose databases share one MySQL server never block each other's jobs.
 
 On a shutdown the server stops starting runs and waits for the ones in progress until its 15-second deadline (shared
-with the draining of requests). Runs still going then are cancelled, and it waits up to twenty-one seconds more for them
-(a cancelled run can still land two writes in a row, each on a context of its own and up to the longest of them: an
-outbox run marks the email it had just delivered and then hands back the rows it did not try, five seconds each, and the
-longest write is a payment's outcome, which has ten), so the database is not closed under a write that is still landing;
-a run that does not stop in that time is given up on and logged.
+with the draining of requests). Runs still going then are cancelled, and it waits up to eleven seconds more for them
+(a cancelled outbox run can still write twice in a row, the mark of an email it had just delivered and the hand-back of
+the rows it did not try, five seconds each, and a cancelled payout run records a payment's outcome, which has ten), so
+the database is not closed under a write that is still landing, and the 15 seconds and these 11 stay inside the 30 a pod
+is given; a run that does not stop in that time is given up on and logged.
 
 ### email_outbox
 
