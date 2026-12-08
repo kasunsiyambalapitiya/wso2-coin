@@ -299,7 +299,7 @@ func TestCreateClaimShape(t *testing.T) {
 			t.Errorf("the body holds %q: %s", leak, raw)
 		}
 	}
-	for _, key := range []string{`"eventName":null`, `"decision":null`, `"house":null`, `"url":null`} {
+	for _, key := range []string{`"eventName":null`, `"decision":null`, `"payment":null`, `"house":null`, `"url":null`} {
 		if !strings.Contains(raw, key) {
 			t.Errorf("the body lacks %s: %s", key, raw)
 		}
@@ -474,7 +474,7 @@ func TestListShape(t *testing.T) {
 				t.Errorf("item %d has %q: %s", i, absent, raw)
 			}
 		}
-		for _, present := range []string{"claimNo", "status", "activity", "coins", "dateCompleted", "walletAddress", "approver", "eventName", "decision", "createdAt", "updatedAt"} {
+		for _, present := range []string{"claimNo", "status", "activity", "coins", "dateCompleted", "walletAddress", "approver", "eventName", "decision", "payment", "createdAt", "updatedAt"} {
 			if _, ok := item[present]; !ok {
 				t.Errorf("item %d lacks %q: %s", i, present, raw)
 			}
@@ -848,4 +848,91 @@ func TestWithdrawClaimNoParam(t *testing.T) {
 			t.Errorf("%q: %d %s, store asked %v", claimNo, rec.Code, rec.Body, store.withdraws)
 		}
 	}
+}
+
+// approvedClaim is a decided claim of the caller's with the payment given (nil for none).
+func approvedClaim(payment *repository.Payment) repository.Claim {
+	c := *rejectedClaim()
+	c.ClaimNo, c.Status, c.DecisionReason, c.Payment = "RW-0014", claims.StatusApproved, "", payment
+	return c
+}
+
+// A claim's payment is for an approved claim only: null for every other state, even where a payment row exists
+// by mistake. An approved claim's is PENDING until the coins arrived, whether the first attempt is still to be
+// made or failed (the employee is told nothing of failures), and PAID with the time they arrived. It is the
+// same on every shape that carries a claim: the employee's list and detail, and the approver's list and detail.
+// Nothing else of the payment is told: not its wallets, reference, attempts or failure code.
+func TestClaimPaymentShape(t *testing.T) {
+	paidAt := time.Date(2027, 3, 4, 9, 30, 2, 0, time.FixedZone("x", 5*3600+1800)) // told in UTC
+	waiting, withdrawn := *leadClaim(), *leadClaim()
+	waiting.Payment = &repository.Payment{Status: repository.PaymentPending} // not an approved claim's
+	withdrawn.Status = claims.StatusWithdrawn
+
+	for name, tc := range map[string]struct {
+		claim  repository.Claim
+		status string // "" for a null payment
+		paidAt string // "" for a null paidAt
+	}{
+		"waiting":                 {waiting, "", ""},
+		"withdrawn":               {withdrawn, "", ""},
+		"rejected":                {*rejectedClaim(), "", ""},
+		"approved, no payment":    {approvedClaim(nil), "", ""},
+		"approved, pending":       {approvedClaim(&repository.Payment{Status: repository.PaymentPending}), "PENDING", ""},
+		"approved, failed":        {approvedClaim(&repository.Payment{Status: repository.PaymentFailed, FailureCode: "insufficient_funds", Attempts: 3}), "PENDING", ""},
+		"approved, paid":          {approvedClaim(&repository.Payment{Status: repository.PaymentPaid, PaidAt: &paidAt, FromAddress: "0xTreasury", Attempts: 1}), "PAID", "2027-03-04T04:00:02Z"},
+		"approved, paid, no time": {approvedClaim(&repository.Payment{Status: repository.PaymentPaid}), "PAID", ""},
+	} {
+		claim := tc.claim
+		var raws []string
+
+		store := &fakeStore{items: []repository.Claim{claim}, total: 1, detail: &claim}
+		h := NewClaimsHandler(&fakeSubmitter{}, store, noURLs())
+		list := decodeString[listBody](t, getClaims(h, "").Body.String())
+		if len(list.Items) != 1 {
+			t.Fatalf("%s: list = %+v", name, list)
+		}
+		raws = append(raws, string(list.Items[0]["payment"]), paymentOf(t, getClaim(h, claim.ClaimNo).Body.String()))
+
+		queues := &fakeQueues{items: []repository.Claim{claim}, total: 1}
+		ah := approvalsHandler(&fakeApprovalService{claim: &claim}, queues, noURLs())
+		items := decodeString[struct {
+			Items []map[string]json.RawMessage `json:"items"`
+		}](t, ah.getAs(leadUser, "/approvals/decided", "/approvals/decided").Body.String())
+		if len(items.Items) != 1 {
+			t.Fatalf("%s: approver list = %+v", name, items)
+		}
+		raws = append(raws, string(items.Items[0]["payment"]),
+			paymentOf(t, ah.getAs(leadUser, "/approvals/claims/:claimNo", "/approvals/claims/"+claim.ClaimNo).Body.String()))
+
+		for i, raw := range raws {
+			surface := []string{"claim list", "claim", "approver list", "approver claim"}[i]
+			if tc.status == "" {
+				if raw != "null" {
+					t.Errorf("%s, %s: payment = %s, want null", name, surface, raw)
+				}
+				continue
+			}
+			want := `{"status":"` + tc.status + `","paidAt":null}`
+			if tc.paidAt != "" {
+				want = `{"status":"` + tc.status + `","paidAt":"` + tc.paidAt + `"}`
+			}
+			if raw != want {
+				t.Errorf("%s, %s: payment = %s, want %s", name, surface, raw, want)
+			}
+		}
+	}
+}
+
+// paymentOf is the raw "payment" member of a claim body, "missing" when there is none.
+func paymentOf(t *testing.T, body string) string {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("decode %s: %v", body, err)
+	}
+	raw, ok := m["payment"]
+	if !ok {
+		return "missing"
+	}
+	return string(raw)
 }

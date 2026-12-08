@@ -45,6 +45,7 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/submit"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/migrations"
@@ -114,6 +115,11 @@ func run() error {
 	employees := hr.NewCache(hrClient, cfg.HRCacheTTL)
 	directory := hr.NewDirectory(hrClient, cfg.HRDirectoryTTL)
 
+	// The treasury guard pins the wallet Rewards pays from to REWARDS_TREASURY_WALLET_ADDRESS: no coins move
+	// while transaction-service reports another wallet as Rewards' own (it checks lazily, nothing here calls it).
+	treasury := payout.NewTreasuryGuard(cfg.TreasuryWallet, coinsClient)
+	payer := payout.New(repo, coinsClient, treasury, time.Now)
+
 	// Evidence files are optional: without EVIDENCE_ACCOUNT_URL, uploads answer 503 and claims can still be
 	// sent with links only.
 	blobs, err := newEvidenceClient(cfg.Evidence, cfg.UpstreamTimeout)
@@ -133,6 +139,10 @@ func run() error {
 		health: handler.NewHealthHandler([]handler.Probe{
 			handler.ErrProbe("database", db.PingContext),
 			handler.ErrProbe("transactionService", coinsClient.Health),
+			{Name: "treasury", Check: func(ctx context.Context) string {
+				treasury.Allow(ctx)
+				return string(treasury.State())
+			}},
 			handler.ErrProbe("hrEntity", hrClient.Health),
 			{Name: "evidence", Check: func(context.Context) string { return blobs.Health() }},
 			emailProbe,
@@ -143,7 +153,7 @@ func run() error {
 		evidence:  handler.NewEvidenceHandler(repo, blobs, installID, cfg.Evidence.MaxUploadBytes, cfg.Evidence.OrphanTTL),
 		employees: handler.NewEmployeesHandler(directory),
 		claims:    handler.NewClaimsHandler(sender, repo, blobs),
-		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo), repo, blobs),
+		approvals: handler.NewApprovalsHandler(guard, approvals.NewService(repo, payer), repo, blobs),
 		admin:     handler.NewAdminCatalogHandler(repo),
 	}
 

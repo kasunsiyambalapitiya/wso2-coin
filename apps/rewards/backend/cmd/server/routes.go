@@ -100,6 +100,7 @@ func routeTable(a *app) []routeDef {
 		{get, "/approvals/decided", permAuthn, nil, a.approvals.Decided},
 		{get, "/approvals/claims/:claimNo", permAuthn, nil, a.approvals.Get},
 		{post, "/approvals/claims/:claimNo/rejection", permAuthn, limitAdmin, a.approvals.Reject},
+		{post, "/approvals/claims/:claimNo/approval", permAuthn, limitAdmin, a.approvals.Approve},
 
 		// Catalog management: the tree and its history are reads; every write shares the admin bucket.
 		{get, "/admin/catalog", permCatalog, nil, a.admin.Tree},

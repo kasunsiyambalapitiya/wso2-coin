@@ -67,6 +67,7 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /approvals/claims/:claimNo": handler.PermAuthenticated,
 	// A decision is the record rule too: the service refuses a claim the caller may not decide with a 404.
 	"POST /approvals/claims/:claimNo/rejection": handler.PermAuthenticated,
+	"POST /approvals/claims/:claimNo/approval":  handler.PermAuthenticated,
 
 	// Catalog management: every route is the catalog manager's. A person who is only People Operations is refused.
 	"GET /admin/catalog":                        handler.PermManageCatalog,
@@ -103,6 +104,7 @@ var expectedLimits = map[string]rateLimit{
 
 	// Decisions share one bucket with the admin writes (backend-spec §3).
 	"POST /approvals/claims/:claimNo/rejection": {"admin", 60},
+	"POST /approvals/claims/:claimNo/approval":  {"admin", 60},
 
 	// The catalog writes share that bucket; the tree and the history are reads and have no limit.
 	"POST /admin/categories":                    {"admin", 60},

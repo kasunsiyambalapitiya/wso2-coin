@@ -47,6 +47,8 @@ func baseEnv() map[string]string {
 		"TRANSACTION_SERVICE_BASE_URL": "https://ts.example",
 		"HR_ENTITY_BASE_URL":           "https://hr.example/graphql",
 		"REWARDS_LAUNCH_DATE":          "2027-01-01",
+
+		"REWARDS_TREASURY_WALLET_ADDRESS": "0x7265776172647374726561737572790000000001",
 	}
 }
 
@@ -97,7 +99,7 @@ func TestLoadConfigNamesEveryMissingVar(t *testing.T) {
 	}
 	for _, v := range []string{"AUTH_JWKS_ENDPOINT", "AUTH_ISSUER", "AUTH_AUDIENCE", "OAUTH2_CLIENT_ID",
 		"OAUTH2_CLIENT_SECRET", "OAUTH2_TOKEN_URL", "TRANSACTION_SERVICE_BASE_URL", "HR_ENTITY_BASE_URL",
-		"REWARDS_LAUNCH_DATE", "DB_HOST"} {
+		"REWARDS_LAUNCH_DATE", "DB_HOST", "REWARDS_TREASURY_WALLET_ADDRESS"} {
 		if !strings.Contains(err.Error(), v) {
 			t.Errorf("error does not name %s: %v", v, err)
 		}
@@ -126,6 +128,53 @@ func TestLoadConfigRejectsMalformed(t *testing.T) {
 		if _, err := loadConfig(envFunc(env)); err == nil {
 			t.Errorf("%s: loaded", name)
 		}
+	}
+}
+
+// The treasury wallet is the one Rewards pays from, so the server refuses to start without it (it would otherwise
+// pay from whatever wallet transaction-service reports). The low-balance warning is a whole number of coins, 1000
+// unless set, 0 for none.
+func TestConfigTreasury(t *testing.T) {
+	cfg, err := loadConfig(envFunc(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TreasuryWallet != "0x7265776172647374726561737572790000000001" || cfg.TreasuryLowBalance != 1000 {
+		t.Errorf("defaults: wallet %q, low balance %d", cfg.TreasuryWallet, cfg.TreasuryLowBalance)
+	}
+
+	for name, unset := range map[string]string{"unset": "", "blank": "  \t"} {
+		env := baseEnv()
+		env["REWARDS_TREASURY_WALLET_ADDRESS"] = unset
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_TREASURY_WALLET_ADDRESS is required") {
+			t.Errorf("%s address: err = %v, want REWARDS_TREASURY_WALLET_ADDRESS is required", name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		value string
+		want  int
+		bad   bool
+	}{
+		{"0", 0, false}, {"1", 1, false}, {" 2500 ", 2500, false},
+		{"-1", 0, true}, {"1.5", 0, true}, {"1000 coins", 0, true}, {"many", 0, true},
+	} {
+		env := baseEnv()
+		env["REWARDS_TREASURY_LOW_BALANCE"] = tc.value
+		cfg, err := loadConfig(envFunc(env))
+		switch {
+		case tc.bad && (err == nil || !strings.Contains(err.Error(), "REWARDS_TREASURY_LOW_BALANCE must be a whole number of at least 0")):
+			t.Errorf("low balance %q: err = %v, want REWARDS_TREASURY_LOW_BALANCE refused", tc.value, err)
+		case !tc.bad && (err != nil || cfg.TreasuryLowBalance != tc.want):
+			t.Errorf("low balance %q: %+v, %v; want %d", tc.value, cfg, err, tc.want)
+		}
+	}
+
+	// Both at once: each variable is named, the address is not echoed.
+	env := baseEnv()
+	env["REWARDS_TREASURY_WALLET_ADDRESS"], env["REWARDS_TREASURY_LOW_BALANCE"] = "", "-1"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_TREASURY_WALLET_ADDRESS") || !strings.Contains(err.Error(), "REWARDS_TREASURY_LOW_BALANCE") {
+		t.Errorf("both bad: err = %v, want both variables named", err)
 	}
 }
 

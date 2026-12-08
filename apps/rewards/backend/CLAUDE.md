@@ -4,7 +4,9 @@ Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infra
 (`middleware`, `reqctx`, `apierror`, `httpsec`, `migrate`, `testdb`, `dbconn`) are copies of the Swag Store
 backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
-`Wallets` and the employee queries only); a fix to their shared code (token, GraphQL, cache) goes in both. The
+`Wallets`, `Treasury`, `Health`, its own `Transfer` and `MasterBalance`, and the employee queries only); a fix to
+their shared code (token, GraphQL, cache) goes in both. `payout.TreasuryGuard` is a copy of the Swag Store's
+`checkout/treasury.go`, with its logs changed to `LogSafe` and no wallet address. The
 organizer search's `hr.Directory` is ported from the wallet backend's `internal/people`.
 `notifications` (the email client and the debug redirect) is a copy of the Swag Store's too; its templates and the
 outbox job are Rewards' own. Rewards-only so far, to carry over when the copies are next synced: `apierror.LogSafe`,
@@ -34,7 +36,7 @@ user assertion in the request context so slog and the clients never import Gin.
   A House organizer (`REWARDS_HOUSE_APPROVER_GROUPS`, `houseId:group`) and a named approver (the lead, or the
   organizer the employee picked) are not route permissions: their reach is per claim. A route that reads or
   decides someone else's claim is `PermAuthenticated` and applies a record rule inside: the claim detail asks
-  `approvals.MayView` and the rejection `approvals.MayDecide`. A claim the caller may not reach is the same 404
+  `approvals.MayView`, and the rejection and the approval `approvals.MayDecide`. A claim the caller may not reach is the same 404
   as an unknown one; their own claim is 403 `own_claim`. The three lists filter in SQL instead (the waiting list
   is `PermPeopleOps`).
 - **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `CheckReason`), built
@@ -68,8 +70,8 @@ user assertion in the request context so slog and the clients never import Gin.
 - **SQL.** Every value is a parameter. Tables are prefixed `rw_`.
 - **Claims.** A claim is written only by `repository.InsertClaim`, one transaction in the order of backend-spec
   §8.1 step 8, and leaves WAITING only through the transactions of its state changes (`WithdrawClaim`, §8.2, and
-  `RejectClaim`: a conditional `UPDATE … status = 'WAITING' AND version = ?`, with the quota slot and the name key
-  given back by the one `releaseHolds`). A yearly limit changes only through the conditional
+  `RejectClaim` and `ApproveClaim`: a conditional `UPDATE … status = 'WAITING' AND version = ?`, with the quota slot
+  and the name key given back by the one `releaseHolds` on a withdrawal or a rejection; an approval keeps both). A yearly limit changes only through the conditional
   `UPDATE … used < max` (never a count) and the guarded `used > 0` release. A decision goes through `decide`
   (one conditional UPDATE setting status, reason, decider and `decided_at`, then the event) and a rejection then
   through `releaseHolds`; never write a decision any other way. `counts_toward_limit` records whether
@@ -113,6 +115,19 @@ user assertion in the request context so slog and the clients never import Gin.
   retires and never deletes, and it writes no audit row (a seeded item is at version 0). A change to the seed does
   not reach a catalog that already has rows. `SyncCatalog` (upsert by slug, retire what is not listed) stays for the
   tests' fixtures; `cmd/seed` must not call it.
+- **Payout.** An approval is `ApproveClaim`: `decide` and the claim's `rw_payments` row (PENDING, due in `payout.Lease`)
+  in one transaction, so a claim is approved exactly when its payment exists. `approvals.Service.Approve` then pays it
+  at once through `payout.Service.Pay` on `context.WithoutCancel(ctx)`, and **never returns a payout error**: the
+  approval stands (M4), the error is logged through `LogSafe`, and the row comes due again. Every transfer carries
+  `payout.Reference(claimID)` (`rewards:claim:<id>`, one per claim), which transaction-service records, so a repeat is
+  a replay and never moves coins twice; every attempt after the first looks the reference up first. Coins go out only
+  while `payout.TreasuryGuard` confirms transaction-service reports `REWARDS_TREASURY_WALLET_ADDRESS` as Rewards' own
+  wallet (the config refuses to start without it), and a transfer found under the reference counts as paid only when
+  it is from that wallet, to the claim's wallet and for the claim's coins; anything else is `reference_conflict`.
+  A claim's `payment` is told to the employee as PENDING or PAID only (a FAILED payment shows PENDING), and only for
+  an APPROVED claim; the failure code is never in a claim body. Logs carry the claim number, the result and the code,
+  never a wallet address, a balance or what transaction-service answered. Payout needs transaction-service with
+  transfer references (wso2-coin #56).
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
 - **Jobs.** Three jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a

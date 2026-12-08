@@ -85,6 +85,12 @@ type Config struct {
 	HRCacheTTL         time.Duration // one employee's status and lead
 	HRDirectoryTTL     time.Duration // the active-employee list behind the organizer search
 
+	// TreasuryWallet is the address of the wallet Rewards pays from (REWARDS_TREASURY_WALLET_ADDRESS). Payments go out
+	// only while transaction-service reports this very wallet as Rewards' own. TreasuryLowBalance is the number of
+	// coins under which People Operations is told the treasury is low; 0 turns the warning off.
+	TreasuryWallet     string
+	TreasuryLowBalance int
+
 	// LaunchDate is the earliest date a claim may name, as UTC midnight.
 	LaunchDate time.Time
 	// ClaimWindowDays is how many days back a claim may name; 0 means no limit.
@@ -407,6 +413,9 @@ func loadConfig(get func(string) string) (*Config, error) {
 	}
 	c.HRCacheTTL = e.duration("HR_CACHE_TTL", time.Hour)
 	c.HRDirectoryTTL = e.duration("HR_DIRECTORY_TTL", 24*time.Hour)
+
+	c.TreasuryWallet = e.must("REWARDS_TREASURY_WALLET_ADDRESS")
+	c.TreasuryLowBalance = e.count("REWARDS_TREASURY_LOW_BALANCE", 1000, 0)
 
 	c.LaunchDate = e.date("REWARDS_LAUNCH_DATE")
 	c.ClaimWindowDays = e.count("REWARDS_CLAIM_WINDOW_DAYS", 0, 0)

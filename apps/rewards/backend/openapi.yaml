@@ -684,6 +684,69 @@ paths:
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
+  /approvals/claims/{claimNo}/approval:
+    post:
+      summary: "Approve a waiting claim and pay it"
+      description: "Approves a claim the caller may decide: it is in their queue (sent to them by name, or to a House whose group they are in) or they are People Operations, and it is not their own. The body names the version the caller opened (GET /approvals/claims/{claimNo}); there is no reason. One transaction moves the claim to APPROVED (its version goes up by one, and the decision time is set with the status), stores who decided it, adds an APPROVED event by the caller to its history and writes the claim's payment, PENDING, for the claim's coins to the wallet the claim names. The claim keeps the yearly-limit slot and the hackathon name it holds. The decision is final. Once it is stored the coins are paid from Rewards' treasury wallet at once, in the same request: the transfer carries a reference made from the claim (one per claim), so a repeat of it never moves the coins twice. The payment does not decide the answer: when it did not go through (the treasury is low or not confirmed, transaction-service is down) the approval stands, the answer is still 200 with payment PENDING, and the payment is tried again by itself or by People Operations. The answer is the claim as GET /approvals/claims/{claimNo} returns it afterwards, with decision.outcome APPROVED and no reason, canDecide false, and payment: PENDING, or PAID with its time when the coins arrived (a payment that failed is PENDING too). Of two decisions at once, the first wins and the second is 409 already_decided, naming who decided (\"This claim was already approved by Nimal Perera.\", else \"This claim was already approved.\"). A claim the caller may not decide and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the other decisions and the admin writes. Needs transaction-service with transfer references (wso2-coin #56)."
+      parameters:
+        - name: "claimNo"
+          in: "path"
+          required: true
+          description: "RW- and at least four digits"
+          schema:
+            type: "string"
+            pattern: "^RW-[0-9]{4,}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ApproveClaim"
+      responses:
+        "200":
+          description: "Approved; status is APPROVED, decision holds who decided, payment is PENDING or PAID, and the history ends with an APPROVED event by \"you\""
+          headers:
+            Cache-Control:
+              schema:
+                type: "string"
+                enum:
+                  - "no-store"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApprovalClaim"
+        "400":
+          description: "claimNo is not RW- and at least four digits, the body is not JSON, has an unknown or mistyped field (a reason is one), or has no version of 1 or more (no errorCode; the service is not asked)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          description: "own_claim: the claim is the caller's own (\"You can't decide your own claim.\"), whatever roles they hold; or the token is refused as for any route (not_wso2)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "404":
+          "$ref": "#/components/responses/Error"
+        "409":
+          description: "already_decided (somebody approved or rejected it first; the message names them when the token gave a name: \"This claim was already approved by Nimal Perera.\", else \"This claim was already approved.\" or \"…rejected.\"); claim_withdrawn (\"The employee withdrew this claim.\"); state_conflict (the claim is still waiting at another version than the body names: \"This claim changed since you opened it. Reload it and try again.\")"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "413":
+          description: "The body is over 1 MiB (no errorCode)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorPayload"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
   /admin/catalog:
     get:
       summary: "The whole catalog, for its managers"
@@ -1996,6 +2059,23 @@ components:
         - "reason"
         - "byName"
         - "at"
+    ClaimPayment:
+      type: "object"
+      description: "Where an approved claim's coins are. A payment that failed is PENDING too: the coins are on the way until People Operations has dealt with it. Nothing else of the payment is returned"
+      properties:
+        status:
+          type: "string"
+          enum:
+            - "PENDING"
+            - "PAID"
+        paidAt:
+          type: "string"
+          format: "date-time"
+          nullable: true
+          description: "When the coins arrived; null while PENDING"
+      required:
+        - "status"
+        - "paidAt"
     ClaimEvidence:
       type: "object"
       properties:
@@ -2095,6 +2175,25 @@ components:
             - "reason"
             - "byName"
             - "at"
+        # The ClaimPayment schema inline, as for decision: nullable needs an explicit type.
+        payment:
+          type: "object"
+          nullable: true
+          description: "Set for an APPROVED claim only; null for every other state. A payment that failed is PENDING too"
+          properties:
+            status:
+              type: "string"
+              enum:
+                - "PENDING"
+                - "PAID"
+            paidAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the coins arrived; null while PENDING"
+          required:
+            - "status"
+            - "paidAt"
         createdAt:
           type: "string"
           format: "date-time"
@@ -2111,6 +2210,7 @@ components:
         - "approver"
         - "eventName"
         - "decision"
+        - "payment"
         - "createdAt"
         - "updatedAt"
     Claim:
@@ -2239,6 +2339,25 @@ components:
             - "reason"
             - "byName"
             - "at"
+        # The ClaimPayment schema inline, as for decision: nullable needs an explicit type.
+        payment:
+          type: "object"
+          nullable: true
+          description: "Set for an APPROVED claim only; null for every other state. A payment that failed is PENDING too"
+          properties:
+            status:
+              type: "string"
+              enum:
+                - "PENDING"
+                - "PAID"
+            paidAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the coins arrived; null while PENDING"
+          required:
+            - "status"
+            - "paidAt"
         sentAt:
           type: "string"
           format: "date-time"
@@ -2256,6 +2375,7 @@ components:
         - "eventName"
         - "approver"
         - "decision"
+        - "payment"
         - "sentAt"
         - "version"
     ApprovalList:
@@ -2303,6 +2423,16 @@ components:
       required:
         - "version"
         - "reason"
+    ApproveClaim:
+      type: "object"
+      additionalProperties: false
+      properties:
+        version:
+          type: "integer"
+          minimum: 1
+          description: "The claim's version as the caller opened it. A claim still waiting at another version is 409 state_conflict"
+      required:
+        - "version"
     AdminActivity:
       type: "object"
       description: "An activity as its catalog manager sees it: retired ones too, with the version a write must name"
@@ -2701,12 +2831,15 @@ components:
         - "total"
     DependencyHealth:
       type: "object"
-      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable). email is not_configured while EMAIL_BASE_URL is unset"
+      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable; treasury also unknown or mismatch). email is not_configured while EMAIL_BASE_URL is unset"
       properties:
         database:
           type: "string"
         transactionService:
           type: "string"
+        treasury:
+          type: "string"
+          description: "ok when transaction-service reports REWARDS_TREASURY_WALLET_ADDRESS as Rewards' own wallet. mismatch when it reports another wallet: no coins are paid until it matches. error when the check failed, unknown before the first one. Anything but ok makes the answer 503"
         hrEntity:
           type: "string"
         evidence:

@@ -222,7 +222,8 @@ func (h *ClaimsHandler) Limits(c *gin.Context) {
 }
 
 // claimSummaryJSON is a claim as a list shows it: the Claim of backend-spec §6.3 without note, evidence, links
-// and history. It never carries an email: not the approver's, the decider's or the claimant's.
+// and history. It never carries an email: not the approver's, the decider's or the claimant's. payment is set for
+// an approved claim only.
 type claimSummaryJSON struct {
 	ClaimNo       string             `json:"claimNo"`
 	Status        string             `json:"status"`
@@ -233,6 +234,7 @@ type claimSummaryJSON struct {
 	Approver      claimApproverJSON  `json:"approver"`
 	EventName     *string            `json:"eventName"`
 	Decision      *claimDecisionJSON `json:"decision"`
+	Payment       *claimPaymentJSON  `json:"payment"`
 	CreatedAt     time.Time          `json:"createdAt"`
 	UpdatedAt     time.Time          `json:"updatedAt"`
 }
@@ -267,6 +269,14 @@ type claimDecisionJSON struct {
 	At      time.Time `json:"at"`
 }
 
+// claimPaymentJSON is where an approved claim's coins are: PENDING until they arrive, then PAID with the time. A
+// payment that failed is PENDING too (the coins are on the way until People Operations has dealt with it), and
+// nothing else of it is told: not its wallets, its reference, its attempts or why one failed.
+type claimPaymentJSON struct {
+	Status string     `json:"status"`
+	PaidAt *time.Time `json:"paidAt"`
+}
+
 // claimEvidenceJSON: url is a 15-minute read URL on GET /claims/{claimNo} only, else null.
 type claimEvidenceJSON struct {
 	ID          string  `json:"id"`
@@ -293,6 +303,7 @@ func claimSummary(c *repository.Claim) claimSummaryJSON {
 		WalletAddress: c.WalletAddress,
 		Approver:      claimApproverJSON{Kind: string(c.ApproverKind)},
 		EventName:     nullable(c.EventName),
+		Payment:       claimPayment(c),
 		CreatedAt:     c.CreatedAt.UTC(), UpdatedAt: c.UpdatedAt.UTC(),
 	}
 	switch c.ApproverKind {
@@ -307,6 +318,22 @@ func claimSummary(c *repository.Claim) claimSummaryJSON {
 			d.Reason = nullable(c.DecisionReason)
 		}
 		out.Decision = d
+	}
+	return out
+}
+
+// claimPayment is the payment of c as its claimant is told it: nil unless c is approved and has one.
+func claimPayment(c *repository.Claim) *claimPaymentJSON {
+	if c.Status != claims.StatusApproved || c.Payment == nil {
+		return nil
+	}
+	if c.Payment.Status != repository.PaymentPaid {
+		return &claimPaymentJSON{Status: repository.PaymentPending}
+	}
+	out := &claimPaymentJSON{Status: repository.PaymentPaid}
+	if c.Payment.PaidAt != nil {
+		at := c.Payment.PaidAt.UTC()
+		out.PaidAt = &at
 	}
 	return out
 }
