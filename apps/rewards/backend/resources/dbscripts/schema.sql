@@ -28,8 +28,14 @@
 -- install id is kept, and the catalog is loaded only into an empty one, so a row that was deleted or changed stays
 -- that way.
 --
--- A database that already exists is not created again: run the files of dbscripts/migrations that
--- rw_applied_migrations does not list yet (README, "Database scripts for DevOps").
+-- A database that already exists:
+-- - made by make migrate before dbscripts existed (rw_applied_migrations lists only 0001): run this script over it
+--   once. It adds the tables the database lacks, records every migration and keeps what is there: the catalog (it is
+--   loaded only into an empty one) and the install id. No file in dbscripts/migrations covers 0002.
+-- - made from an earlier version of this script: run the files of dbscripts/migrations that
+--   rw_applied_migrations does not list yet, in order (README, "Database scripts for DevOps").
+-- After either, SELECT filename FROM rw_applied_migrations must list every migration of the release: the service
+-- checks only the newest, so a skipped one would go unnoticed.
 --
 -- Every PR that changes the database adds its migration's body to this file (with its rw_applied_migrations row)
 -- and a file to dbscripts/migrations, besides the Go migration in migrations/.
