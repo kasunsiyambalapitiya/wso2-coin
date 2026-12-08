@@ -178,7 +178,8 @@ user assertion in the request context so slog and the clients never import Gin.
   `backgroundJobs`, uses the per-database lock through the runner and logs failures through `apierror.LogSafe`, as
   the runner does.
   `Runner.Stop` waits for the runs in progress until its context ends, then cancels them and waits up to
-  `stopGrace` (6 s, longer than the 5 s `markTimeout` of the outbox's mark) before `main` closes the database. User
+  `stopGrace` (11 s: the longest mark a cancelled run still lands, the payout's 10 s `payout.SettleTimeout` against the
+  outbox's 5 s `markTimeout`, and a second) before `main` closes the database. User
   locks are server-wide, so the lock name carries the database
   (`rewards:<16 hex of SHA2(DATABASE())>:job:<name>`, 64 characters at most, so a job name has 35); the migrate lock
   `rewards_migrate` stays server-wide.

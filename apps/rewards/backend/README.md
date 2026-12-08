@@ -719,8 +719,8 @@ server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE
 whose databases share one MySQL server never block each other's jobs.
 
 On a shutdown the server stops starting runs and waits for the ones in progress until its 15-second deadline (shared
-with the draining of requests). Runs still going then are cancelled, and it waits up to six seconds more for them (a
-delivered email's mark has five), so the database is not closed under a write that is still landing; a run that does
+with the draining of requests). Runs still going then are cancelled, and it waits up to eleven seconds more for them (the longest write a cancelled run
+still lands is a payment's outcome, which has ten, and a delivered email's mark has five), so the database is not closed under a write that is still landing; a run that does
 not stop in that time is given up on and logged.
 
 ### email_outbox

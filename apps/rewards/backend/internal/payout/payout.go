@@ -43,9 +43,10 @@ import (
 // it (RunDue leases one payment at a time for that reason).
 const Lease = 2 * time.Minute
 
-// settleTimeout bounds the write that records an outcome. That write runs on a context of its own: once coins have
-// moved, a caller that went away (the job's run, cancelled at a shutdown) must not leave the row unrecorded.
-const settleTimeout = 10 * time.Second
+// SettleTimeout bounds the write that records an outcome. That write runs on a context of its own: once coins have
+// moved, a caller that went away (the job's run, cancelled at a shutdown) must not leave the row unrecorded. It is
+// exported because the job runner's grace at a shutdown (jobs.stopGrace) has to cover it.
+const SettleTimeout = 10 * time.Second
 
 // Failure codes (plan call 11). A code says why the last attempt did not pay; it is never what the upstream
 // service answered.
@@ -251,7 +252,7 @@ func (s *Service) fail(ctx context.Context, p repository.Payment, code string, c
 
 // settleContext is a context for the write that records an outcome: the caller's values, not its cancellation.
 func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	return context.WithTimeout(context.WithoutCancel(ctx), SettleTimeout)
 }
 
 // logResult logs how an attempt ended: the claim, the result and the code, never a wallet address or a balance. An
