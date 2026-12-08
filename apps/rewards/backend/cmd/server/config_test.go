@@ -250,7 +250,7 @@ func TestParseHouseGroups(t *testing.T) {
 func emailEnv() map[string]string {
 	env := baseEnv()
 	env["EMAIL_BASE_URL"] = "https://email.example"
-	env["EMAIL_FROM_ADDRESS"] = "rewards@wso2.com"
+	env["EMAIL_FROM_ADDRESS"] = "rewards@example.com"
 	env["REWARDS_WEB_URL"] = "https://one.example"
 	return env
 }
@@ -273,7 +273,7 @@ func TestConfigEmail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Email.BaseURL != "https://email.example" || cfg.EmailFromAddress != "rewards@wso2.com" || cfg.WebURL != "https://one.example" {
+	if cfg.Email.BaseURL != "https://email.example" || cfg.EmailFromAddress != "rewards@example.com" || cfg.WebURL != "https://one.example" {
 		t.Fatalf("email: %+v", cfg)
 	}
 	if cfg.Email.TokenURL != cfg.OAuth2TokenURL || cfg.Email.ClientID != "cid" || cfg.Email.ClientSecret != "secret" {
@@ -323,12 +323,12 @@ func TestConfigEmail(t *testing.T) {
 func TestConfigEmailFromAddressIsChecked(t *testing.T) {
 	for name, bad := range map[string]string{
 		"not an address":   "rewards-at-wso2",
-		"two addresses":    "rewards@wso2.com, other@wso2.com",
-		"a display name":   "Rewards <rewards@wso2.com>",
-		"a quoted name":    `"Rewards" rewards@wso2.com`,
-		"non-ASCII":        "rëwards@wso2.com",
+		"two addresses":    "rewards@example.com, other@example.com",
+		"a display name":   "Rewards <rewards@example.com>",
+		"a quoted name":    `"Rewards" rewards@example.com`,
+		"non-ASCII":        "rëwards@example.com",
 		"no domain":        "rewards@",
-		"a trailing token": "rewards@wso2.com;secret",
+		"a trailing token": "rewards@example.com;secret",
 	} {
 		env := emailEnv()
 		env["EMAIL_FROM_ADDRESS"] = bad
@@ -337,7 +337,7 @@ func TestConfigEmailFromAddressIsChecked(t *testing.T) {
 			t.Errorf("%s: err = %v, want EMAIL_FROM_ADDRESS named", name, err)
 			continue
 		}
-		for _, leak := range []string{bad, "rewards@wso2.com", "secret", "Rewards"} {
+		for _, leak := range []string{bad, "rewards@example.com", "secret", "Rewards"} {
 			if strings.Contains(err.Error(), leak) {
 				t.Errorf("%s: the error echoes %q: %v", name, leak, err)
 			}
@@ -345,8 +345,8 @@ func TestConfigEmailFromAddressIsChecked(t *testing.T) {
 	}
 
 	env := emailEnv()
-	env["EMAIL_FROM_ADDRESS"] = " Rewards@wso2.com "
-	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.EmailFromAddress != "Rewards@wso2.com" {
+	env["EMAIL_FROM_ADDRESS"] = " Rewards@example.com "
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.EmailFromAddress != "Rewards@example.com" {
 		t.Errorf("a good address: %q, %v; want it kept as written, trimmed", cfg.EmailFromAddress, err)
 	}
 
@@ -405,29 +405,29 @@ func TestConfigEmailAndTheLoopbackRule(t *testing.T) {
 // Houses is optional (startup warns); a malformed one stops startup without echoing the address.
 func TestConfigEmailRecipients(t *testing.T) {
 	env := emailEnv()
-	env["REWARDS_PEOPLE_OPS_EMAIL"] = "  People-Ops@WSO2.com "
-	env["REWARDS_HOUSE_APPROVER_EMAILS"] = "3:Phoenix@wso2.com, 4:griffin@WSO2.com"
-	env["EMAIL_DEBUG_RECIPIENTS"] = "Dev@wso2.com, ,qa@wso2.com"
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "  People-Ops@EXAMPLE.com "
+	env["REWARDS_HOUSE_APPROVER_EMAILS"] = "3:Phoenix@example.com, 4:griffin@EXAMPLE.com"
+	env["EMAIL_DEBUG_RECIPIENTS"] = "Dev@example.com, ,qa@example.com"
 	cfg, err := loadConfig(envFunc(env))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.PeopleOpsEmail != "people-ops@wso2.com" {
+	if cfg.PeopleOpsEmail != "people-ops@example.com" {
 		t.Errorf("people ops = %q", cfg.PeopleOpsEmail)
 	}
-	if want := map[int]string{3: "phoenix@wso2.com", 4: "griffin@wso2.com"}; !reflect.DeepEqual(cfg.HouseApproverEmails, want) {
+	if want := map[int]string{3: "phoenix@example.com", 4: "griffin@example.com"}; !reflect.DeepEqual(cfg.HouseApproverEmails, want) {
 		t.Errorf("house emails = %v, want %v", cfg.HouseApproverEmails, want)
 	}
-	if want := []string{"dev@wso2.com", "qa@wso2.com"}; !reflect.DeepEqual(cfg.EmailDebug, want) {
+	if want := []string{"dev@example.com", "qa@example.com"}; !reflect.DeepEqual(cfg.EmailDebug, want) {
 		t.Errorf("debug recipients = %q, want %q", cfg.EmailDebug, want)
 	}
 
 	// An address the outbox would skip on every event stops startup too: non-ASCII, parentheses, brackets, a
 	// backslash and control characters (the outbox's rule is repository.UsableAddress, the same one).
 	for _, bad := range []string{
-		"people-ops", "@wso2.com", "people-ops@", "a@b@wso2.com", "people ops@wso2.com", "a@wso2.com,b@wso2.com",
-		"péople-ops@wso2.com", "people(ops)@wso2.com", "people[ops]@wso2.com", `people\ops@wso2.com`,
-		"people-ops\x01@wso2.com", "people-ops\x7f@wso2.com", "people-ops\x00@wso2.com",
+		"people-ops", "@example.com", "people-ops@", "a@b@example.com", "people ops@example.com", "a@example.com,b@example.com",
+		"péople-ops@example.com", "people(ops)@example.com", "people[ops]@example.com", `people\ops@example.com`,
+		"people-ops\x01@example.com", "people-ops\x7f@example.com", "people-ops\x00@example.com",
 	} {
 		env := emailEnv()
 		env["REWARDS_PEOPLE_OPS_EMAIL"] = bad
@@ -436,7 +436,7 @@ func TestConfigEmailRecipients(t *testing.T) {
 			t.Errorf("%q: err = %v, want REWARDS_PEOPLE_OPS_EMAIL named and the value not echoed", bad, err)
 		}
 	}
-	for _, bad := range []string{"3:phoenix@wso2.com,3:x@wso2.com", "3:nope"} {
+	for _, bad := range []string{"3:phoenix@example.com,3:x@example.com", "3:nope"} {
 		env := emailEnv()
 		env["REWARDS_HOUSE_APPROVER_EMAILS"] = bad
 		_, err := loadConfig(envFunc(env))
@@ -448,11 +448,11 @@ func TestConfigEmailRecipients(t *testing.T) {
 
 func TestParseHouseEmails(t *testing.T) {
 	good := map[string]map[int]string{
-		"":                                  {},
-		" , ":                               {},
-		"3:Phoenix@wso2.com":                {3: "phoenix@wso2.com"},
-		" 3 : phoenix@wso2.com , 12:b@c.d,": {3: "phoenix@wso2.com", 12: "b@c.d"},
-		"03:a@b.c":                          {3: "a@b.c"},
+		"":                                     {},
+		" , ":                                  {},
+		"3:Phoenix@example.com":                {3: "phoenix@example.com"},
+		" 3 : phoenix@example.com , 12:b@c.d,": {3: "phoenix@example.com", 12: "b@c.d"},
+		"03:a@b.c":                             {3: "a@b.c"},
 	}
 	for raw, want := range good {
 		got, err := parseHouseEmails(raw)
@@ -462,13 +462,13 @@ func TestParseHouseEmails(t *testing.T) {
 	}
 	for _, raw := range []string{
 		// An address the outbox would skip on every event is refused at startup.
-		"3:léad@wso2.com", "3:house(3)@wso2.com", "3:house[3]@wso2.com", `3:house\3@wso2.com`,
-		"3:house\x01@wso2.com", "3:house\x7f@wso2.com",
-		"3:phoenix@wso2.com,3:x@wso2.com", // one address per House
-		"3:a@b.c,3:a@b.c",                 // a House named twice is an error even when the address is the same
+		"3:léad@example.com", "3:house(3)@example.com", "3:house[3]@example.com", `3:house\3@example.com`,
+		"3:house\x01@example.com", "3:house\x7f@example.com",
+		"3:phoenix@example.com,3:x@example.com", // one address per House
+		"3:a@b.c,3:a@b.c",                       // a House named twice is an error even when the address is the same
 		"3:nope", "3", "3:", ":a@b.c", "x:a@b.c", "0:a@b.c", "-1:a@b.c", "+3:a@b.c", "3.5:a@b.c", "99999999999999999999:a@b.c",
 		"3:a@b.c,4",
-		"3:" + strings.Repeat("a", 320) + "@wso2.com", // longer than the outbox column
+		"3:" + strings.Repeat("a", 320) + "@example.com", // longer than the outbox column
 	} {
 		got, err := parseHouseEmails(raw)
 		if err == nil || !strings.Contains(err.Error(), "REWARDS_HOUSE_APPROVER_EMAILS") {
@@ -484,8 +484,8 @@ func TestParseHouseEmails(t *testing.T) {
 // outbox would skip is refused at startup, naming the variable and the item's position, never the address.
 func TestConfigDebugRecipientsAreChecked(t *testing.T) {
 	for _, bad := range []string{
-		"dev@wso2.com,nobody", "léad@wso2.com", "dev@wso2.com, a b@wso2.com", "dev(x)@wso2.com", `dev\x@wso2.com`,
-		"dev@wso2.com,<qa@wso2.com>", "dev\x01@wso2.com", "dev@wso2.com,@wso2.com",
+		"dev@example.com,nobody", "léad@example.com", "dev@example.com, a b@example.com", "dev(x)@example.com", `dev\x@example.com`,
+		"dev@example.com,<qa@example.com>", "dev\x01@example.com", "dev@example.com,@example.com",
 	} {
 		for _, emailOn := range []bool{true, false} {
 			env := baseEnv()
@@ -498,14 +498,14 @@ func TestConfigDebugRecipientsAreChecked(t *testing.T) {
 				t.Errorf("%q (email on %v): err = %v, want EMAIL_DEBUG_RECIPIENTS named", bad, emailOn, err)
 				continue
 			}
-			if strings.Contains(err.Error(), "@") || strings.Contains(err.Error(), "wso2.com") {
+			if strings.Contains(err.Error(), "@") || strings.Contains(err.Error(), "example.com") {
 				t.Errorf("%q: the error echoes an address: %v", bad, err)
 			}
 		}
 	}
 	env := emailEnv()
-	env["EMAIL_DEBUG_RECIPIENTS"] = " Dev@WSO2.com , ,qa@wso2.com,"
-	if cfg, err := loadConfig(envFunc(env)); err != nil || !reflect.DeepEqual(cfg.EmailDebug, []string{"dev@wso2.com", "qa@wso2.com"}) {
+	env["EMAIL_DEBUG_RECIPIENTS"] = " Dev@EXAMPLE.com , ,qa@example.com,"
+	if cfg, err := loadConfig(envFunc(env)); err != nil || !reflect.DeepEqual(cfg.EmailDebug, []string{"dev@example.com", "qa@example.com"}) {
 		t.Errorf("good addresses: %+v, %v", cfg, err)
 	}
 }
@@ -530,7 +530,7 @@ func TestWarnMissingRecipients(t *testing.T) {
 	}
 
 	cfg := &Config{Access: handler.AccessConfig{HouseGroups: map[int][]string{3: {"g3"}, 4: {"g4"}, 5: {"g5"}}},
-		HouseApproverEmails: map[int]string{4: "griffin@wso2.com"}}
+		HouseApproverEmails: map[int]string{4: "griffin@example.com"}}
 
 	// Email off: nothing to warn about, however much is missing.
 	warnMissingRecipients(cfg)
@@ -558,7 +558,7 @@ func TestWarnMissingRecipients(t *testing.T) {
 	}
 
 	// Email on, People Operations set: only the Houses, and their claims go to the People Operations address.
-	cfg.PeopleOpsEmail = "people-ops@wso2.com"
+	cfg.PeopleOpsEmail = "people-ops@example.com"
 	warnMissingRecipients(cfg)
 	got = warnings()
 	if len(got) != 2 {
@@ -571,7 +571,7 @@ func TestWarnMissingRecipients(t *testing.T) {
 	}
 
 	// Everything set: no warning.
-	cfg.HouseApproverEmails = map[int]string{3: "a@wso2.com", 4: "b@wso2.com", 5: "c@wso2.com"}
+	cfg.HouseApproverEmails = map[int]string{3: "a@example.com", 4: "b@example.com", 5: "c@example.com"}
 	warnMissingRecipients(cfg)
 	if got := warnings(); len(got) != 0 {
 		t.Errorf("everything set, yet warned: %q", got)
@@ -580,7 +580,7 @@ func TestWarnMissingRecipients(t *testing.T) {
 	// An address for a House with no approver group is never used (People Operations decides that House's claims,
 	// and the House's own address is only for a House with a group): the warning names the House, in order, and
 	// never the address.
-	cfg.HouseApproverEmails = map[int]string{3: "a@wso2.com", 4: "b@wso2.com", 5: "c@wso2.com", 9: "nine@wso2.com", 7: "seven@wso2.com"}
+	cfg.HouseApproverEmails = map[int]string{3: "a@example.com", 4: "b@example.com", 5: "c@example.com", 9: "nine@example.com", 7: "seven@example.com"}
 	warnMissingRecipients(cfg)
 	got = warnings()
 	if len(got) != 2 {
@@ -781,9 +781,9 @@ func TestEvidenceConfigChecks(t *testing.T) {
 // exactly when the outbox would queue mail to it, so a configured mailbox is never skipped on every event.
 func TestMailAddressIsTheOutboxsRule(t *testing.T) {
 	for _, raw := range []string{
-		"lead@wso2.com", "  People-Ops@WSO2.com ", "o'brien+tag@wso2.com", "a@b",
-		"", "   ", "nobody", "@wso2.com", "lead@", "a@b@c", "a@b.c,d@e.f", "le ad@wso2.com", "lead\t@wso2.com", "mailto:a@b.c",
-		"<a@b.c>", `"a"@b.c`, "léad@wso2.com", "É@wso2.com", "a(b)@c.d", "a[b]@c.d", `a\b@c.d`, "a\x00b@c.d", "a\x01b@c.d", "a\x7f@c.d",
+		"lead@example.com", "  People-Ops@EXAMPLE.com ", "o'brien+tag@example.com", "a@b",
+		"", "   ", "nobody", "@example.com", "lead@", "a@b@c", "a@b.c,d@e.f", "le ad@example.com", "lead\t@example.com", "mailto:a@b.c",
+		"<a@b.c>", `"a"@b.c`, "léad@example.com", "É@example.com", "a(b)@c.d", "a[b]@c.d", `a\b@c.d`, "a\x00b@c.d", "a\x01b@c.d", "a\x7f@c.d",
 		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 252) + ".co", // 320
 		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 253) + ".co", // 321
 	} {

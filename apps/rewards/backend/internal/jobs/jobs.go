@@ -97,9 +97,10 @@ type LockStore interface {
 }
 
 // stopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
-// still have a write to land: the outbox marks a delivered email SENT on a context of its own, which gives it
-// markTimeout. The grace is a little longer than that.
-const stopGrace = markTimeout + time.Second
+// still have writes to land, each on a context of its own: the outbox marks a delivered email SENT (markTimeout) and
+// then hands back the rows it did not try (markTimeout again), two writes one after the other. The grace covers both,
+// and a second more so that a pair that takes all of its time still finishes inside it.
+const stopGrace = 2*markTimeout + time.Second
 
 // Runner starts and ticks the jobs.
 type Runner struct {

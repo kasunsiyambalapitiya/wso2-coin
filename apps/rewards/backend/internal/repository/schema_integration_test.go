@@ -151,7 +151,7 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 		`INSERT INTO rw_evidence_files (id, owner_email, blob_path, file_name, content_type, size_bytes)
 			VALUES ('e-1', 'you@wso2.com', 'blob/e-1', 'f.pdf', 'application/pdf', 10)`,
 		`INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key)
-			VALUES ('claim_waiting', 'you@wso2.com', '{}', 'claim_waiting:c-1')`,
+			VALUES ('claim_waiting', 'you@example.com', '{}', 'claim_waiting:c-1')`,
 		`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json)
 			VALUES ('ACTIVITY', 'act', 'created', 'you@wso2.com', '{}')`,
 	} {

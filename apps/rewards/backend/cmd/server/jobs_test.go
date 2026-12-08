@@ -62,7 +62,7 @@ func (f *jobStub) EmailSent(_ context.Context, id int64) error {
 }
 func (f *jobStub) EmailRetry(context.Context, int64, time.Time, string) error { return nil }
 func (f *jobStub) EmailFailed(context.Context, int64, string) error           { return nil }
-func (f *jobStub) ReleaseEmails(context.Context, []int64) error               { return nil }
+func (f *jobStub) ReleaseEmails(context.Context, []int64, time.Time) error    { return nil }
 func (f *jobStub) SkipStaleEmail(context.Context, int64) (bool, error)        { return false, nil }
 func (f *jobStub) DeleteSettledEmails(_ context.Context, before time.Time, limit int) (int, error) {
 	f.prunes++
@@ -129,7 +129,7 @@ func jobNames(list []jobs.Job) []string {
 // storage is set up, and running with EVIDENCE_ORPHAN_TTL.
 func TestBackgroundJobs(t *testing.T) {
 	logs := captureLogs(t)
-	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour}, PeopleOpsEmail: "people-ops@wso2.com"}
+	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour}, PeopleOpsEmail: "people-ops@example.com"}
 	stub := &jobStub{}
 	const install = "6ccd780c-baba-1026-9564-5b8c656024db"
 
@@ -187,12 +187,12 @@ func TestBackgroundJobs(t *testing.T) {
 	// It runs the outbox: one queued email goes to its recipient, with the sender the job was given. It does not
 	// delete anything: the retention is a job of its own.
 	stub.prunes = 0
-	stub.emails = []repository.OutboxEmail{{ID: 9, Template: notifications.TemplateClaimWaiting, To: "lead@wso2.com",
+	stub.emails = []repository.OutboxEmail{{ID: 9, Template: notifications.TemplateClaimWaiting, To: "lead@example.com",
 		Payload: []byte(`{"claimNo":"RW-0001","employeeName":"Sam","activityName":"Talk","coins":5,"approverKind":"LEAD"}`)}}
 	if cursor, err := outbox.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
 		t.Fatalf("Run = %q, %v", cursor, err)
 	}
-	if stub.claimed != 1 || !slices.Equal(stub.sent, []int64{9}) || len(mail.to) != 1 || !slices.Equal(mail.to[0], []string{"lead@wso2.com"}) {
+	if stub.claimed != 1 || !slices.Equal(stub.sent, []int64{9}) || len(mail.to) != 1 || !slices.Equal(mail.to[0], []string{"lead@example.com"}) {
 		t.Fatalf("claimed %d, sent %v, mailed %v; want the one email sent to its recipient", stub.claimed, stub.sent, mail.to)
 	}
 	if stub.prunes != 0 {

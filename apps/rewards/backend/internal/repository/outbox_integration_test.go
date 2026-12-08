@@ -50,7 +50,7 @@ func openOutbox(t *testing.T) (*sql.DB, *repository.Store) {
 func queueDue(t *testing.T, db *sql.DB, s *repository.Store, n int, prefix string) {
 	t.Helper()
 	for i := range n {
-		if err := s.QueueEmail(context.Background(), "claim_waiting", fmt.Sprintf("%s%02d@wso2.com", prefix, i),
+		if err := s.QueueEmail(context.Background(), "claim_waiting", fmt.Sprintf("%s%02d@example.com", prefix, i),
 			map[string]string{"claimNo": fmt.Sprintf("RW-%04d", i)}, fmt.Sprintf("%s:%d", prefix, i)); err != nil {
 			t.Fatal(err)
 		}
@@ -84,9 +84,9 @@ func TestOutboxClaimAndLease(t *testing.T) {
 	if len(first) != 20 {
 		t.Fatalf("first claim took %d, want 20", len(first))
 	}
-	if first[0].Template != "claim_waiting" || first[0].To != "u00@wso2.com" || first[0].Attempts != 0 ||
+	if first[0].Template != "claim_waiting" || first[0].To != "u00@example.com" || first[0].Attempts != 0 ||
 		!strings.Contains(string(first[0].Payload), "RW-0000") {
-		t.Fatalf("first row = %+v (payload %s), want the oldest, claim_waiting, to u00@wso2.com, no attempt yet", first[0], first[0].Payload)
+		t.Fatalf("first row = %+v (payload %s), want the oldest, claim_waiting, to u00@example.com, no attempt yet", first[0], first[0].Payload)
 	}
 
 	// The lease: five minutes on, one attempt counted, still PENDING, so a crash mid-send retries after it.
@@ -126,15 +126,15 @@ func TestOutboxClaimAndLease(t *testing.T) {
 
 	// The same dedupe key twice is one row; the address is stored trimmed and lower-case; "" is nothing.
 	for range 2 {
-		if err := s.QueueEmail(ctx, "claim_waiting", "  To@Wso2.com ", map[string]string{"claimNo": "RW-9"}, "claim_waiting:c-9"); err != nil {
+		if err := s.QueueEmail(ctx, "claim_waiting", "  To@example.com ", map[string]string{"claimNo": "RW-9"}, "claim_waiting:c-9"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-9'`); n != 1 {
 		t.Errorf("the same dedupe key twice made %d rows, want 1", n)
 	}
-	if to := scalar[string](t, db, `SELECT to_email FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-9'`); to != "to@wso2.com" {
-		t.Errorf("stored address = %q, want to@wso2.com", to)
+	if to := scalar[string](t, db, `SELECT to_email FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-9'`); to != "to@example.com" {
+		t.Errorf("stored address = %q, want to@example.com", to)
 	}
 	rows := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`)
 	logs := emailLogs(t)
@@ -409,7 +409,7 @@ func TestOutboxReleaseGivesBackTheAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.ReleaseEmails(ctx, []int64{ids[0], ids[1], ids[2], ids[4]}); err != nil { // ids[3] stays leased
+	if err := s.ReleaseEmails(ctx, []int64{ids[0], ids[1], ids[2], ids[4]}, claimed[0].LeasedUntil); err != nil { // ids[3] stays leased
 		t.Fatal(err)
 	}
 	attempts := func(id int64) int { return scalar[int](t, db, `SELECT attempts FROM rw_email_outbox WHERE id = ?`, id) }
@@ -432,19 +432,87 @@ func TestOutboxReleaseGivesBackTheAttempt(t *testing.T) {
 	}
 }
 
+// A hand-back that arrives late must not touch a row another run has leased since. Run A leases two rows and goes
+// quiet; its lease runs out, run B claims them (a second attempt counted), and A, which resumes while the database is
+// reachable, hands its rows back. The rows are B's now: their attempt and their lease stay as B left them, where
+// returning A's attempt gave B's back and made the row due at once, so it lost its backoff and its count ran one
+// short. B's own hand-back, which holds the lease it took, still works.
+func TestOutboxLateReleaseLeavesAnotherRunsRowAlone(t *testing.T) {
+	db, s := openOutbox(t)
+	ctx := context.Background()
+	queueDue(t, db, s, 2, "u")
+	ids := scalarIDs(t, db)
+
+	a, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(a) != 2 {
+		t.Fatalf("run A's claim = %v, %v", emailIDs(a), err)
+	}
+	// A's lease runs out.
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00' WHERE status = 'PENDING'`); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond) // B's lease ends later than A's, as it does in life
+	b, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(b) != 2 {
+		t.Fatalf("run B's claim = %v, %v", emailIDs(b), err)
+	}
+	// B tries the first row, which fails and waits out its backoff; the second stays leased to B.
+	retryAt := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	if err := s.EmailRetry(ctx, ids[0], retryAt, "upstream returned 503"); err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		attempts int
+		next     string // next_attempt_at, to the microsecond
+	}
+	read := func(id int64) row {
+		var r row
+		var next time.Time
+		if err := db.QueryRow(`SELECT attempts, next_attempt_at FROM rw_email_outbox WHERE id = ?`, id).Scan(&r.attempts, &next); err != nil {
+			t.Fatal(err)
+		}
+		r.next = next.UTC().Format("15:04:05.000000")
+		return r
+	}
+	before := []row{read(ids[0]), read(ids[1])}
+
+	if err := s.ReleaseEmails(ctx, emailIDs(a), a[0].LeasedUntil); err != nil { // A, late
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		if got := read(id); got != before[i] {
+			t.Errorf("row %d after A's late hand-back = %+v, want it as B left it, %+v", i, got, before[i])
+		}
+	}
+	if due, err := s.ClaimDueEmails(ctx); err != nil || len(due) != 0 {
+		t.Fatalf("a claim after A's late hand-back took %v (%v), want nothing: both rows are B's", emailIDs(due), err)
+	}
+
+	// B hands back the row it never tried: attempt returned, due at once.
+	if err := s.ReleaseEmails(ctx, []int64{ids[1]}, b[0].LeasedUntil); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar[int](t, db, `SELECT attempts FROM rw_email_outbox WHERE id = ?`, ids[1]); got != 1 {
+		t.Errorf("attempts after B's own hand-back = %d, want 1", got)
+	}
+	if due, err := s.ClaimDueEmails(ctx); err != nil || !slices.Equal(emailIDs(due), []int64{ids[1]}) {
+		t.Errorf("a claim after B's own hand-back took %v (%v), want row %d, due at once", emailIDs(due), err, ids[1])
+	}
+}
+
 // While email is off (a store that was never told to queue) QueueEmail writes nothing: no backlog can build up for
 // the day email is switched on (plan's call 21).
 func TestEnqueueOffWritesNothing(t *testing.T) {
 	db := testdb.Open(t)
 	s := repository.New(db)
-	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@wso2.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
+	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 0 {
 		t.Fatalf("a store with email off wrote %d rows", n)
 	}
 	s.EnableEmail()
-	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@wso2.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
+	if err := s.QueueEmail(context.Background(), "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-1"}, "claim_waiting:c-1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox`); n != 1 {
@@ -463,10 +531,10 @@ func TestOutboxTableRules(t *testing.T) {
 		attempts      int
 		refused       string // the constraint or key, "" = accepted
 	}{
-		{"a plain row", "a@wso2.com", "k-1", 0, ""},
-		{"negative attempts", "a@wso2.com", "k-2", -1, "ck_email_outbox_attempts"},
-		{"a capital", "A@wso2.com", "k-3", 0, "ck_email_outbox_to_email_lower"},
-		{"the same dedupe key", "b@wso2.com", "k-1", 0, "uq_email_outbox_dedupe"},
+		{"a plain row", "a@example.com", "k-1", 0, ""},
+		{"negative attempts", "a@example.com", "k-2", -1, "ck_email_outbox_attempts"},
+		{"a capital", "A@example.com", "k-3", 0, "ck_email_outbox_to_email_lower"},
+		{"the same dedupe key", "b@example.com", "k-1", 0, "uq_email_outbox_dedupe"},
 	} {
 		_, err := db.Exec(insert, "claim_waiting", tc.to, tc.key, tc.attempts)
 		var me *mysql.MySQLError

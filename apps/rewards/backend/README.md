@@ -563,21 +563,25 @@ address and a name), whether email is on or not. No log line holds an address, a
 outbox id and the template, or a count.
 
 **After a long email outage.** The backoff covers about 15 hours, so an outage longer than that leaves its emails
-`FAILED` and they are not tried again. Once the email service is back, queue them again by hand, with a database
-user that may `UPDATE` the table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the
-start of the outage, in UTC:
+`FAILED` and they are not tried again. That includes an email queued shortly before the outage that used up its six
+tries during it. Once the email service is back, queue them again by hand, with a database user that may `UPDATE` the
+table (look at them with the same `WHERE` in a `SELECT` first). Replace the date with the start of the outage, in UTC:
 
 ```sql
 UPDATE rw_email_outbox
 SET status = 'PENDING', attempts = 0, next_attempt_at = UTC_TIMESTAMP(6)
-WHERE status = 'FAILED' AND created_at >= '2026-12-10 00:00:00'
+WHERE status = 'FAILED' AND next_attempt_at >= '2026-12-10 00:00:00'
   AND (last_error IS NULL OR (last_error NOT LIKE 'render:%' AND last_error NOT LIKE 'skipped:%'));
 ```
 
-The `render:` rows are left out: an email that cannot be rendered fails again whatever the service does. So are the
-`skipped:` rows, the "waiting for your decision" emails that were not sent because their claim had been decided
-meanwhile (see Delivery): they would be skipped again. Do this within 30 days of the outage: the retention deletes a
-`FAILED` row 30 days after it was created, and it is gone then.
+The rows are picked by their last attempt, not by when they were queued (`created_at` does not change while an email
+is retried, so it would leave out an email queued before the outage). A `FAILED` row keeps in `next_attempt_at` the
+end of the lease its last attempt took, five minutes after that attempt began, so the statement takes every email
+whose last attempt began at the start of the outage or later, and, because of the five minutes, one whose last attempt
+began just before it. The `render:` rows are left out: an email that cannot be rendered fails again whatever the
+service does. So are the `skipped:` rows, the "waiting for your decision" emails that were not sent because their
+claim had been decided meanwhile (see Delivery): they would be skipped again. Do this within 30 days of the outage:
+the retention deletes a `FAILED` row 30 days after it was created, and it is gone then.
 
 **Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
 "[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
@@ -604,9 +608,10 @@ server, so the lock name carries the database (`rewards:<16 hex of SHA2(DATABASE
 whose databases share one MySQL server never block each other's jobs.
 
 On a shutdown the server stops starting runs and waits for the ones in progress until its 15-second deadline (shared
-with the draining of requests). Runs still going then are cancelled, and it waits up to six seconds more for them (a
-delivered email's mark has five), so the database is not closed under a write that is still landing; a run that does
-not stop in that time is given up on and logged.
+with the draining of requests). Runs still going then are cancelled, and it waits up to eleven seconds more for them
+(a cancelled outbox run can still write twice in a row, the mark of an email it had just delivered and the hand-back
+of the rows it did not try, five seconds each), so the database is not closed under a write that is still landing; a
+run that does not stop in that time is given up on and logged.
 
 ### email_outbox
 
@@ -618,10 +623,13 @@ unknown template, a payload that is not JSON) is `FAILED` at once, and so, witho
 whose claim is no longer waiting (see Delivery). No send starts in the last minute of a lease, so a batch that runs
 long (a slow email service) does not reach the time its rows can be claimed again. A run that ends early, for that
 reason, because the server is shutting down or because the database fails, hands back every row it did not try, in one
-statement, with the attempt the lease counted returned, and they come due at once. A send that the shutdown cut off
+statement, with the attempt the lease counted returned, and they come due at once. A row goes back only while it
+still holds the lease that run took, so a run that resumes after its lease ran out, when another run has claimed the
+row, changes nothing. A send that the shutdown cut off
 was not refused by the email service, so it is not a try either and goes back with them. The email client's own
 timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
-`UPSTREAM_TIMEOUT` says. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
+`UPSTREAM_TIMEOUT` says, and it covers the call for the client-credentials token too; that call also stops when the
+send is cancelled, so a shutdown does not wait for a token endpoint that does not answer. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
 `outbox_failed`, which also carry `err`, the reason kept on the row; `outbox_lease_nearly_over` and
 `outbox_run_cancelled`, which carry `left`, the number of rows it did not start; and `outbox_skipped`, which carries
 `reason` (`claim_not_waiting`). Nothing else.
