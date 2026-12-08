@@ -471,6 +471,7 @@ type Payment struct {
 	FailureCode   sql.NullString
 	Attempts      int32
 	NextAttemptAt sql.NullTime
+	LeasedUntil   sql.NullTime
 	FailedSince   sql.NullTime
 	PaidAt        sql.NullTime
 	CreatedAt     time.Time

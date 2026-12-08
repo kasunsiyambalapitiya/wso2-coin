@@ -243,8 +243,9 @@ func decide(ctx context.Context, q *store.Queries, claimID string, version int, 
 //
 //  1. decide it APPROVED (decide: the refusals, the one conditional UPDATE, the APPROVED event by d);
 //  2. insert its payment, PENDING, for the claim's coins to the claim's wallet, under reference (the transfer's
-//     caller reference, "rewards:claim:" and the claim id), due in lease: the approval's own attempt holds the row
-//     for that long, so the retry job leaves it alone.
+//     caller reference, "rewards:claim:" and the claim id; the table refuses any other), leased for lease and due when
+//     the lease ends: the approval's own attempt holds the row for that long, so the retry job and a retry by hand
+//     leave it alone, and an attempt that dies before it records anything is picked up by the job afterwards.
 //
 // An approved claim keeps what it holds, its yearly slot and its hackathon name (it is a count of waiting and
 // approved claims), so releaseHolds is not called. The claim is approved exactly when its payment exists: the
@@ -260,10 +261,10 @@ func (s *Store) ApproveClaim(ctx context.Context, claimID string, version int, d
 		if err != nil {
 			return err
 		}
-		next := now.Add(lease)
+		leaseEnd := now.Add(lease)
 		if err := q.InsertPayment(ctx, store.InsertPaymentParams{
 			ClaimID: row.ID, Reference: reference, Amount: row.Coins, ToAddress: row.WalletAddress,
-			NextAttemptAt: nullTime(&next), CreatedAt: now,
+			NextAttemptAt: nullTime(&leaseEnd), LeasedUntil: nullTime(&leaseEnd), CreatedAt: now,
 		}); err != nil {
 			return err
 		}

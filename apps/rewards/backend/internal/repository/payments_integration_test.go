@@ -80,6 +80,14 @@ func (f *payFixture) payment(id string) repository.Payment {
 	return m[id]
 }
 
+// equalTimes reports whether two optional instants are both nil or the same.
+func equalTimes(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
 func claimIDs(ps []repository.Payment) []string {
 	out := make([]string, 0, len(ps))
 	for _, p := range ps {
@@ -89,8 +97,9 @@ func claimIDs(ps []repository.Payment) []string {
 }
 
 // The sender's lease and outcomes. Two claims of due payments at the same moment never share a row, a leased row
-// is not due until its lease ends, an outcome counts one attempt, a second MarkPaid counts none, a PAID row is never
-// moved by a failure, and failed_since stays at the first failure of a run until PAID clears it.
+// is not due until its lease ends (the lease is leased_until, and next_attempt_at is left as it was), an outcome
+// counts one attempt and ends the lease, a second MarkPaid counts none, a PAID row is never moved by a failure, and
+// failed_since stays at the first failure of a run until PAID clears it.
 func TestPaymentLeaseAndMarks(t *testing.T) {
 	f := newPayFixture(t)
 	ctx := context.Background()
@@ -100,7 +109,7 @@ func TestPaymentLeaseAndMarks(t *testing.T) {
 		ids = append(ids, pay.ClaimID)
 	}
 
-	// The approvals hold their own attempt for a minute: nothing is due before it ends.
+	// The approvals hold their own attempt for a minute (lease and next attempt both): nothing is due before it ends.
 	if due, err := f.s.DuePayments(ctx, t0.Add(30*time.Second), 10, 2*time.Minute); err != nil || len(due) != 0 {
 		t.Fatalf("due 30 s after the approvals = %v, %v; want none (their lease runs a minute)", claimIDs(due), err)
 	}
@@ -114,8 +123,9 @@ func TestPaymentLeaseAndMarks(t *testing.T) {
 	check := func(due []repository.Payment) {
 		for _, p := range due {
 			got[p.ClaimID]++
-			if p.NextAttemptAt == nil || !p.NextAttemptAt.Equal(t0.Add(3*time.Minute)) || p.Status != repository.PaymentPending || p.Attempts != 0 {
-				t.Errorf("a due payment = %+v, want PENDING, 0 attempts, leased until %v", p, t0.Add(3*time.Minute))
+			if p.LeasedUntil == nil || !p.LeasedUntil.Equal(t0.Add(3*time.Minute)) || p.NextAttemptAt == nil || !p.NextAttemptAt.Equal(t0.Add(time.Minute)) ||
+				p.Status != repository.PaymentPending || p.Attempts != 0 {
+				t.Errorf("a due payment = %+v, want PENDING, 0 attempts, leased until %v, its next attempt still %v", p, t0.Add(3*time.Minute), t0.Add(time.Minute))
 			}
 		}
 	}
@@ -168,8 +178,9 @@ func TestPaymentLeaseAndMarks(t *testing.T) {
 	}
 
 	id := ids[0]
-	// A first failure: counted, the code and the next attempt kept, failed_since is now.
-	t1 := f.at(10 * time.Minute)
+	// A first failure, while the lease the sweep took (to t0+5m) still runs: counted, the code and the next attempt kept,
+	// failed_since is now, and the lease ended.
+	t1 := f.at(4 * time.Minute)
 	failed, err := f.s.MarkFailed(ctx, id, "service_unavailable", ptr(t1.Add(time.Minute)))
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +188,9 @@ func TestPaymentLeaseAndMarks(t *testing.T) {
 	if failed.Status != repository.PaymentFailed || failed.Attempts != 1 || failed.FailureCode != "service_unavailable" ||
 		failed.NextAttemptAt == nil || !failed.NextAttemptAt.Equal(t1.Add(time.Minute)) || failed.FailedSince == nil || !failed.FailedSince.Equal(t1) || failed.PaidAt != nil {
 		t.Fatalf("after the first failure = %+v", failed)
+	}
+	if failed.LeasedUntil != nil {
+		t.Fatalf("MarkFailed left the lease at %v; an outcome ends it", failed.LeasedUntil)
 	}
 	// A second one an hour later: failed_since stays at the first, the code and the next attempt follow the latest, and
 	// no next attempt (nil) leaves the row for People Operations only.
@@ -203,7 +217,7 @@ func TestPaymentLeaseAndMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if paid.Status != repository.PaymentPaid || paid.Attempts != 3 || paid.PaidAt == nil || !paid.PaidAt.Equal(t3) || paid.FromAddress != "0xTreasury" ||
-		paid.FailureCode != "" || paid.NextAttemptAt != nil || paid.FailedSince != nil {
+		paid.FailureCode != "" || paid.NextAttemptAt != nil || paid.FailedSince != nil || paid.LeasedUntil != nil {
 		t.Fatalf("after MarkPaid = %+v", paid)
 	}
 	// A second MarkPaid, later and with another wallet, changes nothing, the attempt count included.
@@ -218,7 +232,7 @@ func TestPaymentLeaseAndMarks(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(late, paid) {
 		t.Fatalf("MarkFailed after PAID = %+v, %v; want the PAID row unchanged", late, err)
 	}
-	if n := scalar[int](t, f.db, `SELECT COUNT(*) FROM rw_payments WHERE claim_id = ? AND status = 'PAID' AND attempts = 3 AND failure_code IS NULL AND failed_since IS NULL AND next_attempt_at IS NULL`, id); n != 1 {
+	if n := scalar[int](t, f.db, `SELECT COUNT(*) FROM rw_payments WHERE claim_id = ? AND status = 'PAID' AND attempts = 3 AND failure_code IS NULL AND failed_since IS NULL AND next_attempt_at IS NULL AND leased_until IS NULL`, id); n != 1 {
 		t.Errorf("the PAID row in the table was changed")
 	}
 
@@ -297,7 +311,9 @@ func TestDuePaymentsOrderAndRules(t *testing.T) {
 }
 
 // A manual retry takes the lease on one claim's payment by the claim's number: the unknown number and a claim with
-// no payment are not found, a PAID payment is refused and left as it is, and any other is leased from now.
+// no payment are not found, a PAID payment is refused and left as it is, and any other is leased from now. The lease
+// is leased_until only: the back-off (next_attempt_at) is left as it was, so a FAILED row with no retry planned does
+// not become due by being retried by hand.
 func TestLeasePaymentByClaimNo(t *testing.T) {
 	f := newPayFixture(t)
 	ctx := context.Background()
@@ -330,33 +346,36 @@ func TestLeasePaymentByClaimNo(t *testing.T) {
 	for name, tc := range map[string]struct {
 		claim  *repository.Claim
 		status string
-	}{"pending": {pendingClaim, repository.PaymentPending}, "failed, no next attempt": {failedClaim, repository.PaymentFailed}} {
+		next   *time.Time
+	}{"pending": {pendingClaim, repository.PaymentPending, ptr(t0.Add(payLease))}, "failed, no next attempt": {failedClaim, repository.PaymentFailed, nil}} {
 		p, err := f.s.LeasePaymentByClaimNo(ctx, tc.claim.ClaimNo, 2*time.Minute)
-		if err != nil || p.Status != tc.status || p.NextAttemptAt == nil || !p.NextAttemptAt.Equal(lease) {
-			t.Errorf("%s: %+v, %v; want %s leased until %v", name, p, err, tc.status, lease)
+		if err != nil || p.Status != tc.status || p.LeasedUntil == nil || !p.LeasedUntil.Equal(lease) || !equalTimes(p.NextAttemptAt, tc.next) {
+			t.Errorf("%s: %+v, %v; want %s leased until %v with its next attempt still %v", name, p, err, tc.status, lease, tc.next)
 		}
 	}
 	if p := f.payment(pending.ClaimID); p.Attempts != 0 {
 		t.Errorf("a lease counted an attempt: %+v", p)
 	}
-	// The leased rows are not due before the lease ends, and are when it has.
+	// The leased rows are not due before the lease ends, and the one with a next attempt is when it has; the FAILED one
+	// has no retry planned, so a lease that lapses does not make it due.
 	if due, err := f.s.DuePayments(ctx, t0.Add(6*time.Minute), 10, time.Minute); err != nil || len(due) != 0 {
 		t.Fatalf("due before the lease ends = %v, %v", claimIDs(due), err)
 	}
-	if due, err := f.s.DuePayments(ctx, lease, 10, time.Minute); err != nil || len(due) != 2 {
-		t.Fatalf("due when the lease ends = %v, %v; want the two leased", claimIDs(due), err)
+	if due, err := f.s.DuePayments(ctx, lease, 10, time.Minute); err != nil || !reflect.DeepEqual(claimIDs(due), []string{pending.ClaimID}) {
+		t.Fatalf("due when the lease ends = %v, %v; want only the PENDING one (a FAILED row with no retry planned is for a person)", claimIDs(due), err)
 	}
 }
 
-// A manual retry takes only a payment nobody is sending: FAILED (whatever its next attempt), or PENDING whose lease
-// has passed. A PENDING payment still under a lease (the approval's own attempt, the retry job's, or an earlier retry
-// by hand) is ErrPaymentInProgress and is left as it is, so the same reference is never sent twice at once.
+// A manual retry takes only a payment nobody is sending: any that is not PAID and whose lease (leased_until) is not
+// in the future, whatever its status and its back-off. A payment still under a lease (the approval's own attempt, the
+// retry job's, or an earlier retry by hand) is ErrPaymentInProgress and is left as it is, so the same reference is
+// never sent twice at once. The lease and the back-off are different columns: a retry leaves next_attempt_at alone.
 func TestLeasePaymentRefusesAPaymentBeingSent(t *testing.T) {
 	f := newPayFixture(t)
 	ctx := context.Background()
 	underLease, _ := f.approved()     // the approval's attempt holds it until t0+1m
 	passedLease, _ := f.approved()    // the same, but looked at after it ended
-	failedBackoff, fb := f.approved() // FAILED with its next attempt an hour away
+	failedBackoff, fb := f.approved() // FAILED with its next attempt an hour away, which nobody holds
 	lost, lp := f.approved()          // PENDING with no lease at all (a row nobody holds)
 
 	f.at(30 * time.Second)
@@ -372,16 +391,19 @@ func TestLeasePaymentRefusesAPaymentBeingSent(t *testing.T) {
 	if _, err := f.s.MarkFailed(ctx, fb.ClaimID, "service_unavailable", ptr(t0.Add(70*time.Minute))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.Exec(`UPDATE rw_payments SET next_attempt_at = NULL WHERE claim_id = ?`, lp.ClaimID); err != nil {
+	if _, err := f.db.Exec(`UPDATE rw_payments SET leased_until = NULL WHERE claim_id = ?`, lp.ClaimID); err != nil {
 		t.Fatal(err)
 	}
 	lease := t0.Add(12 * time.Minute)
 	for name, c := range map[string]*repository.Claim{"PENDING with its lease passed": passedLease, "FAILED, next attempt in an hour": failedBackoff,
 		"PENDING with no lease": lost} {
 		p, err := f.s.LeasePaymentByClaimNo(ctx, c.ClaimNo, 2*time.Minute)
-		if err != nil || p.NextAttemptAt == nil || !p.NextAttemptAt.Equal(lease) {
+		if err != nil || p.LeasedUntil == nil || !p.LeasedUntil.Equal(lease) {
 			t.Errorf("%s: %+v, %v; want it leased until %v", name, p, err, lease)
 		}
+	}
+	if p := f.payment(fb.ClaimID); !equalTimes(p.NextAttemptAt, ptr(t0.Add(70*time.Minute))) {
+		t.Errorf("a retry moved the back-off of a FAILED payment: next attempt %v, want it left at %v", p.NextAttemptAt, t0.Add(70*time.Minute))
 	}
 
 	// What a retry just leased is being sent: a second retry by hand waits, and so does the job's claim.
@@ -391,6 +413,123 @@ func TestLeasePaymentRefusesAPaymentBeingSent(t *testing.T) {
 	}
 	if due, err := f.s.DuePayments(ctx, f.now, 10, time.Minute); err != nil || !reflect.DeepEqual(claimIDs(due), []string{underLease.ID}) {
 		t.Errorf("due under the retry's lease = %v, %v; want only the payment nobody took (the first one)", claimIDs(due), err)
+	}
+}
+
+// A FAILED payment is held like a PENDING one. While the retry job sends it (its back-off passed, the job leased it)
+// a retry by hand is ErrPaymentInProgress and leaves the row as it is, and the job does not take it again; once that
+// lease ends the row is retryable, and while a retry by hand holds it the job skips it even though its back-off has
+// passed; and when that lease ends it is due for the job again.
+func TestFailedPaymentIsHeldByWhoeverLeasedIt(t *testing.T) {
+	f := newPayFixture(t)
+	ctx := context.Background()
+	c, p := f.approved()
+	f.at(10 * time.Minute)
+	if _, err := f.s.MarkFailed(ctx, p.ClaimID, "service_unavailable", ptr(t0.Add(11*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+
+	// The job takes it at t0+12m, for two minutes. Its back-off (t0+11m) is not what protects it now.
+	f.at(12 * time.Minute)
+	if due, err := f.s.DuePayments(ctx, f.now, 10, 2*time.Minute); err != nil || !reflect.DeepEqual(claimIDs(due), []string{p.ClaimID}) {
+		t.Fatalf("the job's claim = %v, %v; want the FAILED payment", claimIDs(due), err)
+	}
+	f.at(12*time.Minute + 30*time.Second)
+	before := f.payment(p.ClaimID)
+	if got, err := f.s.LeasePaymentByClaimNo(ctx, c.ClaimNo, 2*time.Minute); !errors.Is(err, repository.ErrPaymentInProgress) || got != nil {
+		t.Fatalf("a retry by hand while the job sends it = %+v, %v; want ErrPaymentInProgress", got, err)
+	}
+	if after := f.payment(p.ClaimID); !reflect.DeepEqual(after, before) {
+		t.Errorf("a refused retry changed the row: %+v", after)
+	}
+	f.at(13 * time.Minute)
+	if due, err := f.s.DuePayments(ctx, f.now, 10, 2*time.Minute); err != nil || len(due) != 0 {
+		t.Fatalf("the job's claim while it still holds the row = %v, %v; want none", claimIDs(due), err)
+	}
+
+	// The lease ends at t0+14m (a lease is over at the instant it names): a retry by hand takes it, until t0+16m.
+	f.at(14 * time.Minute)
+	taken, err := f.s.LeasePaymentByClaimNo(ctx, c.ClaimNo, 2*time.Minute)
+	if err != nil || taken.LeasedUntil == nil || !taken.LeasedUntil.Equal(t0.Add(16*time.Minute)) || taken.Status != repository.PaymentFailed {
+		t.Fatalf("a retry by hand after the job's lease = %+v, %v; want it leased until %v", taken, err, t0.Add(16*time.Minute))
+	}
+	// The row's back-off passed long ago, but the retry holds it: the job leaves it alone.
+	f.at(15 * time.Minute)
+	if due, err := f.s.DuePayments(ctx, f.now, 10, 2*time.Minute); err != nil || len(due) != 0 {
+		t.Fatalf("the job's claim while a retry by hand holds the row = %v, %v; want none", claimIDs(due), err)
+	}
+	// When the retry's lease has lapsed (it died without recording) the row is due for the job again.
+	f.at(16 * time.Minute)
+	if due, err := f.s.DuePayments(ctx, f.now, 10, 2*time.Minute); err != nil || !reflect.DeepEqual(claimIDs(due), []string{p.ClaimID}) {
+		t.Fatalf("the job's claim after the retry's lease = %v, %v; want the payment again", claimIDs(due), err)
+	}
+}
+
+// Two retries by hand of one FAILED payment at once: one takes the lease, the others are refused (the row is locked
+// while it is read and leased), so one attempt is made.
+func TestParallelRetriesOfOnePaymentTakeOneLease(t *testing.T) {
+	f := newPayFixture(t)
+	ctx := context.Background()
+	c, p := f.approved()
+	f.at(5 * time.Minute)
+	if _, err := f.s.MarkFailed(ctx, p.ClaimID, "wallet_not_found", nil); err != nil {
+		t.Fatal(err)
+	}
+	const retries = 8
+	errs := make([]error, retries)
+	got := make([]*repository.Payment, retries)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range retries {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			got[i], errs[i] = f.s.LeasePaymentByClaimNo(ctx, c.ClaimNo, 2*time.Minute)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	leased := 0
+	for i := range retries {
+		switch {
+		case errs[i] == nil && got[i] != nil && got[i].LeasedUntil != nil && got[i].LeasedUntil.Equal(t0.Add(7*time.Minute)):
+			leased++
+		case errors.Is(errs[i], repository.ErrPaymentInProgress) && got[i] == nil:
+		default:
+			t.Errorf("retry %d = %+v, %v; want the lease or ErrPaymentInProgress", i, got[i], errs[i])
+		}
+	}
+	if leased != 1 {
+		t.Fatalf("%d of %d parallel retries took the lease, want exactly 1", leased, retries)
+	}
+}
+
+// An outcome ends the lease: MarkPaid and MarkFailed set leased_until to NULL on a row that is leased, so the row is
+// retryable by hand at once and, when it has a next attempt, due for the job at its back-off.
+func TestMarksEndTheLease(t *testing.T) {
+	f := newPayFixture(t)
+	ctx := context.Background()
+	failedClaim, failedPay := f.approved()
+	_, paidPay := f.approved()
+	f.at(30 * time.Second)
+	held := func(id string) int {
+		return scalar[int](t, f.db, `SELECT COUNT(*) FROM rw_payments WHERE claim_id = ? AND leased_until IS NOT NULL`, id)
+	}
+	if held(failedPay.ClaimID) != 1 || held(paidPay.ClaimID) != 1 {
+		t.Fatal("the approvals do not hold their payments")
+	}
+	if _, err := f.s.MarkFailed(ctx, failedPay.ClaimID, "service_unavailable", ptr(f.now.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.MarkPaid(ctx, paidPay.ClaimID, "0xTreasury"); err != nil {
+		t.Fatal(err)
+	}
+	if held(failedPay.ClaimID) != 0 || held(paidPay.ClaimID) != 0 {
+		t.Errorf("an outcome left the lease: failed %d, paid %d", held(failedPay.ClaimID), held(paidPay.ClaimID))
+	}
+	if got, err := f.s.LeasePaymentByClaimNo(ctx, failedClaim.ClaimNo, 2*time.Minute); err != nil || got == nil {
+		t.Errorf("a retry right after the outcome = %+v, %v; want it taken (the lease ended with the attempt)", got, err)
 	}
 }
 
@@ -660,15 +799,17 @@ func TestFailedPaymentsSince(t *testing.T) {
 }
 
 // What the schema itself holds: a payment's amount is positive, PAID exactly when it has a paid_at, FAILED exactly
-// when it has a failure code, one payment per claim and per reference, and only for a claim that exists. The
-// checks are told apart by name.
+// when it has a failure code, a reference that is exactly "rewards:claim:" and the claim's id (compared as bytes: the
+// collation is ascii_bin, which ignores trailing spaces, so a plain comparison would let one through), one payment per
+// claim, and only for a claim that exists. The checks are told apart by name. leased_until is a nullable DATETIME(6).
 func TestPaymentsSchema(t *testing.T) {
 	f := newPayFixture(t)
 	c1 := sendAs(t, f.s, claimant, "external-certification", "2027-02-01")
 	c2 := sendAs(t, f.s, claimant, "external-certification", "2027-02-02")
-	insert := func(claimID, ref string, amount int, status string, paidAt, code any) error {
+	ref := func(id string) string { return "rewards:claim:" + id }
+	insert := func(claimID, reference string, amount int, status string, paidAt, code any) error {
 		_, err := f.db.Exec(`INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, paid_at, failure_code)
-			VALUES (?, ?, ?, '0xabc', ?, ?, ?)`, claimID, ref, amount, status, paidAt, code)
+			VALUES (?, ?, ?, '0xabc', ?, ?, ?)`, claimID, reference, amount, status, paidAt, code)
 		return err
 	}
 	now := "2027-03-03 10:00:00"
@@ -678,16 +819,20 @@ func TestPaymentsSchema(t *testing.T) {
 		err     func() error
 		refusal string // "" = accepted
 	}{
-		{"zero coins", func() error { return insert(c1.ID, "r-0", 0, "PENDING", nil, nil) }, "ck_payments_amount"},
-		{"PAID without paid_at", func() error { return insert(c1.ID, "r-1", 5, "PAID", nil, nil) }, "ck_payments_paid"},
-		{"PENDING with paid_at", func() error { return insert(c1.ID, "r-2", 5, "PENDING", now, nil) }, "ck_payments_paid"},
-		{"FAILED without a code", func() error { return insert(c1.ID, "r-3", 5, "FAILED", nil, nil) }, "ck_payments_failed"},
-		{"PENDING with a code", func() error { return insert(c1.ID, "r-4", 5, "PENDING", nil, "rejected") }, "ck_payments_failed"},
-		{"a claim that does not exist", func() error { return insert("no-such-claim", "r-5", 5, "PENDING", nil, nil) }, "fk_payments_claim"},
-		{"PENDING", func() error { return insert(c1.ID, "r-6", 5, "PENDING", nil, nil) }, ""},
-		{"a second payment, the claim", func() error { return insert(c1.ID, "r-7", 5, "PENDING", nil, nil) }, "PRIMARY"},
-		{"the same reference", func() error { return insert(c2.ID, "r-6", 5, "PENDING", nil, nil) }, "uq_payments_reference"},
-		{"FAILED with a code, and a reference that differs by case", func() error { return insert(c2.ID, "R-6", 5, "FAILED", nil, "rejected") }, ""},
+		{"zero coins", func() error { return insert(c1.ID, ref(c1.ID), 0, "PENDING", nil, nil) }, "ck_payments_amount"},
+		{"PAID without paid_at", func() error { return insert(c1.ID, ref(c1.ID), 5, "PAID", nil, nil) }, "ck_payments_paid"},
+		{"PENDING with paid_at", func() error { return insert(c1.ID, ref(c1.ID), 5, "PENDING", now, nil) }, "ck_payments_paid"},
+		{"FAILED without a code", func() error { return insert(c1.ID, ref(c1.ID), 5, "FAILED", nil, nil) }, "ck_payments_failed"},
+		{"PENDING with a code", func() error { return insert(c1.ID, ref(c1.ID), 5, "PENDING", nil, "rejected") }, "ck_payments_failed"},
+		{"a claim that does not exist", func() error { return insert("no-such-claim", ref("no-such-claim"), 5, "PENDING", nil, nil) }, "fk_payments_claim"},
+		{"a reference that is not the claim's", func() error { return insert(c1.ID, "r-6", 5, "PENDING", nil, nil) }, "ck_payments_reference"},
+		{"another claim's reference", func() error { return insert(c2.ID, ref(c1.ID), 5, "PENDING", nil, nil) }, "ck_payments_reference"},
+		{"no reference", func() error { return insert(c1.ID, "", 5, "PENDING", nil, nil) }, "ck_payments_reference"},
+		{"the claim's reference in capitals", func() error { return insert(c1.ID, strings.ToUpper(ref(c1.ID)), 5, "PENDING", nil, nil) }, "ck_payments_reference"},
+		{"the claim's reference and a trailing space", func() error { return insert(c1.ID, ref(c1.ID)+" ", 5, "PENDING", nil, nil) }, "ck_payments_reference"},
+		{"PENDING", func() error { return insert(c1.ID, ref(c1.ID), 5, "PENDING", nil, nil) }, ""},
+		{"a second payment, the claim", func() error { return insert(c1.ID, ref(c1.ID), 5, "PENDING", nil, nil) }, "PRIMARY"},
+		{"FAILED with a code, another claim", func() error { return insert(c2.ID, ref(c2.ID), 5, "FAILED", nil, "rejected") }, ""},
 	} {
 		err := tc.err()
 		var me *mysql.MySQLError
@@ -697,5 +842,18 @@ func TestPaymentsSchema(t *testing.T) {
 		case tc.refusal != "" && (!errors.As(err, &me) || !strings.Contains(me.Message, tc.refusal)):
 			t.Errorf("%s: %v, want a refusal by %s", tc.name, err, tc.refusal)
 		}
+	}
+
+	// The lease column: nullable, with microseconds like the other instants, and empty unless a sender holds the row.
+	var colType, nullable string
+	if err := f.db.QueryRow(`SELECT column_type, is_nullable FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND table_name = 'rw_payments' AND column_name = 'leased_until'`).Scan(&colType, &nullable); err != nil {
+		t.Fatalf("leased_until: %v", err)
+	}
+	if colType != "datetime(6)" || nullable != "YES" {
+		t.Errorf("leased_until is %s, nullable %s; want datetime(6), nullable", colType, nullable)
+	}
+	if n := scalar[int](t, f.db, `SELECT COUNT(*) FROM rw_payments WHERE leased_until IS NOT NULL`); n != 0 {
+		t.Errorf("%d rows inserted with no lease have one", n)
 	}
 }

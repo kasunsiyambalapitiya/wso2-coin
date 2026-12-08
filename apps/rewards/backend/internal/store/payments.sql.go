@@ -47,22 +47,23 @@ func (q *Queries) CountPaymentsByStatus(ctx context.Context) ([]CountPaymentsByS
 
 const duePaymentIDs = `-- name: DuePaymentIDs :many
 SELECT claim_id FROM rw_payments
-WHERE status IN ('PENDING', 'FAILED') AND next_attempt_at <= ?
+WHERE status IN ('PENDING', 'FAILED') AND next_attempt_at <= ? AND (leased_until IS NULL OR leased_until <= ?)
 ORDER BY next_attempt_at, claim_id LIMIT ? FOR UPDATE SKIP LOCKED
 `
 
 type DuePaymentIDsParams struct {
-	NextAttemptAt sql.NullTime
-	Limit         int32
+	Now   sql.NullTime
+	Limit int32
 }
 
 // The PENDING or FAILED payments that are due, the one due longest ago first (then by claim id), at most the
-// caller's limit. idx_payments_due (status, next_attempt_at) serves the scan, but with two statuses its order is not
-// the sort's, so the scan locks every due row, not only the limit: SKIP LOCKED then keeps a second claim from
-// waiting or from taking any of them (never a row twice), and the rows past the limit stay due for the next claim.
-// A row with no next_attempt_at is never due.
+// caller's limit: their next_attempt_at (the back-off) has come and no sender holds them (leased_until is empty or
+// has passed). idx_payments_due (status, next_attempt_at) serves the scan, but with two statuses its order is not the
+// sort's, so the scan locks every due row, not only the limit: SKIP LOCKED then keeps a second claim from waiting or
+// from taking any of them (never a row twice), and the rows past the limit stay due for the next claim. A row with no
+// next_attempt_at is never due.
 func (q *Queries) DuePaymentIDs(ctx context.Context, arg DuePaymentIDsParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, duePaymentIDs, arg.NextAttemptAt, arg.Limit)
+	rows, err := q.db.QueryContext(ctx, duePaymentIDs, arg.Now, arg.Now, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +86,7 @@ func (q *Queries) DuePaymentIDs(ctx context.Context, arg DuePaymentIDsParams) ([
 }
 
 const failedPaymentsSince = `-- name: FailedPaymentsSince :many
-SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.leased_until, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
 FROM rw_payments p
 JOIN rw_claims c ON c.id = p.claim_id
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
@@ -119,6 +120,7 @@ func (q *Queries) FailedPaymentsSince(ctx context.Context, failedSince sql.NullT
 			&i.Payment.FailureCode,
 			&i.Payment.Attempts,
 			&i.Payment.NextAttemptAt,
+			&i.Payment.LeasedUntil,
 			&i.Payment.FailedSince,
 			&i.Payment.PaidAt,
 			&i.Payment.CreatedAt,
@@ -172,9 +174,9 @@ func (q *Queries) FailedPaymentsSince(ctx context.Context, failedSince sql.NullT
 const insertPayment = `-- name: InsertPayment :exec
 
 
-INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, created_at, updated_at)
+INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, leased_until, created_at, updated_at)
 VALUES (?, ?, ?, ?, 'PENDING',
-    ?, ?, ?)
+    ?, ?, ?, ?)
 `
 
 type InsertPaymentParams struct {
@@ -183,6 +185,7 @@ type InsertPaymentParams struct {
 	Amount        int32
 	ToAddress     string
 	NextAttemptAt sql.NullTime
+	LeasedUntil   sql.NullTime
 	CreatedAt     time.Time
 }
 
@@ -204,8 +207,10 @@ type InsertPaymentParams struct {
 // Payments (migration 0004): the row an approval writes, the sender's lease and outcomes, and the reads. Every read of
 // a payment is joined to its claim (the claimant, the activity, who approved and when) and to the claim's SUBMITTED
 // event (the claimant's name), as the claim reads are, so one row type shapes them all.
-// Written in the approval's transaction. next_attempt_at is the lease the approval's own attempt holds, so the retry
-// job leaves the row alone while that attempt runs.
+// Written in the approval's transaction. leased_until is the lease the approval's own attempt holds, so the retry job
+// and a retry by hand leave the row alone while that attempt runs. next_attempt_at stays set (the end of that lease), so
+// an approval whose attempt died before it recorded anything is due for the job once the lease has lapsed: a row with
+// no next_attempt_at is never due.
 func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) error {
 	_, err := q.db.ExecContext(ctx, insertPayment,
 		arg.ClaimID,
@@ -213,6 +218,7 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) er
 		arg.Amount,
 		arg.ToAddress,
 		arg.NextAttemptAt,
+		arg.LeasedUntil,
 		arg.CreatedAt,
 		arg.CreatedAt,
 	)
@@ -220,19 +226,20 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) er
 }
 
 const leasePayments = `-- name: LeasePayments :exec
-UPDATE rw_payments SET next_attempt_at = ? WHERE claim_id IN (/*SLICE:claim_ids*/?)
+UPDATE rw_payments SET leased_until = ? WHERE claim_id IN (/*SLICE:claim_ids*/?)
 `
 
 type LeasePaymentsParams struct {
-	NextAttemptAt sql.NullTime
-	ClaimIds      []string
+	LeasedUntil sql.NullTime
+	ClaimIds    []string
 }
 
-// Keeps the claimed rows from the next claim until next_attempt_at. It does not count an attempt: the outcome does.
+// Gives a sender the claimed rows until leased_until: the job's claim and a retry by hand skip them until then. It
+// changes no other column (the back-off stays as it was) and does not count an attempt: the outcome does.
 func (q *Queries) LeasePayments(ctx context.Context, arg LeasePaymentsParams) error {
 	query := leasePayments
 	var queryParams []interface{}
-	queryParams = append(queryParams, arg.NextAttemptAt)
+	queryParams = append(queryParams, arg.LeasedUntil)
 	if len(arg.ClaimIds) > 0 {
 		for _, v := range arg.ClaimIds {
 			queryParams = append(queryParams, v)
@@ -246,7 +253,7 @@ func (q *Queries) LeasePayments(ctx context.Context, arg LeasePaymentsParams) er
 }
 
 const listOpenPayments = `-- name: ListOpenPayments :many
-SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.leased_until, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
 FROM rw_payments p
 JOIN rw_claims c ON c.id = p.claim_id
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
@@ -293,6 +300,7 @@ func (q *Queries) ListOpenPayments(ctx context.Context, arg ListOpenPaymentsPara
 			&i.Payment.FailureCode,
 			&i.Payment.Attempts,
 			&i.Payment.NextAttemptAt,
+			&i.Payment.LeasedUntil,
 			&i.Payment.FailedSince,
 			&i.Payment.PaidAt,
 			&i.Payment.CreatedAt,
@@ -344,7 +352,7 @@ func (q *Queries) ListOpenPayments(ctx context.Context, arg ListOpenPaymentsPara
 }
 
 const listPaidPayments = `-- name: ListPaidPayments :many
-SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.leased_until, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
 FROM rw_payments p
 JOIN rw_claims c ON c.id = p.claim_id
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
@@ -384,6 +392,7 @@ func (q *Queries) ListPaidPayments(ctx context.Context, arg ListPaidPaymentsPara
 			&i.Payment.FailureCode,
 			&i.Payment.Attempts,
 			&i.Payment.NextAttemptAt,
+			&i.Payment.LeasedUntil,
 			&i.Payment.FailedSince,
 			&i.Payment.PaidAt,
 			&i.Payment.CreatedAt,
@@ -435,28 +444,28 @@ func (q *Queries) ListPaidPayments(ctx context.Context, arg ListPaidPaymentsPara
 }
 
 const lockPaymentByClaimNo = `-- name: LockPaymentByClaimNo :one
-SELECT claim_id, status, next_attempt_at FROM rw_payments
+SELECT claim_id, status, leased_until FROM rw_payments
 WHERE claim_id = (SELECT id FROM rw_claims WHERE claim_no = ?) FOR UPDATE
 `
 
 type LockPaymentByClaimNoRow struct {
-	ClaimID       string
-	Status        PaymentStatus
-	NextAttemptAt sql.NullTime
+	ClaimID     string
+	Status      PaymentStatus
+	LeasedUntil sql.NullTime
 }
 
-// The payment of the claim with this number, locked, for a manual retry, with the lease on it (next_attempt_at), which
+// The payment of the claim with this number, locked, for a manual retry, with the lease on it (leased_until), which
 // says whether a sender holds it. The subquery locks nothing: only the payment's row is.
 func (q *Queries) LockPaymentByClaimNo(ctx context.Context, claimNo sql.NullString) (LockPaymentByClaimNoRow, error) {
 	row := q.db.QueryRowContext(ctx, lockPaymentByClaimNo, claimNo)
 	var i LockPaymentByClaimNoRow
-	err := row.Scan(&i.ClaimID, &i.Status, &i.NextAttemptAt)
+	err := row.Scan(&i.ClaimID, &i.Status, &i.LeasedUntil)
 	return i, err
 }
 
 const markPaymentFailed = `-- name: MarkPaymentFailed :execrows
 UPDATE rw_payments SET status = 'FAILED', failure_code = ?, attempts = attempts + 1,
-    next_attempt_at = ?, failed_since = COALESCE(failed_since, ?),
+    next_attempt_at = ?, leased_until = NULL, failed_since = COALESCE(failed_since, ?),
     updated_at = ?
 WHERE claim_id = ? AND status <> 'PAID'
 `
@@ -469,9 +478,10 @@ type MarkPaymentFailedParams struct {
 	ClaimID       string
 }
 
-// An attempt ended without the money moving: FAILED with its code, counted, and the next attempt planned (NULL for
-// none). failed_since keeps the first failure of the run. Never on a PAID row. failed_at and updated_at are the same
-// instant, two names for the reason MarkPaymentPaid gives.
+// An attempt ended without the money moving: FAILED with its code, counted, the lease ended, and the next attempt
+// planned (NULL for none; the back-off is next_attempt_at, never the lease). failed_since keeps the first failure of
+// the run. Never on a PAID row. failed_at and updated_at are the same instant, two names for the reason
+// MarkPaymentPaid gives.
 func (q *Queries) MarkPaymentFailed(ctx context.Context, arg MarkPaymentFailedParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, markPaymentFailed,
 		arg.FailureCode,
@@ -488,7 +498,8 @@ func (q *Queries) MarkPaymentFailed(ctx context.Context, arg MarkPaymentFailedPa
 
 const markPaymentPaid = `-- name: MarkPaymentPaid :execrows
 UPDATE rw_payments SET status = 'PAID', from_address = ?, attempts = attempts + 1,
-    paid_at = ?, failure_code = NULL, next_attempt_at = NULL, failed_since = NULL, updated_at = ?
+    paid_at = ?, failure_code = NULL, next_attempt_at = NULL, leased_until = NULL, failed_since = NULL,
+    updated_at = ?
 WHERE claim_id = ? AND status <> 'PAID'
 `
 
@@ -499,10 +510,10 @@ type MarkPaymentPaidParams struct {
 	ClaimID     string
 }
 
-// The transfer is found, ours or a replay: PAID, counted as one more attempt, with the failure forgotten. Only a
-// row that is not PAID is touched, so a second call (a retry that finds the money already moved) changes nothing,
-// and a late outcome never moves a settled row. paid_at and updated_at are two named arguments, because the columns
-// differ in nullability (one shared name does not compile); the caller gives both the same instant.
+// The transfer is found, ours or a replay: PAID, counted as one more attempt, with the failure forgotten and the
+// lease ended. Only a row that is not PAID is touched, so a second call (a retry that finds the money already moved)
+// changes nothing, and a late outcome never moves a settled row. paid_at and updated_at are two named arguments,
+// because the columns differ in nullability (one shared name does not compile); the caller gives both the same instant.
 func (q *Queries) MarkPaymentPaid(ctx context.Context, arg MarkPaymentPaidParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, markPaymentPaid,
 		arg.FromAddress,
@@ -517,7 +528,7 @@ func (q *Queries) MarkPaymentPaid(ctx context.Context, arg MarkPaymentPaidParams
 }
 
 const paymentsByClaims = `-- name: PaymentsByClaims :many
-SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
+SELECT p.claim_id, p.reference, p.amount, p.to_address, p.from_address, p.status, p.failure_code, p.attempts, p.next_attempt_at, p.leased_until, p.failed_since, p.paid_at, p.created_at, p.updated_at, c.id, c.seq, c.claim_no, c.user_email, c.user_id, c.client_request_id, c.activity_id, c.activity_name, c.category_name, c.subcategory_name, c.coins, c.approver_kind, c.approver_email, c.approver_name, c.house_id, c.house_name, c.event_name, c.event_key, c.date_completed, c.note, c.wallet_address, c.counts_toward_limit, c.organizer_email, c.status, c.decision_reason, c.decided_by_email, c.decided_by_name, c.decided_at, c.version, c.created_at, c.updated_at, e.actor_name AS user_name
 FROM rw_payments p
 JOIN rw_claims c ON c.id = p.claim_id
 LEFT JOIN rw_claim_events e ON e.claim_id = c.id AND e.type = 'SUBMITTED'
@@ -560,6 +571,7 @@ func (q *Queries) PaymentsByClaims(ctx context.Context, claimIds []string) ([]Pa
 			&i.Payment.FailureCode,
 			&i.Payment.Attempts,
 			&i.Payment.NextAttemptAt,
+			&i.Payment.LeasedUntil,
 			&i.Payment.FailedSince,
 			&i.Payment.PaidAt,
 			&i.Payment.CreatedAt,

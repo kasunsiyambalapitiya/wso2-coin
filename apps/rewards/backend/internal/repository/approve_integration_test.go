@@ -85,7 +85,7 @@ func TestApproveWritesPayment(t *testing.T) {
 
 		want := repository.Payment{
 			ClaimID: c.ID, ClaimNo: c.ClaimNo, Reference: "rewards:claim:" + c.ID, ToAddress: "0xAbC1", Amount: c.Coins,
-			Status: repository.PaymentPending, NextAttemptAt: ptr(now.Add(payLease)), CreatedAt: now,
+			Status: repository.PaymentPending, NextAttemptAt: ptr(now.Add(payLease)), LeasedUntil: ptr(now.Add(payLease)), CreatedAt: now,
 			UserEmail: claimant, UserName: "Sam Fernando", ActivityName: c.ActivityName, ApprovedByName: "Nimal Perera", ApprovedAt: now,
 		}
 		if pay == nil || !reflect.DeepEqual(*pay, want) {

@@ -19,11 +19,13 @@
 -- event (the claimant's name), as the claim reads are, so one row type shapes them all.
 
 -- name: InsertPayment :exec
--- Written in the approval's transaction. next_attempt_at is the lease the approval's own attempt holds, so the retry
--- job leaves the row alone while that attempt runs.
-INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, created_at, updated_at)
+-- Written in the approval's transaction. leased_until is the lease the approval's own attempt holds, so the retry job
+-- and a retry by hand leave the row alone while that attempt runs. next_attempt_at stays set (the end of that lease), so
+-- an approval whose attempt died before it recorded anything is due for the job once the lease has lapsed: a row with
+-- no next_attempt_at is never due.
+INSERT INTO rw_payments (claim_id, reference, amount, to_address, status, next_attempt_at, leased_until, created_at, updated_at)
 VALUES (sqlc.arg(claim_id), sqlc.arg(reference), sqlc.arg(amount), sqlc.arg(to_address), 'PENDING',
-    sqlc.arg(next_attempt_at), sqlc.arg(created_at), sqlc.arg(created_at));
+    sqlc.arg(next_attempt_at), sqlc.arg(leased_until), sqlc.arg(created_at), sqlc.arg(created_at));
 
 -- name: PaymentsByClaims :many
 -- The payments of these claims. A claim that has none is not in the result.
@@ -35,39 +37,43 @@ WHERE p.claim_id IN (sqlc.slice('claim_ids'));
 
 -- name: DuePaymentIDs :many
 -- The PENDING or FAILED payments that are due, the one due longest ago first (then by claim id), at most the
--- caller's limit. idx_payments_due (status, next_attempt_at) serves the scan, but with two statuses its order is not
--- the sort's, so the scan locks every due row, not only the limit: SKIP LOCKED then keeps a second claim from
--- waiting or from taking any of them (never a row twice), and the rows past the limit stay due for the next claim.
--- A row with no next_attempt_at is never due.
+-- caller's limit: their next_attempt_at (the back-off) has come and no sender holds them (leased_until is empty or
+-- has passed). idx_payments_due (status, next_attempt_at) serves the scan, but with two statuses its order is not the
+-- sort's, so the scan locks every due row, not only the limit: SKIP LOCKED then keeps a second claim from waiting or
+-- from taking any of them (never a row twice), and the rows past the limit stay due for the next claim. A row with no
+-- next_attempt_at is never due.
 SELECT claim_id FROM rw_payments
-WHERE status IN ('PENDING', 'FAILED') AND next_attempt_at <= ?
+WHERE status IN ('PENDING', 'FAILED') AND next_attempt_at <= sqlc.arg(now) AND (leased_until IS NULL OR leased_until <= sqlc.arg(now))
 ORDER BY next_attempt_at, claim_id LIMIT ? FOR UPDATE SKIP LOCKED;
 
 -- name: LeasePayments :exec
--- Keeps the claimed rows from the next claim until next_attempt_at. It does not count an attempt: the outcome does.
-UPDATE rw_payments SET next_attempt_at = ? WHERE claim_id IN (sqlc.slice('claim_ids'));
+-- Gives a sender the claimed rows until leased_until: the job's claim and a retry by hand skip them until then. It
+-- changes no other column (the back-off stays as it was) and does not count an attempt: the outcome does.
+UPDATE rw_payments SET leased_until = ? WHERE claim_id IN (sqlc.slice('claim_ids'));
 
 -- name: LockPaymentByClaimNo :one
--- The payment of the claim with this number, locked, for a manual retry, with the lease on it (next_attempt_at), which
+-- The payment of the claim with this number, locked, for a manual retry, with the lease on it (leased_until), which
 -- says whether a sender holds it. The subquery locks nothing: only the payment's row is.
-SELECT claim_id, status, next_attempt_at FROM rw_payments
+SELECT claim_id, status, leased_until FROM rw_payments
 WHERE claim_id = (SELECT id FROM rw_claims WHERE claim_no = ?) FOR UPDATE;
 
 -- name: MarkPaymentPaid :execrows
--- The transfer is found, ours or a replay: PAID, counted as one more attempt, with the failure forgotten. Only a
--- row that is not PAID is touched, so a second call (a retry that finds the money already moved) changes nothing,
--- and a late outcome never moves a settled row. paid_at and updated_at are two named arguments, because the columns
--- differ in nullability (one shared name does not compile); the caller gives both the same instant.
+-- The transfer is found, ours or a replay: PAID, counted as one more attempt, with the failure forgotten and the
+-- lease ended. Only a row that is not PAID is touched, so a second call (a retry that finds the money already moved)
+-- changes nothing, and a late outcome never moves a settled row. paid_at and updated_at are two named arguments,
+-- because the columns differ in nullability (one shared name does not compile); the caller gives both the same instant.
 UPDATE rw_payments SET status = 'PAID', from_address = sqlc.narg(from_address), attempts = attempts + 1,
-    paid_at = sqlc.arg(paid_at), failure_code = NULL, next_attempt_at = NULL, failed_since = NULL, updated_at = sqlc.arg(updated_at)
+    paid_at = sqlc.arg(paid_at), failure_code = NULL, next_attempt_at = NULL, leased_until = NULL, failed_since = NULL,
+    updated_at = sqlc.arg(updated_at)
 WHERE claim_id = sqlc.arg(claim_id) AND status <> 'PAID';
 
 -- name: MarkPaymentFailed :execrows
--- An attempt ended without the money moving: FAILED with its code, counted, and the next attempt planned (NULL for
--- none). failed_since keeps the first failure of the run. Never on a PAID row. failed_at and updated_at are the same
--- instant, two names for the reason MarkPaymentPaid gives.
+-- An attempt ended without the money moving: FAILED with its code, counted, the lease ended, and the next attempt
+-- planned (NULL for none; the back-off is next_attempt_at, never the lease). failed_since keeps the first failure of
+-- the run. Never on a PAID row. failed_at and updated_at are the same instant, two names for the reason
+-- MarkPaymentPaid gives.
 UPDATE rw_payments SET status = 'FAILED', failure_code = sqlc.arg(failure_code), attempts = attempts + 1,
-    next_attempt_at = sqlc.narg(next_attempt_at), failed_since = COALESCE(failed_since, sqlc.arg(failed_at)),
+    next_attempt_at = sqlc.narg(next_attempt_at), leased_until = NULL, failed_since = COALESCE(failed_since, sqlc.arg(failed_at)),
     updated_at = sqlc.arg(updated_at)
 WHERE claim_id = sqlc.arg(claim_id) AND status <> 'PAID';
 

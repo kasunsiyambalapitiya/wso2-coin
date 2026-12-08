@@ -21,17 +21,25 @@
 -- claim_id is the claim's id with the claim's collation (ascii_bin): MySQL refuses a foreign key between columns of
 -- different collations (error 3780). reference is what transaction-service is given as the transfer's caller
 -- reference ("rewards:claim:" and the claim id, 50 characters; its pattern allows 66), so one claim can never be paid
--- twice; uq_payments_reference holds that on this side too. amount and to_address are the claim's coins and wallet
--- as they were at the approval (the claim never changes after), and from_address is the treasury wallet the coins
--- left, known once the transfer is found.
--- status is PENDING until the first attempt ends, then PAID or FAILED; a FAILED row is tried again while
--- next_attempt_at is set (NULL means no retry is planned). attempts counts attempts that ended, and next_attempt_at
--- doubles as the lease a sender holds on the row while it works. failure_code is a short code from the code (never
--- the service's answer, which can echo an address) and is set exactly while the row is FAILED
--- (ck_payments_failed); paid_at exactly when it is PAID (ck_payments_paid). failed_since is when the current run of
--- failures began: it is kept across failures and cleared by PAID, and the daily digest reads it.
--- idx_payments_due serves the retry job's claim (PENDING and FAILED rows whose next_attempt_at has come);
--- idx_payments_status_created serves the People Operations list, oldest first or newest first within a status.
+-- twice; uq_payments_reference holds that on this side too, and ck_payments_reference holds that the reference is
+-- the claim's, byte for byte (the columns are ascii_bin, which ignores trailing spaces, so the comparison is made on
+-- binary strings), so a payment can never be stored under another claim's reference or under none. amount and
+-- to_address are the claim's coins and wallet as they were at the approval (the claim never changes after), and
+-- from_address is the treasury wallet the coins left, known once the transfer is found.
+-- status is PENDING until the first attempt ends, then PAID or FAILED; a FAILED row is tried again when
+-- next_attempt_at comes (NULL means no retry is planned). attempts counts attempts that ended. next_attempt_at is only
+-- the back-off, when the row is next due for the retry job. leased_until is only the lease a sender holds on the row
+-- while it works (the approval's own attempt, the retry job, a retry by hand): while it is in the future the job's
+-- claim skips the row and a retry by hand is refused (409 payment_in_progress), whatever the status; an outcome sets it
+-- back to NULL, and a sender that died leaves it to lapse. An inserted row has both set, to the end of the approval's
+-- lease, so an approval whose attempt died before it recorded anything is still picked up by the job.
+-- failure_code is a short code from the code (never the service's answer, which can echo an address) and is set
+-- exactly while the row is FAILED (ck_payments_failed); paid_at exactly when it is PAID (ck_payments_paid).
+-- failed_since is when the current run of failures began: it is kept across failures and cleared by PAID, and the
+-- daily digest reads it.
+-- idx_payments_due serves the retry job's claim (PENDING and FAILED rows whose next_attempt_at has come, then tested
+-- against leased_until); idx_payments_status_created serves the People Operations list, oldest first or newest first
+-- within a status.
 -- The table holds no email column: the claimant is the claim's, and a payment is read joined to its claim.
 
 CREATE TABLE IF NOT EXISTS rw_payments (
@@ -44,6 +52,7 @@ CREATE TABLE IF NOT EXISTS rw_payments (
     failure_code    VARCHAR(40)  CHARACTER SET ascii COLLATE ascii_bin NULL,
     attempts        INT          NOT NULL DEFAULT 0,
     next_attempt_at DATETIME(6)  NULL,
+    leased_until    DATETIME(6)  NULL,
     failed_since    DATETIME(6)  NULL,
     paid_at         DATETIME(6)  NULL,
     created_at      DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
@@ -54,6 +63,7 @@ CREATE TABLE IF NOT EXISTS rw_payments (
     KEY idx_payments_status_created (status, created_at),
     CONSTRAINT fk_payments_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id),
     CONSTRAINT ck_payments_amount CHECK (amount > 0),
+    CONSTRAINT ck_payments_reference CHECK (CAST(reference AS BINARY) = CAST(CONCAT('rewards:claim:', claim_id) AS BINARY)),
     CONSTRAINT ck_payments_paid CHECK ((status = 'PAID') = (paid_at IS NOT NULL)),
     CONSTRAINT ck_payments_failed CHECK ((status = 'FAILED') = (failure_code IS NOT NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

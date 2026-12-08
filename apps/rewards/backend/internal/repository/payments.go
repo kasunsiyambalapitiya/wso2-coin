@@ -39,24 +39,25 @@ const (
 // ErrAlreadyPaid refuses a retry of a payment that was paid (409 already_paid).
 var ErrAlreadyPaid = errors.New("payment already paid")
 
-// ErrPaymentInProgress refuses a retry of a payment a sender holds, whose lease has not ended (409
+// ErrPaymentInProgress refuses a retry of a payment a sender holds, PENDING or FAILED, whose lease has not ended (409
 // payment_in_progress): sending it again now could send the same reference twice at once.
 var ErrPaymentInProgress = errors.New("payment is being sent")
 
 // Payment is the payout of an approved claim, with the claim's own fields the payout and the People Operations list
-// need. Strings are "" for NULL; NextAttemptAt, FailedSince and PaidAt are nil for NULL. Amount and ToAddress are the
-// claim's coins and wallet at the approval; Reference is the transfer's caller reference ("rewards:claim:" and the
-// claim id). FromAddress is the treasury wallet that paid, once it is
-// known. FailureCode is set exactly while Status is FAILED, and it is never what an upstream service answered.
-// Attempts counts the attempts that ended, and NextAttemptAt is when the next one is due, or the end of the lease a
-// sender holds on the row. ApprovedByName and ApprovedAt are the claim's decider and decision time; UserEmail and
-// UserName the claimant's. The address and the names are never logged.
+// need. Strings are "" for NULL; NextAttemptAt, LeasedUntil, FailedSince and PaidAt are nil for NULL. Amount and
+// ToAddress are the claim's coins and wallet at the approval; Reference is the transfer's caller reference
+// ("rewards:claim:" and the claim id). FromAddress is the treasury wallet that paid, once it is known. FailureCode is
+// set exactly while Status is FAILED, and it is never what an upstream service answered. Attempts counts the attempts
+// that ended. NextAttemptAt is only the back-off, when the next attempt is due, and LeasedUntil only the lease: the
+// end of the time a sender holds the row while it works (nil when nobody does, or when an outcome ended it). A lease
+// whose time has passed holds nothing. ApprovedByName and ApprovedAt are the claim's decider and decision time;
+// UserEmail and UserName the claimant's. The address and the names are never logged.
 type Payment struct {
 	ClaimID, ClaimNo, Reference, ToAddress, FromAddress string
 	Amount                                              int
 	Status, FailureCode                                 string
 	Attempts                                            int
-	NextAttemptAt, FailedSince, PaidAt                  *time.Time
+	NextAttemptAt, LeasedUntil, FailedSince, PaidAt     *time.Time
 	CreatedAt                                           time.Time
 
 	UserEmail, UserName, ActivityName, ApprovedByName string
@@ -69,7 +70,8 @@ func paymentFromRow(p store.Payment, c store.Claim, userName sql.NullString) Pay
 	return Payment{
 		ClaimID: p.ClaimID, ClaimNo: c.ClaimNo.String, Reference: p.Reference, ToAddress: p.ToAddress, FromAddress: p.FromAddress.String,
 		Amount: int(p.Amount), Status: string(p.Status), FailureCode: p.FailureCode.String, Attempts: int(p.Attempts),
-		NextAttemptAt: timePtr(p.NextAttemptAt), FailedSince: timePtr(p.FailedSince), PaidAt: timePtr(p.PaidAt), CreatedAt: p.CreatedAt,
+		NextAttemptAt: timePtr(p.NextAttemptAt), LeasedUntil: timePtr(p.LeasedUntil), FailedSince: timePtr(p.FailedSince), PaidAt: timePtr(p.PaidAt),
+		CreatedAt: p.CreatedAt,
 		UserEmail: c.UserEmail, UserName: userName.String, ActivityName: c.ActivityName, ApprovedByName: c.DecidedByName.String,
 		ApprovedAt: c.DecidedAt.Time,
 	}
@@ -141,13 +143,15 @@ func (s *Store) PaymentsForClaims(ctx context.Context, ids []string) (map[string
 	return paymentsByClaims(ctx, s.q, ids)
 }
 
-// DuePayments takes up to limit payments that are due at now, PENDING or FAILED with a next_attempt_at that has come,
-// the one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases them until now + lease in the same
-// transaction, so the work happens outside it. The lease does not count an attempt (an outcome does), and a row
-// whose sender died comes due again when the lease ends. What keeps two replicas from paying one row is the lease
-// and, behind it, the transfer reference, which transaction-service replays. A row with no next_attempt_at is never
-// due. The scan locks every due row (DuePaymentIDs), so a claim that runs while another holds them takes none of
-// them; the rows past the first one's limit come in the next claim.
+// DuePayments takes up to limit payments that are due at now, PENDING or FAILED with a next_attempt_at (the back-off)
+// that has come and no lease in the future (leased_until empty or passed), the one due longest ago first, with FOR
+// UPDATE SKIP LOCKED, and leases them until now + lease in the same transaction, so the work happens outside it. The
+// lease does not count an attempt (an outcome does) and does not move next_attempt_at, and a row whose sender died
+// comes due again when the lease ends. What keeps two replicas from paying one row is the lease and, behind it, the
+// transfer reference, which transaction-service replays. A row with no next_attempt_at is never due. The scan locks
+// every due row (DuePaymentIDs), so a claim that runs while another holds them takes none of them; the rows past the
+// first one's limit come in the next claim. A caller that pays what it takes one by one asks for one row at a time,
+// so each attempt starts with the whole lease.
 func (s *Store) DuePayments(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]Payment, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -156,12 +160,12 @@ func (s *Store) DuePayments(ctx context.Context, now time.Time, limit int, lease
 	var out []Payment
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		out = nil // a deadlock retry starts the claim again
-		ids, err := q.DuePaymentIDs(ctx, store.DuePaymentIDsParams{NextAttemptAt: nullTime(&now), Limit: capInt32(limit)})
+		ids, err := q.DuePaymentIDs(ctx, store.DuePaymentIDsParams{Now: nullTime(&now), Limit: capInt32(limit)})
 		if err != nil || len(ids) == 0 {
 			return err
 		}
 		leased := now.Add(lease)
-		if err := q.LeasePayments(ctx, store.LeasePaymentsParams{NextAttemptAt: nullTime(&leased), ClaimIds: ids}); err != nil {
+		if err := q.LeasePayments(ctx, store.LeasePaymentsParams{LeasedUntil: nullTime(&leased), ClaimIds: ids}); err != nil {
 			return err
 		}
 		byClaim, err := paymentsByClaims(ctx, q, ids)
@@ -173,18 +177,20 @@ func (s *Store) DuePayments(ctx context.Context, now time.Time, limit int, lease
 		}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // LeasePaymentByClaimNo takes the lease on the payment of the claim claimNo for a retry made by hand, until now +
 // lease, and returns it. A claim that does not exist or has no payment is ErrNotFound and a payment that was paid
-// is ErrAlreadyPaid, left as it is. A PENDING payment whose lease has not ended is being sent (by the approval, the
-// retry job or an earlier retry) and is ErrPaymentInProgress, also left as it is; a PENDING one with no lease or a
-// lease that has ended is taken. A FAILED payment is taken whatever its next_attempt_at: the retry job leases a FAILED
-// row it is retrying without changing its status, so a retry cannot tell that lease from a back-off, and one made while
-// the job sends the same payment sends the same reference twice, which transaction-service answers with one move and one
-// replay. The row is locked while it is read and leased, so two retries do not both take it. The lease does not count
-// an attempt.
+// is ErrAlreadyPaid, left as it is. A payment, PENDING or FAILED, whose lease has not ended is being sent (by the
+// approval, the retry job or an earlier retry) and is ErrPaymentInProgress, also left as it is; one with no lease or a
+// lease that has ended is taken, whatever its back-off (next_attempt_at, which the lease does not move). The job
+// leases a FAILED row it is retrying without changing its status, and that lease is leased_until like this one, so a
+// retry made while the job sends the same payment is refused, and so is a second retry. The row is locked while it is
+// read and leased, so two retries do not both take it. The lease does not count an attempt.
 func (s *Store) LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease time.Duration) (*Payment, error) {
 	var out *Payment
 	err := s.inTx(ctx, func(q *store.Queries) error {
@@ -197,11 +203,11 @@ func (s *Store) LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease
 		switch {
 		case row.Status == store.RwPaymentsStatusPAID:
 			return ErrAlreadyPaid
-		case row.Status == store.RwPaymentsStatusPENDING && row.NextAttemptAt.Valid && row.NextAttemptAt.Time.After(now):
+		case row.LeasedUntil.Valid && row.LeasedUntil.Time.After(now):
 			return ErrPaymentInProgress
 		}
 		leased := now.Add(lease)
-		if err := q.LeasePayments(ctx, store.LeasePaymentsParams{NextAttemptAt: nullTime(&leased), ClaimIds: []string{row.ClaimID}}); err != nil {
+		if err := q.LeasePayments(ctx, store.LeasePaymentsParams{LeasedUntil: nullTime(&leased), ClaimIds: []string{row.ClaimID}}); err != nil {
 			return err
 		}
 		out, err = readPayment(ctx, q, row.ClaimID)
@@ -214,7 +220,8 @@ func (s *Store) LeasePaymentByClaimNo(ctx context.Context, claimNo string, lease
 }
 
 // MarkPaid settles the payment of claimID as paid from the treasury wallet fromAddress ("" when it is not known):
-// one more attempt, PAID, the time it was paid, and the failure, the next attempt and failed_since forgotten.
+// one more attempt, PAID, the time it was paid, the lease ended, and the failure, the next attempt and failed_since
+// forgotten.
 // It touches a row that is not PAID and nothing else, so a second call, or a replica whose lease ran out finishing
 // a transfer another replica already settled, changes nothing and gets the row as it is. An unknown claim is
 // ErrNotFound. It returns the payment as it reads afterwards.
@@ -265,8 +272,8 @@ func firstName(full string) string {
 	return ""
 }
 
-// MarkFailed settles an attempt that did not move the money: one more attempt, FAILED with code, and the next
-// attempt at next (nil for none: only a person retries it). failed_since is kept from the first failure of the run,
+// MarkFailed settles an attempt that did not move the money: one more attempt, FAILED with code, the lease ended, and
+// the next attempt at next (nil for none: only a person retries it; the back-off is next_attempt_at only). failed_since is kept from the first failure of the run,
 // or set now when there was none. It never touches a PAID row, so a failure that arrives after the payment changes
 // nothing and gets the row as it is. code is the short code the payout chose, never an upstream answer, and is
 // required: a FAILED row always says why. An unknown claim is ErrNotFound. It returns the payment as it reads
