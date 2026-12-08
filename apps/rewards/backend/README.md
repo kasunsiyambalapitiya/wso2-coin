@@ -182,7 +182,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` | No | `60s` | HTTP server read timeout |
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
-| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call; the email client's timeout is this or 30 seconds, whichever is less (a send must end inside the last minute of the outbox lease) |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
 | `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on) and the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set). Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
@@ -484,10 +484,11 @@ unknown template, a payload that is not JSON) is `FAILED` at once. No send start
 batch that runs long (a slow email service) does not reach the time its rows can be claimed again. A run that ends
 early, for that reason, because the server is shutting down or because the database fails, hands back every row it did
 not try, in one statement, with the attempt the lease counted returned, and they come due at once. A send that the
-shutdown cut off was not refused by the email service, so it is not a try either and goes back with them. The log
-lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and `outbox_failed`, which also carry
-`err`, the reason kept on the row; and `outbox_lease_nearly_over` and `outbox_run_cancelled`, which carry `left`, the
-number of rows it did not start. Nothing else.
+shutdown cut off was not refused by the email service, so it is not a try either and goes back with them. The email
+client's own timeout is `UPSTREAM_TIMEOUT` but at most 30 seconds, so a send ends inside that last minute whatever
+`UPSTREAM_TIMEOUT` says. The log lines carry the outbox id and the template: `outbox_sent`; `outbox_send_retry` and
+`outbox_failed`, which also carry `err`, the reason kept on the row; and `outbox_lease_nearly_over` and
+`outbox_run_cancelled`, which carry `left`, the number of rows it did not start. Nothing else.
 
 ### email_outbox_retention
 

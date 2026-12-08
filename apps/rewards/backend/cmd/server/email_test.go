@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
@@ -104,6 +105,68 @@ func TestNewEmailOn(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "not configured") {
 		t.Errorf("email is set up, yet startup said it is not: %s", logs.String())
+	}
+}
+
+// The email client's timeout is UPSTREAM_TIMEOUT, but never more than 30 s: the outbox stops starting sends a
+// minute before its lease ends, which only holds while a send ends inside that minute, and UPSTREAM_TIMEOUT has no
+// upper bound.
+func TestEmailTimeoutIsCappedBelowTheOutboxLeaseMargin(t *testing.T) {
+	for name, tc := range map[string]struct{ upstream, want time.Duration }{
+		"the default":        {25 * time.Second, 25 * time.Second},
+		"under the cap":      {5 * time.Second, 5 * time.Second},
+		"at the cap":         {30 * time.Second, 30 * time.Second},
+		"over the cap":       {90 * time.Second, 30 * time.Second},
+		"far over the cap":   {time.Hour, 30 * time.Second},
+		"zero is the client": {0, 0}, // the client's own default (25 s) applies to zero and below
+	} {
+		if got := emailTimeout(tc.upstream); got != tc.want {
+			t.Errorf("%s: emailTimeout(%v) = %v, want %v", name, tc.upstream, got, tc.want)
+		}
+	}
+	if emailTimeoutCap >= time.Minute {
+		t.Errorf("the cap %v is not under the outbox's 1 minute lease margin", emailTimeoutCap)
+	}
+}
+
+// newEmail gives the client the capped timeout, not UPSTREAM_TIMEOUT as it is: with a large UPSTREAM_TIMEOUT a send
+// to a service that does not answer is cut off at the cap (lowered here so the test does not wait 30 s).
+func TestNewEmailClientTimeoutIsTheCap(t *testing.T) {
+	prev := emailTimeoutCap
+	emailTimeoutCap = 100 * time.Millisecond
+	t.Cleanup(func() { emailTimeoutCap = prev })
+	logs := new(bytes.Buffer)
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
+
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":3600}`))
+	})
+	mux.HandleFunc("POST /send-email", func(http.ResponseWriter, *http.Request) { <-release }) // never answers
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() { close(release); srv.Close() })
+
+	cfg := &Config{
+		Email:            upstreamConfig{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "cid", ClientSecret: "secret"},
+		EmailFromAddress: "rewards@wso2.com",
+		UpstreamTimeout:  10 * time.Minute,
+	}
+	sender, _ := newEmail(cfg, &switchStub{})
+	// The context ends the call after 10 s, so that a client that kept UPSTREAM_TIMEOUT fails this test instead of
+	// hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	begun := time.Now()
+	err := sender.SendEmail(ctx, []string{"lead@wso2.com"}, nil, nil, nil, "Subject", "<p>Hi</p>", nil)
+	if err == nil {
+		t.Fatal("SendEmail = nil, want the timeout")
+	}
+	if took := time.Since(begun); took > 5*time.Second {
+		t.Fatalf("SendEmail took %v with UPSTREAM_TIMEOUT=10m, want it cut off at the cap", took)
 	}
 }
 

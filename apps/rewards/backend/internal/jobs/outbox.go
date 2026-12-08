@@ -32,8 +32,9 @@ var retryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minut
 
 const (
 	// outboxLeaseMargin is how long before its lease ends a batch stops starting sends: a send that begins later
-	// could still be going when another replica takes the row. It is longer than the email client's own timeout
-	// at its default (UPSTREAM_TIMEOUT, 25 s), so the send in flight at the cut has finished by then.
+	// could still be going when another replica takes the row. It is longer than the email client's own timeout,
+	// which is UPSTREAM_TIMEOUT capped at 30 s (emailTimeout in cmd/server), so the send in flight at the cut has
+	// finished by then.
 	outboxLeaseMargin = time.Minute
 
 	// markTimeout bounds each write of the outbox's outcomes: the mark of a delivered email SENT, the retry or the

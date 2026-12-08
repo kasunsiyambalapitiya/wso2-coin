@@ -118,11 +118,13 @@ user assertion in the request context so slog and the clients never import Gin.
   (`ReleaseEmails`, from a deferred call in `Outbox.Run`: attempt returned, due at once); only a made send uses a
   try, and a send that failed because the run's context is done was cut off, so it goes back too. The outcome writes
   (SENT, retry, FAILED) and the hand-back run on a context of their own (`WithoutCancel` + `markTimeout`), so a
-  cancelled run still lands them. The three outcome queries change a PENDING row only, so a late outcome never moves
-  a SENT or FAILED row. A FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list
-  member who sends a People Operations or House claim that is routed to their own list gets its `claim_waiting`
-  email: the backend cannot list a group's members, so it cannot leave them out. M8 still holds, since the queues
-  and the decisions exclude a person's own claim. A new template is a file in `internal/notifications/templates`, a name in `loadTemplates`, a
+  cancelled run still lands them. The email client's timeout is `min(UPSTREAM_TIMEOUT, 30 s)` (`emailTimeout` in
+  `cmd/server`), under `outboxLeaseMargin`, so the send in flight at the lease cut has ended by the end of the
+  lease. The three outcome queries change a PENDING row only, so a late outcome never moves a SENT or FAILED row. A
+  FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member who sends a People
+  Operations or House claim that is routed to their own list gets its `claim_waiting` email: the backend cannot list
+  a group's members, so it cannot leave them out. M8 still holds, since the queues and the decisions exclude a
+  person's own claim. A new template is a file in `internal/notifications/templates`, a name in `loadTemplates`, a
   payload type and a case in `notifications.Render`.
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
