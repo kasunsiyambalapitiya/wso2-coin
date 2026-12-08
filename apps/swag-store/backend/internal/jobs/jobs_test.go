@@ -156,10 +156,24 @@ type fakeOutbox struct {
 	beforeWrite    func()
 
 	writes int // every EmailSent, EmailRetry, EmailFailed and ReleaseEmails call, whatever it answered
+
+	// A store that fails: the claim fails with claimErr; EmailSent, EmailRetry and EmailFailed fail with marked, for
+	// the row markedID only (0 for every row).
+	claimErr error
+	marked   error
+	markedID int64
 }
 
 func (f *fakeOutbox) ClaimDueEmails(context.Context) ([]repository.OutboxEmail, error) {
-	return f.emails, nil
+	return f.emails, f.claimErr
+}
+
+// markFails is the store error an outcome write for row id meets, if any.
+func (f *fakeOutbox) markFails(id int64) error {
+	if f.marked != nil && (f.markedID == 0 || f.markedID == id) {
+		return f.marked
+	}
+	return nil
 }
 func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
 	f.writes++
@@ -168,6 +182,9 @@ func (f *fakeOutbox) EmailSent(ctx context.Context, id int64) error {
 	}
 	if d, ok := ctx.Deadline(); ok {
 		f.sentTimeout = time.Until(d)
+	}
+	if err := f.markFails(id); err != nil {
+		return err
 	}
 	f.sent = append(f.sent, id)
 	return nil
@@ -189,12 +206,18 @@ func (f *fakeOutbox) EmailRetry(ctx context.Context, id int64, next time.Time, r
 	if err := f.outcomeContext(ctx); err != nil {
 		return err
 	}
+	if err := f.markFails(id); err != nil {
+		return err
+	}
 	f.retry[id] = next
 	f.reasons = append(f.reasons, reason)
 	return nil
 }
 func (f *fakeOutbox) EmailFailed(ctx context.Context, id int64, reason string) error {
 	if err := f.outcomeContext(ctx); err != nil {
+		return err
+	}
+	if err := f.markFails(id); err != nil {
 		return err
 	}
 	f.failed = append(f.failed, id)
@@ -845,10 +868,78 @@ func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
 	}
 }
 
+// A store error ends the run, and the run hands back every row it did not try, as it does when it stops for the lease
+// or for a shutdown: the lease counted a try for each, and a row that waits out its lease for a failed write of
+// another row would lose a try without a send. The rows tried before the error (and the row whose own write failed,
+// which was tried) are not handed back. The error is the run's, joined with a failed hand-back's if there is one.
+func TestOutboxRunStoreErrorHandsBackTheRowsLeft(t *testing.T) {
+	captureLogs(t)
+	boom, releaseBoom := errors.New("db down"), errors.New("db still down")
+	for name, tc := range map[string]struct {
+		template string
+		send     func(n int) error // the error of the nth send; nil for all that go through
+		attempts int
+	}{
+		"the mark of a sent email": {notifications.TemplateOrderConfirmed, nil, 0},
+		"a retry":                  {notifications.TemplateOrderConfirmed, func(n int) error { return apierror.New(503, nil) }, 0},
+		"a failure":                {notifications.TemplateOrderConfirmed, func(n int) error { return apierror.New(400, nil) }, len(retryBackoff)},
+		"a render failure":         {"nope", nil, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			emails := queuedEmails(5)
+			emails[2].Template, emails[2].Attempts = tc.template, tc.attempts
+			store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails, marked: boom, markedID: 3}
+			sender := &fakeSender{failWith: func(n int) error {
+				if n == 3 && tc.send != nil {
+					return tc.send(n)
+				}
+				return nil
+			}}
+			o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+			o.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+			err := o.Run(context.Background())
+			if !errors.Is(err, boom) {
+				t.Fatalf("Run = %v, want the store error", err)
+			}
+			if errors.Is(err, releaseBoom) {
+				t.Fatalf("Run = %v, but the hand-back did not fail", err)
+			}
+			// Rows 1 and 2 were tried and settled; row 3 was tried (or failed) and its write failed; 4 and 5 were not.
+			if want := []int64{4, 5}; store.releases != 1 || !slices.Equal(store.released, want) {
+				t.Fatalf("handed back %v in %d call(s), want %v in one: the rows after the error, none of the tried", store.released, store.releases, want)
+			}
+			if !store.releasedLease.Equal(claimedLease) {
+				t.Fatalf("the hand-back named the lease %v, want %v", store.releasedLease, claimedLease)
+			}
+			if store.releaseTimeout <= 0 || store.releaseTimeout > markTimeout {
+				t.Fatalf("the hand-back had %v left, want a timeout of its own of at most %v", store.releaseTimeout, markTimeout)
+			}
+			if len(sender.sent) > 3 {
+				t.Fatalf("%d sends, want at most 3: nothing starts after the error", len(sender.sent))
+			}
+		})
+	}
+
+	// A hand-back that fails too: both errors are the run's.
+	store := &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3), marked: boom, markedID: 1, releaseErr: releaseBoom}
+	o := NewOutbox(store, &fakeSender{}, notifications.Common{StoreURL: "https://one.example"}, "")
+	if err := o.Run(context.Background()); !errors.Is(err, boom) || !errors.Is(err, releaseBoom) {
+		t.Fatalf("Run = %v, want the store error joined with the failed hand-back's", err)
+	}
+
+	// A claim that fails leased nothing: there is nothing to hand back.
+	store = &fakeOutbox{retry: map[int64]time.Time{}, emails: queuedEmails(3), claimErr: boom}
+	sender := &fakeSender{}
+	o = NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+	if err := o.Run(context.Background()); !errors.Is(err, boom) || store.releases != 0 || len(sender.sent) != 0 {
+		t.Fatalf("Run = %v, %d hand-backs, sent %v; want the claim's error, no hand-back and nothing sent", err, store.releases, sender.sent)
+	}
+}
+
 // The grace is sized for two writes (TestStopGraceCoversTheWholeFinalisation), so a cancelled run must not land a third:
 // however the cancellation comes (during a send that went through, during one that failed, at the write of a render
-// failure, or cutting a send off), it lands at most one outcome and then the hand-back of the rows left, and the
-// rows after the cancellation are neither sent nor written.
+// failure, cutting a send off, or an outcome write that fails), it lands at most one outcome and then the hand-back of
+// the rows left, and the rows after the cancellation are neither sent nor written.
 func TestCancelledOutboxRunLandsAtMostTwoWrites(t *testing.T) {
 	captureLogs(t)
 	for name, tc := range map[string]struct {
@@ -856,20 +947,22 @@ func TestCancelledOutboxRunLandsAtMostTwoWrites(t *testing.T) {
 		sender   func(cancel context.CancelFunc) *fakeSender
 		onWrite  bool // the run is cancelled as the first write starts, not during the send
 		want     int
+		storeErr error // the first outcome write fails with this
 	}{
-		"a send that went through": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender { return &fakeSender{onSend: cancel} }, false, 2},
+		"a send that went through":                   {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender { return &fakeSender{onSend: cancel} }, false, 2, nil},
+		"a send that went through, its mark failing": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender { return &fakeSender{onSend: cancel} }, false, 2, errors.New("db down")},
 		"a send that failed": {notifications.TemplateOrderConfirmed, func(context.CancelFunc) *fakeSender {
 			return &fakeSender{err: apierror.New(503, nil)}
-		}, true, 2},
-		"an email that cannot be rendered": {"nope", func(context.CancelFunc) *fakeSender { return &fakeSender{} }, true, 2},
+		}, true, 2, nil},
+		"an email that cannot be rendered": {"nope", func(context.CancelFunc) *fakeSender { return &fakeSender{} }, true, 2, nil},
 		"a send cut off": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender {
 			return &fakeSender{onSend: cancel, err: fmt.Errorf("send: %w", context.Canceled)}
-		}, false, 1},
+		}, false, 1, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			emails := queuedEmails(6)
 			emails[0].Template = tc.template
-			store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails}
+			store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails, marked: tc.storeErr}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if tc.onWrite {
@@ -878,8 +971,8 @@ func TestCancelledOutboxRunLandsAtMostTwoWrites(t *testing.T) {
 			sender := tc.sender(cancel)
 			o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
 			o.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
-			if err := o.Run(ctx); err != nil {
-				t.Fatal(err)
+			if err := o.Run(ctx); !errors.Is(err, tc.storeErr) {
+				t.Fatalf("Run = %v, want %v", err, tc.storeErr)
 			}
 			if store.writes != tc.want {
 				t.Fatalf("%d writes after the cancellation, want %d", store.writes, tc.want)

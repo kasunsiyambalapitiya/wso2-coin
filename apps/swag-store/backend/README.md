@@ -66,7 +66,9 @@ them one at a time.
   30 min, 2 h and 12 h; the sixth failure is final. No send starts in the last minute of the lease: the rows
   the run did not reach are handed back at once with the try the lease counted, so a slow or hung
   email-service cannot spend the tries of emails that were never sent. A send that the shutdown cut off is not
-  a try either: it is handed back with the rows after it, and no retry is written for it. A send takes at
+  a try either: it is handed back with the rows after it, and no retry is written for it. A store error ends
+  the run the same way: the rows it had not tried are handed back, with their tries as they were, and the
+  error is still the run's. A send takes at
   most 30 s: the email client's timeout is `UPSTREAM_TIMEOUT` but never more than 30 s, which keeps it inside
   that last minute whatever `UPSTREAM_TIMEOUT` says.
 - **Late outcomes.** Sent, retry and failed change a `PENDING` row only, so a replica whose lease ran out

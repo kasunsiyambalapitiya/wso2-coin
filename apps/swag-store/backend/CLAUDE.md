@@ -30,8 +30,10 @@ request context so slog and the clients never import Gin.
 - **The outbox is at-least-once.** `Outbox.Run` writes every outcome on a context of its own (`write`, with
   `markTimeout`, 5 s): the mark SENT, the retry, the failure and the hand-back, so a cancelled run still
   records a delivery or a failed try. A send that fails because the run's context is done was cut off, not
-  refused: it is handed back with the rest, its try unchanged, never retried or failed. A cancelled run lands
-  at most two writes in a row (an outcome, then the hand-back), and `Runner.Stop` waits `stopGrace` (two mark
+  refused: it is handed back with the rest, its try unchanged, never retried or failed. One deferred hand-back
+  on every exit after the claim (the lease running out, a cancellation, a store error) gives back every row the
+  run did not try, on its own context, and its error is joined to the run's. A cancelled run lands at most two
+  writes in a row (an outcome, then the hand-back), and `Runner.Stop` waits `stopGrace` (two mark
   timeouts plus 1 s, 11 s) after cancelling the runs, which with the 15 s drain stays under the pod's 30 s (tests
   hold both). `main.go` closes the databases only after `Stop`: keep that order. A replica that dies before the
   mark sends the email again after the lease.
