@@ -46,6 +46,13 @@ Walk this against the diff before every commit and PR. Call out anything that ma
       body in a log line: the outbox job logs the id and the template.
 - [ ] Every new email column has its lower-case CHECK (`ck_<table>_<column>_lower`) and a row in
       `TestStoredEmailsAreLowerCase`.
+- [ ] No transfer without a stored reference: every transfer carries `payout.Reference(claimID)`, one per claim, and
+      every attempt after the first looks the reference up before it sends. A payment error never undoes an approval
+      (`Approve` logs it through `LogSafe` and answers 200).
+- [ ] No wallet address or balance in a log line, in `payout`, `TreasuryGuard` or the payments handler: the claim
+      number, the result, the attempt and the failure code only.
+- [ ] `FAILED` is never shown to an employee (a claim's `payment` is `PENDING` or `PAID`), and no failure code, wallet,
+      reference or attempt count is in an employee's claim body.
 - [ ] Every catalog write (create, edit, move, retire, restore, delete) goes through `catalogTx` or `categorySetTx`: it
       takes its locks in the order of `catalog_admin_lock.go` (category lock, parent row, siblings, item row), checks
       the version, writes and audits in one transaction. A write that skips the audit, edits or deletes an audit row,

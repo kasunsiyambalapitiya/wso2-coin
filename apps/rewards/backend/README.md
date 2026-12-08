@@ -384,6 +384,14 @@ at the first payment and every 10 minutes after, and again 30 seconds after a fa
 the pinned one (`ok`). `/health/dependencies` shows the state as `treasury`: `ok`, `unknown` (not checked yet),
 `mismatch` (another wallet) or `error` (the check failed); the last three make it a 503, as the Swag Store's does.
 
+**Treasury setup (once per environment, outside this code).** Rewards has its own OAuth client and master wallet in
+transaction-service, set up as the Swag Store's treasury is: a wallet created in the WSO2 Wallet app, a
+`client_master_wallet` row in transaction-service that maps Rewards' client id to that wallet, and the wallet's address
+pinned here as `REWARDS_TREASURY_WALLET_ADDRESS`. Someone must fund the wallet before the first approval (who and with
+how much is for People Operations to decide); `GET /admin/treasury` shows its balance and `REWARDS_TREASURY_LOW_BALANCE`
+sets when the page warns that it is low. Payout also needs transaction-service with transfer references (wso2-coin #56)
+merged and deployed: without it a transfer is not idempotent on its reference. See "Deployment and open items".
+
 A payment is one attempt at a time: the transfer (`POST /wallets/master/transfer`) carries the reference
 `rewards:claim:` and the claim's id (one per claim, 50 characters), which transaction-service records, so a repeat of the
 same transfer is answered as a replay and coins never move twice. The first attempt sends the transfer; every attempt
@@ -410,6 +418,15 @@ same reference twice, and the second is a replay. `GET /admin/treasury` shows th
 `REWARDS_TREASURY_LOW_BALANCE`; always false for 0), and `pinState` (the guard's state). The balance is returned only while the guard is `ok`
 and transaction-service reports the pinned wallet; if it reports another one, `pinState` is `mismatch` and there is no balance. The page's
 routes are `permPeopleOps`; the retry shares the `admin` bucket. The email link to the page is `/people-ops/rewards/payments`.
+
+**Locally.** Run `make fakes` and the server with the treasury pin of the fakes (`.env.example` sets it), as in the Developer
+guide. Send a claim as `you@wso2.com`, approve it as `lead.manager@wso2.com` (Roles section): the answer's `payment` is `PAID`,
+and `GET http://127.0.0.1:8081/sent` holds `claim_waiting` and `claim_paid` once the outbox job has run (up to 15 seconds; email
+needs `EMAIL_BASE_URL`, `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL`). To see a failure, `PUT http://127.0.0.1:8081/fake/treasury-balance`
+with `{"balance":"1"}` and approve another claim: its `payment` is `PENDING` for the employee, and for People Operations
+(`AUTH_PEOPLE_OPS_GROUPS` and a token with that group) `GET /admin/payments` shows it `FAILED` with `insufficient_funds`. Put the
+balance back (`{"balance":"5000"}`) and `POST /admin/payments/{claimNo}/retry` pays it (`PAID`); a second retry is 409
+`already_paid`.
 
 ### The local fakes
 
@@ -683,7 +700,7 @@ first deploy, and again for each environment:
   (409 `activity_inactive`, as when a catalog delete races a first claim for the same activity) from any other foreign
   key failure: without it MySQL leaves the constraint name out of the error, the send cannot recognise the foreign key
   and the answer is a 500. The grants of each environment have not been checked: confirm them (`SHOW GRANTS`) before the
-  first catalog write or send there. The email outbox's grants are under Email. `make seed` is for a new, empty
+  first catalog write or send there. The email outbox's grants are under Email and the payments' (`rw_payments`) under Payout. `make seed` is for a new, empty
   database only; on one that already has a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
@@ -713,12 +730,17 @@ first deploy, and again for each environment:
   Without `EMAIL_BASE_URL` the service runs with email off (see Emails).
 - **Payout (once per environment).** Run `make migrate` before the deploy: `0004` creates `rw_payments`. The service's
   database user needs `SELECT`, `INSERT` and `UPDATE` on `rw_payments` (an approval inserts the payment and the payout
-  updates it; nothing deletes one), or an approval is a 500 and a payment is never recorded as paid. Set
-  `REWARDS_TREASURY_WALLET_ADDRESS` to Rewards' master wallet and `REWARDS_TREASURY_LOW_BALANCE`; the service refuses to
-  start without the address. The payments page, the retry job and the digest need no more than the table (`SELECT` and `UPDATE`); the paid email needs `INSERT` on `rw_email_outbox`, which the email setup above already gives. **Payout requires transaction-service with transfer references (wso2-coin #56) merged and
-  deployed**: without it a transfer is not idempotent on its reference, so deploy this only after it. The shared OAuth2
-  app must be Rewards' own client for the master wallet, and `GET /health/dependencies` must say `treasury: ok` before
-  the first approval; `mismatch` means the address is not the wallet transaction-service maps to Rewards.
+  updates it; nothing deletes one), or an approval is a 500 and a payment is never recorded as paid. The payments page,
+  the retry job and the digest need no more than that (`SELECT` and `UPDATE`); the paid email needs `INSERT` on
+  `rw_email_outbox`, which the email setup above already gives. Confirm the grants (`SHOW GRANTS`) in each environment
+  before the first approval there.
+  **Treasury.** Create Rewards' master wallet in the WSO2 Wallet app, add the `client_master_wallet` row in
+  transaction-service that maps the client id of Rewards' OAuth2 app (`OAUTH2_CLIENT_ID`) to it, and fund it. Set
+  `REWARDS_TREASURY_WALLET_ADDRESS` to that wallet's address (the pin; the service refuses to start without it) and
+  `REWARDS_TREASURY_LOW_BALANCE`. `GET /health/dependencies` must say `treasury: ok` before the first approval:
+  `mismatch` means the address is not the wallet transaction-service maps to Rewards' client, and the payments wait.
+  **Payout requires transaction-service with transfer references (wso2-coin #56) merged and deployed**: without it a
+  transfer is not idempotent on its reference, so deploy this only after it.
 - **Unknown `managerEmail`.** A Lead activity looks up the claimant's lead by `managerEmail`. No `managerEmail`, the
   claimant's own email, one HR does not know, or a lead whose HR status is not `Active` or `Marked leaver` (a lead
   who has left) refuses the claim with 409 `no_lead` (nothing is stored; the employee asks People Operations to

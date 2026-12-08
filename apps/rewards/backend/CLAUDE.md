@@ -4,7 +4,7 @@ Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infra
 (`middleware`, `reqctx`, `apierror`, `httpsec`, `migrate`, `testdb`, `dbconn`) are copies of the Swag Store
 backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
-`Wallets`, `Treasury`, `Health`, its own `Transfer` and `MasterBalance`, and the employee queries only); a fix to
+`Wallets`, `Treasury`, `Health`, its own `Transfer`, `Transaction` and `MasterBalance`, and the employee queries only); a fix to
 their shared code (token, GraphQL, cache) goes in both. `payout.TreasuryGuard` is a copy of the Swag Store's
 `checkout/treasury.go`, with its logs changed to `LogSafe` and no wallet address. The
 organizer search's `hr.Directory` is ported from the wallet backend's `internal/people`.
@@ -131,7 +131,8 @@ user assertion in the request context so slog and the clients never import Gin.
   batch for `payout.Lease`, 2 minutes, and pays one after another, so a larger batch could outlive it). People Operations'
   retry by hand (`PaymentsHandler.Retry`, `LeasePaymentByClaimNo`) takes a FAILED payment or a PENDING one whose lease
   has ended; a PENDING payment still under a lease is `ErrPaymentInProgress` (409 `payment_in_progress`). `MarkPaid`
-  queues the `claim_paid` email in its own transaction only when it changed the row.
+  queues the `claim_paid` email in the same transaction as the `PAID` update, only when that call changed the row, so
+  the email exists exactly when the payment was recorded and never twice. Never undo an approval for a payment error.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
 - **Jobs.** Five jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
