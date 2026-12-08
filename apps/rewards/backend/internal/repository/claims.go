@@ -41,6 +41,10 @@ var (
 	ErrEvidenceNotUsable = errors.New("evidence not usable")
 	// ErrActivityInactive: the activity was retired, or deleted while the claim was being sent (409 activity_inactive).
 	ErrActivityInactive = errors.New("activity inactive")
+	// ErrActivityChanged: the activity's yearly limit or hackathon switch changed between the service's read and the
+	// send transaction (409 activity_changed). The claim was checked under the old rules, so it is refused whole and
+	// nothing is stored; sent again, it is checked under the new ones.
+	ErrActivityChanged = errors.New("activity changed")
 	// ErrDuplicateRequest: the caller already has a claim with this clientRequestId, which a parallel send of the
 	// same request committed first. The caller reads that claim (ClaimByRequest) and replays it.
 	ErrDuplicateRequest = errors.New("a claim with this request id exists")
@@ -178,22 +182,28 @@ type Claim struct {
 
 // InsertClaim stores a checked claim in one transaction (backend-spec §8.1 step 8), in this order:
 //
-//  1. lock the uploads named in evidenceIDs; each must be the caller's, unattached and younger than orphanTTL,
+//  1. read the activity again under a shared lock (lockActivity): it is ErrActivityInactive when it was retired or
+//     deleted since the caller read it, and ErrActivityChanged when its yearly limit or its hackathon group is no
+//     longer the one n was checked under;
+//  2. lock the uploads named in evidenceIDs; each must be the caller's, unattached and younger than orphanTTL,
 //     else ErrEvidenceNotUsable;
-//  2. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
-//  3. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
+//  3. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
+//  4. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
 //     ErrDuplicateRequest;
-//  4. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
+//  5. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
 //     address is skipped, with a warning once the claim is stored, so the email can never fail the send);
-//  5. insert the links, attach the uploads and write the SUBMITTED event;
-//  6. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
+//  6. insert the links, attach the uploads and write the SUBMITTED event;
+//  7. with an event group, insert the hackathon name key; a clash on its primary key is ErrEventClaimed with the
 //     number of the claim that holds the name.
 //
-// An activity deleted since the caller read it fails a foreign key (MySQL 1452) in step 2 or 3, told by the name of
-// the constraint (fk_claim_quota_activity, fk_claims_activity), and is ErrActivityInactive; any other foreign key
-// violation is an ordinary error. Any refusal rolls everything back, the queued email included, so the uploads stay
-// usable for a corrected send and nobody is emailed about a claim that does not exist. The claim is read back in the
-// same transaction, with its links, files and history.
+// The caller read the activity before the transaction, and a retire, an edit or a delete can commit in between. Step 1
+// is what keeps a send from landing on a retired activity, or under a limit or a hackathon rule that was changed after
+// the caller checked it: those writes take the row's exclusive lock, so each is before the send (seen by step 1) or
+// waits for it. A delete that gets in first leaves no row; the foreign keys of steps 3 and 4 (fk_claim_quota_activity,
+// fk_claims_activity, MySQL 1452) stay as the last guard and are ErrActivityInactive too, told by the name of the
+// constraint; any other foreign key violation is an ordinary error. Any refusal rolls everything back, the queued
+// email included, so the uploads stay usable for a corrected send and nobody is emailed about a claim that does not
+// exist. The claim is read back in the same transaction, with its links, files and history.
 func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
 	if (n.EventGroup == "") != (n.EventKey == "") {
 		return nil, errors.New("repository: a claim has an event key exactly when its activity has an event group")
@@ -204,6 +214,9 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		skipped = "" // a deadlock retry starts again
 		now := s.now().UTC()
+		if err := lockActivity(ctx, q, n); err != nil {
+			return err
+		}
 		if err := lockUploads(ctx, q, n.UserEmail, evidenceIDs, now.Add(-orphanTTL)); err != nil {
 			return err
 		}
@@ -253,11 +266,11 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		return err
 	})
 	if activityGone(err) {
-		// The activity was deleted between the read that checked it and this transaction (a delete is allowed only
-		// for an activity no claim used, and holds the activity's row lock while it checks). The foreign key fires in
-		// the quota upsert for a limited activity and in the claim insert for any other, so the whole transaction's
-		// error is read, not one statement's, and told by the constraint's name: another foreign key violation is
-		// not this. Nothing is left behind: the transaction rolled back.
+		// The activity was deleted after lockActivity found it: not possible while its shared lock is held, so this
+		// is the last guard. The foreign key fires in the quota upsert for a limited activity and in the claim insert
+		// for any other, so the whole transaction's error is read, not one statement's, and told by the
+		// constraint's name: another foreign key violation is not this. Nothing is left behind: the transaction
+		// rolled back.
 		return nil, ErrActivityInactive
 	}
 	if err != nil {
@@ -356,6 +369,37 @@ func releaseHolds(ctx context.Context, q *store.Queries, row store.Claim) error 
 		return q.DeleteEventKeyByClaim(ctx, row.ID)
 	}
 	return nil
+}
+
+// lockActivity reads n's activity again, with a shared lock that holds until the send transaction ends, and refuses
+// the send when the activity is not what the caller checked it as: gone or retired is ErrActivityInactive, and a yearly
+// limit or a hackathon group that differs from n's is ErrActivityChanged (the claim was checked, and would be counted,
+// under rules that are no longer the activity's; nothing is stored, and a send made again is checked under the new
+// ones). A change to anything else (name, coins, hint, approver) does not matter here: the claim keeps the snapshot it
+// was sent with (design D6).
+func lockActivity(ctx context.Context, q *store.Queries, n NewClaim) error {
+	row, err := q.LockActivityForClaim(ctx, n.ActivityID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrActivityInactive
+	}
+	if err != nil {
+		return err
+	}
+	if !row.Active {
+		return ErrActivityInactive
+	}
+	if !sameLimit(row.MaxPerYear, n.MaxPerYear) || row.EventGroup.String != n.EventGroup { // NULL reads as ""
+		return ErrActivityChanged
+	}
+	return nil
+}
+
+// sameLimit reports whether the stored yearly limit (NULL: none) is the claim's (nil: none).
+func sameLimit(stored sql.NullInt16, claim *int) bool {
+	if !stored.Valid || claim == nil {
+		return !stored.Valid && claim == nil
+	}
+	return int(stored.Int16) == *claim
 }
 
 // lockUploads locks the caller's uploads among ids and refuses the send unless every id is one of them, not yet

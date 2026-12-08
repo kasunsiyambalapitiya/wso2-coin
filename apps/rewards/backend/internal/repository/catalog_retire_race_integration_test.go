@@ -46,8 +46,8 @@ func race(round int, a, b func()) {
 
 // A delete and the first claim for the activity at the same moment: either the claim exists and the delete was
 // refused (ErrInUse), or the activity is gone and the send was refused (ErrActivityInactive), never a 500, and
-// never a quota row, claim or event of an activity that no longer exists. For an activity with a yearly limit (the
-// foreign key fires in the quota upsert) and one without (in the claim insert).
+// never a quota row, claim or event of an activity that no longer exists. For an activity with a yearly limit and one
+// without.
 func TestDeleteRacesFirstClaim(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -67,7 +67,7 @@ func TestDeleteRacesFirstClaim(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				n := newClaim(t, s, "sam@wso2.com", a.ID, "2027-03-02")
+				n := newClaim(t, s, "sam@example.com", a.ID, "2027-03-02")
 				var sendErr, deleteErr error
 				race(round, func() { _, sendErr = send(s, n) }, func() {
 					deleteErr = s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, a.ID, a.Version)
@@ -95,8 +95,8 @@ func TestDeleteRacesFirstClaim(t *testing.T) {
 }
 
 // A send that is waiting on the row of an activity a delete holds locked finds it gone when the delete commits:
-// ErrActivityInactive, after the wait (not a lock-wait error), with nothing left. The foreign key check is what
-// waits, in the quota upsert for a limited activity and in the claim insert for an unlimited one.
+// ErrActivityInactive, after the wait (not a lock-wait error), with nothing left. The send's first read of the
+// activity, under a shared lock (lockActivity), is what waits, whether the activity has a yearly limit or not.
 func TestSendWaitingOnDeleteFindsItGone(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -109,7 +109,7 @@ func TestSendWaitingOnDeleteFindsItGone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := newClaim(t, s, "sam@wso2.com", a.ID, "2027-03-02")
+		n := newClaim(t, s, "sam@example.com", a.ID, "2027-03-02")
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)

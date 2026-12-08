@@ -691,8 +691,10 @@ func TestSubmitReplay(t *testing.T) {
 		t.Fatal("a replay ran more than the lookup")
 	}
 
+	// An activity retired or changed after the winner's send committed is the same: the winner's claim exists.
 	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached,
-		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, repository.ErrActivityChanged} {
 		w := newWorld()
 		w.claims.insertErr, w.claims.afterInsert = lost, first
 		got, replayed, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -702,7 +704,8 @@ func TestSubmitReplay(t *testing.T) {
 	}
 
 	// The same refusals for a request nobody else sent are the refusal itself.
-	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"}} {
+	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
+		repository.ErrActivityInactive, repository.ErrActivityChanged} {
 		w := newWorld()
 		w.claims.insertErr = refusal
 		_, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))

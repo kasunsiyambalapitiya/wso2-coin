@@ -461,7 +461,8 @@ a name of 1 to 120 characters (200 for an activity), a category's caption of at 
 kind but `AUTOMATIC`, and `hackathon`. A create and a `PUT` carry every one of them (a `PUT` replaces them all): a field
 left out is 400, and `hint`, `maxPerYear` and `limitText` take `null` for none. Tenure activities are `AUTOMATIC`: the
 system adds them, and every write to one is 409 `automatic_activity`. A change never touches a claim already sent: a
-claim keeps the name, coins, approver and limit it was sent with.
+claim keeps the name, coins, approver and limit it was sent with. A yearly limit added to an activity (or the hackathon
+switch turned on) counts claims from the day it is set: claims already sent that year are not counted against it.
 
 **Versions and the audit.** Every write adds one row to `rw_catalog_audit` (who, when, the item's fields before and
 after as JSON), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
@@ -505,11 +506,17 @@ write that cannot get it within 10 seconds is 503 `catalog_busy` and wrote nothi
 takes it too, so it cannot read an empty catalog while a manager creates the first category and then seed over it. The
 lock belongs to the connection, which is dropped, not pooled, if its release fails.
 
-**Delete and a claim at the same moment.** A claim is inserted only under a shared lock on its activity's row (its
-foreign key), and a delete looks for claims while it holds that row exclusively, so the two are serial. Either the claim
-got there first and the delete is 409 `in_use`, or the row is gone and the send is 409 `activity_inactive`; neither is
-a 500, and nothing is left behind. An activity a claim used can only be retired, which leaves its claims in the queues
-and decidable.
+**A delete, a retire or an edit and a claim at the same moment.** The service reads the activity before it stores a
+claim, so a write to the activity can commit in between. The send's transaction therefore reads the activity again, first
+of all, under a shared lock (`SELECT ... FOR SHARE`), and a retire, an edit and a delete hold the row exclusively, so
+each is either before the send, which sees it, or waits until the send has committed. A send that finds the activity
+retired or gone is 409 `activity_inactive`; one that finds its yearly limit or its hackathon switch no longer the one the
+claim was checked under is 409 `activity_changed` (nothing is stored, and the same claim sent again is checked under the
+new rules). A change to the name, coins, hint or approver is not one of these: the claim keeps the snapshot it was sent
+with. A delete looks for claims while it holds the row exclusively, and the claim's foreign key holds it shared, so the
+two are serial too: either the claim got there first and the delete is 409 `in_use`, or the row is gone and the send is
+409 `activity_inactive`. None is a 500, and nothing is left behind. An activity a claim used can only be retired, which
+leaves its claims in the queues and decidable.
 
 **Logs.** A write that changed something logs one `catalog_changed` line with the item's `kind`, `id` and the audit
 `action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
@@ -705,11 +712,12 @@ first deploy, and again for each environment:
   `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
   `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
   as the schema owner; without the writes a catalog write is a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
-  never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send tell a deleted activity
-  (409 `activity_inactive`, as when a catalog delete races a first claim for the same activity) from any other foreign
-  key failure: without it MySQL leaves the constraint name out of the error, the send cannot recognise the foreign key
-  and the answer is a 500. The grants of each environment have not been checked: confirm them (`SHOW GRANTS`) before the
-  first catalog write or send there. The email outbox's grants are under Email. `make seed` is for a new, empty
+  never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send read its activity again
+  under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
+  user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a
+  first claim for the same activity) from any other foreign key failure: without it MySQL leaves the constraint name out
+  of the error, the send cannot recognise the foreign key and the answer is a 500. The grants of each environment have
+  not been checked: confirm them (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants are under Email. `make seed` is for a new, empty
   database only; on one that has, or had, a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
 - **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this

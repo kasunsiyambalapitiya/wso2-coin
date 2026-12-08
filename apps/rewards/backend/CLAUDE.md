@@ -104,7 +104,14 @@ user assertion in the request context so slog and the clients never import Gin.
   activities (tenure) are read-only: every write to one is `ErrAutomaticActivity`. A catalog edit never changes a
   claim already sent (the claim keeps its snapshot). A delete checks `IsActivityClaimed` while it
   holds the activity's row, and a claim insert holds that row shared (its foreign key), so a delete and a first
-  claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. That answer is told by the
+  claim are serial: `ErrInUse` or, for the send, `ErrActivityInactive` (409), never a 500. A retire or an edit and a
+  send are serial too: `InsertClaim` starts with `lockActivity`, which reads the activity again under `FOR SHARE`
+  (`LockActivityForClaim`; a retire, an edit and a delete take the row exclusively), and refuses a retired or missing
+  one (`ErrActivityInactive`) and one whose yearly limit or hackathon group is no longer the one the claim was checked
+  under (`ErrActivityChanged`, 409 `activity_changed`); a name, coins, hint or approver change is not refused (the claim
+  keeps its snapshot). `submit.afterRefusal` replays a claim this request already stored before it reports either. The
+  yearly limit added to an activity, or the hackathon switch turned on, counts claims from that day on: claims already
+  sent that year are not counted (decided: not backfilled, not refused). The foreign-key answer is told by the
   foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
   1452 alone, so any other foreign key violation stays a logged 500. `MoveCatalogItem`, `RetireCatalogItem`,
   `RestoreCatalogItem` and the three `Update*` return `changed`, and the handler logs `catalog_changed` only for a

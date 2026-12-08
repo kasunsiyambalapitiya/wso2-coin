@@ -80,8 +80,8 @@ func TestDeleteNeverClaimed(t *testing.T) {
 		t.Fatalf("audit actions = %v, want created, deleted", got)
 	}
 	last := rows[1]
-	if last.Email != "ada@wso2.com" || !last.Before.Valid || last.After.Valid {
-		t.Errorf("deleted row = %+v, want by ada@wso2.com, fields before, none after", last)
+	if last.Email != "ada@example.com" || !last.Before.Valid || last.After.Valid {
+		t.Errorf("deleted row = %+v, want by ada@example.com, fields before, none after", last)
 	}
 	if got := jsonValue(t, db, last.Before.String, "$.name"); got != "Blood donation" {
 		t.Errorf("deleted row's name before = %q", got)
@@ -107,7 +107,7 @@ func TestDeleteNeverClaimed(t *testing.T) {
 func TestDeleteClaimedRefused(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
-	claim, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02"))
+	claim, err := send(s, newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestDeleteClaimedRefused(t *testing.T) {
 	if err := s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, "fire-marshal", 1); !errors.Is(err, repository.ErrInUse) {
 		t.Errorf("delete of a retired, claimed activity = %v, want ErrInUse", err)
 	}
-	if c, err := s.ClaimByRequest(ctx, "sam@wso2.com", claim.ClientRequestID); err != nil || c.Status != "WAITING" {
+	if c, err := s.ClaimByRequest(ctx, "sam@example.com", claim.ClientRequestID); err != nil || c.Status != "WAITING" {
 		t.Errorf("the claim after the retire: %+v, %v", c, err)
 	}
 }
@@ -346,7 +346,7 @@ func TestRetiredHiddenFromCatalog(t *testing.T) {
 		return ids
 	}
 	limited := func() []string {
-		ls, err := s.Limits(ctx, "sam@wso2.com", 2027)
+		ls, err := s.Limits(ctx, "sam@example.com", 2027)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -383,12 +383,12 @@ func TestRetiredHiddenFromCatalog(t *testing.T) {
 }
 
 // A send for an activity that is not in the table (deleted between the read and the insert) is ErrActivityInactive,
-// whether it has a yearly limit (the foreign key then fires in the quota upsert) or not (in the claim insert). It
+// whether it has a yearly limit or not: the send's first read of the activity, under a shared lock, finds no row. It
 // leaves no claim, quota row, event or upload attachment.
 func TestInsertClaimMissingActivity(t *testing.T) {
 	db, s := openAdmin(t)
 	for name, limit := range map[string]*int{"limited": perYear(2), "unlimited": nil} {
-		n := newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02")
+		n := newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02")
 		n.ActivityID, n.MaxPerYear = "no-such-activity", limit
 		if _, err := send(s, n); !errors.Is(err, repository.ErrActivityInactive) {
 			t.Errorf("%s: send for a missing activity = %v, want ErrActivityInactive", name, err)
@@ -410,10 +410,12 @@ func TestForeignKeyViolationsNameTheirConstraint(t *testing.T) {
 		constraint     string
 		activityIsGone bool
 	}{
-		"claim": {func() error { return insertClaim(db, "7b8c0d1e-0000-4000-8000-000000000001", "sam@wso2.com", "r1", "") },
+		"claim": {func() error {
+			return insertClaim(db, "7b8c0d1e-0000-4000-8000-000000000001", "sam@example.com", "r1", "")
+		},
 			"fk_claims_activity", true},
 		"quota": {func() error {
-			_, err := db.Exec(`INSERT INTO rw_claim_quota (user_email, activity_id, year, used) VALUES ('sam@wso2.com', 'no-such-activity', 2027, 1)`)
+			_, err := db.Exec(`INSERT INTO rw_claim_quota (user_email, activity_id, year, used) VALUES ('sam@example.com', 'no-such-activity', 2027, 1)`)
 			return err
 		}, "fk_claim_quota_activity", true},
 		"link": {func() error {
@@ -437,7 +439,7 @@ func TestForeignKeyViolationsNameTheirConstraint(t *testing.T) {
 func TestRetiredActivityClaimsStayDecidable(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
-	claim, err := send(s, newClaim(t, s, "sam@wso2.com", "fire-marshal", "2027-03-02"))
+	claim, err := send(s, newClaim(t, s, "sam@example.com", "fire-marshal", "2027-03-02"))
 	if err != nil {
 		t.Fatal(err)
 	}
