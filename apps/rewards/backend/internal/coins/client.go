@@ -224,12 +224,19 @@ func (c *Client) Treasury(ctx context.Context) (string, error) {
 // "10", "10.00" and "10.000000000" all equal 10. Anything that is not plain digits with an optional
 // fraction (a sign, an exponent, a ratio, padding) is not equal to anything.
 func AmountEquals(amount string, coins int) bool {
-	whole, frac, _ := strings.Cut(amount, ".")
-	if !isDigits(whole) || !isDigits(frac) || whole+frac == "" {
+	if !IsDecimal(amount) {
 		return false
 	}
 	got, ok := new(big.Rat).SetString(amount)
 	return ok && got.Cmp(new(big.Rat).SetInt64(int64(coins))) == 0
+}
+
+// IsDecimal reports whether s is a plain decimal, the shape of an amount or a balance as transaction-service sends it:
+// ASCII digits with an optional fraction after one point. A sign, an exponent, a ratio, a hexadecimal number, padding
+// and the words big.Rat would take are not. Check it before parsing, since big.Rat.SetString accepts all of those.
+func IsDecimal(s string) bool {
+	whole, frac, _ := strings.Cut(s, ".")
+	return isDigits(whole) && isDigits(frac) && whole+frac != ""
 }
 
 func isDigits(s string) bool {

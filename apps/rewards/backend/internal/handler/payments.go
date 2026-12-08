@@ -216,7 +216,8 @@ type treasuryJSON struct {
 // the retry job keeps paying from the wrong wallet, or say it long after the mapping is fixed. The balance is shown
 // only when the state is ok and the wallet reported is the pinned one; a reported wallet that is not the pinned one
 // answers pinState mismatch, whatever the guard last saw, and no balance. transaction-service failing, or answering a
-// balance that is no decimal, is 503 coins_unavailable; the log holds the status and never the body or the balance.
+// balance that is no plain decimal (coins.IsDecimal: digits with an optional fraction, not a sign, an exponent, a ratio
+// or a hexadecimal number), is 503 coins_unavailable; the log holds the status and never the body or the balance.
 func (h *PaymentsHandler) Treasury(c *gin.Context) {
 	ctx := c.Request.Context()
 	h.pin.Allow(ctx)
@@ -241,7 +242,7 @@ func (h *PaymentsHandler) Treasury(c *gin.Context) {
 		out.PinState = string(payout.TreasuryMismatch)
 	case state == payout.TreasuryOK:
 		balance, ok := new(big.Rat).SetString(master.Balance)
-		if !ok {
+		if !coins.IsDecimal(master.Balance) || !ok {
 			slog.ErrorContext(ctx, "treasury: the master balance is not a decimal") // the value is a balance: kept out of the log
 			writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgTreasuryDown, CodeCoinsUnavailable)
 			return

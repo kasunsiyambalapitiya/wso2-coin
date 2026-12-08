@@ -557,16 +557,22 @@ func TestTreasuryUpstreamDown(t *testing.T) {
 	}
 }
 
-// A balance that is no decimal is a broken answer, like the wallets': 503, and the value is not logged.
+// A balance that is no plain decimal (digits with an optional fraction) is a broken answer, like the wallets': 503, and
+// the value is not logged. big.Rat would take a sign, an exponent, a ratio and a hexadecimal number, and the page would
+// answer 200 with it (low for -5), so the shape is checked first.
 func TestTreasuryBalanceNotADecimal(t *testing.T) {
-	logs := captureLogs(t)
-	r := newPaymentsRig(1000)
-	r.reader.balance.Balance = "lots-12ab"
-	rec := r.get("/admin/treasury")
-	if got := decode[errorBody](t, rec); rec.Code != http.StatusServiceUnavailable || got.ErrorCode != CodeCoinsUnavailable || got.Message != ErrMsgTreasuryDown {
-		t.Fatalf("bad balance = %d %s", rec.Code, rec.Body)
-	}
-	if strings.Contains(logs.String(), "lots-12ab") {
-		t.Errorf("the balance is in the log: %s", logs)
+	for _, bad := range []string{"lots-12ab", "-5", "1e3", "1/3", "0x10", "+5", " 5", "5 ", "", "1.2.3", "NaN"} {
+		t.Run(bad, func(t *testing.T) {
+			logs := captureLogs(t)
+			r := newPaymentsRig(1000)
+			r.reader.balance.Balance = bad
+			rec := r.get("/admin/treasury")
+			if got := decode[errorBody](t, rec); rec.Code != http.StatusServiceUnavailable || got.ErrorCode != CodeCoinsUnavailable || got.Message != ErrMsgTreasuryDown {
+				t.Fatalf("balance %q = %d %s", bad, rec.Code, rec.Body)
+			}
+			if bad != "" && strings.Contains(logs.String(), bad) {
+				t.Errorf("the balance is in the log: %s", logs)
+			}
+		})
 	}
 }

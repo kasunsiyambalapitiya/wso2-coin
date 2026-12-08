@@ -388,6 +388,20 @@ func TestMasterBalanceErrors(t *testing.T) {
 	}
 }
 
+// IsDecimal is the shape of an amount as transaction-service sends it: digits with an optional fraction, nothing else.
+func TestIsDecimal(t *testing.T) {
+	for s, want := range map[string]bool{
+		"10": true, "10.00": true, "0": true, "0010": true, "5000.000000000": true, "0.000000001": true,
+		"": false, ".": false, "-5": false, "+5": false, "1e3": false, "1E3": false, "1/3": false, "0x10": false,
+		" 10": false, "10 ": false, "1.2.3": false, "1,000": false, "ten": false, "١٢٣": false, // Arabic-Indic digits
+		"NaN": false, "Inf": false, "1_000": false,
+	} {
+		if got := IsDecimal(s); got != want {
+			t.Errorf("IsDecimal(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
 func TestAmountEquals(t *testing.T) {
 	cases := []struct {
 		amount string
