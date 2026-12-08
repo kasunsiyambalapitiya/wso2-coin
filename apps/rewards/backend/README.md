@@ -137,6 +137,28 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `make fakes` | Serves the local upstream fakes on `127.0.0.1:8081` (what `.env.example` points at). Loopback only, no verification |
 | `make lint` | `go vet`, `gosec`, `govulncheck` |
 
+## Database scripts for DevOps
+
+`resources/dbscripts/` holds plain SQL for a DevOps engineer who sets up or updates a database with the `mysql`
+client, without Go or `make`. Run a script as the schema owner (a user that may create tables), in one session and
+without `--force`, before the deploy that needs it. The service refuses to start until the newest migration of its
+code is recorded in `rw_applied_migrations` (and `rw_install` holds the install id). Each script sets its own session
+character set and time zone, so the client's default does not matter.
+
+- **New environment (an empty database):** run `resources/dbscripts/schema.sql` once,
+  `mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql`. It creates every table, records each
+  migration in `rw_applied_migrations` and loads the starting activity catalog (what `make seed` loads, and only into
+  an empty catalog). A second run changes nothing.
+- **Existing environment:** run the files of `resources/dbscripts/migrations/` that are not applied yet, in the order
+  of their numbers, each once. A file is `NNNN_<short-feature-description>_<YYYYMMDD>.sql`: its number counts the
+  files of that folder (from `0001`), not the Go migrations, and the date is the feature's. The header of a file
+  names the Go migration it carries and its last statement records that name in `rw_applied_migrations`, so
+  `SELECT filename FROM rw_applied_migrations ORDER BY filename;` tells which files are applied: skip a file whose
+  Go migration is listed. The folder appears with the first database change after `schema.sql`'s first version.
+
+Every PR that changes the database updates `schema.sql` and adds a file to `dbscripts/migrations`, besides the Go
+migration in `migrations/` (CLAUDE.md, "Gotchas").
+
 ## Configuration reference
 
 Env vars only; real environment variables win over `.env`. **Required** means startup exits, naming the variable,
