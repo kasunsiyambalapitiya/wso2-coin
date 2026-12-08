@@ -60,8 +60,8 @@ func (f *jobStub) QueueEmail(_ context.Context, template, to string, _ any, dedu
 	return nil
 }
 
-// payStub is the payments store of the payout service: no payment is due, and it notes how many the retry job asked
-// for and the lease it asked them under.
+// payStub is the payments store of the payout service: no payment is due, and it notes how many each of the retry
+// job's claims asked for and the lease it asked them under.
 type payStub struct {
 	asked []int
 	lease time.Duration
@@ -243,8 +243,8 @@ func TestBackgroundJobs(t *testing.T) {
 		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention, evidence_cleanup and the payment jobs", got)
 	}
 
-	// payment_retry runs every minute, its first run a minute after the start, and pays at most 10 due payments a run
-	// under the payout's lease (a larger batch could outlive it).
+	// payment_retry runs every minute, its first run a minute after the start, and pays at most 10 due payments a run,
+	// leasing one at a time under the payout's lease (each attempt has the whole lease to itself).
 	job := func(name string) jobs.Job {
 		i := slices.IndexFunc(both, func(j jobs.Job) bool { return j.Name == name })
 		if i < 0 {
@@ -259,8 +259,8 @@ func TestBackgroundJobs(t *testing.T) {
 	if cursor, err := retry.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
 		t.Fatalf("payment_retry Run = %q, %v", cursor, err)
 	}
-	if !slices.Equal(pays.asked, []int{10}) || pays.lease != payout.Lease {
-		t.Fatalf("payment_retry asked for %v due payments under a lease of %v, want one batch of 10 under %v", pays.asked, pays.lease, payout.Lease)
+	if !slices.Equal(pays.asked, []int{1}) || pays.lease != payout.Lease || paymentBatch != 10 {
+		t.Fatalf("payment_retry asked for %v due payments under a lease of %v (batch %d), want one claim of 1 under %v and a batch of 10", pays.asked, pays.lease, paymentBatch, payout.Lease)
 	}
 
 	// payments_failed_digest runs daily at 03:00 UTC (checked on the minute tick the runner gives a daily job). It asks

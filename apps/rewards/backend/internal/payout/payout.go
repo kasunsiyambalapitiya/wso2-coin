@@ -16,8 +16,8 @@
 
 // Package payout pays an approved claim's coins from Rewards' treasury wallet, once per claim. The transfer carries a
 // reference derived from the claim id, which transaction-service records, so a repeat of the same transfer is
-// answered as a replay and never moves coins twice. An attempt whose outcome is unclear (a timeout, a 5xx) is
-// followed by a lookup of the reference before anything is sent again.
+// answered as a replay and never moves coins twice. An attempt that follows an attempt that was recorded (a timeout, a
+// 5xx) first looks the reference up, and a transfer under a used reference is replayed in any case.
 package payout
 
 import (
@@ -36,9 +36,11 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
-// Lease is how long a sender holds a payment: DuePayments and LeasePaymentByClaimNo push next_attempt_at this far out,
-// so another replica or a retry by hand leaves the row alone while it is being paid. It is longer than one attempt,
-// whose slowest parts are the treasury check, the lookup and the transfer, each bounded to well under a minute.
+// Lease is how long a sender holds a payment: DuePayments and LeasePaymentByClaimNo set leased_until this far out, so
+// another replica, the retry job or a retry by hand leaves the row alone while it is being paid. It is longer than one
+// attempt, whose slowest parts are the treasury check, the lookup, the transfer and the mark, each bounded to well
+// under a minute, so an attempt that starts under a fresh lease ends inside it (RunDue leases one payment at a time
+// for that reason).
 const Lease = 2 * time.Minute
 
 // settleTimeout bounds the write that records an outcome. That write runs on a context of its own: once coins have
@@ -173,11 +175,20 @@ func New(store Store, coins Coins, guard Guard, now func() time.Time) *Service {
 // returned FAILED, with the code and the next attempt. The error is a store failure, which leaves the row as it was
 // under its lease, so it comes due again. The caller holds the lease on p.
 //
-// The attempt is: no payment while the treasury is not confirmed; after an earlier attempt, a lookup of the reference,
-// because that attempt may have moved the coins; then the transfer, which transaction-service answers as a replay when
-// the reference was already used with the same recipient and amount. A reference that holds another transfer is never
-// paid and never retried by itself.
+// The attempt is: nothing at all unless p's reference is its claim's (payout_bad_reference; FAILED rejected, which waits
+// for a person): an empty reference would make transaction-service invent its own, so the transfer would no longer be
+// idempotent, and another claim's could find or pay that claim's transfer; no payment while the treasury is not
+// confirmed; after an attempt that was recorded, a lookup of the reference, because that attempt may have moved the
+// coins (an attempt that died before it recorded anything is not counted, and the transfer under a used reference is a
+// replay in any case); then the transfer, which transaction-service answers as a replay when the reference was already
+// used with the same recipient and amount. A reference that holds another transfer is never paid and never retried by
+// itself.
 func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Payment, error) {
+	if p.Reference != Reference(p.ClaimID) {
+		slog.ErrorContext(ctx, "payout_bad_reference", "claimNo", p.ClaimNo,
+			"detail", "the payment's reference is not its claim's; nothing is sent")
+		return s.fail(ctx, p, CodeRejected, nil)
+	}
 	if !s.guard.Allow(ctx) {
 		code := CodeTreasuryUnavailable
 		if s.guard.State() == TreasuryMismatch {
@@ -191,7 +202,7 @@ func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Pa
 		case err != nil:
 			return s.fail(ctx, p, CodeServiceUnavailable, err)
 		case tx != nil:
-			return s.settle(ctx, p, tx.FromAddress, tx.ToAddress, tx.Amount, resultPaid)
+			return s.settle(ctx, p, found{tx.Reference, tx.FromAddress, tx.ToAddress, tx.Amount}, resultPaid)
 		}
 	}
 	t, err := s.coins.Transfer(ctx, coins.TransferRequest{ToAddress: p.ToAddress, Amount: strconv.Itoa(p.Amount), Reference: p.Reference})
@@ -202,20 +213,24 @@ func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Pa
 	if t.Replayed {
 		result = resultReplayed
 	}
-	return s.settle(ctx, p, t.FromAddress, t.ToAddress, t.Amount, result)
+	return s.settle(ctx, p, found{t.Reference, t.FromAddress, t.ToAddress, t.Amount}, result)
 }
 
-// settle records the transfer transaction-service holds under p's reference: paid when it is this payment (from the
-// treasury, to the claim's wallet, for the claim's coins), a reference conflict when it is not.
-func (s *Service) settle(ctx context.Context, p repository.Payment, from, to, amount, result string) (*repository.Payment, error) {
-	if !s.guard.IsPin(from) || !strings.EqualFold(to, p.ToAddress) || !coins.AmountEquals(amount, p.Amount) {
+// found is the transfer transaction-service holds under a reference, as a transfer or a lookup answered it.
+type found struct{ reference, from, to, amount string }
+
+// settle records the transfer transaction-service holds under p's reference: paid when it is this payment (under the
+// reference that was sent, from the treasury, to the claim's wallet, for the claim's coins), a reference conflict when
+// it is not. A service that answers under another reference, or under none, did not record this payment's transfer.
+func (s *Service) settle(ctx context.Context, p repository.Payment, t found, result string) (*repository.Payment, error) {
+	if t.reference != p.Reference || !s.guard.IsPin(t.from) || !strings.EqualFold(t.to, p.ToAddress) || !coins.AmountEquals(t.amount, p.Amount) {
 		slog.ErrorContext(ctx, "payout_reference_conflict", "claimNo", p.ClaimNo,
 			"detail", "the reference holds a transfer that is not this payment; it is not paid again")
 		return s.fail(ctx, p, CodeReferenceConflict, nil)
 	}
 	wctx, cancel := settleContext(ctx)
 	defer cancel()
-	out, err := s.store.MarkPaid(wctx, p.ClaimID, from)
+	out, err := s.store.MarkPaid(wctx, p.ClaimID, t.from)
 	if err != nil {
 		return nil, err
 	}
@@ -258,19 +273,36 @@ func logResult(ctx context.Context, p repository.Payment, result, code string, c
 }
 
 // RunDue pays up to limit payments that are due, one after another, and returns how many it settled (paid or failed).
-// A payment whose outcome could not be recorded is logged and skipped, and the first such error is returned after the
-// rest were tried: its row stays leased and comes due again. A cancelled ctx stops the run before the next payment.
+// It takes one payment at a time (DuePayments with a limit of 1), pays it, and only then takes the next, so every
+// attempt starts under a lease of its own and ends inside it, however long the attempts before it took: when
+// transaction-service hangs, a payment is never left waiting for its turn with its lease running out, where a retry by
+// hand could take it while the job is about to send it. The run stops when nothing is due, after limit payments, or
+// when ctx is done. A payment that failed waits out its back-off (a minute at least), and one whose outcome could not
+// be recorded is logged and skipped and stays leased, so it comes due after the lease; the first such error is
+// returned after the rest were tried. A cancelled ctx stops the run before the next payment, and its error is
+// returned together with that first one.
 func (s *Service) RunDue(ctx context.Context, limit int) (int, error) {
-	due, err := s.store.DuePayments(ctx, s.now(), limit, Lease)
-	if err != nil {
-		return 0, err
-	}
 	var firstErr error
 	settled, unsettled := 0, 0
-	for _, p := range due {
-		if err := ctx.Err(); err != nil {
-			return settled, err
+	// unrecorded is the error of the payments whose outcome could not be recorded, nil when there was none.
+	unrecorded := func() error {
+		if firstErr == nil {
+			return nil
 		}
+		return fmt.Errorf("payout: %d of %d payments not recorded: %w", unsettled, settled+unsettled, firstErr)
+	}
+	for range limit {
+		if err := ctx.Err(); err != nil {
+			return settled, errors.Join(err, unrecorded())
+		}
+		due, err := s.store.DuePayments(ctx, s.now(), 1, Lease)
+		if err != nil {
+			return settled, errors.Join(err, unrecorded())
+		}
+		if len(due) == 0 {
+			break
+		}
+		p := due[0]
 		if _, err := s.Pay(ctx, p); err != nil {
 			slog.ErrorContext(ctx, "payout_unsettled", "claimNo", p.ClaimNo, "err", apierror.LogSafe(err))
 			unsettled++
@@ -281,16 +313,13 @@ func (s *Service) RunDue(ctx context.Context, limit int) (int, error) {
 		}
 		settled++
 	}
-	if firstErr != nil {
-		return settled, fmt.Errorf("payout: %d of %d payments not recorded: %w", unsettled, len(due), firstErr)
-	}
-	return settled, nil
+	return settled, unrecorded()
 }
 
 // Retry pays the payment of claim claimNo now, for a retry made by hand. The repository takes its lease and refuses an
 // unknown claim (repository.ErrNotFound), a payment that was paid (repository.ErrAlreadyPaid) and one that is being
-// sent (repository.ErrPaymentInProgress); the attempt is the same as the job's, so it looks the reference up first
-// when the payment has been tried before.
+// sent, PENDING or FAILED (repository.ErrPaymentInProgress); the attempt is the same as the job's, so it looks the
+// reference up first when the payment has been tried before.
 func (s *Service) Retry(ctx context.Context, claimNo string) (*repository.Payment, error) {
 	p, err := s.store.LeasePaymentByClaimNo(ctx, claimNo, Lease)
 	if err != nil {

@@ -115,7 +115,8 @@ func (s *Service) Reject(ctx context.Context, v Viewer, d repository.Decider, cl
 // Once the approval is stored the payer makes the first attempt, at once and on a context that outlives the request:
 // a client that goes away must not stop a payout that has begun. What the payer does not settle is not the approver's
 // concern: an error is logged (by its status or error number, never its text) and the approval stands, as the
-// payment is retried until it is paid (M4). The claim is returned as the store left it, with the payment as the payer
+// payment comes due again for the retry job unless it waits for a person (wallet_not_found, reference_conflict and
+// rejected do) (M4). The claim is returned as the store left it, with the payment as the payer
 // left it (PAID, FAILED) or, when that was not recorded, as it was written (PENDING). One line records the
 // approval, by claim number and activity.
 func (s *Service) Approve(ctx context.Context, v Viewer, d repository.Decider, claimNo string, version int) (*repository.Claim, error) {

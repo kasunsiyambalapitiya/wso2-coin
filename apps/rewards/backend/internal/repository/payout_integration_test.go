@@ -344,3 +344,58 @@ func TestPayoutParallelRetriesMakeOneAttempt(t *testing.T) {
 		t.Fatalf("%d claim_paid emails, want 1", n)
 	}
 }
+
+// The job leases the payments one at a time: while it sends the first, the second is not leased yet (its attempt will
+// start under a lease of its own, whenever its turn comes, and not under one that has been running since the run began).
+// Both are paid in the end.
+func TestPayoutJobLeasesOnePaymentAtATime(t *testing.T) {
+	r := newPayoutRig(t)
+	ctx := context.Background()
+	var ids []string
+	for range 2 {
+		_, pay := r.approve()
+		ids = append(ids, pay.ClaimID)
+		if _, err := r.s.MarkFailed(ctx, pay.ClaimID, payout.CodeServiceUnavailable, ptr(t0.Add(time.Minute))); err != nil { // moved nothing
+			t.Fatal(err)
+		}
+	}
+	r.at(time.Minute)
+
+	release := r.ledger.hold()
+	defer release()
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := r.svc.RunDue(ctx, 10)
+		done <- result{n, err}
+	}()
+	select {
+	case <-r.ledger.entered: // the job is at the first payment's transfer
+	case <-time.After(10 * time.Second):
+		t.Fatal("the job did not reach the transfer")
+	}
+	if n := scalar[int](t, r.db, `SELECT COUNT(*) FROM rw_payments WHERE leased_until IS NOT NULL`); n != 1 {
+		t.Errorf("%d payments are leased while the job sends the first, want 1 (the second is not its turn yet)", n)
+	}
+
+	release()
+	select {
+	case res := <-done:
+		if res.err != nil || res.n != 2 {
+			t.Fatalf("the job = %d, %v; want both payments settled", res.n, res.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the job did not finish")
+	}
+	for _, id := range ids {
+		if got := r.payment(id); got.Status != repository.PaymentPaid || got.Attempts != 2 || got.LeasedUntil != nil {
+			t.Errorf("payment %s = %+v, want PAID after two attempts with no lease", id, got)
+		}
+	}
+	if _, moved, _ := r.ledger.counts(); moved != 2 {
+		t.Errorf("%d transfers moved coins, want 2", moved)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,13 @@ const (
 
 var testNow = time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
 
+// dueCall is what one DuePayments call was asked.
+type dueCall struct {
+	now   time.Time
+	limit int
+	lease time.Duration
+}
+
 type markedPaid struct{ claimID, from string }
 type markedFailed struct {
 	claimID, code string
@@ -54,12 +62,12 @@ type fakeStore struct {
 	markCtxErr []error          // ctx.Err() as each mark was called
 	markErr    map[string]error // a mark of this claim fails
 
-	due       []repository.Payment
+	due       []repository.Payment // what is due: DuePayments hands out up to its limit of them, each once
 	dueErr    error
-	dueNow    time.Time
-	dueLimit  int
-	dueLease  time.Duration
+	dueErrAt  int // the call (from 1) that fails with dueErr; 0 for every call
+	dueCalls  []dueCall
 	dueCalled bool
+	events    []string // "due" for each DuePayments call and "paid:<claim>" or "failed:<claim>" for each mark, in order
 
 	leased     *repository.Payment
 	leaseErr   error
@@ -81,6 +89,7 @@ func (s *fakeStore) MarkPaid(ctx context.Context, claimID, from string) (*reposi
 	if err := s.markErr[claimID]; err != nil {
 		return nil, err
 	}
+	s.events = append(s.events, "paid:"+claimID)
 	s.paid = append(s.paid, markedPaid{claimID, from})
 	p := s.rows[claimID]
 	p.Status, p.FromAddress, p.FailureCode, p.NextAttemptAt = repository.PaymentPaid, from, "", nil
@@ -94,6 +103,7 @@ func (s *fakeStore) MarkFailed(ctx context.Context, claimID, code string, next *
 	if err := s.markErr[claimID]; err != nil {
 		return nil, err
 	}
+	s.events = append(s.events, "failed:"+claimID)
 	s.failed = append(s.failed, markedFailed{claimID, code, next})
 	p := s.rows[claimID]
 	p.Status, p.FailureCode, p.NextAttemptAt = repository.PaymentFailed, code, next
@@ -103,8 +113,16 @@ func (s *fakeStore) MarkFailed(ctx context.Context, claimID, code string, next *
 }
 
 func (s *fakeStore) DuePayments(_ context.Context, now time.Time, limit int, lease time.Duration) ([]repository.Payment, error) {
-	s.dueCalled, s.dueNow, s.dueLimit, s.dueLease = true, now, limit, lease
-	return s.due, s.dueErr
+	s.dueCalled = true
+	s.dueCalls = append(s.dueCalls, dueCall{now, limit, lease})
+	s.events = append(s.events, "due")
+	if s.dueErr != nil && (s.dueErrAt == 0 || s.dueErrAt == len(s.dueCalls)) {
+		return nil, s.dueErr
+	}
+	n := min(limit, len(s.due))
+	out := append([]repository.Payment(nil), s.due[:n]...)
+	s.due = s.due[n:]
+	return out, nil
 }
 
 func (s *fakeStore) LeasePaymentByClaimNo(_ context.Context, claimNo string, lease time.Duration) (*repository.Payment, error) {
@@ -401,6 +419,85 @@ func TestPayReferenceHoldsAnotherTransfer(t *testing.T) {
 	}
 }
 
+// Pay sends nothing for a payment whose reference is not its claim's: an empty one would make transaction-service
+// invent its own (a transfer that is no longer idempotent) and another claim's would find or pay that claim's
+// transfer. The payment is FAILED rejected, which no job retries, before the treasury, the lookup and the transfer.
+func TestPayRefusesAReferenceThatIsNotTheClaims(t *testing.T) {
+	for name, ref := range map[string]string{
+		"empty":                     "",
+		"another claim's":           Reference("0192f3c4-0000-7000-8000-0000000000ff"),
+		"the claim id alone":        testClaim,
+		"a trailing space":          Reference(testClaim) + " ",
+		"capitals":                  strings.ToUpper(Reference(testClaim)),
+		"transaction-service's own": "0x" + strings.Repeat("ab", 32),
+	} {
+		for _, attempts := range []int{0, 3} {
+			t.Run(fmt.Sprintf("%s, attempt %d", name, attempts+1), func(t *testing.T) {
+				p := payment(attempts)
+				p.Reference = ref
+				r := newRig(t, p)
+				got, err := r.svc.Pay(context.Background(), p)
+				if err != nil {
+					t.Fatalf("Pay: %v", err)
+				}
+				if got.Status != repository.PaymentFailed || got.FailureCode != CodeRejected || got.NextAttemptAt != nil {
+					t.Fatalf("payment = %+v, want FAILED rejected with no next attempt (a person looks at it)", got)
+				}
+				if len(r.coins.transfers) != 0 || len(r.coins.lookups) != 0 || r.guard.allowed != 0 {
+					t.Fatalf("transfers %v, lookups %v, guard asked %d times: nothing may be sent or asked for a bad reference", r.coins.transfers, r.coins.lookups, r.guard.allowed)
+				}
+				out := r.logs.String()
+				if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "payout_bad_reference") || !strings.Contains(out, "claimNo=RW-0001") {
+					t.Fatalf("want an error log naming the claim number:\n%s", out)
+				}
+				if ref != "" && strings.Contains(out, ref) {
+					t.Fatalf("the log holds the reference %q:\n%s", ref, out)
+				}
+			})
+		}
+	}
+	if Retryable(CodeRejected) {
+		t.Fatal("rejected retries by itself")
+	}
+}
+
+// A service that answers under another reference than the one sent (or under none) did not record this payment's
+// transfer: it is never paid, and never retried by itself, however well the rest of the answer matches.
+func TestPayServiceAnswersAnotherReference(t *testing.T) {
+	for name, answered := range map[string]string{
+		"none":            "",
+		"another claim's": Reference("0192f3c4-0000-7000-8000-0000000000ff"),
+		"capitals":        strings.ToUpper(Reference(testClaim)),
+	} {
+		t.Run("lookup, "+name, func(t *testing.T) {
+			r := newRig(t, payment(1))
+			r.coins.transaction = func(string) (*coins.Transaction, error) {
+				return &coins.Transaction{Reference: answered, FromAddress: testPin, ToAddress: testWallet, Amount: "10.000000000"}, nil
+			}
+			got, err := r.svc.Pay(context.Background(), payment(1))
+			if err != nil || got.Status != repository.PaymentFailed || got.FailureCode != CodeReferenceConflict || got.NextAttemptAt != nil {
+				t.Fatalf("Pay = %+v, %v; want FAILED reference_conflict", got, err)
+			}
+			if len(r.coins.transfers) != 0 || len(r.store.paid) != 0 {
+				t.Fatalf("transfers %v, paid %v", r.coins.transfers, r.store.paid)
+			}
+		})
+		t.Run("transfer, "+name, func(t *testing.T) {
+			r := newRig(t, payment(0))
+			r.coins.transfer = func(req coins.TransferRequest) (*coins.Transfer, error) {
+				return &coins.Transfer{Reference: answered, FromAddress: testPin, ToAddress: req.ToAddress, Amount: "10.000000000"}, nil
+			}
+			got, err := r.svc.Pay(context.Background(), payment(0))
+			if err != nil || got.Status != repository.PaymentFailed || got.FailureCode != CodeReferenceConflict || got.NextAttemptAt != nil {
+				t.Fatalf("Pay = %+v, %v; want FAILED reference_conflict", got, err)
+			}
+			if len(r.store.paid) != 0 {
+				t.Fatalf("an answer under another reference was settled as paid: %v", r.store.paid)
+			}
+		})
+	}
+}
+
 func TestPayFailureCodes(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -595,15 +692,23 @@ func TestRunDue(t *testing.T) {
 	third.Reference = Reference(third.ClaimID)
 	rows := []repository.Payment{payment(0), second, third}
 
-	t.Run("pays what is due", func(t *testing.T) {
+	t.Run("pays what is due, leasing one payment at a time", func(t *testing.T) {
 		r := newRig(t, rows...)
-		r.store.due = rows
+		r.store.due = append([]repository.Payment(nil), rows...)
 		n, err := r.svc.RunDue(context.Background(), 20)
 		if err != nil || n != 3 {
 			t.Fatalf("RunDue = %d, %v", n, err)
 		}
-		if !r.store.dueNow.Equal(testNow) || r.store.dueLimit != 20 || r.store.dueLease != Lease {
-			t.Fatalf("DuePayments(%v, %d, %v)", r.store.dueNow, r.store.dueLimit, r.store.dueLease)
+		// Each payment is taken with its own claim, for the whole lease, after the one before it was settled: a row
+		// is never paid after its lease ended, however long the rows before it took.
+		want := []string{"due", "paid:" + testClaim, "due", "paid:" + second.ClaimID, "due", "paid:" + third.ClaimID, "due"}
+		if !slices.Equal(r.store.events, want) {
+			t.Fatalf("events = %v, want %v", r.store.events, want)
+		}
+		for i, c := range r.store.dueCalls {
+			if !c.now.Equal(testNow) || c.limit != 1 || c.lease != Lease {
+				t.Fatalf("DuePayments call %d = %+v, want (%v, 1, %v)", i+1, c, testNow, Lease)
+			}
 		}
 		if len(r.store.paid) != 3 || len(r.coins.transfers) != 3 {
 			t.Fatalf("paid %v, transfers %v", r.store.paid, r.coins.transfers)
@@ -613,17 +718,34 @@ func TestRunDue(t *testing.T) {
 		}
 	})
 
+	t.Run("pays at most the limit", func(t *testing.T) {
+		r := newRig(t, rows...)
+		r.store.due = append([]repository.Payment(nil), rows...)
+		n, err := r.svc.RunDue(context.Background(), 2)
+		if err != nil || n != 2 || len(r.store.paid) != 2 || len(r.store.dueCalls) != 2 || len(r.store.due) != 1 {
+			t.Fatalf("RunDue = %d, %v; paid %v, DuePayments called %d times, %d left due; want 2 paid and the third left", n, err, r.store.paid, len(r.store.dueCalls), len(r.store.due))
+		}
+	})
+
 	t.Run("nothing due", func(t *testing.T) {
 		r := newRig(t)
-		if n, err := r.svc.RunDue(context.Background(), 20); err != nil || n != 0 || !r.store.dueCalled {
-			t.Fatalf("RunDue = %d, %v", n, err)
+		if n, err := r.svc.RunDue(context.Background(), 20); err != nil || n != 0 || len(r.store.dueCalls) != 1 {
+			t.Fatalf("RunDue = %d, %v after %d DuePayments calls; want 0 after one", n, err, len(r.store.dueCalls))
+		}
+	})
+
+	t.Run("a limit of 0 asks for nothing", func(t *testing.T) {
+		r := newRig(t, rows...)
+		r.store.due = append([]repository.Payment(nil), rows...)
+		if n, err := r.svc.RunDue(context.Background(), 0); err != nil || n != 0 || r.store.dueCalled {
+			t.Fatalf("RunDue = %d, %v, called %v", n, err, r.store.dueCalled)
 		}
 	})
 
 	t.Run("one row that cannot be settled does not stop the rest", func(t *testing.T) {
 		boom := errors.New("database is down")
 		r := newRig(t, rows...)
-		r.store.due = rows
+		r.store.due = append([]repository.Payment(nil), rows...)
 		r.store.markErr[second.ClaimID] = boom
 		n, err := r.svc.RunDue(context.Background(), 20)
 		if n != 2 || !errors.Is(err, boom) {
@@ -632,11 +754,14 @@ func TestRunDue(t *testing.T) {
 		if len(r.store.paid) != 2 {
 			t.Fatalf("paid %v: the rows after the failing one were dropped", r.store.paid)
 		}
+		if !strings.Contains(err.Error(), "1 of 3 payments not recorded") {
+			t.Fatalf("error = %v", err)
+		}
 	})
 
 	t.Run("a failed payment is a settled one", func(t *testing.T) {
 		r := newRig(t, rows...)
-		r.store.due = rows
+		r.store.due = append([]repository.Payment(nil), rows...)
 		r.coins.transfer = func(coins.TransferRequest) (*coins.Transfer, error) { return nil, upstream(500, "boom") }
 		if n, err := r.svc.RunDue(context.Background(), 20); err != nil || n != 3 || len(r.store.failed) != 3 {
 			t.Fatalf("RunDue = %d, %v, failed %v", n, err, r.store.failed)
@@ -652,15 +777,41 @@ func TestRunDue(t *testing.T) {
 		}
 	})
 
+	t.Run("a claim that fails after payments were settled keeps their count and any earlier error", func(t *testing.T) {
+		boom, down := errors.New("database is down"), errors.New("claim failed")
+		r := newRig(t, rows...)
+		r.store.due = append([]repository.Payment(nil), rows...)
+		r.store.markErr[testClaim] = boom
+		r.store.dueErr, r.store.dueErrAt = down, 3 // the third claim fails: the first row was not recorded, the second was paid
+		n, err := r.svc.RunDue(context.Background(), 20)
+		if n != 1 || !errors.Is(err, down) || !errors.Is(err, boom) {
+			t.Fatalf("RunDue = %d, %v; want 1 settled and both errors", n, err)
+		}
+	})
+
 	t.Run("a cancelled run starts no more payments", func(t *testing.T) {
 		r := newRig(t, rows...)
-		r.store.due = rows
+		r.store.due = append([]repository.Payment(nil), rows...)
 		ctx, cancel := context.WithCancel(context.Background())
 		move := r.coins.transfer
 		r.coins.transfer = func(req coins.TransferRequest) (*coins.Transfer, error) { cancel(); return move(req) }
 		n, err := r.svc.RunDue(ctx, 20)
-		if n != 1 || !errors.Is(err, context.Canceled) || len(r.coins.transfers) != 1 {
-			t.Fatalf("RunDue = %d, %v, transfers %v", n, err, r.coins.transfers)
+		if n != 1 || !errors.Is(err, context.Canceled) || len(r.coins.transfers) != 1 || len(r.store.dueCalls) != 1 {
+			t.Fatalf("RunDue = %d, %v, transfers %v, DuePayments called %d times", n, err, r.coins.transfers, len(r.store.dueCalls))
+		}
+	})
+
+	t.Run("a cancelled run still reports a payment it could not record", func(t *testing.T) {
+		boom := errors.New("database is down")
+		r := newRig(t, rows...)
+		r.store.due = append([]repository.Payment(nil), rows...)
+		r.store.markErr[testClaim] = boom
+		ctx, cancel := context.WithCancel(context.Background())
+		move := r.coins.transfer
+		r.coins.transfer = func(req coins.TransferRequest) (*coins.Transfer, error) { cancel(); return move(req) }
+		n, err := r.svc.RunDue(ctx, 20)
+		if n != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, boom) {
+			t.Fatalf("RunDue = %d, %v; want the cancellation and the store error", n, err)
 		}
 	})
 }

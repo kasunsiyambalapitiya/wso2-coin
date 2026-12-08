@@ -37,9 +37,10 @@ func simple(f func(ctx context.Context) error) func(context.Context, repository.
 // few minutes after the start still takes the job's lock, so replicas starting together do not all run it.
 const firstCleanup = 2 * time.Minute
 
-// paymentBatch is how many due payments one run of payment_retry pays. RunDue leases the whole batch for payout.Lease
-// (2 minutes) and pays the rows one after another, each of which can take about 10 seconds when transaction-service
-// is slow, so a larger batch could outlive its own lease. The job runs every minute and payouts are low volume.
+// paymentBatch is the most due payments one run of payment_retry pays. RunDue leases them one at a time, each for
+// payout.Lease (2 minutes) and only when its turn comes, so the size of the batch does not decide whether a payment is
+// paid under a lease that has ended; it only bounds how long one run lasts when transaction-service is slow (an attempt
+// can take close to a minute). The job runs every minute and payouts are low volume.
 const paymentBatch = 10
 
 // jobStore is what the jobs read and write: the evidence cleanup's rows, the email outbox, to send from and to
@@ -72,8 +73,8 @@ type jobDeps struct {
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
 //   - payment_retry, every minute with its first run a minute after the start, pays the payments that are due (PENDING
-//     or FAILED with their next attempt come, or their lease ended). It exists whenever jobs are on: a payment
-//     recorded by an approval has to be paid whether or not email is set up.
+//     or FAILED with their next attempt come and no lease running), at most paymentBatch a run, one at a time. It
+//     exists whenever jobs are on: a payment recorded by an approval has to be paid whether or not email is set up.
 //   - payments_failed_digest, daily at 03:00 UTC, queues one email to REWARDS_PEOPLE_OPS_EMAIL about the payments
 //     that have been failing for a day (nothing without the address; nothing is queued while email is off).
 //
