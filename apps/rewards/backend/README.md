@@ -632,7 +632,8 @@ a retired item, a `PUT` of the values the item has) log none.
 
 Rewards sends four emails through the infra email-service (`POST /send-email`). They are plain and short, carry no
 attachment, and carry no evidence content: no note, no link, no file. The only part of a wallet in one is the last four
-characters in `claim_paid`. The links in them are `REWARDS_WEB_URL` plus a path.
+characters in `claim_paid`, and the outbox row of that email holds the same four characters, not the address. The links in
+them are `REWARDS_WEB_URL` plus a path.
 
 | Template | When | To | What it says |
 |---|---|---|---|

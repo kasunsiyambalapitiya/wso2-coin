@@ -45,7 +45,7 @@ const rejectedJSON = `{
 
 const paidJSON = `{
   "claimNo": "RW-0012", "firstName": "Sam", "activityName": "External certification", "coins": 10,
-  "walletAddress": "0xab5f3a8f3a", "reason": "private-reason-text", "note": "private-note-text"
+  "wallet": "…8F3A", "walletAddress": "0xab5f3a8f3a", "reason": "private-reason-text", "note": "private-note-text"
 }`
 
 const paymentsFailedJSON = `{
@@ -347,7 +347,7 @@ func TestEmailTemplatesEscape(t *testing.T) {
 		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, Reason: `Café <script>alert("x")</script>`,
 		DeciderName: "Zoë <b>"})
 	paid, _ := json.Marshal(ClaimDecisionEmail{ClaimNo: `RW-1"><script>`, FirstName: "Zoë <i>",
-		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, WalletAddress: "0xZoë<b>é"})
+		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, Wallet: ShortWallet("0xZoë<b>é")})
 	failed, _ := json.Marshal(PaymentsFailedDigest{Items: []FailedPayment{{ClaimNo: `RW-1"><script>`, Coins: 5,
 		FailureCode: `Café Zoë <script>alert("x")</script>`, FailedSince: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)}}})
 	for name, p := range map[string][]byte{TemplateClaimWaiting: waiting, TemplateClaimRejected: rejected,

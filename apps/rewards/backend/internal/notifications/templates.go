@@ -58,15 +58,17 @@ type ClaimWaitingEmail struct {
 }
 
 // ClaimDecisionEmail is the payload of the emails to the employee about a decision. claim_rejected shows the
-// reason and the decider; WalletAddress is for the payment email, which names the wallet by ShortWallet.
+// reason and the decider. Wallet is for the payment email and is what that email shows of the wallet, ShortWallet of
+// its address (an ellipsis and the last four characters), never the address: the outbox keeps a payload for 30 days, and
+// a payload holds what the template needs and no wallet. "" leaves the wallet unnamed.
 type ClaimDecisionEmail struct {
-	ClaimNo       string `json:"claimNo"`
-	FirstName     string `json:"firstName"`
-	ActivityName  string `json:"activityName"`
-	Coins         int    `json:"coins"`
-	Reason        string `json:"reason"`
-	DeciderName   string `json:"deciderName"`
-	WalletAddress string `json:"walletAddress"`
+	ClaimNo      string `json:"claimNo"`
+	FirstName    string `json:"firstName"`
+	ActivityName string `json:"activityName"`
+	Coins        int    `json:"coins"`
+	Reason       string `json:"reason"`
+	DeciderName  string `json:"deciderName"`
+	Wallet       string `json:"wallet"`
 }
 
 // FailedPayment is one line of the failed-payments digest: the claim, its coins, the failure code of its last
@@ -192,11 +194,12 @@ func RenderClaimRejectedEmail(d ClaimDecisionEmail, c Common) Rendered {
 	})
 }
 
-// RenderClaimPaidEmail tells the employee their coins were paid, naming the wallet by its last four characters.
+// RenderClaimPaidEmail tells the employee their coins were paid, naming the wallet by its last four characters (the
+// payload's Wallet, already shortened).
 func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
 	wallet := "your wallet"
-	if d.WalletAddress != "" {
-		wallet += " " + ShortWallet(d.WalletAddress)
+	if d.Wallet != "" {
+		wallet += " " + d.Wallet
 	}
 	return fill(TemplateClaimPaid, c, page{
 		subject:   "Your Rewards claim " + d.ClaimNo + " was paid",

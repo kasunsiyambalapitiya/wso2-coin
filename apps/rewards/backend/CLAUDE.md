@@ -204,7 +204,8 @@ user assertion in the request context so slog and the clients never import Gin.
   recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
   rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
   address) and never fails the change. A payload holds what the template needs and never evidence content: no
-  note, link, file or wallet. Payloads and addresses are never logged; the job logs the id and the template. The
+  note, link, file or wallet (the claim_paid payload holds `notifications.ShortWallet` of the address, the last four
+  characters the email shows, and never the address: the outbox keeps the row for 30 days). Payloads and addresses are never logged; the job logs the id and the template. The
   outbox is at-least-once: `jobs.Outbox` leases a batch, marks a delivered row SENT on a context that outlives a
   cancelled run, and an email may rarely go out twice, never be lost without a FAILED row (after six failed
   sends). The lease counts an attempt for every row it takes, so a run that ends early (the lease nearly over, the

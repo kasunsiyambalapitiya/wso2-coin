@@ -543,11 +543,17 @@ func TestMarkPaidQueuesEmail(t *testing.T) {
 	if err := json.Unmarshal([]byte(got.Payload), &payload); err != nil {
 		t.Fatal(err)
 	}
-	want := notifications.ClaimDecisionEmail{ClaimNo: c.ClaimNo, FirstName: "Sam", ActivityName: c.ActivityName, Coins: c.Coins, WalletAddress: c.WalletAddress}
+	// The payload holds what the template shows of the wallet, its last four characters, and not the address: the
+	// outbox keeps the row for 30 days (CLAUDE.md, Emails: a payload never carries a wallet).
+	want := notifications.ClaimDecisionEmail{ClaimNo: c.ClaimNo, FirstName: "Sam", ActivityName: c.ActivityName, Coins: c.Coins,
+		Wallet: notifications.ShortWallet(c.WalletAddress)}
 	if payload != want {
 		t.Fatalf("payload = %+v, want %+v", payload, want)
 	}
-	for _, private := range []string{"Did it", "credly", "0xTreasury"} {
+	if payload.Wallet != "…ABC1" {
+		t.Errorf("the payload's wallet = %q, want the short form of the claim's wallet", payload.Wallet)
+	}
+	for _, private := range []string{"Did it", "credly", "0xTreasury", c.WalletAddress, "walletAddress"} {
 		if strings.Contains(got.Payload, private) {
 			t.Errorf("the payload carries %q: %s", private, got.Payload)
 		}

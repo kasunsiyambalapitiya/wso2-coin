@@ -257,11 +257,15 @@ func (s *Store) MarkPaid(ctx context.Context, claimID, fromAddress string) (*Pay
 }
 
 // paidEmail is the payload of the claim_paid email for the payment p as it reads once paid: the claim, its coins and
-// the wallet they went to (the email shows its last four characters), and the claimant's first name. It carries no
-// note, link or file.
+// the wallet they went to as the email shows it (ShortWallet, its last four characters, never the address, since the
+// outbox keeps the row for 30 days), and the claimant's first name. It carries no note, link or file.
 func paidEmail(p *Payment) notifications.ClaimDecisionEmail {
+	wallet := ""
+	if p.ToAddress != "" {
+		wallet = notifications.ShortWallet(p.ToAddress)
+	}
 	return notifications.ClaimDecisionEmail{
-		ClaimNo: p.ClaimNo, FirstName: firstName(p.UserName), ActivityName: p.ActivityName, Coins: p.Amount, WalletAddress: p.ToAddress,
+		ClaimNo: p.ClaimNo, FirstName: firstName(p.UserName), ActivityName: p.ActivityName, Coins: p.Amount, Wallet: wallet,
 	}
 }
 

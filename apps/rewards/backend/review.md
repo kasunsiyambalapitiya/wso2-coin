@@ -43,7 +43,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] An email row is queued through `s.enqueue` in the transaction of the change that causes it, with a dedupe key,
       and nothing is queued while email is off.
 - [ ] No evidence content in an email or its payload (no note, link or file; of the wallet only its last four
-      characters, in the body of `claim_paid`), and no address, subject or body in a log line: the outbox job logs the
+      characters, in the body of `claim_paid` and in that row's payload, never the address), and no address, subject or body in a log line: the outbox job logs the
       id and the template.
 - [ ] Every new email column has its lower-case CHECK (`ck_<table>_<column>_lower`) and a row in
       `TestStoredEmailsAreLowerCase`.
