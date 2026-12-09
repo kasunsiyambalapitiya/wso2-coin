@@ -1931,7 +1931,7 @@ components:
         icon:
           type: "string"
           nullable: true
-          description: "The name of the category's icon (a Lucide icon name, such as graduation-cap), which the webapp draws; null for none, when the webapp shows its default icon. Decorative only"
+          description: "The name of the category's icon (a Lucide icon name, such as graduation-cap), which the webapp draws; null for none, when the webapp shows its default icon. Decorative only. The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor or to-string can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
         subcategories:
           type: "array"
           items:
@@ -2658,7 +2658,7 @@ components:
         icon:
           type: "string"
           nullable: true
-          description: "The name of the category's icon (a Lucide icon name, such as graduation-cap); null for none, when the webapp shows its default icon"
+          description: "The name of the category's icon (a Lucide icon name, such as graduation-cap); null for none, when the webapp shows its default icon. The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor or to-string can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
         active:
           type: "boolean"
         version:
@@ -2702,7 +2702,7 @@ components:
           minLength: 1
           maxLength: 64
           pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
-          description: "Optional. The name of the category's icon, a Lucide icon name such as graduation-cap: 1 to 64 characters, lower-case letters and digits in runs split by single hyphens, not trimmed (anything else, the empty string included, is 400 icon_invalid). Only the form is checked, not a list. Left out or null: no icon"
+          description: "Optional. The name of the category's icon, a Lucide icon name such as graduation-cap: 1 to 64 characters, lower-case letters and digits in runs split by single hyphens, not trimmed (anything else, the empty string included, is 400 icon_invalid). Only the form is checked, not a list. Left out or null: no icon. The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor or to-string can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
       required:
         - "name"
         - "caption"
@@ -2726,7 +2726,7 @@ components:
           minLength: 1
           maxLength: 64
           pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
-          description: "Optional. Left out: the icon stays as it is. null: the icon is cleared (the webapp shows its default). A name sets it, with the rule of CreateCategory.icon (anything else is 400 icon_invalid)"
+          description: "Optional. Left out: the icon stays as it is. null: the icon is cleared (the webapp shows its default). A name sets it, with the rule of CreateCategory.icon (anything else is 400 icon_invalid). The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor or to-string can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
       required:
         - "version"
         - "name"

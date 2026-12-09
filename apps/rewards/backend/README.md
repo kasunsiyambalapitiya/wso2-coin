@@ -597,7 +597,10 @@ A category also has an optional `icon`, the name of a Lucide icon the webapp dra
 for none, when the webapp shows its default icon; it is decorative only. The webapp holds the list of icons a manager
 can pick, so the backend checks the name's form only, never the list (a new icon needs no backend change): 1 to 64
 characters, lower-case letters and digits in runs split by single hyphens, not trimmed; anything else, `""` included, is
-400 `icon_invalid`. It is the one field a body may leave out: a create without it makes no icon, and a `PUT` without it
+400 `icon_invalid`. Because only the form is checked, a well-formed name the webapp does not know is stored and served
+as it is, `constructor` or `to-string` included (keys every plain JavaScript object inherits). A client must look the
+name up as an own key (a `Map`, or `Object.hasOwn` on a plain object, never `icons[name]` alone) and show its default
+icon for a name it does not know; the webapp uses a `Map` with a default. It is the one field a body may leave out: a create without it makes no icon, and a `PUT` without it
 keeps the icon the category has (`null` clears it). Every category object the API answers carries `icon`, `null` for
 none: `GET /catalog`, `GET /admin/catalog` and the answers to a create and an edit. Categories made before icons came
 have none (no backfill). Sub-categories and activities have no icon. The icons are kept in `rw_category_icons`, one row
