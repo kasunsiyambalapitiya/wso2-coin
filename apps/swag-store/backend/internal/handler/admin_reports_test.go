@@ -1,0 +1,178 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package handler
+
+import (
+	"context"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/repository"
+)
+
+type fakeReports struct {
+	from, to  time.Time
+	email     string
+	limit     int
+	sales     []repository.ProductSales
+	purchases []repository.PurchaseLine
+	spenders  []repository.Spender
+	err       error
+}
+
+func (f *fakeReports) ProductSales(_ context.Context, from, to time.Time) ([]repository.ProductSales, error) {
+	f.from, f.to = from, to
+	return f.sales, f.err
+}
+
+func (f *fakeReports) UserPurchases(_ context.Context, email string, limit int) ([]repository.PurchaseLine, error) {
+	f.email, f.limit = email, limit
+	return f.purchases, f.err
+}
+
+func (f *fakeReports) TopSpenders(_ context.Context, from, to time.Time, limit int) ([]repository.Spender, error) {
+	f.from, f.to, f.limit = from, to, limit
+	return f.spenders, f.err
+}
+
+// readCSV checks a report answer is a CSV download and returns its rows.
+func readCSV(t *testing.T, code int, header http.Header, body string) [][]string {
+	t.Helper()
+	if code != http.StatusOK || !strings.HasPrefix(header.Get("Content-Type"), "text/csv") ||
+		!strings.HasPrefix(header.Get("Content-Disposition"), "attachment;") || header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("= %d %v %s", code, header, body)
+	}
+	rows, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func TestProductSalesReportTakesWholeDaysAndEscapes(t *testing.T) {
+	f := &fakeReports{sales: []repository.ProductSales{
+		{ProductName: "Hoodie", Units: 12, Orders: 9, Coins: 1080},
+		{ProductName: "=cmd()", Units: 1, Orders: 1, Coins: 40},
+	}}
+	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/product-sales", NewAdminReportsHandler(f).ProductSales)
+	rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"2026-11-01","to":"2026-11-30"}`)
+	rows := readCSV(t, rec.Code, rec.Header(), rec.Body.String())
+	want := [][]string{{"product", "unitsSold", "orders", "coins"}, {"Hoodie", "12", "9", "1080"}, {"'=cmd()", "1", "1", "40"}}
+	if fmt.Sprint(rows) != fmt.Sprint(want) {
+		t.Fatalf("rows = %q", rows)
+	}
+	if !f.from.Equal(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) || !f.to.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("window = %v to %v; want 1 Nov to the end of 30 Nov", f.from, f.to)
+	}
+	rec = do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"2026-11-01T05:30:00+05:30","to":"2026-11-02T05:30:00+05:30"}`)
+	readCSV(t, rec.Code, rec.Header(), rec.Body.String())
+	if f.to.Sub(f.from) != 24*time.Hour {
+		t.Fatalf("an RFC 3339 window = %v to %v; want it as sent", f.from, f.to)
+	}
+}
+
+func TestReportWindowsAreChecked(t *testing.T) {
+	f := &fakeReports{}
+	h := NewAdminReportsHandler(f)
+	for _, path := range []string{"/admin/reports/product-sales", "/admin/reports/top-spenders"} {
+		handle := gin.HandlerFunc(h.ProductSales)
+		if strings.HasSuffix(path, "top-spenders") {
+			handle = h.TopSpenders
+		}
+		r := testRouter(opsAdmin, http.MethodPost, path, handle)
+		for _, body := range []string{
+			`{}`, `{"from":"2026-11-01"}`, `{"to":"2026-11-01"}`, `{"from":"yesterday","to":"2026-11-01"}`,
+			`{"from":"2026-11-01","to":"30/11/2026"}`, `{"from":"2026-11-02","to":"2026-11-01"}`,
+			`{"from":"2026-11-01T00:00:00Z","to":"2026-11-01T00:00:00Z"}`, `{"from":"2026-11-01","to":"2026-11-30","extra":1}`,
+		} {
+			if rec := do(r, http.MethodPost, path, body); rec.Code != http.StatusBadRequest {
+				t.Errorf("%s %s = %d, want 400", path, body, rec.Code)
+			}
+		}
+	}
+	// A one-day window is a date-only from and to on the same day.
+	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/product-sales", h.ProductSales)
+	if rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"2026-11-01","to":"2026-11-01"}`); rec.Code != 200 {
+		t.Fatalf("one day = %d", rec.Code)
+	}
+}
+
+func TestUserPurchasesReportMatchesTheAddressInLowerCase(t *testing.T) {
+	f := &fakeReports{purchases: []repository.PurchaseLine{{OrderNo: "SS-10002", PlacedAt: time.Date(2026, 11, 3, 4, 5, 6, 0, time.UTC),
+		Status: "COLLECTED", OfficeName: "Colombo", ProductName: "Hoodie", Options: "Black · M", SKU: "HOODIE-BLK-M", Quantity: 2, UnitPrice: 90}}}
+	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/user-purchases", NewAdminReportsHandler(f).UserPurchases)
+	rec := do(r, http.MethodPost, "/admin/reports/user-purchases", `{"email":"  You@WSO2.com "}`)
+	rows := readCSV(t, rec.Code, rec.Header(), rec.Body.String())
+	if f.email != "you@wso2.com" || f.limit != csvExportLimit {
+		t.Fatalf("asked for %q, limit %d", f.email, f.limit)
+	}
+	want := "SS-10002,2026-11-03T04:05:06Z,COLLECTED,Colombo,Hoodie,Black · M,HOODIE-BLK-M,2,90,180"
+	if len(rows) != 2 || rows[0][0] != "orderNo" || rows[0][9] != "lineTotal" || strings.Join(rows[1], ",") != want {
+		t.Fatalf("rows = %q", rows)
+	}
+	for _, body := range []string{`{}`, `{"email":""}`, `{"email":"someone"}`, `{"email":"@wso2.com"}`, `{"email":"a@b@c"}`,
+		`{"email":"` + strings.Repeat("a", 321) + `@wso2.com"}`} {
+		if rec := do(r, http.MethodPost, "/admin/reports/user-purchases", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", body, rec.Code)
+		}
+	}
+}
+
+func TestTopSpendersReportRanksAndLimits(t *testing.T) {
+	f := &fakeReports{spenders: []repository.Spender{{Email: "a@wso2.com", Name: "Ann", Orders: 3, Coins: 300},
+		{Email: "b@wso2.com", Name: "+Bob", Orders: 1, Coins: 150}}}
+	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/top-spenders", NewAdminReportsHandler(f).TopSpenders)
+	rec := do(r, http.MethodPost, "/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30"}`)
+	rows := readCSV(t, rec.Code, rec.Header(), rec.Body.String())
+	if f.limit != 20 || len(rows) != 3 || strings.Join(rows[0], ",") != "rank,email,name,orders,coins" ||
+		strings.Join(rows[1], ",") != "1,a@wso2.com,Ann,3,300" || strings.Join(rows[2], ",") != "2,b@wso2.com,'+Bob,1,150" {
+		t.Fatalf("limit %d, rows = %q", f.limit, rows)
+	}
+	if rec := do(r, http.MethodPost, "/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30","limit":500}`); rec.Code != 200 || f.limit != 500 {
+		t.Fatalf("limit 500 = %d, %d", rec.Code, f.limit)
+	}
+	for _, limit := range []string{"0", "-1", "501"} {
+		if rec := do(r, http.MethodPost, "/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30","limit":`+limit+`}`); rec.Code != http.StatusBadRequest {
+			t.Errorf("limit %s = %d, want 400", limit, rec.Code)
+		}
+	}
+}
+
+func TestReportsHideStoreFailures(t *testing.T) {
+	h := NewAdminReportsHandler(&fakeReports{err: errors.New("db down: secret detail")})
+	for _, c := range []struct {
+		path, body string
+		handle     gin.HandlerFunc
+	}{
+		{"/admin/reports/product-sales", `{"from":"2026-11-01","to":"2026-11-30"}`, h.ProductSales},
+		{"/admin/reports/user-purchases", `{"email":"you@wso2.com"}`, h.UserPurchases},
+		{"/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30"}`, h.TopSpenders},
+	} {
+		path := c.path
+		rec := do(testRouter(opsAdmin, http.MethodPost, path, c.handle), http.MethodPost, path, c.body)
+		if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "secret") {
+			t.Errorf("%s = %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}

@@ -1,0 +1,138 @@
+// Copyright (c) 2026 WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package repository
+
+import (
+	"context"
+	"time"
+)
+
+// paidStatuses are the orders that count as sales: paid, whether or not they have been collected yet. Orders still
+// waiting for payment, and failed ones, never moved coins.
+const paidStatuses = "'CONFIRMED','READY_FOR_PICKUP','COLLECTED'"
+
+// ProductSales is one product's sales in a time window.
+type ProductSales struct {
+	ProductID   string
+	ProductName string
+	// Units is how many were sold, across every option.
+	Units int64
+	// Orders is how many orders had the product.
+	Orders int64
+	// Coins is what those units were paid for.
+	Coins int64
+}
+
+// ProductSales lists every product sold in paid orders placed in [from, to), most units first.
+func (s *Store) ProductSales(ctx context.Context, from, to time.Time) ([]ProductSales, error) {
+	// #nosec G202 -- paidStatuses is a fixed fragment; every value is a parameter.
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, CAST(SUM(l.quantity) AS SIGNED) AS units,
+    COUNT(DISTINCT l.order_id), CAST(SUM(l.quantity * l.unit_price_coins) AS SIGNED)
+FROM swag_order_lines l JOIN swag_orders o ON o.id = l.order_id JOIN swag_products p ON p.id = l.product_id
+WHERE o.status IN (`+paidStatuses+`) AND o.placed_at >= ? AND o.placed_at < ?
+GROUP BY p.id, p.name
+ORDER BY units DESC, p.name, p.id`, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ProductSales{}
+	for rows.Next() {
+		var r ProductSales
+		if err := rows.Scan(&r.ProductID, &r.ProductName, &r.Units, &r.Orders, &r.Coins); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PurchaseLine is one line of a person's paid order, as it was bought.
+type PurchaseLine struct {
+	OrderNo    string
+	PlacedAt   time.Time
+	Status     string
+	OfficeName string
+	// ProductName and Options are the names when it was bought.
+	ProductName string
+	Options     string
+	SKU         string
+	Quantity    int
+	UnitPrice   int64
+}
+
+// UserPurchases lists the lines of email's paid orders, newest order first, at most limit lines. email is matched as
+// stored: lower case.
+func (s *Store) UserPurchases(ctx context.Context, email string, limit int) ([]PurchaseLine, error) {
+	// #nosec G202 -- paidStatuses is a fixed fragment; every value is a parameter.
+	rows, err := s.db.QueryContext(ctx, `SELECT o.order_no, o.placed_at, o.status, o.office_name, l.name, l.options_label,
+    l.sku, l.quantity, l.unit_price_coins
+FROM swag_orders o JOIN swag_order_lines l ON l.order_id = o.id
+WHERE o.user_email = ? AND o.status IN (`+paidStatuses+`)
+ORDER BY o.placed_at DESC, o.id DESC, l.name, l.options_label, l.id
+LIMIT ?`, email, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PurchaseLine{}
+	for rows.Next() {
+		var r PurchaseLine
+		if err := rows.Scan(&r.OrderNo, &r.PlacedAt, &r.Status, &r.OfficeName, &r.ProductName, &r.Options, &r.SKU,
+			&r.Quantity, &r.UnitPrice); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// Spender is one person's spending in a time window.
+type Spender struct {
+	Email string
+	// Name is the name on their orders (the latest one, if it changed).
+	Name   string
+	Orders int64
+	Coins  int64
+}
+
+// TopSpenders lists the people who spent the most coins in paid orders placed in [from, to), at most limit people.
+// Ties go to more orders, then by email.
+func (s *Store) TopSpenders(ctx context.Context, from, to time.Time, limit int) ([]Spender, error) {
+	// #nosec G202 -- paidStatuses is a fixed fragment; every value is a parameter.
+	rows, err := s.db.QueryContext(ctx, `SELECT o.user_email,
+    SUBSTRING_INDEX(GROUP_CONCAT(o.user_name ORDER BY o.placed_at DESC SEPARATOR '\n'), '\n', 1),
+    COUNT(*) AS orders, CAST(SUM(o.total_coins) AS SIGNED) AS coins
+FROM swag_orders o
+WHERE o.status IN (`+paidStatuses+`) AND o.placed_at >= ? AND o.placed_at < ?
+GROUP BY o.user_email
+ORDER BY coins DESC, orders DESC, o.user_email
+LIMIT ?`, from, to, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Spender{}
+	for rows.Next() {
+		var r Spender
+		if err := rows.Scan(&r.Email, &r.Name, &r.Orders, &r.Coins); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

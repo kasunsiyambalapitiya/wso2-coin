@@ -39,6 +39,8 @@ var (
 	limitCart   = &rateLimit{"cart", 30}
 	limitAlerts = &rateLimit{"alerts", 30}
 	limitAdmin  = &rateLimit{"admin", 60} // every admin write, both roles
+	// Each report reads across every paid order in its window.
+	limitReports = &rateLimit{"reports", 20}
 )
 
 // routeDef is one row of the route table. Perm is required; there is no default.
@@ -64,6 +66,7 @@ type app struct {
 	admin        *handler.AdminHandler
 	adminCatalog *handler.AdminCatalogHandler
 	adminOrders  *handler.AdminOrdersHandler
+	reports      *handler.AdminReportsHandler
 }
 
 const (
@@ -127,6 +130,10 @@ func routeTable(a *app) []routeDef {
 
 		// Admin: Fulfilment Ops.
 		{post, "/admin/orders/search", permFulfil, nil, a.adminOrders.Search},
+		// Reports: CSV downloads over paid orders.
+		{post, "/admin/reports/product-sales", permFulfil, limitReports, a.reports.ProductSales},
+		{post, "/admin/reports/user-purchases", permFulfil, limitReports, a.reports.UserPurchases},
+		{post, "/admin/reports/top-spenders", permFulfil, limitReports, a.reports.TopSpenders},
 		{get, "/admin/orders/:orderNo", permFulfil, nil, a.adminOrders.Get},
 		{patch, "/admin/orders/:orderNo", permFulfil, limitAdmin, a.adminOrders.Patch},
 		{post, "/admin/orders/:orderNo/notes", permFulfil, limitAdmin, a.adminOrders.AddNote},

@@ -101,6 +101,65 @@ func (f *fixture) stock(t *testing.T) (onHand, reserved int) {
 	return d.Variants[0].OnHand, d.Variants[0].Reserved
 }
 
+func TestOrderReportsCountOnlyPaidOrders(t *testing.T) {
+	f := newFixture(t, 10)
+	ctx := context.Background()
+	paid := func(email string, qty int, to ...orders.Status) *repository.Order {
+		t.Helper()
+		o, err := f.pendingOrder(t, email, qty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.s.ConfirmOrder(ctx, o.ID); !ok || err != nil {
+			t.Fatalf("confirm = %v %v", ok, err)
+		}
+		for _, s := range to {
+			if _, err := f.s.TransitionOrder(ctx, o.OrderNo, s, admin, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return o
+	}
+	ann := paid("ann@wso2.com", 2)
+	bob := paid("bob@wso2.com", 3, orders.ReadyForPickup, orders.Collected)
+	if _, err := f.pendingOrder(t, "ann@wso2.com", 1); err != nil { // never paid: not a sale
+		t.Fatal(err)
+	}
+	from, to := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+
+	sales, err := f.s.ProductSales(ctx, from, to)
+	if err != nil || len(sales) != 1 {
+		t.Fatalf("product sales = %+v, %v; want one product", sales, err)
+	}
+	if s := sales[0]; s.ProductID != f.productID || s.Units != 5 || s.Orders != 2 || s.Coins != ann.Total+bob.Total {
+		t.Fatalf("product sales = %+v; want 5 units in 2 orders for %d coins", s, ann.Total+bob.Total)
+	}
+	if past, err := f.s.ProductSales(ctx, from.Add(-48*time.Hour), from); err != nil || len(past) != 0 {
+		t.Fatalf("an earlier window = %+v, %v; want none", past, err)
+	}
+
+	lines, err := f.s.UserPurchases(ctx, "ann@wso2.com", 100)
+	if err != nil || len(lines) != 1 {
+		t.Fatalf("ann's purchases = %+v, %v; want the paid order only", lines, err)
+	}
+	if l := lines[0]; l.OrderNo != ann.OrderNo || l.Quantity != 2 || l.Status != "CONFIRMED" || l.SKU == "" ||
+		l.OfficeName != "Colombo office" || l.UnitPrice*2 != ann.Total {
+		t.Fatalf("ann's line = %+v", l)
+	}
+	if none, err := f.s.UserPurchases(ctx, "nobody@wso2.com", 100); err != nil || len(none) != 0 {
+		t.Fatalf("nobody's purchases = %+v, %v", none, err)
+	}
+
+	top, err := f.s.TopSpenders(ctx, from, to, 10)
+	if err != nil || len(top) != 2 || top[0].Email != "bob@wso2.com" || top[0].Coins != bob.Total || top[0].Orders != 1 ||
+		top[0].Name != "Test User" || top[1].Email != "ann@wso2.com" || top[1].Coins != ann.Total {
+		t.Fatalf("top spenders = %+v, %v; want bob then ann, paid orders only", top, err)
+	}
+	if one, err := f.s.TopSpenders(ctx, from, to, 1); err != nil || len(one) != 1 || one[0].Email != "bob@wso2.com" {
+		t.Fatalf("top 1 = %+v, %v", one, err)
+	}
+}
+
 func TestRemovedProductOrdersStillFulfil(t *testing.T) {
 	f := newFixture(t, 3)
 	ctx := context.Background()

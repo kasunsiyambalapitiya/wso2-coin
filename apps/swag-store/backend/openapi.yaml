@@ -1052,6 +1052,84 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+  /admin/reports/product-sales:
+    post:
+      summary: "Units, orders and coins of every product sold in a time window (CSV)"
+      description: >-
+        Only paid orders count (confirmed, ready for pickup or collected), by when they were placed. Columns: product, unitsSold, orders, coins; most units first.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ReportWindow"
+      responses:
+        "200":
+          description: "A CSV download"
+          content:
+            text/csv:
+              schema:
+                type: "string"
+        "400":
+          "$ref": "#/components/responses/Error"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+  /admin/reports/user-purchases:
+    post:
+      summary: "Every line of one person's paid orders (CSV)"
+      description: >-
+        Newest order first, up to 5,000 lines. Product and option names are as bought. Columns: orderNo, placedAt, status, office, product, option, sku, quantity, unitPrice, lineTotal. A POST so the address never goes into a URL.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/UserPurchasesReport"
+      responses:
+        "200":
+          description: "A CSV download"
+          content:
+            text/csv:
+              schema:
+                type: "string"
+        "400":
+          "$ref": "#/components/responses/Error"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+  /admin/reports/top-spenders:
+    post:
+      summary: "The people who spent the most coins in a time window (CSV)"
+      description: >-
+        Only paid orders count, by when they were placed. Ties go to more orders, then by email. Columns: rank, email, name, orders, coins.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/TopSpendersReport"
+      responses:
+        "200":
+          description: "A CSV download"
+          content:
+            text/csv:
+              schema:
+                type: "string"
+        "400":
+          "$ref": "#/components/responses/Error"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
   /admin/orders/{orderNo}:
     get:
       summary: "Any order with its notes"
@@ -2295,6 +2373,47 @@ components:
               free:
                 type: "integer"
                 format: "int64"
+    ReportWindow:
+      type: "object"
+      properties:
+        from:
+          type: "string"
+          description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
+        to:
+          type: "string"
+          description: "A date takes in that whole day (to the next UTC midnight); a time is exclusive. Must be after from."
+      required:
+        - "from"
+        - "to"
+      additionalProperties: false
+    UserPurchasesReport:
+      type: "object"
+      properties:
+        email:
+          type: "string"
+          maxLength: 320
+          description: "Matched without regard to case."
+      required:
+        - "email"
+      additionalProperties: false
+    TopSpendersReport:
+      type: "object"
+      properties:
+        from:
+          type: "string"
+          description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
+        to:
+          type: "string"
+          description: "A date takes in that whole day (to the next UTC midnight); a time is exclusive. Must be after from."
+        limit:
+          type: "integer"
+          minimum: 1
+          maximum: 500
+          default: 20
+      required:
+        - "from"
+        - "to"
+      additionalProperties: false
     OrderSearch:
       type: "object"
       properties:

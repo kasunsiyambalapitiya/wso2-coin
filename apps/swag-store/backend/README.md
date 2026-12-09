@@ -187,7 +187,8 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
 - **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
   `/admin/demand`.
 - **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
-  `/admin/pickup-offices…`.
+  `/admin/pickup-offices…`, and the CSV reports over paid orders: `/admin/reports/product-sales` and
+  `/admin/reports/top-spenders` (a time window), `/admin/reports/user-purchases` (one person, by e-mail).
 - `GET /health` and `GET /health/dependencies` skip auth.
 
 ## Open items (confirm with the platform teams)

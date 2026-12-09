@@ -153,6 +153,7 @@ func run() error {
 		admin:        handler.NewAdminHandler(guard, repo, cfg.LowStockThreshold, cfg.Timezone),
 		adminCatalog: handler.NewAdminCatalogHandler(repo, listCache, photos, cfg.MaxUploadBytes),
 		adminOrders:  handler.NewAdminOrdersHandler(repo),
+		reports:      handler.NewAdminReportsHandler(repo),
 	}
 
 	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))
