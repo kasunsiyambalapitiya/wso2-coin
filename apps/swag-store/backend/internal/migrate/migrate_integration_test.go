@@ -123,21 +123,11 @@ func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
 	db := testdb.OpenEmpty(t)
 	ctx := context.Background()
 
-	// The files before 0003 are what Stage has; 0003 and anything after it are the upgrade.
+	// The files before 0003 are what Stage had; 0003 is the upgrade. Later files are left out, so the schema
+	// comparison sees 0003 alone.
 	const emailMigration = "0003_email_columns_no_pad.sql"
-	before := fstest.MapFS{}
-	err := fs.WalkDir(migrations.FS, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || path >= emailMigration || !strings.HasSuffix(path, ".sql") {
-			return err
-		}
-		body, err := fs.ReadFile(migrations.FS, path)
-		before[path] = &fstest.MapFile{Data: body}
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrate.Apply(ctx, db, before); err != nil {
+	through := filesUpTo(t, emailMigration)
+	if _, err := migrate.Apply(ctx, db, filesBefore(t, emailMigration)); err != nil {
 		t.Fatal(err)
 	}
 	emailCollations := func() map[string]string {
@@ -183,8 +173,8 @@ func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
 	}
 	schemaBefore := snapshotSchema(t, db)
 
-	applied, err := migrate.Apply(ctx, db, migrations.FS)
-	if err != nil || len(applied) == 0 || applied[0] != emailMigration {
+	applied, err := migrate.Apply(ctx, db, through)
+	if err != nil || len(applied) != 1 || applied[0] != emailMigration {
 		t.Fatalf("upgrade applied %v, %v; want %s first", applied, err, emailMigration)
 	}
 	for table, collation := range emailCollations() {
@@ -211,7 +201,7 @@ func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "DELETE FROM swag_applied_migrations WHERE filename = ?", emailMigration); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := migrate.Apply(ctx, db, migrations.FS); err != nil || len(again) != 1 {
+	if again, err := migrate.Apply(ctx, db, through); err != nil || len(again) != 1 {
 		t.Fatalf("replay of %s applied %v, %v", emailMigration, again, err)
 	}
 	if replayed := snapshotSchema(t, db); fmt.Sprint(replayed) != fmt.Sprint(schemaAfter) {
@@ -226,6 +216,100 @@ func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
 		if err := db.QueryRowContext(ctx, q).Scan(&n); err != nil || n != 1 {
 			t.Errorf("%s = %d, %v; want the seeded row", q, n, err)
 		}
+	}
+}
+
+// filesBefore is the embedded migrations named before name; filesUpTo also has name itself.
+func filesBefore(t *testing.T, name string) fstest.MapFS {
+	return migrationFiles(t, func(p string) bool { return p < name })
+}
+func filesUpTo(t *testing.T, name string) fstest.MapFS {
+	return migrationFiles(t, func(p string) bool { return p <= name })
+}
+
+func migrationFiles(t *testing.T, keep func(path string) bool) fstest.MapFS {
+	t.Helper()
+	out := fstest.MapFS{}
+	err := fs.WalkDir(migrations.FS, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !keep(path) || !strings.HasSuffix(path, ".sql") {
+			return err
+		}
+		body, err := fs.ReadFile(migrations.FS, path)
+		out[path] = &fstest.MapFile{Data: body}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// Pickup offices move to HR's office list as an upgrade: hr_office_id arrives (nullable, unique), the HR location
+// list goes, an empty collection point becomes Reception, and the rows survive. A replay changes nothing.
+func TestPickupOfficesFromHRMigration(t *testing.T) {
+	db := testdb.OpenEmpty(t)
+	ctx := context.Background()
+	const officesMigration = "0004_pickup_offices_from_hr.sql"
+	if _, err := migrate.Apply(ctx, db, filesBefore(t, officesMigration)); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO swag_pickup_offices (id, name, collection_point, hr_locations_json) VALUES ('o-1', 'Colombo', '', '["Colombo"]')`,
+		`INSERT INTO swag_pickup_offices (id, name, collection_point, hr_locations_json) VALUES ('o-2', 'London', 'Lobby', '[]')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	through := filesUpTo(t, officesMigration)
+	applied, err := migrate.Apply(ctx, db, through)
+	if err != nil || len(applied) != 1 || applied[0] != officesMigration {
+		t.Fatalf("upgrade applied %v, %v; want %s", applied, err, officesMigration)
+	}
+	schema := snapshotSchema(t, db)
+	if col, ok := schema["swag_pickup_offices.hr_office_id"]; !ok || !strings.Contains(col, " int null=YES ") {
+		t.Errorf("hr_office_id = %q, want a nullable int", col)
+	}
+	if _, ok := schema["swag_pickup_offices.hr_locations_json"]; ok {
+		t.Error("hr_locations_json is still there")
+	}
+	if col := schema["swag_pickup_offices.collection_point"]; !strings.Contains(col, "default=Reception ") {
+		t.Errorf("collection_point = %q, want default Reception", col)
+	}
+	for id, want := range map[string]string{"o-1": "Reception", "o-2": "Lobby"} {
+		var got string
+		var hrID sql.NullInt64
+		if err := db.QueryRowContext(ctx, `SELECT collection_point, hr_office_id FROM swag_pickup_offices WHERE id = ?`, id).Scan(&got, &hrID); err != nil {
+			t.Fatal(err)
+		}
+		if got != want || hrID.Valid {
+			t.Errorf("%s: collection point %q, hr office %v; want %q and NULL", id, got, hrID, want)
+		}
+	}
+	for _, q := range []string{
+		`INSERT INTO swag_pickup_offices (id, hr_office_id, name) VALUES ('o-3', 7, 'Colombo Office')`,
+		`INSERT INTO swag_pickup_offices (id, name) VALUES ('o-4', 'Typed by hand')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO swag_pickup_offices (id, hr_office_id, name) VALUES ('o-5', 7, 'Again')`); err == nil {
+		t.Error("the same HR office was added twice")
+	}
+	var cp string
+	if err := db.QueryRowContext(ctx, `SELECT collection_point FROM swag_pickup_offices WHERE id = 'o-3'`).Scan(&cp); err != nil || cp != "Reception" {
+		t.Errorf("new office collection point = %q, %v; want Reception", cp, err)
+	}
+
+	if _, err := db.ExecContext(ctx, "DELETE FROM swag_applied_migrations WHERE filename = ?", officesMigration); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := migrate.Apply(ctx, db, through); err != nil || len(again) != 1 {
+		t.Fatalf("replay of %s applied %v, %v", officesMigration, again, err)
+	}
+	if replayed := snapshotSchema(t, db); fmt.Sprint(replayed) != fmt.Sprint(schema) {
+		t.Errorf("replay changed the schema:\n%v\n%v", schema, replayed)
 	}
 }
 

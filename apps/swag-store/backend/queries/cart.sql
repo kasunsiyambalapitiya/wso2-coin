@@ -74,14 +74,17 @@ SELECT * FROM swag_pickup_offices WHERE id = ?;
 -- name: LockOffice :one
 SELECT * FROM swag_pickup_offices WHERE id = ? FOR UPDATE;
 
+-- name: LockOfficeByHROffice :one
+SELECT * FROM swag_pickup_offices WHERE hr_office_id = ? FOR UPDATE;
+
 -- name: CreateOffice :exec
-INSERT INTO swag_pickup_offices (id, name, address, country, collection_point, hours, lead_time_days,
-    hr_locations_json, active, sort)
+INSERT INTO swag_pickup_offices (id, hr_office_id, name, address, country, collection_point, hours, lead_time_days,
+    active, sort)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: UpdateOffice :execrows
 UPDATE swag_pickup_offices SET name = ?, address = ?, country = ?, collection_point = ?, hours = ?,
-    lead_time_days = ?, hr_locations_json = ?, active = ?, sort = ?
+    lead_time_days = ?, active = ?, sort = ?
 WHERE id = ?;
 
 -- name: LastOrderOffice :one

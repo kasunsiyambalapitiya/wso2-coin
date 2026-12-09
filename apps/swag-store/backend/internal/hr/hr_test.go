@@ -51,7 +51,7 @@ func fakeHR(t *testing.T, answer func(email string) string) (*Client, *atomic.In
 			Variables map[string]any `json:"variables"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		for _, f := range []string{"employeeStatus", "location", "workEmail"} {
+		for _, f := range []string{"employeeStatus", "workEmail"} {
 			if !strings.Contains(req.Query, f) {
 				t.Errorf("query lacks %s: %s", f, req.Query)
 			}
@@ -68,7 +68,7 @@ func TestGetEmployee(t *testing.T) {
 	c, _ := fakeHR(t, func(email string) string {
 		switch email {
 		case "you@wso2.com":
-			return `{"data":{"employee":{"workEmail":"you@wso2.com","firstName":"Your","lastName":"Name","employeeStatus":"Active","location":"Colombo"}}}`
+			return `{"data":{"employee":{"workEmail":"you@wso2.com","firstName":"Your","lastName":"Name","employeeStatus":"Active"}}}`
 		case "gone@wso2.com":
 			return `{"data":{"employee":null}}`
 		default:
@@ -76,7 +76,7 @@ func TestGetEmployee(t *testing.T) {
 		}
 	})
 	e, err := c.GetEmployee(ctx(), "you@wso2.com")
-	if err != nil || e == nil || e.EmployeeStatus != "Active" || e.Location != "Colombo" || e.FirstName != "Your" {
+	if err != nil || e == nil || e.EmployeeStatus != "Active" || e.FirstName != "Your" {
 		t.Fatalf("employee = %+v, %v", e, err)
 	}
 	e, err = c.GetEmployee(ctx(), "gone@wso2.com")
@@ -86,6 +86,91 @@ func TestGetEmployee(t *testing.T) {
 	_, err = c.GetEmployee(ctx(), "boom@wso2.com")
 	if apierror.Status(err) != http.StatusBadGateway {
 		t.Fatalf("errors[] = %v, want a 502 apierror", err)
+	}
+}
+
+// fakeGraphQL answers every query with answer(query, variables), behind the same token endpoint as fakeHR.
+func fakeGraphQL(t *testing.T, answer func(query string, vars map[string]any) string) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"hr-token","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer hr-token" {
+			t.Errorf("headers = %v", r.Header)
+		}
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_, _ = io.WriteString(w, answer(req.Query, req.Variables))
+	}))
+	t.Cleanup(srv.Close)
+	return NewClient(Config{BaseURL: srv.URL + "/graphql", TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s"})
+}
+
+func TestGetOfficesFlattensSortsAndDedupes(t *testing.T) {
+	c := fakeGraphQL(t, func(query string, _ map[string]any) string {
+		for _, f := range []string{"companies", "offices", "id", "office", "location", "workingLocations"} {
+			if !strings.Contains(query, f) {
+				t.Errorf("query lacks %s: %s", f, query)
+			}
+		}
+		return `{"data":{"companies":[
+			{"offices":[{"id":7,"office":"Colombo Office","location":"Sri Lanka","workingLocations":["20 Palm Grove, Colombo 3"]}]},
+			{"offices":[{"id":1,"office":"Austin Office","location":"United States","workingLocations":null},
+			            {"id":7,"office":"Colombo Office","location":"Sri Lanka","workingLocations":["20 Palm Grove, Colombo 3"]}]},
+			{"offices":[]}]}}`
+	})
+	got, err := c.GetOffices(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != 1 || got[1].ID != 7 {
+		t.Fatalf("offices = %+v, want Austin (1) then Colombo (7), once each", got)
+	}
+	if got[0].Addresses == nil || len(got[0].Addresses) != 0 {
+		t.Errorf("null workingLocations = %#v, want an empty list", got[0].Addresses)
+	}
+	if got[1].Name != "Colombo Office" || got[1].Country != "Sri Lanka" || got[1].Addresses[0] != "20 Palm Grove, Colombo 3" {
+		t.Errorf("Colombo = %+v", got[1])
+	}
+}
+
+func TestGetOfficesPassesHRErrorsOn(t *testing.T) {
+	c := fakeGraphQL(t, func(string, map[string]any) string {
+		return `{"data":null,"errors":[{"message":"Cannot query field workingLocations"}]}`
+	})
+	if _, err := c.GetOffices(ctx()); apierror.Status(err) != http.StatusBadGateway {
+		t.Fatalf("errors[] = %v, want a 502 apierror", err)
+	}
+}
+
+func TestGetEmployeeOfficeID(t *testing.T) {
+	c := fakeGraphQL(t, func(query string, vars map[string]any) string {
+		if !strings.Contains(query, "officeId") {
+			t.Errorf("query lacks officeId: %s", query)
+		}
+		switch vars["email"] {
+		case "you@wso2.com":
+			return `{"data":{"employee":{"officeId":7}}}`
+		case "remote@wso2.com":
+			return `{"data":{"employee":{"officeId":null}}}`
+		default:
+			return `{"data":{"employee":null}}`
+		}
+	})
+	id, err := c.GetEmployeeOfficeID(ctx(), "you@wso2.com")
+	if err != nil || id == nil || *id != 7 {
+		t.Fatalf("office id = %v, %v; want 7", id, err)
+	}
+	for _, email := range []string{"remote@wso2.com", "gone@wso2.com"} {
+		if id, err := c.GetEmployeeOfficeID(ctx(), email); err != nil || id != nil {
+			t.Errorf("%s: office id = %v, %v; want nil, nil", email, id, err)
+		}
 	}
 }
 

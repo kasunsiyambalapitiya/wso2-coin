@@ -37,28 +37,27 @@ var opsAdmin = &reqctx.User{Email: "ops@wso2.com", UserID: "u-ops", Groups: []st
 // --- offices ---
 
 type fakeOffices struct {
-	offices  []repository.Office
-	location string
-	saved    *repository.Office
+	offices    []repository.Office
+	hrOfficeID *int
+	selected   *repository.HROffice
+	saved      *repository.Office
+	err        error
 }
 
 func (f *fakeOffices) Offices(context.Context, bool) ([]repository.Office, error) {
 	return f.offices, nil
 }
-func (f *fakeOffices) Office(_ context.Context, id string) (*repository.Office, error) {
-	for i := range f.offices {
-		if f.offices[i].ID == id {
-			return &f.offices[i], nil
-		}
-	}
-	return nil, nil
-}
-func (f *fakeOffices) DefaultOfficeID(_ context.Context, _, location string) (string, error) {
-	f.location = location
+func (f *fakeOffices) DefaultOfficeID(_ context.Context, _ string, hrOfficeID *int) (string, error) {
+	f.hrOfficeID = hrOfficeID
 	return "o1", nil
 }
-func (f *fakeOffices) SaveOffice(_ context.Context, _ repository.Actor, o repository.Office) (*repository.Office, error) {
-	f.saved = &o
+func (f *fakeOffices) SelectHROffice(_ context.Context, _ repository.Actor, h repository.HROffice) (*repository.Office, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.selected = &h
+	o := repository.Office{ID: "new", HROfficeID: &h.ID, Name: h.Name, Address: h.Address, Country: h.Country,
+		CollectionPoint: repository.DefaultCollectionPoint, LeadTimeDays: repository.DefaultLeadTimeDays, Active: true}
 	return &o, nil
 }
 func (f *fakeOffices) PatchOffice(_ context.Context, _ repository.Actor, id string, patch func(*repository.Office) error) (*repository.Office, error) {
@@ -75,47 +74,156 @@ func (f *fakeOffices) PatchOffice(_ context.Context, _ repository.Actor, id stri
 	return nil, repository.ErrNotFound
 }
 
-func TestPickupOfficesUseHRLocationAndSurviveHRDown(t *testing.T) {
-	f := &fakeOffices{offices: []repository.Office{{ID: "o1", Name: "Colombo office", Active: true, HRLocations: []string{"Colombo"}}}}
-	h := NewOfficesHandler(f, &fakeEmployees{emp: &hr.Employee{Location: "Colombo"}})
+type fakeHROffices struct {
+	offices    []hr.Office
+	officeID   *int
+	err        error
+	officeErr  error
+	officeWait time.Duration
+}
+
+func (f *fakeHROffices) GetOffices(context.Context) ([]hr.Office, error) { return f.offices, f.err }
+func (f *fakeHROffices) GetEmployeeOfficeID(ctx context.Context, _ string) (*int, error) {
+	if f.officeWait > 0 {
+		select {
+		case <-time.After(f.officeWait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return f.officeID, f.officeErr
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestPickupOfficesDefaultToTheHROfficeAndSurviveHRDown(t *testing.T) {
+	f := &fakeOffices{offices: []repository.Office{{ID: "o1", HROfficeID: intPtr(7), Name: "Colombo office", Active: true}}}
+	h := NewOfficesHandler(f, &fakeHROffices{officeID: intPtr(7)})
 	rec := do(testRouter(shopper, http.MethodGet, "/pickup-offices", h.List), http.MethodGet, "/pickup-offices", "")
 	body := decode[map[string]any](t, rec)
-	if rec.Code != 200 || body["defaultOfficeId"] != "o1" || f.location != "Colombo" {
-		t.Fatalf("offices = %d %v loc=%q", rec.Code, body, f.location)
+	if rec.Code != 200 || body["defaultOfficeId"] != "o1" || f.hrOfficeID == nil || *f.hrOfficeID != 7 {
+		t.Fatalf("offices = %d %v hrOfficeID=%v", rec.Code, body, f.hrOfficeID)
 	}
-	if strings.Contains(rec.Body.String(), "hrLocations") {
-		t.Fatal("HR mapping leaked to shoppers")
+	if strings.Contains(rec.Body.String(), "hrOfficeId") {
+		t.Fatal("HR office id leaked to shoppers")
 	}
-	h = NewOfficesHandler(f, &fakeEmployees{err: errDown})
-	if rec := do(testRouter(shopper, http.MethodGet, "/pickup-offices", h.List), http.MethodGet, "/pickup-offices", ""); rec.Code != 200 {
-		t.Fatalf("HR down broke the office list: %d", rec.Code)
+	for name, hrDown := range map[string]*fakeHROffices{
+		"error": {officeErr: errDown},
+		"slow":  {officeID: intPtr(7), officeWait: time.Minute},
+	} {
+		employeeOfficeWait = 20 * time.Millisecond
+		t.Cleanup(func() { employeeOfficeWait = 3 * time.Second })
+		f.hrOfficeID = intPtr(1)
+		h = NewOfficesHandler(f, hrDown)
+		rec := do(testRouter(shopper, http.MethodGet, "/pickup-offices", h.List), http.MethodGet, "/pickup-offices", "")
+		if rec.Code != 200 || f.hrOfficeID != nil {
+			t.Fatalf("%s: HR broke the office list: %d, hrOfficeID=%v", name, rec.Code, f.hrOfficeID)
+		}
 	}
 }
 
-func TestAdminOfficeValidation(t *testing.T) {
+func TestAdminHROfficesMarkThePickedOnes(t *testing.T) {
+	f := &fakeOffices{offices: []repository.Office{
+		{ID: "o1", HROfficeID: intPtr(7), Name: "Colombo office", Active: true},
+		{ID: "o2", HROfficeID: intPtr(3), Name: "London Office", Active: false},
+		{ID: "o3", Name: "Typed by hand", Active: true},
+	}}
+	h := NewOfficesHandler(f, &fakeHROffices{offices: []hr.Office{
+		{ID: 1, Name: "Austin Office", Country: "United States", Addresses: []string{"10900 Stonelake Blvd"}},
+		{ID: 3, Name: "London Office", Country: "United Kingdom", Addresses: []string{}},
+		{ID: 7, Name: "Colombo Office", Country: "Sri Lanka", Addresses: []string{"Colombo 3"}},
+	}})
+	rec := do(testRouter(opsAdmin, http.MethodGet, "/admin/hr-offices", h.HROfficeList), http.MethodGet, "/admin/hr-offices", "")
+	body := decode[struct {
+		Items []hrOfficeJSON `json:"items"`
+	}](t, rec)
+	if rec.Code != 200 || len(body.Items) != 3 {
+		t.Fatalf("hr offices = %d %s", rec.Code, rec.Body)
+	}
+	austin, london, colombo := body.Items[0], body.Items[1], body.Items[2]
+	if austin.PickupOfficeID != nil || austin.Active || austin.Addresses[0] != "10900 Stonelake Blvd" {
+		t.Errorf("Austin = %+v, want not picked", austin)
+	}
+	if london.PickupOfficeID == nil || *london.PickupOfficeID != "o2" || london.Active {
+		t.Errorf("London = %+v, want picked and closed", london)
+	}
+	if colombo.PickupOfficeID == nil || *colombo.PickupOfficeID != "o1" || !colombo.Active {
+		t.Errorf("Colombo = %+v, want picked and open", colombo)
+	}
+
+	h = NewOfficesHandler(f, &fakeHROffices{err: errDown})
+	rec = do(testRouter(opsAdmin, http.MethodGet, "/admin/hr-offices", h.HROfficeList), http.MethodGet, "/admin/hr-offices", "")
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), CodeHRUnavailable) {
+		t.Fatalf("HR down = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAdminOfficeCreateTakesOnlyHROffices(t *testing.T) {
+	long := strings.Repeat("é", 130)
 	f := &fakeOffices{}
-	h := NewOfficesHandler(f, &fakeEmployees{})
+	h := NewOfficesHandler(f, &fakeHROffices{offices: []hr.Office{
+		{ID: 7, Name: " Colombo Office ", Country: "Sri Lanka", Addresses: []string{" Colombo 3 ", "", "Colombo 7"}},
+		{ID: 9, Name: long, Country: "Spain"},
+	}})
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/pickup-offices", h.Create)
-	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"name":""}`); rec.Code != 400 {
-		t.Fatalf("empty name = %d", rec.Code)
+	for body, want := range map[string]int{
+		`{}`:                     400,
+		`{"hrOfficeId":0}`:       400,
+		`{"name":"Typed"}`:       400,
+		`{"hrOfficeId":"7"}`:     400,
+		`{"hrOfficeId":404}`:     404,
+		`{"hrOfficeId":7,"x":1}`: 400,
+	} {
+		if rec := do(r, http.MethodPost, "/admin/pickup-offices", body); rec.Code != want || f.selected != nil {
+			t.Errorf("%s = %d, want %d (selected %v)", body, rec.Code, want, f.selected)
+		}
 	}
-	rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"name":"Colombo office","leadTimeDays":2,"hrLocations":["Colombo"],"active":true}`)
-	if rec.Code != 201 || f.saved == nil || f.saved.Name != "Colombo office" || !f.saved.Active {
-		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`)
+	if rec.Code != 200 || f.selected == nil {
+		t.Fatalf("select = %d %s", rec.Code, rec.Body)
+	}
+	if got := *f.selected; got.ID != 7 || got.Name != "Colombo Office" || got.Country != "Sri Lanka" || got.Address != "Colombo 3; Colombo 7" {
+		t.Errorf("selected = %+v", got)
+	}
+	if body := decode[repository.Office](t, rec); body.CollectionPoint != "Reception" {
+		t.Errorf("collection point = %q, want Reception", body.CollectionPoint)
+	}
+	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":9}`); rec.Code != 200 || len([]rune(f.selected.Name)) != 120 {
+		t.Fatalf("long name = %d, %d characters", rec.Code, len([]rune(f.selected.Name)))
+	}
+
+	f.err = repository.ErrConflict
+	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`); rec.Code != 409 {
+		t.Errorf("name taken = %d", rec.Code)
+	}
+	h = NewOfficesHandler(&fakeOffices{}, &fakeHROffices{err: errDown})
+	r = testRouter(opsAdmin, http.MethodPost, "/admin/pickup-offices", h.Create)
+	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("HR down = %d", rec.Code)
 	}
 }
 
-func TestAdminOfficePatch(t *testing.T) {
+func TestAdminOfficePatchEditsOnlyCollectionPointAndActive(t *testing.T) {
 	const id = "0192f3a4-5b6c-7d8e-9f01-23456789abcd"
-	f := &fakeOffices{offices: []repository.Office{{ID: id, Name: "Colombo office", Hours: "9-5", Active: true}}}
-	h := NewOfficesHandler(f, &fakeEmployees{})
+	f := &fakeOffices{offices: []repository.Office{{ID: id, Name: "Colombo office", CollectionPoint: "Lobby", Hours: "9-5", Active: true}}}
+	h := NewOfficesHandler(f, &fakeHROffices{})
 	r := testRouter(opsAdmin, http.MethodPatch, "/admin/pickup-offices/:id", h.Update)
-	if rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"name":""}`); rec.Code != 400 || f.saved != nil {
-		t.Fatalf("empty name = %d, saved %v", rec.Code, f.saved)
+	for _, body := range []string{`{"name":"Renamed"}`, `{"hrLocations":["Colombo"]}`, `{"collectionPoint":"` + strings.Repeat("x", 201) + `"}`} {
+		if rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, body); rec.Code != 400 || f.saved != nil {
+			t.Fatalf("%.40s = %d, saved %v", body, rec.Code, f.saved)
+		}
 	}
-	rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"active":false}`)
-	if rec.Code != 200 || f.saved == nil || f.saved.Active || f.saved.Hours != "9-5" {
+	rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"collectionPoint":"  Security desk "}`)
+	if rec.Code != 200 || f.saved == nil || f.saved.CollectionPoint != "Security desk" || !f.saved.Active || f.saved.Hours != "9-5" {
 		t.Fatalf("patch = %d %s, saved %+v", rec.Code, rec.Body, f.saved)
+	}
+	rec = do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"collectionPoint":"  "}`)
+	if rec.Code != 200 || f.saved.CollectionPoint != "Reception" {
+		t.Fatalf("empty collection point = %d, saved %q", rec.Code, f.saved.CollectionPoint)
+	}
+	rec = do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"active":false}`)
+	if rec.Code != 200 || f.saved.Active || f.saved.CollectionPoint != "Reception" {
+		t.Fatalf("close = %d %s, saved %+v", rec.Code, rec.Body, f.saved)
 	}
 	missing := "0192f3a4-5b6c-7d8e-9f01-000000000000"
 	if rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+missing, `{"active":true}`); rec.Code != 404 {

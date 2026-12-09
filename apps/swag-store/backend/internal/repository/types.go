@@ -65,17 +65,33 @@ type CartItem struct {
 
 // Office is a pickup office.
 type Office struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Address         string   `json:"address"`
-	Country         string   `json:"country"`
-	CollectionPoint string   `json:"collectionPoint"`
-	Hours           string   `json:"hours"`
-	LeadTimeDays    int      `json:"leadTimeDays"`
-	HRLocations     []string `json:"hrLocations"`
-	Active          bool     `json:"active"`
-	Sort            int      `json:"sort"`
+	ID string `json:"id"`
+	// HROfficeID is the HR Entity office this pickup office was picked from; nil for one added by hand before
+	// offices came from HR.
+	HROfficeID      *int   `json:"hrOfficeId"`
+	Name            string `json:"name"`
+	Address         string `json:"address"`
+	Country         string `json:"country"`
+	CollectionPoint string `json:"collectionPoint"`
+	Hours           string `json:"hours"`
+	LeadTimeDays    int    `json:"leadTimeDays"`
+	Active          bool   `json:"active"`
+	Sort            int    `json:"sort"`
 }
+
+// HROffice is an office as the HR Entity lists it, ready to become a pickup office.
+type HROffice struct {
+	ID      int
+	Name    string
+	Country string
+	Address string
+}
+
+// DefaultCollectionPoint is where an office picked from HR hands orders over until Fulfilment Ops say otherwise.
+const DefaultCollectionPoint = "Reception"
+
+// DefaultLeadTimeDays is the working days from payment to ready for pickup at a new office.
+const DefaultLeadTimeDays = 2
 
 // Order is an order row.
 type Order struct {

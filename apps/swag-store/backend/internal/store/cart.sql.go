@@ -8,7 +8,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"strings"
 	"time"
 )
@@ -118,20 +117,20 @@ func (q *Queries) CountCartItems(ctx context.Context, userEmail string) (int64, 
 }
 
 const createOffice = `-- name: CreateOffice :exec
-INSERT INTO swag_pickup_offices (id, name, address, country, collection_point, hours, lead_time_days,
-    hr_locations_json, active, sort)
+INSERT INTO swag_pickup_offices (id, hr_office_id, name, address, country, collection_point, hours, lead_time_days,
+    active, sort)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateOfficeParams struct {
 	ID              string
+	HrOfficeID      sql.NullInt32
 	Name            string
 	Address         string
 	Country         string
 	CollectionPoint string
 	Hours           string
 	LeadTimeDays    int32
-	HrLocationsJson json.RawMessage
 	Active          bool
 	Sort            int32
 }
@@ -139,13 +138,13 @@ type CreateOfficeParams struct {
 func (q *Queries) CreateOffice(ctx context.Context, arg CreateOfficeParams) error {
 	_, err := q.db.ExecContext(ctx, createOffice,
 		arg.ID,
+		arg.HrOfficeID,
 		arg.Name,
 		arg.Address,
 		arg.Country,
 		arg.CollectionPoint,
 		arg.Hours,
 		arg.LeadTimeDays,
-		arg.HrLocationsJson,
 		arg.Active,
 		arg.Sort,
 	)
@@ -247,7 +246,7 @@ func (q *Queries) GetCartLineByVariant(ctx context.Context, arg GetCartLineByVar
 }
 
 const getOffice = `-- name: GetOffice :one
-SELECT id, name, address, country, collection_point, hours, lead_time_days, hr_locations_json, active, sort, created_at, updated_at FROM swag_pickup_offices WHERE id = ?
+SELECT id, name, address, country, collection_point, hours, lead_time_days, active, sort, created_at, updated_at, hr_office_id FROM swag_pickup_offices WHERE id = ?
 `
 
 func (q *Queries) GetOffice(ctx context.Context, id string) (PickupOffice, error) {
@@ -261,11 +260,11 @@ func (q *Queries) GetOffice(ctx context.Context, id string) (PickupOffice, error
 		&i.CollectionPoint,
 		&i.Hours,
 		&i.LeadTimeDays,
-		&i.HrLocationsJson,
 		&i.Active,
 		&i.Sort,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.HrOfficeID,
 	)
 	return i, err
 }
@@ -282,7 +281,7 @@ func (q *Queries) LastOrderOffice(ctx context.Context, userEmail string) (string
 }
 
 const listActiveOffices = `-- name: ListActiveOffices :many
-SELECT id, name, address, country, collection_point, hours, lead_time_days, hr_locations_json, active, sort, created_at, updated_at FROM swag_pickup_offices WHERE active = TRUE ORDER BY sort, name
+SELECT id, name, address, country, collection_point, hours, lead_time_days, active, sort, created_at, updated_at, hr_office_id FROM swag_pickup_offices WHERE active = TRUE ORDER BY sort, name
 `
 
 func (q *Queries) ListActiveOffices(ctx context.Context) ([]PickupOffice, error) {
@@ -302,11 +301,11 @@ func (q *Queries) ListActiveOffices(ctx context.Context) ([]PickupOffice, error)
 			&i.CollectionPoint,
 			&i.Hours,
 			&i.LeadTimeDays,
-			&i.HrLocationsJson,
 			&i.Active,
 			&i.Sort,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.HrOfficeID,
 		); err != nil {
 			return nil, err
 		}
@@ -322,7 +321,7 @@ func (q *Queries) ListActiveOffices(ctx context.Context) ([]PickupOffice, error)
 }
 
 const listOffices = `-- name: ListOffices :many
-SELECT id, name, address, country, collection_point, hours, lead_time_days, hr_locations_json, active, sort, created_at, updated_at FROM swag_pickup_offices ORDER BY sort, name
+SELECT id, name, address, country, collection_point, hours, lead_time_days, active, sort, created_at, updated_at, hr_office_id FROM swag_pickup_offices ORDER BY sort, name
 `
 
 func (q *Queries) ListOffices(ctx context.Context) ([]PickupOffice, error) {
@@ -342,11 +341,11 @@ func (q *Queries) ListOffices(ctx context.Context) ([]PickupOffice, error) {
 			&i.CollectionPoint,
 			&i.Hours,
 			&i.LeadTimeDays,
-			&i.HrLocationsJson,
 			&i.Active,
 			&i.Sort,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.HrOfficeID,
 		); err != nil {
 			return nil, err
 		}
@@ -389,7 +388,7 @@ func (q *Queries) LockCartLines(ctx context.Context, userEmail string) ([]string
 }
 
 const lockOffice = `-- name: LockOffice :one
-SELECT id, name, address, country, collection_point, hours, lead_time_days, hr_locations_json, active, sort, created_at, updated_at FROM swag_pickup_offices WHERE id = ? FOR UPDATE
+SELECT id, name, address, country, collection_point, hours, lead_time_days, active, sort, created_at, updated_at, hr_office_id FROM swag_pickup_offices WHERE id = ? FOR UPDATE
 `
 
 func (q *Queries) LockOffice(ctx context.Context, id string) (PickupOffice, error) {
@@ -403,11 +402,35 @@ func (q *Queries) LockOffice(ctx context.Context, id string) (PickupOffice, erro
 		&i.CollectionPoint,
 		&i.Hours,
 		&i.LeadTimeDays,
-		&i.HrLocationsJson,
 		&i.Active,
 		&i.Sort,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.HrOfficeID,
+	)
+	return i, err
+}
+
+const lockOfficeByHROffice = `-- name: LockOfficeByHROffice :one
+SELECT id, name, address, country, collection_point, hours, lead_time_days, active, sort, created_at, updated_at, hr_office_id FROM swag_pickup_offices WHERE hr_office_id = ? FOR UPDATE
+`
+
+func (q *Queries) LockOfficeByHROffice(ctx context.Context, hrOfficeID sql.NullInt32) (PickupOffice, error) {
+	row := q.db.QueryRowContext(ctx, lockOfficeByHROffice, hrOfficeID)
+	var i PickupOffice
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Address,
+		&i.Country,
+		&i.CollectionPoint,
+		&i.Hours,
+		&i.LeadTimeDays,
+		&i.Active,
+		&i.Sort,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.HrOfficeID,
 	)
 	return i, err
 }
@@ -453,7 +476,7 @@ func (q *Queries) SetCartLineQuantity(ctx context.Context, arg SetCartLineQuanti
 
 const updateOffice = `-- name: UpdateOffice :execrows
 UPDATE swag_pickup_offices SET name = ?, address = ?, country = ?, collection_point = ?, hours = ?,
-    lead_time_days = ?, hr_locations_json = ?, active = ?, sort = ?
+    lead_time_days = ?, active = ?, sort = ?
 WHERE id = ?
 `
 
@@ -464,7 +487,6 @@ type UpdateOfficeParams struct {
 	CollectionPoint string
 	Hours           string
 	LeadTimeDays    int32
-	HrLocationsJson json.RawMessage
 	Active          bool
 	Sort            int32
 	ID              string
@@ -478,7 +500,6 @@ func (q *Queries) UpdateOffice(ctx context.Context, arg UpdateOfficeParams) (int
 		arg.CollectionPoint,
 		arg.Hours,
 		arg.LeadTimeDays,
-		arg.HrLocationsJson,
 		arg.Active,
 		arg.Sort,
 		arg.ID,

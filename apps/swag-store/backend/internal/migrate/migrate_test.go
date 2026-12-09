@@ -66,7 +66,7 @@ func TestFilesRejectsBadNames(t *testing.T) {
 
 func TestEmbeddedMigrationsListed(t *testing.T) {
 	latest, err := Latest(migrations.FS)
-	if err != nil || latest != "0003_email_columns_no_pad.sql" {
+	if err != nil || latest != "0004_pickup_offices_from_hr.sql" {
 		t.Fatalf("latest = %q, %v", latest, err)
 	}
 }

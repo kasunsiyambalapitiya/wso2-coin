@@ -17,7 +17,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
                        handler ──► checkout ──► coins (transaction-service: wallets, payments, ledger)
                           │           │
                           │           └──► repository ──► MySQL (sqlc in internal/store)
-                          └──► hr (HR Entity GraphQL, 1 h cache)
+                          └──► hr (HR Entity GraphQL: employee status, 1 h cache; office list and employee office)
 jobs (GET_LOCK per job): outbox → notifications (email-service), payment reconciler, treasury check
 and reconcile, pickup reminders, uncollected flag, stats, low-stock digest, photo cleanup
 ```
@@ -187,7 +187,8 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
 - **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
   `/admin/demand`.
 - **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
-  `/admin/pickup-offices…`.
+  `/admin/pickup-offices…`, `/admin/hr-offices`. Pickup offices are picked from the HR Entity's office list
+  (`companies { offices }`); only the collection point (default Reception) and open/closed are edited here.
 - `GET /health` and `GET /health/dependencies` skip auth.
 
 ## Open items (confirm with the platform teams)

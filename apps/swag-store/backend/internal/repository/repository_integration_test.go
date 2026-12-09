@@ -66,7 +66,7 @@ func newFixture(t *testing.T, stock int) *fixture {
 			t.Fatal(err)
 		}
 	}
-	o, err := s.SaveOffice(ctx, admin, repository.Office{Name: "Colombo office", LeadTimeDays: 2, HRLocations: []string{"Colombo"}, Active: true})
+	o, err := s.SelectHROffice(ctx, admin, repository.HROffice{ID: 7, Name: "Colombo office", Country: "Sri Lanka", Address: "Colombo 3"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +314,67 @@ func TestPatchOfficeAppliesToCurrentRow(t *testing.T) {
 	}
 	if got.Active || got.Hours != "9:00-17:00" {
 		t.Fatalf("office = active %v, hours %q; want both patches kept", got.Active, got.Hours)
+	}
+}
+
+func TestSelectHROfficeAddsOnceAndReopens(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	first, err := f.s.Office(ctx, f.officeID)
+	if err != nil || first.HROfficeID == nil || *first.HROfficeID != 7 || first.CollectionPoint != "Reception" ||
+		first.LeadTimeDays != repository.DefaultLeadTimeDays || !first.Active || first.Address != "Colombo 3" {
+		t.Fatalf("picked office = %+v, %v", first, err)
+	}
+	if _, err := f.s.PatchOffice(ctx, admin, f.officeID, func(o *repository.Office) error {
+		o.CollectionPoint, o.Active = "Security desk", false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 7, Name: "Colombo Office", Country: "Sri Lanka", Address: "Colombo 7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != f.officeID || !again.Active || again.Name != "Colombo Office" || again.Address != "Colombo 7" ||
+		again.CollectionPoint != "Security desk" {
+		t.Fatalf("picked again = %+v; want the same office, open, with HR's name and address and its collection point", again)
+	}
+	all, err := f.s.Offices(ctx, false)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("offices = %v, %v; want one", all, err)
+	}
+	if _, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 8, Name: "colombo office"}); !errors.Is(err, repository.ErrConflict) {
+		t.Fatalf("a second office with the same name = %v, want ErrConflict", err)
+	}
+}
+
+func TestDefaultOfficeIsLastOrderThenHROffice(t *testing.T) {
+	f := newFixture(t, 5)
+	ctx := context.Background()
+	london, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 3, Name: "London Office", Country: "United Kingdom"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seven, three, nine := 7, 3, 9
+	for _, c := range []struct {
+		hrID *int
+		want string
+	}{{&seven, f.officeID}, {&three, london.ID}, {&nine, ""}, {nil, ""}} {
+		if got, err := f.s.DefaultOfficeID(ctx, "new@wso2.com", c.hrID); err != nil || got != c.want {
+			t.Errorf("HR office %v: default = %q, %v; want %q", c.hrID, got, err, c.want)
+		}
+	}
+	if _, err := f.pendingOrder(t, "buyer@wso2.com", 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.s.DefaultOfficeID(ctx, "buyer@wso2.com", &three); err != nil || got != f.officeID {
+		t.Errorf("after an order at Colombo: default = %q, %v; want the last order's office", got, err)
+	}
+	if _, err := f.s.PatchOffice(ctx, admin, f.officeID, func(o *repository.Office) error { o.Active = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.s.DefaultOfficeID(ctx, "buyer@wso2.com", &three); err != nil || got != london.ID {
+		t.Errorf("last order's office closed: default = %q, %v; want the HR office", got, err)
 	}
 }
 

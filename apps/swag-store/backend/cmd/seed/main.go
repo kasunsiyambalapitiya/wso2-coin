@@ -65,9 +65,14 @@ var products = []seedProduct{
 	{"WSO2 Bluetooth Speaker", "wso2-bluetooth-speaker", "tech", 150, "LIMITED", nil},
 }
 
+// colomboHROfficeID is the Colombo office's id in the HR Entity, and in the local HR fake (cmd/fakes).
+var colomboHROfficeID = 7
+
+// offices start as if Fulfilment Ops had picked them from HR's office list.
 var offices = []repository.Office{
-	{Name: "Colombo office", Country: "Sri Lanka", CollectionPoint: "Reception", Hours: "Mon–Fri 9:00–17:00",
-		LeadTimeDays: 2, HRLocations: []string{"Colombo"}, Active: true, Sort: 1},
+	{HROfficeID: &colomboHROfficeID, Name: "Colombo office", Address: "Colombo, Sri Lanka", Country: "Sri Lanka",
+		CollectionPoint: repository.DefaultCollectionPoint, Hours: "Mon–Fri 9:00–17:00",
+		LeadTimeDays: repository.DefaultLeadTimeDays, Active: true, Sort: 1},
 }
 
 var actor = repository.Actor{Email: "seed", UserID: "seed"}

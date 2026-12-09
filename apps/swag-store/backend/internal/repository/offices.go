@@ -19,22 +19,27 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"slices"
-	"strings"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/store"
 )
 
 func officeFrom(o store.PickupOffice) Office {
-	var locs []string
-	_ = json.Unmarshal(o.HrLocationsJson, &locs)
-	if locs == nil {
-		locs = []string{}
+	var hrID *int
+	if o.HrOfficeID.Valid {
+		v := int(o.HrOfficeID.Int32)
+		hrID = &v
 	}
-	return Office{ID: o.ID, Name: o.Name, Address: o.Address, Country: o.Country, CollectionPoint: o.CollectionPoint,
-		Hours: o.Hours, LeadTimeDays: int(o.LeadTimeDays), HRLocations: locs, Active: o.Active, Sort: int(o.Sort)}
+	return Office{ID: o.ID, HROfficeID: hrID, Name: o.Name, Address: o.Address, Country: o.Country,
+		CollectionPoint: o.CollectionPoint, Hours: o.Hours, LeadTimeDays: int(o.LeadTimeDays), Active: o.Active,
+		Sort: int(o.Sort)}
+}
+
+func nullHROfficeID(id *int) sql.NullInt32 {
+	if id == nil {
+		return sql.NullInt32{}
+	}
+	return sql.NullInt32{Int32: int32(*id), Valid: true} // #nosec G115 -- HR office ids are small
 }
 
 // Office returns one office, or (nil, nil) when there is none.
@@ -70,8 +75,9 @@ func (s *Store) Offices(ctx context.Context, activeOnly bool) ([]Office, error) 
 }
 
 // DefaultOfficeID is the office of the caller's last order if still active,
-// else the first active office whose HR locations contain location, else "".
-func (s *Store) DefaultOfficeID(ctx context.Context, email, location string) (string, error) {
+// else the active office picked from the caller's HR office (hrOfficeID, nil
+// when HR has none or didn't answer), else "".
+func (s *Store) DefaultOfficeID(ctx context.Context, email string, hrOfficeID *int) (string, error) {
 	active, err := s.Offices(ctx, true)
 	if err != nil {
 		return "", err
@@ -85,14 +91,41 @@ func (s *Store) DefaultOfficeID(ctx context.Context, email, location string) (st
 			return o.ID, nil
 		}
 	}
-	if location = strings.TrimSpace(location); location != "" {
+	if hrOfficeID != nil {
 		for _, o := range active {
-			if slices.ContainsFunc(o.HRLocations, func(l string) bool { return strings.EqualFold(l, location) }) {
+			if o.HROfficeID != nil && *o.HROfficeID == *hrOfficeID {
 				return o.ID, nil
 			}
 		}
 	}
 	return "", nil
+}
+
+// SelectHROffice makes an HR office a pickup office, with an admin action row.
+// The first time it adds the office, collected at DefaultCollectionPoint. When
+// the office was picked before, it opens it again and takes HR's current name,
+// country and address, keeping the collection point Fulfilment Ops set.
+func (s *Store) SelectHROffice(ctx context.Context, a Actor, h HROffice) (*Office, error) {
+	hrID := h.ID
+	var out Office
+	err := s.inTx(ctx, func(q *store.Queries) error {
+		row, err := q.LockOfficeByHROffice(ctx, nullHROfficeID(&hrID))
+		if errors.Is(err, sql.ErrNoRows) {
+			out = Office{ID: newID(), HROfficeID: &hrID, Name: h.Name, Address: h.Address, Country: h.Country,
+				CollectionPoint: DefaultCollectionPoint, LeadTimeDays: DefaultLeadTimeDays, Active: true}
+			return createOffice(ctx, q, a, out)
+		}
+		if err != nil {
+			return err
+		}
+		out = officeFrom(row)
+		out.Name, out.Address, out.Country, out.Active = h.Name, h.Address, h.Country, true
+		return updateOffice(ctx, q, a, out)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // PatchOffice locks the office, applies patch to the stored row and saves it,
@@ -118,27 +151,15 @@ func (s *Store) PatchOffice(ctx context.Context, a Actor, id string, patch func(
 }
 
 // SaveOffice creates (empty ID) or updates an office, with an admin action row.
+// The seed uses it; admins add offices with SelectHROffice.
 func (s *Store) SaveOffice(ctx context.Context, a Actor, o Office) (*Office, error) {
-	locs, err := json.Marshal(o.HRLocations)
-	if err != nil {
-		return nil, err
-	}
 	creating := o.ID == ""
 	if creating {
 		o.ID = newID()
 	}
-	err = s.inTx(ctx, func(q *store.Queries) error {
+	err := s.inTx(ctx, func(q *store.Queries) error {
 		if creating {
-			err := q.CreateOffice(ctx, store.CreateOfficeParams{ID: o.ID, Name: o.Name, Address: o.Address, Country: o.Country,
-				CollectionPoint: o.CollectionPoint, Hours: o.Hours, LeadTimeDays: int32(o.LeadTimeDays), // #nosec G115
-				HrLocationsJson: locs, Active: o.Active, Sort: int32(o.Sort)}) // #nosec G115
-			if isDuplicate(err) {
-				return ErrConflict
-			}
-			if err != nil {
-				return err
-			}
-			return audit(ctx, q, a, "office_created", "pickup_office", o.ID, map[string]any{"name": o.Name})
+			return createOffice(ctx, q, a, o)
 		}
 		return updateOffice(ctx, q, a, o)
 	})
@@ -148,14 +169,23 @@ func (s *Store) SaveOffice(ctx context.Context, a Actor, o Office) (*Office, err
 	return &o, nil
 }
 
-func updateOffice(ctx context.Context, q *store.Queries, a Actor, o Office) error {
-	locs, err := json.Marshal(o.HRLocations)
+func createOffice(ctx context.Context, q *store.Queries, a Actor, o Office) error {
+	err := q.CreateOffice(ctx, store.CreateOfficeParams{ID: o.ID, HrOfficeID: nullHROfficeID(o.HROfficeID), Name: o.Name,
+		Address: o.Address, Country: o.Country, CollectionPoint: o.CollectionPoint, Hours: o.Hours,
+		LeadTimeDays: int32(o.LeadTimeDays), Active: o.Active, Sort: int32(o.Sort)}) // #nosec G115
+	if isDuplicate(err) {
+		return ErrConflict
+	}
 	if err != nil {
 		return err
 	}
+	return audit(ctx, q, a, "office_created", "pickup_office", o.ID, map[string]any{"name": o.Name, "hrOfficeId": o.HROfficeID})
+}
+
+func updateOffice(ctx context.Context, q *store.Queries, a Actor, o Office) error {
 	n, err := q.UpdateOffice(ctx, store.UpdateOfficeParams{Name: o.Name, Address: o.Address, Country: o.Country,
 		CollectionPoint: o.CollectionPoint, Hours: o.Hours, LeadTimeDays: int32(o.LeadTimeDays), // #nosec G115
-		HrLocationsJson: locs, Active: o.Active, Sort: int32(o.Sort), ID: o.ID}) // #nosec G115
+		Active: o.Active, Sort: int32(o.Sort), ID: o.ID}) // #nosec G115
 	if isDuplicate(err) {
 		return ErrConflict
 	}

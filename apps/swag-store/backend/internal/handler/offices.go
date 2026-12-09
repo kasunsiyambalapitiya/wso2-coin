@@ -22,9 +22,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/reqctx"
 )
@@ -32,20 +34,30 @@ import (
 // OfficeStore is the pickup-office persistence.
 type OfficeStore interface {
 	Offices(ctx context.Context, activeOnly bool) ([]repository.Office, error)
-	DefaultOfficeID(ctx context.Context, email, location string) (string, error)
-	SaveOffice(ctx context.Context, a repository.Actor, o repository.Office) (*repository.Office, error)
+	DefaultOfficeID(ctx context.Context, email string, hrOfficeID *int) (string, error)
+	SelectHROffice(ctx context.Context, a repository.Actor, h repository.HROffice) (*repository.Office, error)
 	PatchOffice(ctx context.Context, a repository.Actor, id string, patch func(*repository.Office) error) (*repository.Office, error)
 }
+
+// HROffices reads offices from the HR Entity (hr.Client).
+type HROffices interface {
+	GetOffices(ctx context.Context) ([]hr.Office, error)
+	GetEmployeeOfficeID(ctx context.Context, email string) (*int, error)
+}
+
+// employeeOfficeWait caps the HR call behind the default pickup office. The
+// default is only a hint, so the office list doesn't wait long for it.
+var employeeOfficeWait = 3 * time.Second
 
 // OfficesHandler serves pickup offices to shoppers and Fulfilment Ops.
 type OfficesHandler struct {
 	store OfficeStore
-	hr    EmployeeLookup
+	hr    HROffices
 }
 
 // NewOfficesHandler builds the handler.
-func NewOfficesHandler(s OfficeStore, employees EmployeeLookup) *OfficesHandler {
-	return &OfficesHandler{store: s, hr: employees}
+func NewOfficesHandler(s OfficeStore, offices HROffices) *OfficesHandler {
+	return &OfficesHandler{store: s, hr: offices}
 }
 
 func actorOf(c *gin.Context) repository.Actor {
@@ -63,13 +75,14 @@ func (h *OfficesHandler) List(c *gin.Context) {
 		writeInternal(c, "offices: list failed", err)
 		return
 	}
-	location := ""
-	if emp, err := h.hr.Lookup(ctx, u.Email); err != nil {
-		slog.WarnContext(ctx, "offices: HR lookup failed; default office without location", "err", err)
-	} else if emp != nil {
-		location = emp.Location
+	hctx, cancel := context.WithTimeout(ctx, employeeOfficeWait)
+	hrOfficeID, err := h.hr.GetEmployeeOfficeID(hctx, u.Email)
+	cancel()
+	if err != nil {
+		slog.WarnContext(ctx, "offices: HR office lookup failed; default office without it", "err", err)
+		hrOfficeID = nil
 	}
-	def, err := h.store.DefaultOfficeID(ctx, u.Email, location)
+	def, err := h.store.DefaultOfficeID(ctx, u.Email, hrOfficeID)
 	if err != nil {
 		writeInternal(c, "offices: default failed", err)
 		return
@@ -82,7 +95,7 @@ func (h *OfficesHandler) List(c *gin.Context) {
 	writeJSON(c, http.StatusOK, gin.H{"items": out, "defaultOfficeId": strPtr(def)})
 }
 
-// AdminList returns every office, including inactive ones and the HR mapping.
+// AdminList returns every pickup office, including closed ones.
 func (h *OfficesHandler) AdminList(c *gin.Context) {
 	offices, err := h.store.Offices(c.Request.Context(), false)
 	if err != nil {
@@ -92,89 +105,140 @@ func (h *OfficesHandler) AdminList(c *gin.Context) {
 	writeJSON(c, http.StatusOK, gin.H{"items": offices})
 }
 
+type hrOfficeJSON struct {
+	HROfficeID int      `json:"hrOfficeId"`
+	Name       string   `json:"name"`
+	Country    string   `json:"country"`
+	Addresses  []string `json:"addresses"`
+	// PickupOfficeID is the pickup office made from this HR office, or null when it was never picked.
+	PickupOfficeID *string `json:"pickupOfficeId"`
+	// Active is true while that pickup office is open for pickup.
+	Active bool `json:"active"`
+}
+
+// HROfficeList returns HR's offices, each with the pickup office picked from it, if any.
+func (h *OfficesHandler) HROfficeList(c *gin.Context) {
+	ctx := c.Request.Context()
+	offices, err := h.hr.GetOffices(ctx)
+	if err != nil {
+		writeHROfficesUnavailable(c, err)
+		return
+	}
+	stored, err := h.store.Offices(ctx, false)
+	if err != nil {
+		writeInternal(c, "offices: list failed", err)
+		return
+	}
+	picked := map[int]repository.Office{}
+	for _, o := range stored {
+		if o.HROfficeID != nil {
+			picked[*o.HROfficeID] = o
+		}
+	}
+	out := make([]hrOfficeJSON, 0, len(offices))
+	for _, o := range offices {
+		item := hrOfficeJSON{HROfficeID: o.ID, Name: o.Name, Country: o.Country, Addresses: o.Addresses}
+		if p, ok := picked[o.ID]; ok {
+			item.PickupOfficeID, item.Active = &p.ID, p.Active
+		}
+		out = append(out, item)
+	}
+	writeJSON(c, http.StatusOK, gin.H{"items": out})
+}
+
+func writeHROfficesUnavailable(c *gin.Context, err error) {
+	slog.ErrorContext(c.Request.Context(), "offices: HR office list failed", "err", err)
+	writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgHROfficesUnavailable, CodeHRUnavailable)
+}
+
+// Column sizes of swag_pickup_offices, in characters.
+const (
+	maxOfficeName    = 120
+	maxOfficeAddress = 500
+	maxOfficeCountry = 80
+	maxCollection    = 200
+)
+
+// clip trims s and cuts it to max characters, so a long HR value still fits its column.
+func clip(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > max {
+		return strings.TrimSpace(string(r[:max]))
+	}
+	return s
+}
+
+// pickupOfficeFrom is an HR office as the store keeps it. Several working
+// locations become one address line.
+func pickupOfficeFrom(o hr.Office) repository.HROffice {
+	addrs := make([]string, 0, len(o.Addresses))
+	for _, a := range o.Addresses {
+		if a = strings.TrimSpace(a); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	name := clip(o.Name, maxOfficeName)
+	if name == "" {
+		name = "Office " + itoa(o.ID)
+	}
+	return repository.HROffice{ID: o.ID, Name: name, Country: clip(o.Country, maxOfficeCountry),
+		Address: clip(strings.Join(addrs, "; "), maxOfficeAddress)}
+}
+
+type selectOfficeBody struct {
+	HROfficeID *int `json:"hrOfficeId"`
+}
+
+// Create makes an HR office a pickup office. Offices come only from HR: one
+// that isn't on HR's list is refused.
+func (h *OfficesHandler) Create(c *gin.Context) {
+	var b selectOfficeBody
+	if !readJSON(c, &b) {
+		return
+	}
+	if b.HROfficeID == nil || *b.HROfficeID <= 0 {
+		writeError(c, http.StatusBadRequest, "hrOfficeId is required.")
+		return
+	}
+	offices, err := h.hr.GetOffices(c.Request.Context())
+	if err != nil {
+		writeHROfficesUnavailable(c, err)
+		return
+	}
+	for _, o := range offices {
+		if o.ID == *b.HROfficeID {
+			saved, err := h.store.SelectHROffice(c.Request.Context(), actorOf(c), pickupOfficeFrom(o))
+			h.respond(c, saved, err, http.StatusOK)
+			return
+		}
+	}
+	writeError(c, http.StatusNotFound, ErrMsgNotFound)
+}
+
 type officeBody struct {
-	Name            *string   `json:"name"`
-	Address         *string   `json:"address"`
-	Country         *string   `json:"country"`
-	CollectionPoint *string   `json:"collectionPoint"`
-	Hours           *string   `json:"hours"`
-	LeadTimeDays    *int      `json:"leadTimeDays"`
-	HRLocations     *[]string `json:"hrLocations"`
-	Active          *bool     `json:"active"`
-	Sort            *int      `json:"sort"`
+	CollectionPoint *string `json:"collectionPoint"`
+	Active          *bool   `json:"active"`
 }
 
 func (b officeBody) apply(o *repository.Office) error {
-	set := func(dst *string, v *string, field string, max int, required bool) error {
-		if v == nil {
-			return nil
+	if b.CollectionPoint != nil {
+		cp := strings.TrimSpace(*b.CollectionPoint)
+		if len([]rune(cp)) > maxCollection {
+			return errors.New("collectionPoint must be at most " + itoa(maxCollection) + " characters.")
 		}
-		s := strings.TrimSpace(*v)
-		if (required && s == "") || len(s) > max {
-			return errors.New(field + " must be 1 to " + itoa(max) + " characters.")
+		if cp == "" {
+			cp = repository.DefaultCollectionPoint
 		}
-		*dst = s
-		return nil
-	}
-	if err := set(&o.Name, b.Name, "name", 120, true); err != nil {
-		return err
-	}
-	for _, f := range []struct {
-		dst   *string
-		v     *string
-		name  string
-		limit int
-	}{{&o.Address, b.Address, "address", 500}, {&o.Country, b.Country, "country", 80},
-		{&o.CollectionPoint, b.CollectionPoint, "collectionPoint", 200}, {&o.Hours, b.Hours, "hours", 200}} {
-		if err := set(f.dst, f.v, f.name, f.limit, false); err != nil {
-			return err
-		}
-	}
-	if b.LeadTimeDays != nil {
-		if *b.LeadTimeDays < 0 || *b.LeadTimeDays > 60 {
-			return errors.New("leadTimeDays must be between 0 and 60.")
-		}
-		o.LeadTimeDays = *b.LeadTimeDays
-	}
-	if b.HRLocations != nil {
-		if len(*b.HRLocations) > 20 {
-			return errors.New("hrLocations holds at most 20 values.")
-		}
-		locs := []string{}
-		for _, l := range *b.HRLocations {
-			if l = strings.TrimSpace(l); l != "" && len(l) <= 80 {
-				locs = append(locs, l)
-			}
-		}
-		o.HRLocations = locs
+		o.CollectionPoint = cp
 	}
 	if b.Active != nil {
 		o.Active = *b.Active
 	}
-	if b.Sort != nil {
-		o.Sort = *b.Sort
-	}
-	if o.Name == "" {
-		return errors.New("name is required.")
-	}
 	return nil
 }
 
-// Create adds an office.
-func (h *OfficesHandler) Create(c *gin.Context) {
-	var b officeBody
-	if !readJSON(c, &b) {
-		return
-	}
-	o := repository.Office{LeadTimeDays: 2, HRLocations: []string{}, Active: true}
-	if err := b.apply(&o); err != nil {
-		writeError(c, http.StatusBadRequest, err.Error())
-		return
-	}
-	h.save(c, o, http.StatusCreated)
-}
-
-// Update edits an office. Offices are deactivated, never deleted.
+// Update edits an office's collection point, or opens or closes it. The rest
+// comes from HR. Offices are closed, never deleted.
 func (h *OfficesHandler) Update(c *gin.Context) {
 	id, ok := uuidParam(c, "id")
 	if !ok {
@@ -196,11 +260,6 @@ func (h *OfficesHandler) Update(c *gin.Context) {
 		return
 	}
 	h.respond(c, saved, err, http.StatusOK)
-}
-
-func (h *OfficesHandler) save(c *gin.Context, o repository.Office, status int) {
-	saved, err := h.store.SaveOffice(c.Request.Context(), actorOf(c), o)
-	h.respond(c, saved, err, status)
 }
 
 func (h *OfficesHandler) respond(c *gin.Context, saved *repository.Office, err error, status int) {

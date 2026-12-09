@@ -1138,9 +1138,26 @@ paths:
           "$ref": "#/components/responses/Error"
         "429":
           "$ref": "#/components/responses/Error"
+  /admin/hr-offices:
+    get:
+      summary: "HR's offices, each with the pickup office picked from it"
+      description: "Offices come from the HR Entity (companies { offices }). 503 hr_unavailable when HR can't be read."
+      responses:
+        "200":
+          description: "OK"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HROfficeList"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/Error"
   /admin/pickup-offices:
     get:
-      summary: "Every office, with the HR location mapping"
+      summary: "Every pickup office, open or closed"
       responses:
         "200":
           description: "OK"
@@ -1153,16 +1170,20 @@ paths:
         "403":
           "$ref": "#/components/responses/Error"
     post:
-      summary: "Create an office"
+      summary: "Make an HR office a pickup office"
+      description: >-
+        Offices come only from the HR Entity. The first pick adds the office with HR's name, country and address,
+        collected at Reception. Picking it again opens it and takes HR's current name, country and address, keeping
+        the collection point. 404 when the id isn't on HR's office list; 503 hr_unavailable when HR can't be read.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              "$ref": "#/components/schemas/OfficeInput"
+              "$ref": "#/components/schemas/OfficeSelect"
       responses:
-        "201":
-          description: "Created"
+        "200":
+          description: "OK"
           content:
             application/json:
               schema:
@@ -1173,13 +1194,18 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
         "409":
           "$ref": "#/components/responses/Error"
         "429":
           "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/Error"
   /admin/pickup-offices/{id}:
     patch:
-      summary: "Edit or deactivate an office (never deleted)"
+      summary: "Change an office's collection point, or open or close it (never deleted)"
+      description: "The rest comes from HR. An empty collection point becomes Reception."
       parameters:
         - name: "id"
           in: "path"
@@ -1192,7 +1218,7 @@ paths:
         content:
           application/json:
             schema:
-              "$ref": "#/components/schemas/OfficeInput"
+              "$ref": "#/components/schemas/OfficePatch"
       responses:
         "200":
           description: "OK"
@@ -2411,6 +2437,11 @@ components:
         id:
           type: "string"
           format: "uuid"
+        hrOfficeId:
+          type: "integer"
+          format: "int64"
+          nullable: true
+          description: "The HR Entity office it was picked from; null for an office added by hand before that."
         name:
           type: "string"
         address:
@@ -2424,10 +2455,6 @@ components:
         leadTimeDays:
           type: "integer"
           format: "int64"
-        hrLocations:
-          type: "array"
-          items:
-            type: "string"
         active:
           type: "boolean"
         sort:
@@ -2440,29 +2467,51 @@ components:
           type: "array"
           items:
             "$ref": "#/components/schemas/AdminOffice"
-    OfficeInput:
+    OfficeSelect:
       type: "object"
       properties:
-        name:
+        hrOfficeId:
+          type: "integer"
+          format: "int64"
+          minimum: 1
+      required:
+        - "hrOfficeId"
+      additionalProperties: false
+    OfficePatch:
+      type: "object"
+      properties:
+        collectionPoint:
           type: "string"
-        address:
+          maxLength: 200
+        active:
+          type: "boolean"
+      additionalProperties: false
+    HROffice:
+      type: "object"
+      properties:
+        hrOfficeId:
+          type: "integer"
+          format: "int64"
+        name:
           type: "string"
         country:
           type: "string"
-        collectionPoint:
-          type: "string"
-        hours:
-          type: "string"
-        leadTimeDays:
-          type: "integer"
-          format: "int64"
-        hrLocations:
+        addresses:
           type: "array"
           items:
             type: "string"
+        pickupOfficeId:
+          type: "string"
+          format: "uuid"
+          nullable: true
+          description: "The pickup office picked from it, or null."
         active:
           type: "boolean"
-        sort:
-          type: "integer"
-          format: "int64"
-      additionalProperties: false
+          description: "True while that pickup office is open for pickup."
+    HROfficeList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/HROffice"

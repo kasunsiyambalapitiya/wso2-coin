@@ -1,5 +1,5 @@
 $kind: http-request
-description: Names are unique, so the example adds a timestamp.
+description: Makes an HR office a pickup office, collected at Reception. Picking it again opens it and takes HR's current name, country and address. Run List HR offices first.
 method: POST
 url: '{{baseUrl}}/admin/pickup-offices'
 headers:
@@ -9,17 +9,7 @@ body:
   type: json
   content: |-
     {
-      "name": "Kandy office {{$timestamp}}",
-      "address": "No. 1, Example Road, Kandy",
-      "country": "Sri Lanka",
-      "collectionPoint": "Reception",
-      "hours": "Mon\u2013Fri 09:00\u201317:00",
-      "leadTimeDays": 3,
-      "hrLocations": [
-        "Kandy"
-      ],
-      "active": true,
-      "sort": 20
+      "hrOfficeId": {{hrOfficeId}}
     }
 scripts:
 - type: afterResponse
