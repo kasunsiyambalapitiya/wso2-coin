@@ -81,12 +81,13 @@ func (q *Queries) GetActivity(ctx context.Context, id string) (GetActivityRow, e
 const listCatalogRows = `-- name: ListCatalogRows :many
 
 
-SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption, c.icon AS category_icon,
+SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption, ci.icon AS category_icon,
        s.id AS subcategory_id, s.name AS subcategory_name,
        a.id, a.name, a.hint, a.coins, a.max_per_year, a.limit_text, a.approver, a.event_group, a.automatic, a.active
 FROM rw_activities a
 JOIN rw_subcategories s ON s.id = a.subcategory_id AND s.active
 JOIN rw_categories c ON c.id = s.category_id AND c.active
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
 WHERE a.active
 ORDER BY c.sort_order, c.id, s.sort_order, s.id, a.sort_order, a.id
 `
@@ -128,7 +129,8 @@ type ListCatalogRowsRow struct {
 // Catalog: categories, sub-categories and activities. Read by GET /catalog and by the claim flow; filled once by
 // cmd/seed through the repository's SeedCatalog, then written by the catalog managers (catalog_admin.sql).
 // Every active activity under an active sub-category under an active category, in shelf order. A category
-// or sub-category with no active activity has no row, so the catalog never shows an empty shelf.
+// or sub-category with no active activity has no row, so the catalog never shows an empty shelf. category_icon is
+// NULL for a category with no icon (no rw_category_icons row).
 func (q *Queries) ListCatalogRows(ctx context.Context) ([]ListCatalogRowsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listCatalogRows)
 	if err != nil {

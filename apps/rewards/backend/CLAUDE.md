@@ -85,7 +85,8 @@ user assertion in the request context so slog and the clients never import Gin.
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
-- **Catalog.** The tables are `rw_categories`, `rw_subcategories`, `rw_activities` and the audit `rw_catalog_audit`.
+- **Catalog.** The tables are `rw_categories`, `rw_subcategories`, `rw_activities`, the categories' icons
+  `rw_category_icons` (`0005`: a row only for a category that has an icon) and the audit `rw_catalog_audit`.
   An item's version is its number of audit rows (`CountAudits`, read under the item's row lock): a seeded item is at
   0, a write names the version it read, and a stale one is `ErrVersionConflict` (409). Every catalog write goes
   through `catalogTx` (or `categorySetTx` for a write to the set of categories) and, in one transaction, takes its
@@ -131,9 +132,11 @@ user assertion in the request context so slog and the clients never import Gin.
   `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
   (`nullableField` tells a field left out from a null). The one optional field is a category's `icon` (a Lucide icon
   name, its form checked by `catalog.CheckCategory`, never a list, which the webapp holds): a `PUT` that leaves it out
-  keeps the stored one (`CategoryFields.KeepIcon`, applied under the row lock), `null` clears it, and it is in the
-  category's audit snapshot, so an edit of the icon alone is audited and spends a version. A deleted item's slug is
-  never given to another: `newSlug` treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
+  leaves its row alone (`CategoryFields.KeepIcon`), `null` deletes the row and a name makes or replaces it
+  (`setIcon`), always under the category's row lock, which `LockCategory` takes together with the icon's row; a
+  category's delete removes the icon row first (`deleteRow`). The icon is in the category's audit snapshot, so an
+  edit of the icon alone is audited and spends a version. A deleted item's slug is never given to another: `newSlug`
+  treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
   always at version 1. `SlugCandidate` returns
   `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
   table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed
@@ -290,13 +293,10 @@ user assertion in the request context so slog and the clients never import Gin.
 - Integration tests skip unless `REWARDS_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `migrations` or `repository`.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
-  halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`). The one exception is an `ALTER TABLE` that MySQL cannot
-  repeat (`ADD COLUMN`, as in `0005`): keep it one statement (MySQL applies it whole or not at all), say in its header
-  how to record it by hand when a run stopped before the migrator recorded it, and list it in `notReplayable` in
-  `TestMigrationsApplyOnEmptyDB`, which checks that its replay meets exactly that error and changes nothing.
+  halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
-- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table (`0005`,
-  the category icon, is the first change to one: it adds `rw_categories.icon`). An
+- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table (a new
+  field of an M1 table goes in a table of its own, as the category icon does in `rw_category_icons`). An
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.
 - A PR that changes the database also updates `resources/dbscripts/schema.sql` and adds
@@ -306,9 +306,7 @@ user assertion in the request context so slog and the clients never import Gin.
   dated by the feature. DevOps run these by hand with the `mysql` client (README, "Database scripts for DevOps"):
   `schema.sql` into an empty database, or only the new `dbscripts/migrations` files into one made from an earlier
   `schema.sql`. `schema.sql` gets the migration's body appended (without its licence comment), then its
-  `INSERT IGNORE INTO rw_applied_migrations` row; an `ALTER TABLE` is not appended (a second run of `schema.sql` must
-  change nothing): its change goes into the table's `CREATE TABLE` there, and only a comment and the row are
-  appended (`0005`). A new file holds, in this order: the licence comment, a header
+  `INSERT IGNORE INTO rw_applied_migrations` row. A new file holds, in this order: the licence comment, a header
   comment (the feature, the PR, the Go migration; start from the last file in the folder), the two `SET` lines, the
   same body and the same row. Both start with `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;` and
   `SET time_zone = '+00:00';` (a latin1 client would store a CHECK's text as latin1), hold no `DELIMITER` and no stored

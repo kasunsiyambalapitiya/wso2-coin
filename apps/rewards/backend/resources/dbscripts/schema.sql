@@ -36,9 +36,7 @@
 -- newest, so a skipped one would go unnoticed.
 --
 -- Every PR that changes the database adds its migration's body to this file (with its rw_applied_migrations row)
--- and a file to dbscripts/migrations, besides the Go migration in migrations/. A migration that alters a table (an
--- ALTER TABLE cannot run twice) is folded into that table's CREATE TABLE here instead, and only its row is added, so a
--- second run of this file still changes nothing.
+-- and a file to dbscripts/migrations, besides the Go migration in migrations/.
 
 SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 SET time_zone = '+00:00';
@@ -73,12 +71,10 @@ CREATE TABLE IF NOT EXISTS rw_applied_migrations (
 -- rw_applied_migrations records file names, not contents, so an edited applied file would go unnoticed (and
 -- CREATE TABLE IF NOT EXISTS would hide it). Every change after that is a new numbered file.
 
--- (schema.sql only) icon is the column 0005_rewards_category_icon.sql adds after caption; see that migration below.
 CREATE TABLE IF NOT EXISTS rw_categories (
     id         VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     name       VARCHAR(120) NOT NULL,
     caption    VARCHAR(200) NOT NULL DEFAULT '',
-    icon       VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     sort_order INT          NOT NULL DEFAULT 0,
     active     BOOLEAN      NOT NULL DEFAULT TRUE,
     PRIMARY KEY (id)
@@ -537,10 +533,21 @@ CREATE TABLE IF NOT EXISTS rw_payments (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0004_rewards_payments.sql');
 
--- Migration 0005_rewards_category_icon.sql (migrations/0005_rewards_category_icon.sql)
--- Rewards schema: a category's icon, the name of a Lucide icon the webapp draws (NULL for none: the webapp shows its
--- default; no default and no backfill, so the starting catalog has none). The migration is one ALTER TABLE that adds
--- rw_categories.icon (VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL) after caption. An ALTER TABLE cannot run
--- twice, so it is not repeated here: the column is in rw_categories' CREATE TABLE above, which gives the same table as
--- 0001 followed by 0005, and only the migration's record is here.
+-- Migration 0005_rewards_category_icon.sql (migrations/0005_rewards_category_icon.sql; its comments are its own)
+-- Rewards schema: a category's icon. A catalog manager may give a category a small icon, which the webapp draws by
+-- its name (a Lucide icon name, such as graduation-cap); the list of icons lives in the webapp, so the table holds a
+-- name only and the code checks its form (lower-case letters and digits split by single hyphens, 1 to 64 characters),
+-- never a list. The icons have a table of their own so that no M1 table is altered (the M2 plan's call: sqlc does not
+-- see a guarded ALTER, and a plain one cannot be replayed). There is a row only for a category that has an icon: no
+-- row is no icon, and the webapp shows its default. Nothing is backfilled, so every existing category, the seeded
+-- ones included, starts with none. A category's delete removes its row first (fk_category_icons_category).
+-- category_id and icon are ASCII compared byte for byte, like the catalog ids. This file only adds a table (CREATE
+-- TABLE IF NOT EXISTS, so a run stopped halfway can be replayed in full); 0001 to 0004 are never edited.
+
+CREATE TABLE IF NOT EXISTS rw_category_icons (
+    category_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    icon        VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (category_id),
+    CONSTRAINT fk_category_icons_category FOREIGN KEY (category_id) REFERENCES rw_categories (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0005_rewards_category_icon.sql');

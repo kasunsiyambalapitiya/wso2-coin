@@ -33,7 +33,7 @@ const (
 	MaxCategoryNameLength = 120 // a category's or a sub-category's name
 	MaxActivityNameLength = 200
 	MaxCaptionLength      = 200
-	MaxIconLength         = 64 // the width of rw_categories.icon; an icon name is ASCII, so bytes are characters
+	MaxIconLength         = 64 // the width of rw_category_icons.icon; an icon name is ASCII, so bytes are characters
 	MaxHintLength         = 300
 	MaxLimitTextLength    = 60
 	MinCoins              = 1

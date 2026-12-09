@@ -354,7 +354,11 @@ type Category struct {
 	Caption   string
 	SortOrder int32
 	Active    bool
-	Icon      sql.NullString
+}
+
+type CategoryIcon struct {
+	CategoryID string
+	Icon       string
 }
 
 type Claim struct {

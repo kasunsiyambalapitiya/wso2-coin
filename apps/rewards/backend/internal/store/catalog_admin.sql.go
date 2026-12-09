@@ -69,7 +69,10 @@ func (q *Queries) AdminListActivities(ctx context.Context) ([]AdminListActivitie
 const adminListCategories = `-- name: AdminListCategories :many
 
 
-SELECT id, name, caption, icon, active FROM rw_categories ORDER BY sort_order, id
+SELECT c.id, c.name, c.caption, ci.icon, c.active
+FROM rw_categories c
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
+ORDER BY c.sort_order, c.id
 `
 
 type AdminListCategoriesRow struct {
@@ -100,7 +103,7 @@ type AdminListCategoriesRow struct {
 // skips a step it has no use for (catalog_admin_lock.go): the database's category lock (a MySQL user lock, not a row;
 // for a write to the set of categories), then the parent's row, then the siblings (a move locks them all), then the
 // item's own row. Then it counts the item's audit rows (its version), writes and audits.
-// Every category, retired ones too, in shelf order.
+// Every category, retired ones too, in shelf order, with its icon (NULL for none: no rw_category_icons row).
 func (q *Queries) AdminListCategories(ctx context.Context) ([]AdminListCategoriesRow, error) {
 	rows, err := q.db.QueryContext(ctx, adminListCategories)
 	if err != nil {
@@ -284,9 +287,21 @@ const deleteCategory = `-- name: DeleteCategory :exec
 DELETE FROM rw_categories WHERE id = ?
 `
 
-// Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+// Only a category with no sub-category (the caller has checked under the row lock) and no icon row (DeleteCategoryIcon
+// first); the foreign keys refuse any other.
 func (q *Queries) DeleteCategory(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, deleteCategory, id)
+	return err
+}
+
+const deleteCategoryIcon = `-- name: DeleteCategoryIcon :exec
+DELETE FROM rw_category_icons WHERE category_id = ?
+`
+
+// Takes a category's icon away (no row is no icon): an edit with icon null, and a category's delete, which must remove
+// it first (fk_category_icons_category). Only under the category's row lock.
+func (q *Queries) DeleteCategoryIcon(ctx context.Context, categoryID string) error {
+	_, err := q.db.ExecContext(ctx, deleteCategoryIcon, categoryID)
 	return err
 }
 
@@ -392,26 +407,22 @@ func (q *Queries) InsertCatalogAudit(ctx context.Context, arg InsertCatalogAudit
 }
 
 const insertCategory = `-- name: InsertCategory :exec
-INSERT INTO rw_categories (id, name, caption, icon, sort_order)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO rw_categories (id, name, caption, sort_order) VALUES (?, ?, ?, ?)
 `
 
 type InsertCategoryParams struct {
 	ID        string
 	Name      string
 	Caption   string
-	Icon      sql.NullString
 	SortOrder int32
 }
 
-// A new row is active; a duplicate id is told apart by its key (PRIMARY) and the caller tries the next slug. icon is
-// NULL for none.
+// A new row is active; a duplicate id is told apart by its key (PRIMARY) and the caller tries the next slug.
 func (q *Queries) InsertCategory(ctx context.Context, arg InsertCategoryParams) error {
 	_, err := q.db.ExecContext(ctx, insertCategory,
 		arg.ID,
 		arg.Name,
 		arg.Caption,
-		arg.Icon,
 		arg.SortOrder,
 	)
 	return err
@@ -611,18 +622,24 @@ func (q *Queries) LockActivityOrder(ctx context.Context, subcategoryID string) (
 }
 
 const lockCategory = `-- name: LockCategory :one
-SELECT id, name, caption, icon, sort_order, active FROM rw_categories WHERE id = ? FOR UPDATE
+SELECT c.id, c.name, c.caption, c.sort_order, c.active, ci.icon
+FROM rw_categories c
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
+WHERE c.id = ?
+FOR UPDATE
 `
 
 type LockCategoryRow struct {
 	ID        string
 	Name      string
 	Caption   string
-	Icon      sql.NullString
 	SortOrder int32
 	Active    bool
+	Icon      sql.NullString
 }
 
+// The category's row, locked, with its icon (NULL for none). The lock covers the icon's row too when there is one;
+// every write of an icon row holds the category's row lock first, so the icon read here stays as it is until commit.
 func (q *Queries) LockCategory(ctx context.Context, id string) (LockCategoryRow, error) {
 	row := q.db.QueryRowContext(ctx, lockCategory, id)
 	var i LockCategoryRow
@@ -630,9 +647,9 @@ func (q *Queries) LockCategory(ctx context.Context, id string) (LockCategoryRow,
 		&i.ID,
 		&i.Name,
 		&i.Caption,
-		&i.Icon,
 		&i.SortOrder,
 		&i.Active,
+		&i.Icon,
 	)
 	return i, err
 }
@@ -799,6 +816,23 @@ func (q *Queries) SetCategoryActive(ctx context.Context, arg SetCategoryActivePa
 	return err
 }
 
+const setCategoryIcon = `-- name: SetCategoryIcon :exec
+INSERT INTO rw_category_icons (category_id, icon) VALUES (?, ?)
+ON DUPLICATE KEY UPDATE icon = ?
+`
+
+type SetCategoryIconParams struct {
+	CategoryID string
+	Icon       string
+}
+
+// Gives a category its icon, or another one: the category's one row, made or replaced. Only under the category's row
+// lock (a create holds its new row). The value is named once and repeated by name, as in UpsertCategory.
+func (q *Queries) SetCategoryIcon(ctx context.Context, arg SetCategoryIconParams) error {
+	_, err := q.db.ExecContext(ctx, setCategoryIcon, arg.CategoryID, arg.Icon, arg.Icon)
+	return err
+}
+
 const setCategoryOrder = `-- name: SetCategoryOrder :exec
 UPDATE rw_categories SET sort_order = ? WHERE id = ?
 `
@@ -897,24 +931,17 @@ func (q *Queries) UpdateActivityFields(ctx context.Context, arg UpdateActivityFi
 }
 
 const updateCategoryFields = `-- name: UpdateCategoryFields :exec
-UPDATE rw_categories SET name = ?, caption = ?, icon = ? WHERE id = ?
+UPDATE rw_categories SET name = ?, caption = ? WHERE id = ?
 `
 
 type UpdateCategoryFieldsParams struct {
 	Name    string
 	Caption string
-	Icon    sql.NullString
 	ID      string
 }
 
-// icon is the one to store: the caller passes the stored one for an edit that keeps it, NULL for none.
 func (q *Queries) UpdateCategoryFields(ctx context.Context, arg UpdateCategoryFieldsParams) error {
-	_, err := q.db.ExecContext(ctx, updateCategoryFields,
-		arg.Name,
-		arg.Caption,
-		arg.Icon,
-		arg.ID,
-	)
+	_, err := q.db.ExecContext(ctx, updateCategoryFields, arg.Name, arg.Caption, arg.ID)
 	return err
 }
 

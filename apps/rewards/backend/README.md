@@ -181,11 +181,6 @@ matter.
   that holds only `CREATE TABLE IF NOT EXISTS` and the `INSERT IGNORE` of its tracking row can be run any number of
   times, and a file that holds anything else (an `ALTER TABLE`, an `INSERT`) says in its header how to run it again.
   The folder appears with the first database change after `schema.sql`'s first version.
-  `0003_category_icon_20261210.sql` is the first such file: its `ALTER TABLE` adds `rw_categories.icon`, which MySQL
-  applies whole or not at all but cannot apply twice. If it stops with error 1060 (`Duplicate column name 'icon'`), an
-  earlier run added the column: check that `SHOW CREATE TABLE rw_categories;` has `icon` right after `caption`, then run
-  only the file's last statement, its `INSERT IGNORE INTO rw_applied_migrations`. Any other error at the `ALTER TABLE`
-  changed nothing: fix the cause and run the whole file again.
 
 After an update, and before the deploy, run `SELECT filename FROM rw_applied_migrations ORDER BY filename;` and
 check that it lists the name of every Go migration in the release's `migrations/` folder, not only the newest: the service checks only the newest
@@ -605,7 +600,9 @@ characters, lower-case letters and digits in runs split by single hyphens, not t
 400 `icon_invalid`. It is the one field a body may leave out: a create without it makes no icon, and a `PUT` without it
 keeps the icon the category has (`null` clears it). Every category object the API answers carries `icon`, `null` for
 none: `GET /catalog`, `GET /admin/catalog` and the answers to a create and an edit. Categories made before icons came
-have none (no backfill). Sub-categories and activities have no icon. Tenure activities are `AUTOMATIC`: the
+have none (no backfill). Sub-categories and activities have no icon. The icons are kept in `rw_category_icons`, one row
+for each category that has one (no row is no icon), so `rw_categories` is not altered; a category's delete removes its
+row. Tenure activities are `AUTOMATIC`: the
 system adds them, and every write to one is 409 `automatic_activity`. A change never touches a claim already sent: a
 claim keeps the name, coins, approver and limit it was sent with. A yearly limit added to an activity (or the hackathon
 switch turned on) counts claims from the day it is set: claims already sent that year are not counted against it.
@@ -895,18 +892,17 @@ first deploy, and again for each environment:
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
-  M1 table. `0005` (category icons) is the first that does: it adds `rw_categories.icon`, an `ALTER TABLE` that cannot
-  run twice. If `make migrate` stopped after it and before it recorded the file, the next run stops at `0005` with error
-  1060 (`Duplicate column name 'icon'`): check `SHOW CREATE TABLE rw_categories;`, record the file by hand
-  (`INSERT INTO rw_applied_migrations (filename) VALUES ('0005_rewards_category_icon.sql');`) and run `make migrate`
-  again. DevOps: see "Database scripts for DevOps". An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
+  M1 table (the category icon has a table of its own, `rw_category_icons`, made by `0005`). An applied migration is
+  never edited: `rw_applied_migrations` records file names, not contents, so a
   changed file that was already applied would not run again and nothing would notice.
 - **Database grants (once per environment; confirm them in each).** `make migrate` runs before each deploy with
-  schema-owner rights (`0003` creates `rw_catalog_audit`), and the service refuses to start unless the newest migration
+  schema-owner rights (`0003` creates `rw_catalog_audit`, `0005` `rw_category_icons`), and the service refuses to start unless the newest migration
   is applied and `rw_install` holds the install id (`0001` makes it). The service's own database user has DML only:
   `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
   `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
-  as the schema owner; without the writes a catalog write is a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
+  as the schema owner; without the writes a catalog write is a 500); `SELECT`, `INSERT`, `UPDATE` and `DELETE` on
+  `rw_category_icons` (`0005`; a create or an edit sets a category's icon, a clear or a category's delete removes it;
+  without them the catalog reads and those writes are a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
   never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send read its activity again
   under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
   user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a

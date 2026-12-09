@@ -34,14 +34,20 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
-// storedIcon is the category's icon column: "NULL" for none.
+// storedIcon is the category's row in rw_category_icons: its icon, or "NULL" when it has no row.
 func storedIcon(t *testing.T, db *sql.DB, id string) string {
 	t.Helper()
-	v := scalar[sql.NullString](t, db, `SELECT icon FROM rw_categories WHERE id = ?`, id)
+	v := scalar[sql.NullString](t, db, `SELECT (SELECT icon FROM rw_category_icons WHERE category_id = ?)`, id)
 	if !v.Valid {
 		return "NULL"
 	}
 	return v.String
+}
+
+// iconRows is the number of rows rw_category_icons holds.
+func iconRows(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	return scalar[int](t, db, `SELECT COUNT(*) FROM rw_category_icons`)
 }
 
 // auditIcon is the icon key of an audit row's JSON: "NULL" for a JSON null, "MISSING" when the key is not there.
@@ -72,28 +78,52 @@ func adminCategory(t *testing.T, s *repository.Store, id string) repository.Admi
 	return repository.AdminCategory{}
 }
 
-// 0005 adds rw_categories.icon after caption: an ASCII name of up to 64 characters compared byte for byte, NULL for
-// none, with no default; the seeded categories have none (no backfill).
-func TestCategoryIconColumn(t *testing.T) {
+// 0005 keeps the icons in a table of their own, rw_category_icons, and leaves rw_categories (an M1 table) as it was:
+// one row per category that has an icon, keyed by the category's id (a foreign key), the icon an ASCII name of up to
+// 64 characters compared byte for byte. No row is no icon; the seeded categories have none (no backfill).
+func TestCategoryIconTable(t *testing.T) {
 	db, _ := openAdmin(t)
-	var after, typ, charset, collation, nullable string
-	var dflt sql.NullString
-	err := db.QueryRow(`SELECT
-		(SELECT c2.COLUMN_NAME FROM information_schema.COLUMNS c2
-		 WHERE c2.TABLE_SCHEMA = c.TABLE_SCHEMA AND c2.TABLE_NAME = c.TABLE_NAME AND c2.ORDINAL_POSITION = c.ORDINAL_POSITION - 1),
-		c.COLUMN_TYPE, c.CHARACTER_SET_NAME, c.COLLATION_NAME, c.IS_NULLABLE, c.COLUMN_DEFAULT
-		FROM information_schema.COLUMNS c
-		WHERE c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = 'rw_categories' AND c.COLUMN_NAME = 'icon'`).
-		Scan(&after, &typ, &charset, &collation, &nullable, &dflt)
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rw_categories' AND COLUMN_NAME = 'icon'`); n != 0 {
+		t.Error("rw_categories has an icon column; the icon lives in rw_category_icons")
+	}
+	rows, err := db.Query(`SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, COLLATION_NAME, IS_NULLABLE, COLUMN_KEY
+		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rw_category_icons'
+		ORDER BY ORDINAL_POSITION`)
 	if err != nil {
-		t.Fatalf("rw_categories.icon: %v", err)
+		t.Fatal(err)
 	}
-	if after != "caption" || typ != "varchar(64)" || charset != "ascii" || collation != "ascii_bin" || nullable != "YES" || dflt.Valid {
-		t.Errorf("icon is after %s, %s %s %s, nullable %s, default %v; want after caption, varchar(64) ascii ascii_bin, NULL, no default",
-			after, typ, charset, collation, nullable, dflt)
+	var cols []string
+	for rows.Next() {
+		var name, typ, charset, collation, nullable, key string
+		if err := rows.Scan(&name, &typ, &charset, &collation, &nullable, &key); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, strings.Join([]string{name, typ, charset, collation, nullable, key}, " "))
 	}
-	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories WHERE icon IS NOT NULL`); n != 0 {
-		t.Errorf("%d seeded categories have an icon, want none", n)
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"category_id varchar(64) ascii ascii_bin NO PRI", "icon varchar(64) ascii ascii_bin NO "}
+	if strings.Join(cols, "|") != strings.Join(want, "|") {
+		t.Errorf("rw_category_icons columns = %q, want %q", cols, want)
+	}
+	var fk, refTable, refCol string
+	if err := db.QueryRow(`SELECT k.CONSTRAINT_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME
+		FROM information_schema.KEY_COLUMN_USAGE k
+		WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = 'rw_category_icons' AND k.COLUMN_NAME = 'category_id'
+		  AND k.REFERENCED_TABLE_NAME IS NOT NULL`).Scan(&fk, &refTable, &refCol); err != nil {
+		t.Fatalf("rw_category_icons foreign key: %v", err)
+	}
+	if fk != "fk_category_icons_category" || refTable != "rw_categories" || refCol != "id" {
+		t.Errorf("foreign key %s -> %s.%s, want fk_category_icons_category -> rw_categories.id", fk, refTable, refCol)
+	}
+	if n := iconRows(t, db); n != 0 {
+		t.Errorf("%d icon rows after the seed, want none", n)
+	}
+	// A row needs its category.
+	if _, err := db.Exec(`INSERT INTO rw_category_icons (category_id, icon) VALUES ('no-such-category', 'heart')`); err == nil {
+		t.Error("an icon row for no category was accepted")
 	}
 }
 
@@ -155,6 +185,10 @@ func TestCreateCategoryIcon(t *testing.T) {
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_categories WHERE id = 'bad-icon'`); n != 0 {
 		t.Error("a refused create left a row")
+	}
+	// Only the category with an icon has an icon row.
+	if n := iconRows(t, db); n != 1 {
+		t.Errorf("%d icon rows, want the one of %s", n, withIcon.ID)
 	}
 }
 
@@ -225,8 +259,8 @@ func TestUpdateCategoryIcon(t *testing.T) {
 		t.Fatalf("change the icon = %+v; want heart-handshake at version 3", c)
 	}
 	c, changed = edit(3, catalog.CategoryFields{Name: "Culture and care", Caption: "Onboarding, safety"})
-	if !changed || c.Version != 4 || c.Icon != "" || storedIcon(t, db, "culture") != "NULL" {
-		t.Fatalf("clear the icon = %+v, changed %v; want no icon at version 4", c, changed)
+	if !changed || c.Version != 4 || c.Icon != "" || storedIcon(t, db, "culture") != "NULL" || iconRows(t, db) != 0 {
+		t.Fatalf("clear the icon = %+v, changed %v, %d icon rows; want no icon (no row) at version 4", c, changed, iconRows(t, db))
 	}
 	r = rows()
 	if len(r) != 4 || auditIcon(t, db, r[3].Before.String) != "heart-handshake" || auditIcon(t, db, r[3].After.String) != "NULL" {
@@ -249,7 +283,8 @@ func TestUpdateCategoryIcon(t *testing.T) {
 	}
 }
 
-// A retire, a restore and a move keep the icon, and their audit rows carry it like the other fields.
+// A retire, a restore and a move keep the icon, and their audit rows carry it like the other fields. A delete takes
+// the icon with the category, and its audit row has the icon before.
 func TestCategoryIconSurvivesOtherWrites(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -275,7 +310,10 @@ func TestCategoryIconSurvivesOtherWrites(t *testing.T) {
 		}
 	}
 	if err := s.DeleteCatalogItem(ctx, ada, catalog.KindCategory, c.ID, 4); err != nil {
-		t.Fatal(err)
+		t.Fatalf("delete a category with an icon: %v", err)
+	}
+	if n := iconRows(t, db); n != 0 {
+		t.Errorf("%d icon rows after the delete, want none", n)
 	}
 	r := audit(t, db, catalog.KindCategory, c.ID)
 	if last := r[len(r)-1]; last.Action != "deleted" || auditIcon(t, db, last.Before.String) != "graduation-cap" {
