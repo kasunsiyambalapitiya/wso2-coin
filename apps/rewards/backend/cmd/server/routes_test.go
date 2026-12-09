@@ -351,7 +351,8 @@ func TestOpenAPINullablePropertiesCarryAType(t *testing.T) {
 
 // A category's icon is in every category object the API answers, always there and null for none (CatalogCategory,
 // AdminCategory, and the CATEGORY keys of an audit entry's before and after), and optional in the two bodies that
-// write it (CreateCategory, EditCategory). Where it is written, its form is the rule the store checks.
+// write it (CreateCategory, EditCategory). Where it is written, its form is the rule the store checks: the pattern is
+// catalog.IconPattern, the source the validator compiles, and the length catalog.MaxIconLength.
 func TestOpenAPICategoryIcon(t *testing.T) {
 	schemas := loadOpenAPI(t).Components.Schemas
 	for _, tc := range []struct {
@@ -375,7 +376,7 @@ func TestOpenAPICategoryIcon(t *testing.T) {
 		if got := slices.Contains(tc.schema.Required, "icon"); got != tc.required {
 			t.Errorf("%s.icon required = %v, want %v", tc.where, got, tc.required)
 		}
-		if tc.written && (icon.Pattern != "^[a-z0-9]+(-[a-z0-9]+)*$" || icon.MinLength != 1 || icon.MaxLength != catalog.MaxIconLength) {
+		if tc.written && (icon.Pattern != catalog.IconPattern || icon.MinLength != 1 || icon.MaxLength != catalog.MaxIconLength) {
 			t.Errorf("%s.icon = pattern %q, length %d to %d; want the store's rule", tc.where, icon.Pattern, icon.MinLength, icon.MaxLength)
 		}
 	}

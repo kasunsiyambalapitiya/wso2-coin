@@ -107,11 +107,14 @@ func CheckCategory(f CategoryFields) (CategoryFields, error) {
 	return f, nil
 }
 
-// iconPattern is the form of a Lucide icon name (kebab-case): lower-case ASCII letters and digits in runs split by
-// single hyphens.
-var iconPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+// IconPattern is the form of an icon name, a Lucide icon name (kebab-case): lower-case ASCII letters and digits in
+// runs split by single hyphens. It is the source of the rule validIcon applies, and openapi.yaml's pattern for the icon
+// must be this string (TestOpenAPICategoryIcon).
+const IconPattern = `^[a-z0-9]+(-[a-z0-9]+)*$`
 
-// validIcon reports whether s is an icon name: 1 to MaxIconLength characters of iconPattern.
+var iconPattern = regexp.MustCompile(IconPattern)
+
+// validIcon reports whether s is an icon name: 1 to MaxIconLength characters of IconPattern.
 func validIcon(s string) bool {
 	return len(s) <= MaxIconLength && iconPattern.MatchString(s)
 }
