@@ -14,7 +14,7 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Rewards database update: category icons (the category icons PR; Go migration 0005_rewards_category_icon.sql).
+-- Rewards database update: category icons (PR #70; Go migration 0005_rewards_category_icon.sql).
 --
 -- For a database created from an earlier schema.sql, or updated by the earlier files of this folder: run the files
 -- of dbscripts/migrations that rw_applied_migrations does not list yet, in the order of their numbers, each once,
