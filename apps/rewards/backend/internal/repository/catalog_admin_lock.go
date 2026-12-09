@@ -37,7 +37,8 @@ import (
 //     create, move, retire, restore and delete under that parent takes, so they are serial and a check of the
 //     parent's children cannot be overtaken;
 //  3. the item's siblings (a move renumbers them all), then
-//  4. the item's own row.
+//  4. the item's own row (a category's LockCategory also locks its rw_category_icons row, when there is one; with no
+//     row there is nothing to lock, and the service's READ COMMITTED transactions take no gap lock for it).
 //
 // A write skips a step it has no use for, never reorders them.
 

@@ -17,7 +17,7 @@
 -- Rewards schema: a category's icon. A catalog manager may give a category a small icon, which the webapp draws by
 -- its name (a Lucide icon name, such as graduation-cap); the list of icons lives in the webapp, so the table holds a
 -- name only and the code checks its form (lower-case letters and digits split by single hyphens, 1 to 64 characters),
--- never a list. The icons have a table of their own so that no M1 table is altered (the M2 plan's call: sqlc does not
+-- never a list. The icons have a table of their own so that no M1 table is altered (the service's rule: sqlc does not
 -- see a guarded ALTER, and a plain one cannot be replayed). There is a row only for a category that has an icon: no
 -- row is no icon, and the webapp shows its default. Nothing is backfilled, so every existing category, the seeded
 -- ones included, starts with none. A category's delete removes its row first (fk_category_icons_category).
