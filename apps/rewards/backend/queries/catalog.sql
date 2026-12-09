@@ -20,7 +20,7 @@
 -- name: ListCatalogRows :many
 -- Every active activity under an active sub-category under an active category, in shelf order. A category
 -- or sub-category with no active activity has no row, so the catalog never shows an empty shelf.
-SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption,
+SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption, c.icon AS category_icon,
        s.id AS subcategory_id, s.name AS subcategory_name,
        a.id, a.name, a.hint, a.coins, a.max_per_year, a.limit_text, a.approver, a.event_group, a.automatic, a.active
 FROM rw_activities a

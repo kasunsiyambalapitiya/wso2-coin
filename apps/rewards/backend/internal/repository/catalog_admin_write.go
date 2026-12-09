@@ -119,13 +119,15 @@ func auditJSON(v any) (sql.NullString, error) {
 }
 
 // The audit row's before and after: the editable fields of the item, with active and sort_order. They are
-// database data for the catalog managers; nothing here reaches a log.
+// database data for the catalog managers; nothing here reaches a log. A category's icon is null for none; rows written
+// before icons came (0005) have no icon key.
 type (
 	categorySnapshot struct {
-		Name      string `json:"name"`
-		Caption   string `json:"caption"`
-		Active    bool   `json:"active"`
-		SortOrder int32  `json:"sortOrder"`
+		Name      string  `json:"name"`
+		Caption   string  `json:"caption"`
+		Icon      *string `json:"icon"`
+		Active    bool    `json:"active"`
+		SortOrder int32   `json:"sortOrder"`
 	}
 	subcategorySnapshot struct {
 		Name      string `json:"name"`
@@ -145,8 +147,8 @@ type (
 	}
 )
 
-func snapshotCategory(r store.Category) categorySnapshot {
-	return categorySnapshot{Name: r.Name, Caption: r.Caption, Active: r.Active, SortOrder: r.SortOrder}
+func snapshotCategory(r store.LockCategoryRow) categorySnapshot {
+	return categorySnapshot{Name: r.Name, Caption: r.Caption, Icon: strPtr(r.Icon), Active: r.Active, SortOrder: r.SortOrder}
 }
 
 func snapshotSubcategory(r store.Subcategory) subcategorySnapshot {
@@ -154,17 +156,32 @@ func snapshotSubcategory(r store.Subcategory) subcategorySnapshot {
 }
 
 func snapshotActivity(r store.LockActivityRow) activitySnapshot {
-	str := func(s sql.NullString) *string {
-		if !s.Valid {
-			return nil
-		}
-		return &s.String
-	}
 	return activitySnapshot{
-		Name: r.Name, Hint: str(r.Hint), LimitText: str(r.LimitText), Coins: r.Coins, MaxPerYear: int16Ptr(r.MaxPerYear),
+		Name: r.Name, Hint: strPtr(r.Hint), LimitText: strPtr(r.LimitText), Coins: r.Coins, MaxPerYear: int16Ptr(r.MaxPerYear),
 		Approver: string(r.Approver), Hackathon: r.EventGroup.Valid && r.EventGroup.String == catalog.HackathonGroup,
 		Active: r.Active, SortOrder: r.SortOrder,
 	}
+}
+
+// strPtr is a nullable text column as a *string, nil for NULL.
+func strPtr(s sql.NullString) *string {
+	if !s.Valid {
+		return nil
+	}
+	return &s.String
+}
+
+// nullIcon is a category's icon as its column: NULL for none.
+func nullIcon(icon *string) sql.NullString {
+	if icon == nil {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: *icon, Valid: true}
+}
+
+// adminCategoryOf is a category row as the manager sees it, without its children.
+func adminCategoryOf(r store.LockCategoryRow, version int) *AdminCategory {
+	return &AdminCategory{ID: r.ID, Name: r.Name, Caption: r.Caption, Icon: r.Icon.String, Active: r.Active, Version: version}
 }
 
 // newSlug inserts a new item under the first free id: the name's slug, then slug-2 … slug-20, then slug-<8 hex>
@@ -206,7 +223,8 @@ func randomHex() string {
 	return hex.EncodeToString(b[:])
 }
 
-// CreateCategory adds a category at the end of the shelf. Its id is the slug of its name.
+// CreateCategory adds a category at the end of the shelf. Its id is the slug of its name. Its icon is f.Icon (nil for
+// none); KeepIcon has no icon to keep on a create and makes none.
 func (s *Store) CreateCategory(ctx context.Context, a Actor, f catalog.CategoryFields) (*AdminCategory, error) {
 	f, err := catalog.CheckCategory(f)
 	if err != nil {
@@ -223,7 +241,7 @@ func (s *Store) CreateCategory(ctx context.Context, a Actor, f catalog.CategoryF
 		}
 		id, err := w.newSlug(catalog.KindCategory, f.Name, func(id string) error {
 			return w.q.InsertCategory(w.ctx, store.InsertCategoryParams{
-				ID: id, Name: f.Name, Caption: f.Caption, SortOrder: int32(order), // #nosec G115 -- a shelf has a few dozen rows
+				ID: id, Name: f.Name, Caption: f.Caption, Icon: nullIcon(f.Icon), SortOrder: int32(order), // #nosec G115 -- a shelf has a few dozen rows
 			})
 		})
 		if err != nil {
@@ -237,7 +255,7 @@ func (s *Store) CreateCategory(ctx context.Context, a Actor, f catalog.CategoryF
 		if err != nil {
 			return err
 		}
-		out = &AdminCategory{ID: row.ID, Name: row.Name, Caption: row.Caption, Active: row.Active, Version: version}
+		out = adminCategoryOf(row, version)
 		return nil
 	})
 	if err != nil {
@@ -259,8 +277,9 @@ func (w catalogWrite) created(k catalog.Kind, id string, after any) (int, error)
 }
 
 // UpdateCategory replaces a category's editable fields. version is the one the caller read (AdminCategory.Version);
-// another write since then is ErrVersionConflict. Fields the category already has change nothing: it comes back at its
-// current version with changed false, and no audit row is written and no version is spent (see written).
+// another write since then is ErrVersionConflict. The icon becomes f.Icon (nil clears it), or with f.KeepIcon stays as
+// it is stored. Fields the category already has change nothing: it comes back at its current version with changed
+// false, and no audit row is written and no version is spent (see written); a change to the icon alone is a change.
 func (s *Store) UpdateCategory(ctx context.Context, a Actor, id string, version int, f catalog.CategoryFields) (item *AdminCategory, changed bool, err error) {
 	f, err = catalog.CheckCategory(f)
 	if err != nil {
@@ -276,14 +295,18 @@ func (s *Store) UpdateCategory(ctx context.Context, a Actor, id string, version 
 		if err != nil {
 			return err
 		}
-		if err := w.q.UpdateCategoryFields(w.ctx, store.UpdateCategoryFieldsParams{ID: id, Name: f.Name, Caption: f.Caption}); err != nil {
+		icon := nullIcon(f.Icon)
+		if f.KeepIcon {
+			icon = row.Icon // read under the row lock, so no other write changed it since
+		}
+		if err := w.q.UpdateCategoryFields(w.ctx, store.UpdateCategoryFieldsParams{ID: id, Name: f.Name, Caption: f.Caption, Icon: icon}); err != nil {
 			return err
 		}
 		after, err := w.q.LockCategory(w.ctx, id) // the row as written; it is still locked
 		if err != nil {
 			return err
 		}
-		item = &AdminCategory{ID: after.ID, Name: after.Name, Caption: after.Caption, Active: after.Active, Version: n}
+		item = adminCategoryOf(after, n)
 		if changed, err = w.written(catalog.KindCategory, id, snapshotCategory(row), snapshotCategory(after)); err != nil || !changed {
 			return err
 		}

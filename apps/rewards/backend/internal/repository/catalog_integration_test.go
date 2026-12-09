@@ -21,9 +21,12 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/migrate"
@@ -72,7 +75,13 @@ func TestMigrationsApplyOnEmptyDB(t *testing.T) {
 			t.Errorf("unique index %s covers %q, want %q", index, cols, want)
 		}
 	}
-	// A run stopped halfway is replayed in full: every file must be safe to run again.
+	// A run stopped halfway is replayed in full: every file must be safe to run again, but for the ones listed here.
+	// Each is one ALTER TABLE that MySQL applies whole or not at all and cannot repeat; its header says so and how to
+	// record it by hand after a run that stopped before the migrator recorded it. Its replay must meet exactly that
+	// error and change nothing.
+	notReplayable := map[string]uint16{
+		"0005_rewards_category_icon.sql": 1060, // ER_DUP_FIELDNAME: ADD COLUMN icon again
+	}
 	files, err := migrate.Files(migrations.FS)
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +91,56 @@ func TestMigrationsApplyOnEmptyDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, string(raw)); err != nil {
-			t.Errorf("replaying %s: %v", name, err)
+		want, listed := notReplayable[name]
+		if !listed {
+			if _, err := db.ExecContext(ctx, string(raw)); err != nil {
+				t.Errorf("replaying %s: %v", name, err)
+			}
+			continue
+		}
+		before := showCreateTables(t, db)
+		var myErr *mysql.MySQLError
+		if _, err := db.ExecContext(ctx, string(raw)); !errors.As(err, &myErr) || myErr.Number != want {
+			t.Errorf("replaying %s = %v, want MySQL error %d", name, err, want)
+		}
+		if after := showCreateTables(t, db); !reflect.DeepEqual(after, before) {
+			t.Errorf("a refused replay of %s changed the schema", name)
 		}
 	}
+	for name := range notReplayable {
+		if !slices.Contains(files, name) {
+			t.Errorf("notReplayable lists %s, which is not a migration", name)
+		}
+	}
+}
+
+// showCreateTables is SHOW CREATE TABLE of every table of the database, by name.
+func showCreateTables(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := db.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, n)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]string, len(names))
+	for _, n := range names {
+		var table, ddl string
+		if err := db.QueryRow("SHOW CREATE TABLE `"+n+"`").Scan(&table, &ddl); err != nil {
+			t.Fatal(err)
+		}
+		out[n] = ddl
+	}
+	return out
 }
 
 var schemaSeed = repository.CatalogSeed{

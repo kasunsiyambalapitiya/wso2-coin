@@ -81,7 +81,7 @@ func (q *Queries) GetActivity(ctx context.Context, id string) (GetActivityRow, e
 const listCatalogRows = `-- name: ListCatalogRows :many
 
 
-SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption,
+SELECT c.id AS category_id, c.name AS category_name, c.caption AS category_caption, c.icon AS category_icon,
        s.id AS subcategory_id, s.name AS subcategory_name,
        a.id, a.name, a.hint, a.coins, a.max_per_year, a.limit_text, a.approver, a.event_group, a.automatic, a.active
 FROM rw_activities a
@@ -95,6 +95,7 @@ type ListCatalogRowsRow struct {
 	CategoryID      string
 	CategoryName    string
 	CategoryCaption string
+	CategoryIcon    sql.NullString
 	SubcategoryID   string
 	SubcategoryName string
 	ID              string
@@ -141,6 +142,7 @@ func (q *Queries) ListCatalogRows(ctx context.Context) ([]ListCatalogRowsRow, er
 			&i.CategoryID,
 			&i.CategoryName,
 			&i.CategoryCaption,
+			&i.CategoryIcon,
 			&i.SubcategoryID,
 			&i.SubcategoryName,
 			&i.ID,

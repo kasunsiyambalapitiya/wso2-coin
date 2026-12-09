@@ -287,9 +287,13 @@ user assertion in the request context so slog and the clients never import Gin.
 - Integration tests skip unless `REWARDS_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `migrations` or `repository`.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
-  halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
+  halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`). The one exception is an `ALTER TABLE` that MySQL cannot
+  repeat (`ADD COLUMN`, as in `0005`): keep it one statement (MySQL applies it whole or not at all), say in its header
+  how to record it by hand when a run stopped before the migrator recorded it, and list it in `notReplayable` in
+  `TestMigrationsApplyOnEmptyDB`, which checks that its replay meets exactly that error and changes nothing.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
-- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table. An
+- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table (`0005`,
+  the category icon, is the first change to one: it adds `rw_categories.icon`). An
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.
 - A PR that changes the database also updates `resources/dbscripts/schema.sql` and adds
@@ -299,7 +303,9 @@ user assertion in the request context so slog and the clients never import Gin.
   dated by the feature. DevOps run these by hand with the `mysql` client (README, "Database scripts for DevOps"):
   `schema.sql` into an empty database, or only the new `dbscripts/migrations` files into one made from an earlier
   `schema.sql`. `schema.sql` gets the migration's body appended (without its licence comment), then its
-  `INSERT IGNORE INTO rw_applied_migrations` row. A new file holds, in this order: the licence comment, a header
+  `INSERT IGNORE INTO rw_applied_migrations` row; an `ALTER TABLE` is not appended (a second run of `schema.sql` must
+  change nothing): its change goes into the table's `CREATE TABLE` there, and only a comment and the row are
+  appended (`0005`). A new file holds, in this order: the licence comment, a header
   comment (the feature, the PR, the Go migration; start from the last file in the folder), the two `SET` lines, the
   same body and the same row. Both start with `SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;` and
   `SET time_zone = '+00:00';` (a latin1 client would store a CHECK's text as latin1), hold no `DELIMITER` and no stored

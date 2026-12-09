@@ -69,13 +69,14 @@ func (q *Queries) AdminListActivities(ctx context.Context) ([]AdminListActivitie
 const adminListCategories = `-- name: AdminListCategories :many
 
 
-SELECT id, name, caption, active FROM rw_categories ORDER BY sort_order, id
+SELECT id, name, caption, icon, active FROM rw_categories ORDER BY sort_order, id
 `
 
 type AdminListCategoriesRow struct {
 	ID      string
 	Name    string
 	Caption string
+	Icon    sql.NullString
 	Active  bool
 }
 
@@ -113,6 +114,7 @@ func (q *Queries) AdminListCategories(ctx context.Context) ([]AdminListCategorie
 			&i.ID,
 			&i.Name,
 			&i.Caption,
+			&i.Icon,
 			&i.Active,
 		); err != nil {
 			return nil, err
@@ -390,22 +392,26 @@ func (q *Queries) InsertCatalogAudit(ctx context.Context, arg InsertCatalogAudit
 }
 
 const insertCategory = `-- name: InsertCategory :exec
-INSERT INTO rw_categories (id, name, caption, sort_order) VALUES (?, ?, ?, ?)
+INSERT INTO rw_categories (id, name, caption, icon, sort_order)
+VALUES (?, ?, ?, ?, ?)
 `
 
 type InsertCategoryParams struct {
 	ID        string
 	Name      string
 	Caption   string
+	Icon      sql.NullString
 	SortOrder int32
 }
 
-// A new row is active; a duplicate id is told apart by its key (PRIMARY) and the caller tries the next slug.
+// A new row is active; a duplicate id is told apart by its key (PRIMARY) and the caller tries the next slug. icon is
+// NULL for none.
 func (q *Queries) InsertCategory(ctx context.Context, arg InsertCategoryParams) error {
 	_, err := q.db.ExecContext(ctx, insertCategory,
 		arg.ID,
 		arg.Name,
 		arg.Caption,
+		arg.Icon,
 		arg.SortOrder,
 	)
 	return err
@@ -605,16 +611,26 @@ func (q *Queries) LockActivityOrder(ctx context.Context, subcategoryID string) (
 }
 
 const lockCategory = `-- name: LockCategory :one
-SELECT id, name, caption, sort_order, active FROM rw_categories WHERE id = ? FOR UPDATE
+SELECT id, name, caption, icon, sort_order, active FROM rw_categories WHERE id = ? FOR UPDATE
 `
 
-func (q *Queries) LockCategory(ctx context.Context, id string) (Category, error) {
+type LockCategoryRow struct {
+	ID        string
+	Name      string
+	Caption   string
+	Icon      sql.NullString
+	SortOrder int32
+	Active    bool
+}
+
+func (q *Queries) LockCategory(ctx context.Context, id string) (LockCategoryRow, error) {
 	row := q.db.QueryRowContext(ctx, lockCategory, id)
-	var i Category
+	var i LockCategoryRow
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
 		&i.Caption,
+		&i.Icon,
 		&i.SortOrder,
 		&i.Active,
 	)
@@ -881,17 +897,24 @@ func (q *Queries) UpdateActivityFields(ctx context.Context, arg UpdateActivityFi
 }
 
 const updateCategoryFields = `-- name: UpdateCategoryFields :exec
-UPDATE rw_categories SET name = ?, caption = ? WHERE id = ?
+UPDATE rw_categories SET name = ?, caption = ?, icon = ? WHERE id = ?
 `
 
 type UpdateCategoryFieldsParams struct {
 	Name    string
 	Caption string
+	Icon    sql.NullString
 	ID      string
 }
 
+// icon is the one to store: the caller passes the stored one for an edit that keeps it, NULL for none.
 func (q *Queries) UpdateCategoryFields(ctx context.Context, arg UpdateCategoryFieldsParams) error {
-	_, err := q.db.ExecContext(ctx, updateCategoryFields, arg.Name, arg.Caption, arg.ID)
+	_, err := q.db.ExecContext(ctx, updateCategoryFields,
+		arg.Name,
+		arg.Caption,
+		arg.Icon,
+		arg.ID,
+	)
 	return err
 }
 

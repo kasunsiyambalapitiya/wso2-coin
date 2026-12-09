@@ -22,7 +22,7 @@
 
 -- name: AdminListCategories :many
 -- Every category, retired ones too, in shelf order.
-SELECT id, name, caption, active FROM rw_categories ORDER BY sort_order, id;
+SELECT id, name, caption, icon, active FROM rw_categories ORDER BY sort_order, id;
 
 -- name: AdminListSubcategories :many
 -- Every sub-category in shelf order; the caller groups them by category, which keeps each category's own order.
@@ -73,7 +73,7 @@ VALUES (sqlc.arg(entity_type), sqlc.arg(entity_id), sqlc.arg(action), sqlc.arg(a
     sqlc.arg(at), sqlc.arg(before_json), sqlc.arg(after_json));
 
 -- name: LockCategory :one
-SELECT id, name, caption, sort_order, active FROM rw_categories WHERE id = sqlc.arg(id) FOR UPDATE;
+SELECT id, name, caption, icon, sort_order, active FROM rw_categories WHERE id = sqlc.arg(id) FOR UPDATE;
 
 -- name: LockSubcategory :one
 SELECT id, category_id, name, sort_order, active FROM rw_subcategories WHERE id = sqlc.arg(id) FOR UPDATE;
@@ -94,8 +94,10 @@ SELECT CAST(COALESCE(MAX(sort_order), 0) + 1 AS SIGNED) AS next_order FROM rw_ac
 WHERE subcategory_id = sqlc.arg(subcategory_id);
 
 -- name: InsertCategory :exec
--- A new row is active; a duplicate id is told apart by its key (PRIMARY) and the caller tries the next slug.
-INSERT INTO rw_categories (id, name, caption, sort_order) VALUES (sqlc.arg(id), sqlc.arg(name), sqlc.arg(caption), sqlc.arg(sort_order));
+-- A new row is active; a duplicate id is told apart by its key (PRIMARY) and the caller tries the next slug. icon is
+-- NULL for none.
+INSERT INTO rw_categories (id, name, caption, icon, sort_order)
+VALUES (sqlc.arg(id), sqlc.arg(name), sqlc.arg(caption), sqlc.narg(icon), sqlc.arg(sort_order));
 
 -- name: InsertSubcategory :exec
 INSERT INTO rw_subcategories (id, category_id, name, sort_order)
@@ -108,7 +110,8 @@ VALUES (sqlc.arg(id), sqlc.arg(subcategory_id), sqlc.arg(name), sqlc.arg(hint), 
     sqlc.arg(limit_text), sqlc.arg(approver), sqlc.arg(event_group), sqlc.arg(sort_order));
 
 -- name: UpdateCategoryFields :exec
-UPDATE rw_categories SET name = sqlc.arg(name), caption = sqlc.arg(caption) WHERE id = sqlc.arg(id);
+-- icon is the one to store: the caller passes the stored one for an edit that keeps it, NULL for none.
+UPDATE rw_categories SET name = sqlc.arg(name), caption = sqlc.arg(caption), icon = sqlc.narg(icon) WHERE id = sqlc.arg(id);
 
 -- name: UpdateSubcategoryFields :exec
 UPDATE rw_subcategories SET name = sqlc.arg(name) WHERE id = sqlc.arg(id);
