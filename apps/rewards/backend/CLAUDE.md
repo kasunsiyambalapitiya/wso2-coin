@@ -129,8 +129,11 @@ user assertion in the request context so slog and the clients never import Gin.
   `PUT` that leaves the row as it was, which `catalogWrite.written` finds by comparing the snapshots before and
   after, is the same 200 with the item at its current version, no audit row and no version spent). A create or
   `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
-  (`nullableField` tells a field left out from a null). A deleted item's slug is never given to another: `newSlug`
-  treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
+  (`nullableField` tells a field left out from a null). The one optional field is a category's `icon` (a Lucide icon
+  name, its form checked by `catalog.CheckCategory`, never a list, which the webapp holds): a `PUT` that leaves it out
+  keeps the stored one (`CategoryFields.KeepIcon`, applied under the row lock), `null` clears it, and it is in the
+  category's audit snapshot, so an edit of the icon alone is audited and spends a version. A deleted item's slug is
+  never given to another: `newSlug` treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
   always at version 1. `SlugCandidate` returns
   `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
   table's `action` and its NULL `before_json` (a create only) and `after_json` (a delete only) are CHECKed

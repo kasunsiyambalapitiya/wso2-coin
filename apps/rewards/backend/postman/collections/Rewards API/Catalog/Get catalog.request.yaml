@@ -13,6 +13,12 @@ scripts:
       pm.expect(catalog.claimWindowDays).to.be.a('number');
       pm.expect(catalog.categories).to.be.an('array').that.is.not.empty;
     });
+    pm.test('Every category has its icon, a name or null', () => {
+      catalog.categories.forEach((c) => {
+        pm.expect(c, c.id + ' icon').to.have.property('icon');
+        if (c.icon !== null) pm.expect(c.icon, c.id + ' icon').to.match(/^[a-z0-9]+(-[a-z0-9]+)*$/);
+      });
+    });
     const activities = catalog.categories.flatMap((category) => category.subcategories.flatMap((sub) => sub.activities));
     pm.test('Every activity has its fields', () => {
       activities.forEach((a) => {

@@ -36,6 +36,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"gopkg.in/yaml.v3"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
@@ -264,6 +265,9 @@ type openapiSchema struct {
 	Type       string                   `yaml:"type"`
 	Nullable   bool                     `yaml:"nullable"`
 	Enum       []any                    `yaml:"enum"`
+	Pattern    string                   `yaml:"pattern"`
+	MinLength  int                      `yaml:"minLength"`
+	MaxLength  int                      `yaml:"maxLength"`
 	Properties map[string]openapiSchema `yaml:"properties"`
 	Required   []string                 `yaml:"required"`
 	AllOf      []any                    `yaml:"allOf"`
@@ -342,6 +346,38 @@ func TestOpenAPINullablePropertiesCarryAType(t *testing.T) {
 	}
 	if house.Properties["id"].Type != "integer" || house.Properties["name"].Type != "string" || strings.Join(house.Required, ",") != "id,name" {
 		t.Fatalf("Me.house carries %+v, want House's id and name, both required", house)
+	}
+}
+
+// A category's icon is in every category object the API answers, always there and null for none (CatalogCategory,
+// AdminCategory, and the CATEGORY keys of an audit entry's before and after), and optional in the two bodies that
+// write it (CreateCategory, EditCategory). Where it is written, its form is the rule the store checks.
+func TestOpenAPICategoryIcon(t *testing.T) {
+	schemas := loadOpenAPI(t).Components.Schemas
+	for _, tc := range []struct {
+		where    string
+		schema   openapiSchema
+		required bool
+		written  bool
+	}{
+		{"CatalogCategory", schemas["CatalogCategory"], true, false},
+		{"AdminCategory", schemas["AdminCategory"], true, false},
+		{"CreateCategory", schemas["CreateCategory"], false, true},
+		{"EditCategory", schemas["EditCategory"], false, true},
+		{"AuditEntry.before", schemas["AuditEntry"].Properties["before"], false, false},
+		{"AuditEntry.after", schemas["AuditEntry"].Properties["after"], false, false},
+	} {
+		icon, ok := tc.schema.Properties["icon"]
+		if !ok || icon.Type != "string" || !icon.Nullable {
+			t.Errorf("%s.icon = %+v (present %v), want a nullable string", tc.where, icon, ok)
+			continue
+		}
+		if got := slices.Contains(tc.schema.Required, "icon"); got != tc.required {
+			t.Errorf("%s.icon required = %v, want %v", tc.where, got, tc.required)
+		}
+		if tc.written && (icon.Pattern != "^[a-z0-9]+(-[a-z0-9]+)*$" || icon.MinLength != 1 || icon.MaxLength != catalog.MaxIconLength) {
+			t.Errorf("%s.icon = pattern %q, length %d to %d; want the store's rule", tc.where, icon.Pattern, icon.MinLength, icon.MaxLength)
+		}
 	}
 }
 

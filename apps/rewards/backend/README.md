@@ -181,6 +181,11 @@ matter.
   that holds only `CREATE TABLE IF NOT EXISTS` and the `INSERT IGNORE` of its tracking row can be run any number of
   times, and a file that holds anything else (an `ALTER TABLE`, an `INSERT`) says in its header how to run it again.
   The folder appears with the first database change after `schema.sql`'s first version.
+  `0003_category_icon_20261210.sql` is the first such file: its `ALTER TABLE` adds `rw_categories.icon`, which MySQL
+  applies whole or not at all but cannot apply twice. If it stops with error 1060 (`Duplicate column name 'icon'`), an
+  earlier run added the column: check that `SHOW CREATE TABLE rw_categories;` has `icon` right after `caption`, then run
+  only the file's last statement, its `INSERT IGNORE INTO rw_applied_migrations`. Any other error at the `ALTER TABLE`
+  changed nothing: fix the cause and run the whole file again.
 
 After an update, and before the deploy, run `SELECT filename FROM rw_applied_migrations ORDER BY filename;` and
 check that it lists the name of every Go migration in the release's `migrations/` folder, not only the newest: the service checks only the newest
@@ -331,8 +336,8 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
 | `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
-| `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption}`: 201 `AdminCategory`; 400 `name_required`, `name_too_long` or `caption_too_long` | 60 a minute (`admin`) |
-| `PUT /admin/categories/{id}` | Replaces a category's `{version, name, caption}`: 200 `AdminCategory`; 404; 409 `version_conflict` | 60 a minute (`admin`) |
+| `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption, icon?}` (`icon` left out or `null`: none): 201 `AdminCategory`; 400 `name_required`, `name_too_long`, `caption_too_long` or `icon_invalid` | 60 a minute (`admin`) |
+| `PUT /admin/categories/{id}` | Replaces a category's `{version, name, caption}`, and its `icon` when the body has one (left out: kept; `null`: cleared): 200 `AdminCategory`; 400 as for a create; 404; 409 `version_conflict` | 60 a minute (`admin`) |
 | `POST /admin/categories/{id}/move` | Swaps a category with its neighbour, `{direction: "up" \| "down"}`: 204; 404 | 60 a minute (`admin`) |
 | `POST /admin/categories/{id}/retirement` | Takes a category off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `has_active_children` | 60 a minute (`admin`) |
 | `POST /admin/categories/{id}/restoration` | Puts a retired category back, `{version}`: 204; 404; 409 `version_conflict` | 60 a minute (`admin`) |
@@ -449,7 +454,8 @@ of an active one is 204 too, as a change is. A `PUT`, retirement, restoration or
 and a move names none. A path id or a parent id in a body that is not a catalog id is 400 before the database is asked.
 A create or `PUT` that leaves out a field the contract requires (an activity's `hint`, `maxPerYear`, `limitText` or
 `hackathon`, a category's `caption`) is 400 with no code and names the field; the first three take `null` for none. A
-field a rule refuses is 400 with its own code (`name_required`, `name_too_long`, `caption_too_long`,
+category's `icon` is the one field a body may leave out (see Catalog management). A
+field a rule refuses is 400 with its own code (`name_required`, `name_too_long`, `caption_too_long`, `icon_invalid`,
 `hint_too_long`, `limit_text_too_long`, `coins_out_of_range`, `max_per_year_out_of_range`, `approver_not_allowed`); an
 unknown item or parent is 404; a stale version is 409 `version_conflict`, and the other refusals are 409 with their codes
 (`parent_retired`, `automatic_activity`, `in_use`, `has_children`, `has_active_children`). A write that takes the
@@ -591,13 +597,22 @@ An item never changes its parent either; to move an activity, retire it and add 
 a name of 1 to 120 characters (200 for an activity), a category's caption of at most 200, an activity's hint of at most
 300, its limit wording of at most 60, coins from 1 to 10,000, a yearly limit from 1 to 127 or none, an approver of any
 kind but `AUTOMATIC`, and `hackathon`. A create and a `PUT` carry every one of them (a `PUT` replaces them all): a field
-left out is 400, and `hint`, `maxPerYear` and `limitText` take `null` for none. Tenure activities are `AUTOMATIC`: the
+left out is 400, and `hint`, `maxPerYear` and `limitText` take `null` for none.
+A category also has an optional `icon`, the name of a Lucide icon the webapp draws (such as `graduation-cap`), or `null`
+for none, when the webapp shows its default icon; it is decorative only. The webapp holds the list of icons a manager
+can pick, so the backend checks the name's form only, never the list (a new icon needs no backend change): 1 to 64
+characters, lower-case letters and digits in runs split by single hyphens, not trimmed; anything else, `""` included, is
+400 `icon_invalid`. It is the one field a body may leave out: a create without it makes no icon, and a `PUT` without it
+keeps the icon the category has (`null` clears it). Every category object the API answers carries `icon`, `null` for
+none: `GET /catalog`, `GET /admin/catalog` and the answers to a create and an edit. Categories made before icons came
+have none (no backfill). Sub-categories and activities have no icon. Tenure activities are `AUTOMATIC`: the
 system adds them, and every write to one is 409 `automatic_activity`. A change never touches a claim already sent: a
 claim keeps the name, coins, approver and limit it was sent with. A yearly limit added to an activity (or the hackathon
 switch turned on) counts claims from the day it is set: claims already sent that year are not counted against it.
 
 **Versions and the audit.** Every write adds one row to `rw_catalog_audit` (who, when, the item's fields before and
-after as JSON), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
+after as JSON, a category's `icon` among them, so an edit that changes only the icon is audited like any other; rows
+written before icons came have no `icon` key), in the same transaction as the write, so a change to an item exists exactly when its audit row does (a
 move is the one write that also touches other rows, below). The number of
 an item's rows is its version: a seeded item no one has written is at 0, and a `PUT`, retirement, restoration or delete
 names the version it read, so a write made since is 409 `version_conflict` and nobody overwrites a change they did not
@@ -880,7 +895,11 @@ first deploy, and again for each environment:
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
-  M1 table. An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
+  M1 table. `0005` (category icons) is the first that does: it adds `rw_categories.icon`, an `ALTER TABLE` that cannot
+  run twice. If `make migrate` stopped after it and before it recorded the file, the next run stops at `0005` with error
+  1060 (`Duplicate column name 'icon'`): check `SHOW CREATE TABLE rw_categories;`, record the file by hand
+  (`INSERT INTO rw_applied_migrations (filename) VALUES ('0005_rewards_category_icon.sql');`) and run `make migrate`
+  again. DevOps: see "Database scripts for DevOps". An applied migration is never edited: `rw_applied_migrations` records file names, not contents, so a
   changed file that was already applied would not run again and nothing would notice.
 - **Database grants (once per environment; confirm them in each).** `make migrate` runs before each deploy with
   schema-owner rights (`0003` creates `rw_catalog_audit`), and the service refuses to start unless the newest migration

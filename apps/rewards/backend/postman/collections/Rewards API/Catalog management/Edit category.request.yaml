@@ -1,5 +1,5 @@
 $kind: http-request
-description: 'Replaces the name and the caption, naming the version read: 200 with the category as it is now, one version up. Saves the new version.'
+description: 'Replaces the name and the caption, naming the version read, and leaves the icon out, so it is kept: 200 with the category as it is now, one version up, the icon unchanged. Saves the new version.'
 method: PUT
 url: '{{baseUrl}}/admin/categories/:id'
 pathVariables:
@@ -23,9 +23,10 @@ scripts:
     pm.test('Cache-Control is no-store', () => pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store'));
     if (pm.response.code === 200) {
       const c = pm.response.json();
-      pm.test('The caption changed and the version is one up', () => {
+      pm.test('The caption changed, the icon left out is kept and the version is one up', () => {
         pm.expect(c.id).to.equal(pm.collectionVariables.get('adminCategoryId'));
         pm.expect(c.caption).to.equal('Edited by the Postman run');
+        pm.expect(c.icon).to.equal('graduation-cap');
         pm.expect(c.version).to.equal(Number(pm.collectionVariables.get('adminCategoryVersion')) + 1);
       });
       pm.collectionVariables.set('adminCategoryVersion', String(c.version));

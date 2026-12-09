@@ -1,5 +1,5 @@
 $kind: http-request
-description: 'A second category after the first, so Move category has a sibling made by this run to swap with. Saves adminCategory2Id and its version.'
+description: 'A second category after the first, with no icon (icon null), so Move category has a sibling made by this run to swap with. Saves adminCategory2Id and its version.'
 method: POST
 url: '{{baseUrl}}/admin/categories'
 headers:
@@ -20,9 +20,10 @@ scripts:
       const c = pm.response.json();
       pm.collectionVariables.set('adminCategory2Id', c.id);
       pm.collectionVariables.set('adminCategory2Version', String(c.version));
-      pm.test('The category is new, at version 1', () => {
+      pm.test('The category is new, at version 1, with no icon', () => {
         pm.expect(c.id).to.equal('postman-shelf-' + pm.collectionVariables.get('adminSuffix'));
         pm.expect(c.version).to.equal(1);
+        pm.expect(c).to.have.property('icon', null);
       });
     }
   language: text/javascript
