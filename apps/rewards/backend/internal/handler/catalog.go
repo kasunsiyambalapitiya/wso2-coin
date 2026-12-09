@@ -56,10 +56,12 @@ type catalogJSON struct {
 	Categories      []categoryJSON `json:"categories"`
 }
 
+// categoryJSON's icon is the name of the category's icon (the webapp draws it), null for none.
 type categoryJSON struct {
 	ID            string            `json:"id"`
 	Name          string            `json:"name"`
 	Caption       string            `json:"caption"`
+	Icon          *string           `json:"icon"`
 	Subcategories []subcategoryJSON `json:"subcategories"`
 }
 
@@ -103,7 +105,8 @@ func (h *CatalogHandler) Get(c *gin.Context) {
 		Categories:      make([]categoryJSON, 0, len(tree)),
 	}
 	for _, cat := range tree {
-		cj := categoryJSON{ID: cat.ID, Name: cat.Name, Caption: cat.Caption, Subcategories: make([]subcategoryJSON, 0, len(cat.Subcategories))}
+		cj := categoryJSON{ID: cat.ID, Name: cat.Name, Caption: cat.Caption, Icon: nullable(cat.Icon),
+			Subcategories: make([]subcategoryJSON, 0, len(cat.Subcategories))}
 		for _, sub := range cat.Subcategories {
 			sj := subcategoryJSON{ID: sub.ID, Name: sub.Name, Activities: make([]activityJSON, 0, len(sub.Activities))}
 			for _, a := range sub.Activities {

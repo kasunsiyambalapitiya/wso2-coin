@@ -19,10 +19,18 @@ package repository_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -272,5 +280,107 @@ func TestCategoryIconSurvivesOtherWrites(t *testing.T) {
 	r := audit(t, db, catalog.KindCategory, c.ID)
 	if last := r[len(r)-1]; last.Action != "deleted" || auditIcon(t, db, last.Before.String) != "graduation-cap" {
 		t.Errorf("deleted audit row = %+v, want the icon before", last)
+	}
+}
+
+// The icon over the routes and the real store: a create with an icon, with null and with none; a bad icon is 400
+// icon_invalid and writes nothing; an edit that leaves the icon out keeps it, null clears it, a name sets it, and one
+// that changes only the icon is an edit with a version and a history entry that shows it. GET /admin/catalog and
+// GET /catalog always carry icon, null for none.
+func TestCategoryIconOverTheRoutes(t *testing.T) {
+	_, s := openAdmin(t)
+	a := newAdminHTTP(t, s)
+
+	if cat := a.expect(201, "", "POST", "/admin/categories", `{"name": "Learning", "caption": "Grow", "icon": "graduation-cap"}`); cat["icon"] != "graduation-cap" {
+		t.Fatalf("created with an icon = %v", cat)
+	}
+	for _, body := range []string{`{"name": "Wellbeing", "caption": "", "icon": null}`, `{"name": "Giving", "caption": ""}`} {
+		if cat := a.expect(201, "", "POST", "/admin/categories", body); cat["icon"] != nil {
+			t.Fatalf("%s: created = %v, want icon null", body, cat)
+		} else if _, present := cat["icon"]; !present {
+			t.Fatalf("%s: created = %v, want icon present as null", body, cat)
+		}
+	}
+	for _, bad := range []string{`""`, `"Graduation-Cap"`, `"graduation cap"`, `"-cap"`, `"cap-"`, `"a--b"`, `"` + strings.Repeat("a", 65) + `"`} {
+		out := a.expect(400, "icon_invalid", "POST", "/admin/categories", `{"name": "Refused", "caption": "", "icon": `+bad+`}`)
+		if out["message"] != "Choose an icon from the list, or none." {
+			t.Errorf("icon %s: message %v", bad, out["message"])
+		}
+	}
+	a.expect(400, "", "POST", "/admin/categories", `{"name": "Refused", "caption": "", "icon": 7}`)
+	a.expect(400, "icon_invalid", "PUT", "/admin/categories/learning", `{"version": 1, "name": "Learning", "caption": "Grow", "icon": "UPPER"}`)
+	if a.version("learning") != 1 {
+		t.Fatalf("a refused edit wrote: %v", a.item("learning"))
+	}
+
+	// Left out: kept, and with the same name and caption nothing changes.
+	if got := a.expect(200, "", "PUT", "/admin/categories/learning", `{"version": 1, "name": "Learning", "caption": "Grow"}`); got["icon"] != "graduation-cap" || got["version"] != float64(1) {
+		t.Fatalf("edit with the icon left out = %v, want it kept at version 1", got)
+	}
+	// Only the icon: an edit.
+	if got := a.expect(200, "", "PUT", "/admin/categories/learning", `{"version": 1, "name": "Learning", "caption": "Grow", "icon": "book-open"}`); got["icon"] != "book-open" || got["version"] != float64(2) {
+		t.Fatalf("edit of the icon alone = %v, want book-open at version 2", got)
+	}
+	// A rename that leaves it out keeps it; null clears it.
+	if got := a.expect(200, "", "PUT", "/admin/categories/learning", `{"version": 2, "name": "Learning and growth", "caption": "Grow"}`); got["icon"] != "book-open" || got["version"] != float64(3) {
+		t.Fatalf("rename with the icon left out = %v, want book-open at version 3", got)
+	}
+	got := a.expect(200, "", "PUT", "/admin/categories/learning", `{"version": 3, "name": "Learning and growth", "caption": "Grow", "icon": null}`)
+	if v, present := got["icon"]; !present || v != nil || got["version"] != float64(4) {
+		t.Fatalf("edit with icon null = %v, want icon null at version 4", got)
+	}
+	a.expect(409, "version_conflict", "PUT", "/admin/categories/learning", `{"version": 3, "name": "Learning and growth", "caption": "Grow", "icon": "heart"}`)
+
+	// The history of the icon-only edit shows the icon before and after.
+	hist := a.expect(200, "", "GET", "/admin/catalog/audit?entityType=CATEGORY&entityId=learning", "")
+	items := hist["items"].([]any)
+	if hist["total"] != float64(4) {
+		t.Fatalf("history of learning: %v", hist)
+	}
+	iconOnly := items[2].(map[string]any) // newest first: cleared, renamed, icon only, created
+	before, after := iconOnly["before"].(map[string]any), iconOnly["after"].(map[string]any)
+	if iconOnly["action"] != "updated" || before["icon"] != "graduation-cap" || after["icon"] != "book-open" || before["name"] != after["name"] {
+		t.Errorf("icon-only edit in the history = %v", iconOnly)
+	}
+	if created := items[3].(map[string]any)["after"].(map[string]any); created["icon"] != "graduation-cap" {
+		t.Errorf("created.after = %v", created)
+	}
+	if cleared := items[0].(map[string]any)["after"].(map[string]any); cleared["icon"] != nil {
+		t.Errorf("cleared.after = %v", cleared)
+	}
+
+	// The manager's tree: every category carries icon.
+	a.expect(200, "", "PUT", "/admin/categories/culture", `{"version": 0, "name": "Culture", "caption": "Onboarding, safety", "icon": "users"}`)
+	_, tree := a.do(http.MethodGet, "/admin/catalog", "")
+	for _, c := range tree["categories"].([]any) {
+		cat := c.(map[string]any)
+		want := map[string]any{"culture": "users"}[cat["id"].(string)]
+		if v, present := cat["icon"]; !present || v != want {
+			t.Errorf("admin tree %s icon = %v (present %v), want %v", cat["id"], v, present, want)
+		}
+	}
+
+	// The employee's catalog: the same, for the categories it shows.
+	h := handler.NewCatalogHandler(s, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), 0)
+	r := gin.New()
+	r.GET("/catalog", h.Get)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/catalog", nil))
+	var catalogBody struct {
+		Categories []map[string]any `json:"categories"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &catalogBody); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("GET /catalog: %d %s, %v", rec.Code, rec.Body, err)
+	}
+	seen := 0
+	for _, cat := range catalogBody.Categories {
+		want := map[string]any{"culture": "users"}[cat["id"].(string)]
+		if v, present := cat["icon"]; !present || v != want {
+			t.Errorf("catalog %s icon = %v (present %v), want %v", cat["id"], v, present, want)
+		}
+		seen++
+	}
+	if seen != 3 {
+		t.Errorf("GET /catalog showed %d categories, want the 3 seeded ones", seen)
 	}
 }
