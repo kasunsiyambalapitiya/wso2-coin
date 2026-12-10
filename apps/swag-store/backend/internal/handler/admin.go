@@ -30,7 +30,7 @@ import (
 // AdminStore reads the dashboard and the audit log.
 type AdminStore interface {
 	Dashboard(ctx context.Context, catalogRole, opsRole bool, lowStock int, dayStart time.Time) (*repository.Dashboard, error)
-	AuditEvents(ctx context.Context, limit, offset int) ([]repository.AuditEvent, int, error)
+	AuditEvents(ctx context.Context, limit, offset int, withReports bool) ([]repository.AuditEvent, int, error)
 }
 
 // AdminHandler serves the dashboard and audit events (either admin role).
@@ -72,13 +72,16 @@ func (h *AdminHandler) Dashboard(c *gin.Context) {
 	writeJSON(c, http.StatusOK, out)
 }
 
-// AuditEvents lists admin actions, newest first.
+// AuditEvents lists admin actions, newest first. Report runs (entity type "report") go only to viewers with the
+// Fulfilment Ops role, who run the reports: a user-purchases run names the person looked up. Anyone else gets the
+// log without them, total and paging included.
 func (h *AdminHandler) AuditEvents(c *gin.Context) {
 	limit, offset, ok := paging(c)
 	if !ok {
 		return
 	}
-	events, total, err := h.store.AuditEvents(c.Request.Context(), limit, offset)
+	u := reqctx.UserFrom(c.Request.Context())
+	events, total, err := h.store.AuditEvents(c.Request.Context(), limit, offset, h.guard.Has(u, PermFulfilOrders))
 	if err != nil {
 		writeInternal(c, "admin audit: read failed", err)
 		return

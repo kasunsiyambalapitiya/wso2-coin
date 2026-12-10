@@ -520,6 +520,11 @@ paths:
   /admin/audit-events:
     get:
       summary: "Admin actions, newest first"
+      description: >-
+        Either admin role. Report runs (entity type `report`, actions `report_product_sales`,
+        `report_user_purchases` and `report_top_spenders`) are listed only for a caller with the Fulfilment Ops
+        role, who runs the reports: a user-purchases run holds the e-mail looked up. For anyone else they are left
+        out of `items` and `total`, so paging walks only the rows shown.
       parameters:
         - name: "limit"
           in: "query"
@@ -1084,7 +1089,7 @@ paths:
     post:
       summary: "Every line of one person's paid orders (CSV)"
       description: >-
-        Newest order first, up to 5,000 lines of whole orders: an order that doesn't fit in full is left out, so each order's lines add up to its total. When orders were left out, the X-Report-Truncated header is "true"; it is absent when the report is complete (CORS exposes it). Product and option names are as bought. Columns: orderNo, placedAt, status, office, product, option, sku, quantity, unitPrice, lineTotal. A POST so the address never goes into a URL. Each run is recorded in the admin actions (report_user_purchases, with the address in lower case) before the report is read; when that fails the answer is 500 and no report is sent.
+        Newest order first, up to 5,000 lines of whole orders: an order that doesn't fit in full is left out, so each order's lines add up to its total. When orders were left out, the X-Report-Truncated header is "true"; it is absent when the report is complete (CORS exposes it). Product and option names are as bought. Columns: orderNo, placedAt, status, office, product, option, sku, quantity, unitPrice, lineTotal. A POST so the address never goes into a URL. Each run is recorded in the admin actions (report_user_purchases, with the address in lower case) before the report is read; when that fails the answer is 500 and no report is sent. /admin/audit-events shows that row to Fulfilment Ops only.
       requestBody:
         required: true
         content:

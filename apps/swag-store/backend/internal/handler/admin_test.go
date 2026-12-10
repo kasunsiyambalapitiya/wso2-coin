@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -509,7 +510,11 @@ func TestOrderSearchCSVEscapesFormulas(t *testing.T) {
 
 // --- dashboard ---
 
-type fakeDashboard struct{ catalog, ops bool }
+type fakeDashboard struct {
+	catalog, ops bool
+	withReports  *bool // what AuditEvents was asked for
+	events       []repository.AuditEvent
+}
 
 func (f *fakeDashboard) Dashboard(_ context.Context, c, o bool, _ int, _ time.Time) (*repository.Dashboard, error) {
 	f.catalog, f.ops = c, o
@@ -522,8 +527,48 @@ func (f *fakeDashboard) Dashboard(_ context.Context, c, o bool, _ int, _ time.Ti
 	}
 	return d, nil
 }
-func (f *fakeDashboard) AuditEvents(context.Context, int, int) ([]repository.AuditEvent, int, error) {
-	return nil, 0, nil
+
+// AuditEvents follows the store: report runs only when withReports.
+func (f *fakeDashboard) AuditEvents(_ context.Context, _, _ int, withReports bool) ([]repository.AuditEvent, int, error) {
+	f.withReports = &withReports
+	out := []repository.AuditEvent{}
+	for _, e := range f.events {
+		if withReports || e.EntityType != repository.ReportEntityType {
+			out = append(out, e)
+		}
+	}
+	return out, len(out), nil
+}
+
+// A report run's row names whose purchases Fulfilment Ops looked up, so only Fulfilment Ops see report runs in the
+// audit log. A Catalog Manager gets the log without them.
+func TestAuditEventsShowReportRunsToFulfilmentOpsOnly(t *testing.T) {
+	both := &reqctx.User{Email: "both@wso2.com", UserID: "u-both", Groups: []string{"swag-catalog", "swag-ops"}}
+	for _, c := range []struct {
+		name        string
+		user        *reqctx.User
+		withReports bool
+	}{{"catalog manager", catalogAdmin, false}, {"fulfilment ops", opsAdmin, true}, {"both roles", both, true}} {
+		f := &fakeDashboard{events: []repository.AuditEvent{
+			{ID: 2, Action: "report_user_purchases", EntityType: repository.ReportEntityType, EntityID: repository.ReportUserPurchases,
+				Detail: json.RawMessage(`{"email":"looked.up@example.com","limit":5000}`)},
+			{ID: 1, Action: "product_updated", EntityType: "product", EntityID: pid, Detail: json.RawMessage(`null`)},
+		}}
+		h := NewAdminHandler(NewAccessGuard(testAccess()), f, 5, time.UTC)
+		rec := do(testRouter(c.user, http.MethodGet, "/admin/audit-events", h.AuditEvents), http.MethodGet, "/admin/audit-events", "")
+		body := decode[struct {
+			Items []repository.AuditEvent `json:"items"`
+			Total int                     `json:"total"`
+		}](t, rec)
+		if rec.Code != 200 || f.withReports == nil || *f.withReports != c.withReports {
+			t.Fatalf("%s: = %d %s; store not asked for withReports %v", c.name, rec.Code, rec.Body, c.withReports)
+		}
+		sawReport := strings.Contains(rec.Body.String(), "looked.up@example.com")
+		if sawReport != c.withReports || (c.withReports && body.Total != 2) || (!c.withReports && (body.Total != 1 ||
+			len(body.Items) != 1 || body.Items[0].Action != "product_updated")) {
+			t.Fatalf("%s: = %s", c.name, rec.Body)
+		}
+	}
 }
 
 func TestDashboardFilteredByRole(t *testing.T) {

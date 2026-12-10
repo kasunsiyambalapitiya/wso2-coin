@@ -41,6 +41,17 @@ func (q *Queries) CountAdminActions(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const countAdminActionsWithoutReports = `-- name: CountAdminActionsWithoutReports :one
+SELECT COUNT(*) FROM swag_admin_actions WHERE entity_type <> 'report'
+`
+
+func (q *Queries) CountAdminActionsWithoutReports(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countAdminActionsWithoutReports)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const dueEmails = `-- name: DueEmails :many
 SELECT id, template, to_email, payload_json, status, attempts, next_attempt_at, last_error, dedupe_key, created_at, sent_at FROM swag_notification_outbox
 WHERE status = 'PENDING' AND next_attempt_at <= ?
@@ -215,6 +226,49 @@ type ListAdminActionsParams struct {
 
 func (q *Queries) ListAdminActions(ctx context.Context, arg ListAdminActionsParams) ([]AdminAction, error) {
 	rows, err := q.db.QueryContext(ctx, listAdminActions, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminAction
+	for rows.Next() {
+		var i AdminAction
+		if err := rows.Scan(
+			&i.ID,
+			&i.ActorEmail,
+			&i.ActorUserID,
+			&i.Action,
+			&i.EntityType,
+			&i.EntityID,
+			&i.DetailJson,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAdminActionsWithoutReports = `-- name: ListAdminActionsWithoutReports :many
+SELECT id, actor_email, actor_user_id, action, entity_type, entity_id, detail_json, created_at FROM swag_admin_actions WHERE entity_type <> 'report' ORDER BY id DESC LIMIT ? OFFSET ?
+`
+
+type ListAdminActionsWithoutReportsParams struct {
+	Limit  int32
+	Offset int32
+}
+
+// The audit log less the report runs (entity_type 'report'), for a viewer without the Fulfilment Ops role: a
+// user-purchases run names whose purchases were looked up.
+func (q *Queries) ListAdminActionsWithoutReports(ctx context.Context, arg ListAdminActionsWithoutReportsParams) ([]AdminAction, error) {
+	rows, err := q.db.QueryContext(ctx, listAdminActionsWithoutReports, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}

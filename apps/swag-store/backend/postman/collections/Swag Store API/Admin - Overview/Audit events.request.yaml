@@ -1,5 +1,5 @@
 $kind: http-request
-description: Admin actions, newest first.
+description: Admin actions, newest first. Report runs (entity type report) are listed only for Fulfilment Ops; for a Catalog Manager they are left out of the page and the total.
 method: GET
 url: '{{baseUrl}}/admin/audit-events'
 queryParams:

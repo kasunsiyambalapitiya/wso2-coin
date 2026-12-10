@@ -46,6 +46,14 @@ SELECT * FROM swag_admin_actions ORDER BY id DESC LIMIT ? OFFSET ?;
 -- name: CountAdminActions :one
 SELECT COUNT(*) FROM swag_admin_actions;
 
+-- name: ListAdminActionsWithoutReports :many
+-- The audit log less the report runs (entity_type 'report'), for a viewer without the Fulfilment Ops role: a
+-- user-purchases run names whose purchases were looked up.
+SELECT * FROM swag_admin_actions WHERE entity_type <> 'report' ORDER BY id DESC LIMIT ? OFFSET ?;
+
+-- name: CountAdminActionsWithoutReports :one
+SELECT COUNT(*) FROM swag_admin_actions WHERE entity_type <> 'report';
+
 -- name: GetJobState :one
 SELECT * FROM swag_job_state WHERE job = ?;
 

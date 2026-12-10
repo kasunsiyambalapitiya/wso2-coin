@@ -254,7 +254,7 @@ func TestReportRunsAreAudited(t *testing.T) {
 	if err := f.s.RecordReportRun(ctx, admin, repository.ReportUserPurchases, repository.ReportRun{Limit: 5000, Email: "you@example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	events, _, err := f.s.AuditEvents(ctx, 2, 0)
+	events, _, err := f.s.AuditEvents(ctx, 2, 0, true)
 	if err != nil || len(events) != 2 {
 		t.Fatalf("audit = %+v, %v", events, err)
 	}
@@ -275,6 +275,57 @@ func TestReportRunsAreAudited(t *testing.T) {
 	if err := json.Unmarshal(spenders.Detail, &detail); err != nil || detail["from"] != "2026-11-01T00:00:00Z" ||
 		detail["to"] != "2026-12-01T00:00:00Z" || detail["limit"] != float64(20) || detail["email"] != nil {
 		t.Fatalf("top spenders detail = %s, %v", spenders.Detail, err)
+	}
+}
+
+// Report runs are for Fulfilment Ops only (a user-purchases run names the person looked up): withReports false
+// leaves them out of the page and the total, and keeps every other admin action.
+func TestAuditEventsWithoutReportsLeaveOutReportRuns(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	if err := f.s.RecordReportRun(ctx, admin, repository.ReportUserPurchases, repository.ReportRun{Limit: 5000, Email: "you@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.SaveCategory(ctx, admin, repository.Category{Slug: "drinkware", Name: "Drinkware"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RecordReportRun(ctx, admin, repository.ReportTopSpenders, repository.ReportRun{Limit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	all, allTotal, err := f.s.AuditEvents(ctx, 50, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := 0
+	for _, e := range all {
+		if e.EntityType == repository.ReportEntityType {
+			reports++
+		}
+	}
+	if reports != 2 || allTotal != len(all) {
+		t.Fatalf("with reports = %d rows (%d reports), total %d", len(all), reports, allTotal)
+	}
+
+	rest, total, err := f.s.AuditEvents(ctx, 50, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != allTotal-2 || len(rest) != total {
+		t.Fatalf("without reports = %d rows, total %d; want %d", len(rest), total, allTotal-2)
+	}
+	for _, e := range rest {
+		if e.EntityType == repository.ReportEntityType || strings.Contains(string(e.Detail), "you@example.com") {
+			t.Fatalf("report run shown without reports: %+v", e)
+		}
+	}
+	if len(rest) == 0 || rest[0].EntityType != "category" {
+		t.Fatalf("newest without reports = %+v, want the category write", rest)
+	}
+
+	// Paging counts only the rows shown: one row per page still walks every non-report row.
+	page, _, err := f.s.AuditEvents(ctx, 1, 1, false)
+	if err != nil || len(page) != 1 || page[0].ID != rest[1].ID {
+		t.Fatalf("page 2 = %+v, %v; want %+v", page, err, rest[1])
 	}
 }
 
@@ -726,7 +777,7 @@ func TestAuditEventWithoutDetailReads(t *testing.T) {
 	if err := s.DeleteCategory(ctx, admin, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	events, _, err := s.AuditEvents(ctx, 50, 0)
+	events, _, err := s.AuditEvents(ctx, 50, 0, true)
 	if err != nil {
 		t.Fatalf("AuditEvents: %v", err)
 	}
@@ -999,7 +1050,7 @@ func TestPhotosStoredInViewOrder(t *testing.T) {
 	if err := f.s.RecordPhotoUpload(ctx, admin, f.productID, repository.PhotoUploadDetail{View: "top", Path: "p", Bytes: 9, ContentType: "image/png"}); err != nil {
 		t.Fatal(err)
 	}
-	events, _, err := f.s.AuditEvents(ctx, 50, 0)
+	events, _, err := f.s.AuditEvents(ctx, 50, 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}

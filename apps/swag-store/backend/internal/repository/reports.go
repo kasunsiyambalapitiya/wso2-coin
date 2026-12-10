@@ -29,13 +29,17 @@ import (
 // it is resolved by hand.
 const paidStatuses = "'CONFIRMED','READY_FOR_PICKUP','COLLECTED'"
 
-// The reports, as their admin action rows name them: action "report_<name>", entity type "report", entity id
+// The reports, as their admin action rows name them: action "report_<name>", entity type ReportEntityType, entity id
 // "<name>".
 const (
 	ReportProductSales  = "product_sales"
 	ReportUserPurchases = "user_purchases"
 	ReportTopSpenders   = "top_spenders"
 )
+
+// ReportEntityType is the entity type of a report run's admin action row. AuditEvents shows those rows only to
+// Fulfilment Ops (the queries ListAdminActionsWithoutReports and CountAdminActionsWithoutReports name it too).
+const ReportEntityType = "report"
 
 // ReportRun is what the admin action row of a report run records: the window and limit it asked for, and whose
 // purchases. Fields a report doesn't take are left out.
@@ -51,7 +55,7 @@ type ReportRun struct {
 // reads the report and sends nothing when it fails, so no report goes out unrecorded.
 func (s *Store) RecordReportRun(ctx context.Context, a Actor, report string, run ReportRun) error {
 	return s.inTx(ctx, func(q *store.Queries) error {
-		return audit(ctx, q, a, "report_"+report, "report", report, run)
+		return audit(ctx, q, a, "report_"+report, ReportEntityType, report, run)
 	})
 }
 

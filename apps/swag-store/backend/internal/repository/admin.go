@@ -203,13 +203,24 @@ type AuditEvent struct {
 	CreatedAt  time.Time       `json:"createdAt"`
 }
 
-// AuditEvents lists admin actions, newest first.
-func (s *Store) AuditEvents(ctx context.Context, limit, offset int) ([]AuditEvent, int, error) {
-	rows, err := s.q.ListAdminActions(ctx, store.ListAdminActionsParams{Limit: int32(limit), Offset: int32(offset)}) // #nosec G115
-	if err != nil {
-		return nil, 0, err
+// AuditEvents lists admin actions, newest first. withReports false leaves out the report runs (ReportEntityType),
+// paging and total included: they are for Fulfilment Ops only, since a user-purchases run names the person looked up.
+func (s *Store) AuditEvents(ctx context.Context, limit, offset int, withReports bool) ([]AuditEvent, int, error) {
+	page := store.ListAdminActionsParams{Limit: int32(limit), Offset: int32(offset)} // #nosec G115
+	var rows []store.AdminAction
+	var total int64
+	var err error
+	if withReports {
+		rows, err = s.q.ListAdminActions(ctx, page)
+		if err == nil {
+			total, err = s.q.CountAdminActions(ctx)
+		}
+	} else {
+		rows, err = s.q.ListAdminActionsWithoutReports(ctx, store.ListAdminActionsWithoutReportsParams(page))
+		if err == nil {
+			total, err = s.q.CountAdminActionsWithoutReports(ctx)
+		}
 	}
-	total, err := s.q.CountAdminActions(ctx)
 	if err != nil {
 		return nil, 0, err
 	}

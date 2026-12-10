@@ -25,7 +25,8 @@ request context so slog and the clients never import Gin.
 - **Stock.** Change stock only through the conditional UPDATEs in `queries/catalog.sql`
   (`ReserveStock`, `CommitStock`, `ReleaseStock`, `AddStockOnHand`), each with a `swag_inventory_movements` row.
 - **Admin writes** run in `inTx` together with an `audit(...)` row. Report runs, which read personal data, write
-  theirs (`RecordReportRun`) before the read, and send nothing if it fails.
+  theirs (`RecordReportRun`) before the read, and send nothing if it fails. Their rows (entity type
+  `ReportEntityType`) hold the e-mail looked up, so `AuditEvents` lists them only for Fulfilment Ops.
 - **CORS** exposes only the headers in `corsExposeHeaders`. A response header the webapp must read (as
   `X-Report-Truncated`) goes there too, and in the gateway's CORS settings.
 - **Emails** are queued with `enqueue` in the same transaction as the change, with a dedupe key. The outbox

@@ -183,7 +183,10 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
 - **Shopper** (`PermAuthenticated`): `/users/me`, `/wallets`, `/categories`, `/products`, `/products/{slug}`,
   `/cart`, `/cart/summary`, `/cart/lines`, `/pickup-offices`, `/quotes`, `/orders`, `/orders/{orderNo}`,
   `/orders/{orderNo}/payments`, `/stock-alerts`.
-- **Admin, either role**: `/admin/dashboard`, `/admin/audit-events`.
+- **Admin, either role**: `/admin/dashboard`, `/admin/audit-events`. Both are filtered by role: the dashboard
+  holds only the counts for the caller's roles, and the audit log lists report runs (entity type `report`) only for
+  Fulfilment Ops, since a user-purchases run holds the e-mail looked up. For a Catalog Manager they are left out
+  of the page and the total.
 - **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
   `/admin/demand`.
 - **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
@@ -193,7 +196,7 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
   - Each run writes a `swag_admin_actions` row before the report is read (action `report_product_sales`,
     `report_user_purchases` or `report_top_spenders`, entity type `report`; the detail holds the window, the limit
     and, for user purchases, the e-mail in lower case). If that row can't be written, the answer is 500 and no
-    report is sent.
+    report is sent. `/admin/audit-events` shows these rows to Fulfilment Ops only.
   - A window is at most 366 days, counted after a date-only `to` takes in its day (400 `The window can be at most
     366 days.`).
   - Product sales columns: `product,slug,unitsSold,orders,coins`. The slug tells apart products of the same name.
