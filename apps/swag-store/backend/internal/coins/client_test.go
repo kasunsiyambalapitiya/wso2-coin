@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/httpsec/httpsectest"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/reqctx"
 )
 
@@ -313,32 +314,16 @@ func TestNewClientDefaultTimeout(t *testing.T) {
 	}
 }
 
-// hangingTokenEndpoint answers nothing until the caller gives up, and counts the calls it got.
-func hangingTokenEndpoint(t *testing.T) (url string, calls *atomic.Int32) {
-	t.Helper()
-	calls = new(atomic.Int32)
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	}))
-	t.Cleanup(func() { close(release); srv.Close() })
-	return srv.URL, calls
-}
-
 // The token is fetched on the call's context: a call that is cancelled (a request that went away, a job run at a
 // shutdown) stops waiting for a stalled token endpoint at once, where the token source's own context (Background)
 // kept it waiting for the token call's whole timeout. transaction-service is never called without a token.
 func TestCoinsTokenFetchStopsWhenTheCallIsCancelled(t *testing.T) {
-	tokenURL, calls := hangingTokenEndpoint(t)
+	tokens := httpsectest.HangingTokenEndpoint(t)
 	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("transaction-service was called without a token")
 	}))
 	defer svc.Close()
-	c := NewClient(Config{BaseURL: svc.URL, TokenURL: tokenURL, ClientID: "c", ClientSecret: "s", Timeout: time.Minute})
+	c := NewClient(Config{BaseURL: svc.URL, TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s", Timeout: time.Minute})
 
 	ctx, cancel := context.WithCancel(userCtx())
 	time.AfterFunc(100*time.Millisecond, cancel)
@@ -350,48 +335,21 @@ func TestCoinsTokenFetchStopsWhenTheCallIsCancelled(t *testing.T) {
 	if took := time.Since(begun); took > 2*time.Second {
 		t.Fatalf("the call took %v after its context was cancelled, want it to stop at once (the token call's timeout is %v)", took, tokenFetchTimeout)
 	}
-	if calls.Load() != 1 {
-		t.Errorf("token endpoint calls = %d, want the one that was cut off", calls.Load())
+	if got := tokens.Calls.Load(); got != 1 {
+		t.Errorf("token endpoint calls = %d, want the one that was cut off", got)
 	}
 }
 
 // A stalled token fetch is bounded by the client's timeout too, where it is shorter than the token call's own: the
 // timeout covers the whole call, the token call included.
 func TestCoinsTokenFetchIsBoundedByTheClientTimeout(t *testing.T) {
-	tokenURL, _ := hangingTokenEndpoint(t)
-	c := NewClient(Config{BaseURL: "http://127.0.0.1:1", TokenURL: tokenURL, ClientID: "c", ClientSecret: "s", Timeout: 200 * time.Millisecond})
+	tokens := httpsectest.HangingTokenEndpoint(t)
+	c := NewClient(Config{BaseURL: "http://127.0.0.1:1", TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s", Timeout: 200 * time.Millisecond})
 	begun := time.Now()
 	if _, err := c.Wallets(userCtx()); err == nil {
 		t.Fatal("a call with no token was accepted")
 	}
 	if took := time.Since(begun); took > 2*time.Second {
 		t.Fatalf("the call took %v, want it cut off by the 200ms client timeout, not the token call's %v", took, tokenFetchTimeout)
-	}
-}
-
-// A valid token is kept: three calls fetch it once.
-func TestCoinsTokenIsReusedWhileValid(t *testing.T) {
-	var tokens atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/token" {
-			tokens.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":3600}`)
-			return
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer svc-token" {
-			t.Errorf("Authorization = %q", got)
-		}
-		_, _ = io.WriteString(w, `[]`)
-	}))
-	defer srv.Close()
-	c := NewClient(Config{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "c", ClientSecret: "s", Timeout: 5 * time.Second})
-	for range 3 {
-		if _, err := c.Wallets(userCtx()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := tokens.Load(); got != 1 {
-		t.Errorf("token fetches = %d, want 1", got)
 	}
 }

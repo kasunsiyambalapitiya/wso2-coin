@@ -60,12 +60,12 @@ func assertOmits(t *testing.T, html string, unwanted ...string) {
 func TestDebugRedirect(t *testing.T) {
 	logs := captureLogs(t)
 	inner := &recordingSender{}
-	s := WithDebugRedirect(inner, []string{" dev1@wso2.com", "", "dev2@wso2.com "})
+	s := WithDebugRedirect(inner, []string{" dev1@example.com", "", "dev2@example.com "})
 
 	att := []EmailAttachment{{ContentName: "a.txt", ContentType: "text/plain", Attachment: []byte("x")}}
 	err := s.SendEmail(context.Background(),
-		[]string{"buyer@wso2.com"}, []string{"cc.person@wso2.com"}, []string{"<evil>@wso2.com"},
-		[]string{"contact@wso2.com"}, "Your order", "<html><body style=\"x\"><p>Hello</p></body></html>", att)
+		[]string{"buyer@example.com"}, []string{"cc.person@example.com"}, []string{"<evil>@example.com"},
+		[]string{"contact@example.com"}, "Your order", "<html><body style=\"x\"><p>Hello</p></body></html>", att)
 	if err != nil {
 		t.Fatalf("SendEmail: %v", err)
 	}
@@ -73,13 +73,13 @@ func TestDebugRedirect(t *testing.T) {
 		t.Fatalf("sent = %d, want 1", len(inner.got))
 	}
 	got := inner.got[0]
-	if strings.Join(got.to, ",") != "dev1@wso2.com,dev2@wso2.com" {
+	if strings.Join(got.to, ",") != "dev1@example.com,dev2@example.com" {
 		t.Errorf("to = %v, want only the debug addresses", got.to)
 	}
 	if len(got.cc) != 0 || len(got.bcc) != 0 {
 		t.Errorf("cc/bcc = %v / %v, want dropped", got.cc, got.bcc)
 	}
-	if strings.Join(got.replyTo, ",") != "dev1@wso2.com,dev2@wso2.com" {
+	if strings.Join(got.replyTo, ",") != "dev1@example.com,dev2@example.com" {
 		t.Errorf("replyTo = %v, want the debug addresses: a reply to a test copy must not reach the real contact", got.replyTo)
 	}
 	if got.subject != "[Test copy] Your order" {
@@ -94,7 +94,7 @@ func TestDebugRedirect(t *testing.T) {
 	if bodyAt < 0 || noticeAt < bodyAt || helloAt < noticeAt {
 		t.Errorf("notice must sit just inside <body>, before the content:\n%s", got.html)
 	}
-	for _, want := range []string{"buyer@wso2.com", "cc.person@wso2.com", "&lt;evil&gt;@wso2.com", "Reply-To", "contact@wso2.com"} {
+	for _, want := range []string{"buyer@example.com", "cc.person@example.com", "&lt;evil&gt;@example.com", "Reply-To", "contact@example.com"} {
 		if !strings.Contains(got.html, want) {
 			t.Errorf("notice does not name %q:\n%s", want, got.html)
 		}
@@ -123,26 +123,26 @@ func TestDebugRedirect(t *testing.T) {
 func TestDebugRedirectReplacesReplyTo(t *testing.T) {
 	captureLogs(t)
 	inner := &recordingSender{}
-	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+	s := WithDebugRedirect(inner, []string{"dev@example.com"})
 
-	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil,
-		[]string{"swag@wso2.com", "<evil>@wso2.com"}, "S", "<p>Hi</p>", nil); err != nil {
+	if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil,
+		[]string{"swag@example.com", "<evil>@example.com"}, "S", "<p>Hi</p>", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, nil, "S", "<p>Hi</p>", nil); err != nil {
+	if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil, nil, "S", "<p>Hi</p>", nil); err != nil {
 		t.Fatal(err)
 	}
 	with, without := inner.got[0], inner.got[1]
-	if strings.Join(with.replyTo, ",") != "dev@wso2.com" {
+	if strings.Join(with.replyTo, ",") != "dev@example.com" {
 		t.Errorf("replyTo = %v, want only the debug address", with.replyTo)
 	}
-	if !strings.Contains(with.html, "Original Reply-To: swag@wso2.com, &lt;evil&gt;@wso2.com") || strings.Contains(with.html, "<evil>") {
+	if !strings.Contains(with.html, "Original Reply-To: swag@example.com, &lt;evil&gt;@example.com") || strings.Contains(with.html, "<evil>") {
 		t.Errorf("the notice does not name the original Reply-To, escaped:\n%s", with.html)
 	}
 	if !strings.Contains(with.html, "a reply goes to the debug addresses instead") {
 		t.Errorf("the notice does not say where a reply goes:\n%s", with.html)
 	}
-	if strings.Join(without.replyTo, ",") != "dev@wso2.com" {
+	if strings.Join(without.replyTo, ",") != "dev@example.com" {
 		t.Errorf("replyTo = %v, want the debug address although the email had none", without.replyTo)
 	}
 	if strings.Contains(without.html, "Reply-To") {
@@ -160,22 +160,22 @@ func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
 	for _, tc := range allTemplates {
 		t.Run(tc.name, func(t *testing.T) {
 			inner := &recordingSender{}
-			s := WithDebugRedirect(inner, []string{" dev1@wso2.com", "", "dev<2>@wso2.com "})
+			s := WithDebugRedirect(inner, []string{" dev1@example.com", "", "dev<2>@example.com "})
 			r := mustRender(t, tc.name, tc.payload)
-			if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil,
-				[]string{"swag@wso2.com"}, r.Subject, r.HTML, nil); err != nil {
+			if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil,
+				[]string{"swag@example.com"}, r.Subject, r.HTML, nil); err != nil {
 				t.Fatal(err)
 			}
 			h := inner.got[0].html
-			assertContains(t, h, `Something wrong? Contact <a href="mailto:dev1@wso2.com,dev&lt;2&gt;@wso2.com"`,
-				`>dev1@wso2.com, dev&lt;2&gt;@wso2.com</a>.`)
-			if strings.Contains(h, "mailto:swag@wso2.com") {
+			assertContains(t, h, `Something wrong? Contact <a href="mailto:dev1@example.com,dev&lt;2&gt;@example.com"`,
+				`>dev1@example.com, dev&lt;2&gt;@example.com</a>.`)
+			if strings.Contains(h, "mailto:swag@example.com") {
 				t.Errorf("a link still names the real contact address:\n%s", h)
 			}
-			if got := strings.Count(h, "swag@wso2.com"); got != 1 {
+			if got := strings.Count(h, "swag@example.com"); got != 1 {
 				t.Errorf("the real address appears %d times, want once (the notice's original Reply-To and contact):\n%s", got, h)
 			}
-			assertContains(t, h, "Original Reply-To and contact: swag@wso2.com")
+			assertContains(t, h, "Original Reply-To and contact: swag@example.com")
 			assertOmits(t, h, "Original Reply-To: ", "Original contact: ")
 			if strings.Count(h, "Something wrong?") != 1 {
 				t.Error("the contact line must stay exactly once")
@@ -189,57 +189,57 @@ func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
 func TestDebugRedirectNoticeNamesTheOriginalContact(t *testing.T) {
 	captureLogs(t)
 	inner := &recordingSender{}
-	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+	s := WithDebugRedirect(inner, []string{"dev@example.com"})
 	c := testCommon
-	c.ContactEmail = `a&b<c>@wso2.com`
+	c.ContactEmail = `a&b<c>@example.com`
 	r, err := Render(TemplateOrderConfirmed, []byte(orderJSON), c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, nil, r.Subject, r.HTML, nil); err != nil {
+	if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil, nil, r.Subject, r.HTML, nil); err != nil {
 		t.Fatal(err)
 	}
 	h := inner.got[0].html
-	assertContains(t, h, "Original contact: a&amp;b&lt;c&gt;@wso2.com", "the contact line names the debug addresses instead")
+	assertContains(t, h, "Original contact: a&amp;b&lt;c&gt;@example.com", "the contact line names the debug addresses instead")
 	if strings.Contains(h, "a&b") || strings.Contains(h, "<c>") || strings.Contains(h, "mailto:a") {
 		t.Errorf("the original contact is not escaped, or is still a link:\n%s", h)
 	}
-	assertContains(t, h, `mailto:dev@wso2.com"`)
+	assertContains(t, h, `mailto:dev@example.com"`)
 }
 
 // When the Reply-To and the contact are the same address the notice names it once, whatever the case of its letters
 // (the Reply-To's spelling is shown); when they differ, or the Reply-To lists more than the contact, it names both.
 func TestDebugRedirectNoticeNamesTheSameAddressOnce(t *testing.T) {
 	captureLogs(t)
-	r := mustRender(t, TemplateOrderConfirmed, orderJSON) // its contact line names swag@wso2.com
+	r := mustRender(t, TemplateOrderConfirmed, orderJSON) // its contact line names swag@example.com
 	cases := []struct {
 		name    string
 		replyTo []string
 		want    []string
 		omit    []string
 	}{
-		{"same", []string{"swag@wso2.com"},
-			[]string{"Original Reply-To and contact: swag@wso2.com (a reply goes to the debug addresses instead, and the contact line names them)."},
+		{"same", []string{"swag@example.com"},
+			[]string{"Original Reply-To and contact: swag@example.com (a reply goes to the debug addresses instead, and the contact line names them)."},
 			[]string{"Original Reply-To: ", "Original contact: "}},
-		{"same in another case", []string{"SWAG@wso2.com"},
-			[]string{"Original Reply-To and contact: SWAG@wso2.com ("},
-			[]string{"Original Reply-To: ", "Original contact: ", "swag@wso2.com"}},
-		{"different", []string{"ops@wso2.com"},
-			[]string{"Original Reply-To: ops@wso2.com (a reply goes to the debug addresses instead).",
-				"Original contact: swag@wso2.com (the contact line names the debug addresses instead)."},
+		{"same in another case", []string{"SWAG@example.com"},
+			[]string{"Original Reply-To and contact: SWAG@example.com ("},
+			[]string{"Original Reply-To: ", "Original contact: ", "swag@example.com"}},
+		{"different", []string{"ops@example.com"},
+			[]string{"Original Reply-To: ops@example.com (a reply goes to the debug addresses instead).",
+				"Original contact: swag@example.com (the contact line names the debug addresses instead)."},
 			[]string{"Original Reply-To and contact"}},
-		{"the Reply-To lists more", []string{"swag@wso2.com", "ops@wso2.com"},
-			[]string{"Original Reply-To: swag@wso2.com, ops@wso2.com (", "Original contact: swag@wso2.com ("},
+		{"the Reply-To lists more", []string{"swag@example.com", "ops@example.com"},
+			[]string{"Original Reply-To: swag@example.com, ops@example.com (", "Original contact: swag@example.com ("},
 			[]string{"Original Reply-To and contact"}},
 		{"no Reply-To", nil,
-			[]string{"Original contact: swag@wso2.com ("},
+			[]string{"Original contact: swag@example.com ("},
 			[]string{"Original Reply-To"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			inner := &recordingSender{}
-			s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
-			if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, tc.replyTo, r.Subject, r.HTML, nil); err != nil {
+			s := WithDebugRedirect(inner, []string{"dev@example.com"})
+			if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil, tc.replyTo, r.Subject, r.HTML, nil); err != nil {
 				t.Fatal(err)
 			}
 			h := inner.got[0].html
@@ -253,8 +253,8 @@ func TestDebugRedirectNoticeNamesTheSameAddressOnce(t *testing.T) {
 func TestDebugRedirectAddsNoContactLine(t *testing.T) {
 	captureLogs(t)
 	inner := &recordingSender{}
-	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
-	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, nil, "S", "<html><body><p>Hi</p></body></html>", nil); err != nil {
+	s := WithDebugRedirect(inner, []string{"dev@example.com"})
+	if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil, nil, "S", "<html><body><p>Hi</p></body></html>", nil); err != nil {
 		t.Fatal(err)
 	}
 	h := inner.got[0].html
@@ -269,21 +269,21 @@ func TestProductionEmailKeepsReplyToAndContactLine(t *testing.T) {
 	inner := &recordingSender{}
 	s := WithDebugRedirect(inner, nil)
 	r := mustRender(t, TemplateOrderConfirmed, orderJSON)
-	if err := s.SendEmail(context.Background(), []string{"buyer@wso2.com"}, nil, nil, []string{"swag@wso2.com"}, r.Subject, r.HTML, nil); err != nil {
+	if err := s.SendEmail(context.Background(), []string{"buyer@example.com"}, nil, nil, []string{"swag@example.com"}, r.Subject, r.HTML, nil); err != nil {
 		t.Fatal(err)
 	}
 	got := inner.got[0]
-	if strings.Join(got.to, ",") != "buyer@wso2.com" || strings.Join(got.replyTo, ",") != "swag@wso2.com" || got.html != r.HTML || got.subject != r.Subject {
+	if strings.Join(got.to, ",") != "buyer@example.com" || strings.Join(got.replyTo, ",") != "swag@example.com" || got.html != r.HTML || got.subject != r.Subject {
 		t.Errorf("a production email was changed: %+v", got)
 	}
-	assertContains(t, got.html, `Contact <a href="mailto:swag@wso2.com"`)
+	assertContains(t, got.html, `Contact <a href="mailto:swag@example.com"`)
 }
 
 func TestDebugRedirectWithoutBodyTag(t *testing.T) {
 	inner := &recordingSender{}
-	s := WithDebugRedirect(inner, []string{"dev@wso2.com"})
+	s := WithDebugRedirect(inner, []string{"dev@example.com"})
 	captureLogs(t)
-	if err := s.SendEmail(context.Background(), []string{"a@wso2.com"}, nil, nil, nil, "S", "<p>Hi</p>", nil); err != nil {
+	if err := s.SendEmail(context.Background(), []string{"a@example.com"}, nil, nil, nil, "S", "<p>Hi</p>", nil); err != nil {
 		t.Fatal(err)
 	}
 	h := inner.got[0].html

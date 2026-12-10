@@ -22,7 +22,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +29,8 @@ import (
 	"time"
 
 	"golang.org/x/oauth2/clientcredentials"
+
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/httpsec/httpsectest"
 )
 
 func TestRequireSecureURL(t *testing.T) {
@@ -79,23 +80,6 @@ func TestRefuseRedirectsStopsAtTheFirstResponse(t *testing.T) {
 	}
 }
 
-func tokenEndpoint(t *testing.T, expiresIn int, fetches *atomic.Int32) *httptest.Server {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/token" {
-			fetches.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"access_token":"svc-token","token_type":"Bearer","expires_in":`+strconv.Itoa(expiresIn)+`}`)
-			return
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer svc-token" {
-			t.Errorf("Authorization = %q", got)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv
-}
-
 func bearerClient(srv *httptest.Server, timeout time.Duration) *http.Client {
 	return NewBearerClient(clientcredentials.Config{ClientID: "c", ClientSecret: "s", TokenURL: srv.URL + "/token"}, timeout, 10*time.Second)
 }
@@ -110,7 +94,7 @@ func TestBearerClientReusesTheTokenUntilItExpires(t *testing.T) {
 	}{{"valid for an hour", 3600, 1}, {"about to expire", 5, 3}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var fetches atomic.Int32
-			srv := tokenEndpoint(t, tc.expiresIn, &fetches)
+			srv := httpsectest.TokenEndpoint(t, tc.expiresIn, &fetches)
 			c := bearerClient(srv, 5*time.Second)
 			for range 3 {
 				resp, err := c.Get(srv.URL + "/service")
@@ -125,7 +109,7 @@ func TestBearerClientReusesTheTokenUntilItExpires(t *testing.T) {
 		})
 	}
 	var fetches atomic.Int32
-	srv := tokenEndpoint(t, 3600, &fetches)
+	srv := httpsectest.TokenEndpoint(t, 3600, &fetches)
 	c := bearerClient(srv, 5*time.Second)
 	var wg sync.WaitGroup
 	for range 8 {
@@ -168,7 +152,7 @@ func TestBearerClientFollowsNoRedirect(t *testing.T) {
 	}
 	// A service that redirects: the 3xx comes back as it is.
 	var fetches atomic.Int32
-	srv := tokenEndpoint(t, 3600, &fetches)
+	srv := httpsectest.TokenEndpoint(t, 3600, &fetches)
 	mux := http.NewServeMux()
 	mux.Handle("/token", srv.Config.Handler)
 	mux.HandleFunc("/service", func(w http.ResponseWriter, r *http.Request) {
@@ -193,18 +177,8 @@ func TestBearerClientFollowsNoRedirect(t *testing.T) {
 // A call waiting behind another call's token fetch stops when its own context ends, and one that is cancelled while
 // it fetches stops at once, however long the token endpoint takes.
 func TestBearerClientTokenFetchFollowsTheCallsContext(t *testing.T) {
-	release := make(chan struct{})
-	var asked atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked.Add(1)
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	}))
-	defer srv.Close()
-	defer close(release)
-	c := NewBearerClient(clientcredentials.Config{ClientID: "c", ClientSecret: "s", TokenURL: srv.URL}, time.Minute, 10*time.Second)
+	tokens := httpsectest.HangingTokenEndpoint(t)
+	c := NewBearerClient(clientcredentials.Config{ClientID: "c", ClientSecret: "s", TokenURL: tokens.URL}, time.Minute, 10*time.Second)
 
 	first, stopFirst := context.WithCancel(context.Background())
 	firstDone := make(chan error, 1)
@@ -216,8 +190,10 @@ func TestBearerClientTokenFetchFollowsTheCallsContext(t *testing.T) {
 		}
 		firstDone <- err
 	}()
-	for asked.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-tokens.Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first call never reached the token endpoint")
 	}
 	second, stopSecond := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer stopSecond()
@@ -232,8 +208,8 @@ func TestBearerClientTokenFetchFollowsTheCallsContext(t *testing.T) {
 	if took := time.Since(begun); took > 2*time.Second {
 		t.Fatalf("the waiting call took %v, want it to give up with its own context", took)
 	}
-	if asked.Load() != 1 {
-		t.Errorf("token endpoint calls = %d, want 1: the second call never asked", asked.Load())
+	if got := tokens.Calls.Load(); got != 1 {
+		t.Errorf("token endpoint calls = %d, want 1: the second call never asked", got)
 	}
 	stopFirst()
 	if err := <-firstDone; !errors.Is(err, context.Canceled) {
@@ -249,9 +225,9 @@ func TestBearerClientTokenFailureCarriesOnlyTheStatusAndCode(t *testing.T) {
 	cases := []struct {
 		name, body, want string
 	}{
-		{"status and code", `{"error":"invalid_client","error_description":"DESCRIPTION-MARKER buyer@wso2.com","detail":"BODY-MARKER"}`, "token endpoint returned 401 (invalid_client)"},
-		{"no code", `BODY-MARKER buyer@wso2.com`, "token endpoint returned 401"},
-		{"a code that is not a plain token", `{"error":"BODY-MARKER buyer@wso2.com","error_description":"DESCRIPTION-MARKER"}`, "token endpoint returned 401"},
+		{"status and code", `{"error":"invalid_client","error_description":"DESCRIPTION-MARKER buyer@example.com","detail":"BODY-MARKER"}`, "token endpoint returned 401 (invalid_client)"},
+		{"no code", `BODY-MARKER buyer@example.com`, "token endpoint returned 401"},
+		{"a code that is not a plain token", `{"error":"BODY-MARKER buyer@example.com","error_description":"DESCRIPTION-MARKER"}`, "token endpoint returned 401"},
 		{"a code that is too long", `{"error":"` + strings.Repeat("a", 65) + `"}`, "token endpoint returned 401"},
 	}
 	for _, tc := range cases {
@@ -269,7 +245,7 @@ func TestBearerClientTokenFailureCarriesOnlyTheStatusAndCode(t *testing.T) {
 				t.Fatal("a refused token was accepted")
 			}
 			text := err.Error()
-			for _, leak := range []string{"BODY-MARKER", "DESCRIPTION-MARKER", "buyer@wso2.com"} {
+			for _, leak := range []string{"BODY-MARKER", "DESCRIPTION-MARKER", "buyer@example.com"} {
 				if strings.Contains(text, leak) {
 					t.Fatalf("the error carries the token endpoint's text %q: %s", leak, text)
 				}
