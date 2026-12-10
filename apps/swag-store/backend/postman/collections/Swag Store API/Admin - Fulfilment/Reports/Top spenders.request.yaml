@@ -1,5 +1,5 @@
 $kind: http-request
-description: The people who spent the most coins in the window. limit is 1 to 500 (default 20).
+description: 'The people who spent the most coins in the window, named by their latest non-blank name. limit is 1 to 500 (default 20). The window is at most 366 days.'
 method: POST
 url: '{{baseUrl}}/admin/reports/top-spenders'
 headers:

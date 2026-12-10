@@ -72,13 +72,15 @@ func readCSV(t *testing.T, code int, header http.Header, body string) [][]string
 
 func TestProductSalesReportTakesWholeDaysAndEscapes(t *testing.T) {
 	f := &fakeReports{sales: []repository.ProductSales{
-		{ProductName: "Hoodie", Units: 12, Orders: 9, Coins: 1080},
-		{ProductName: "=cmd()", Units: 1, Orders: 1, Coins: 40},
+		{ProductName: "Hoodie", Slug: "wso2-hoodie", Units: 12, Orders: 9, Coins: 1080},
+		{ProductName: "Hoodie", Slug: "wso2-hoodie-2026", Units: 3, Orders: 3, Coins: 270},
+		{ProductName: "=cmd()", Slug: "cmd", Units: 1, Orders: 1, Coins: 40},
 	}}
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/product-sales", NewAdminReportsHandler(f).ProductSales)
 	rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"2026-11-01","to":"2026-11-30"}`)
 	rows := readCSV(t, rec.Code, rec.Header(), rec.Body.String())
-	want := [][]string{{"product", "unitsSold", "orders", "coins"}, {"Hoodie", "12", "9", "1080"}, {"'=cmd()", "1", "1", "40"}}
+	want := [][]string{{"product", "slug", "unitsSold", "orders", "coins"}, {"Hoodie", "wso2-hoodie", "12", "9", "1080"},
+		{"Hoodie", "wso2-hoodie-2026", "3", "3", "270"}, {"'=cmd()", "cmd", "1", "1", "40"}}
 	if fmt.Sprint(rows) != fmt.Sprint(want) {
 		t.Fatalf("rows = %q", rows)
 	}
@@ -112,6 +114,25 @@ func TestReportWindowsAreChecked(t *testing.T) {
 				t.Errorf("%s %s = %d, want 400", path, body, rec.Code)
 			}
 		}
+		// The window is at most 366 days, counted after a date-only to takes in its whole day.
+		for body, want := range map[string]int{
+			`{"from":"2024-01-01","to":"2024-12-31"}`:                     200, // a leap year: exactly 366 days
+			`{"from":"2025-01-01","to":"2026-01-01"}`:                     200, // 366 days
+			`{"from":"2026-01-01T00:00:00Z","to":"2027-01-02T00:00:00Z"}`: 200, // 366 days
+			`{"from":"2025-01-01","to":"2026-01-02"}`:                     400, // 367 days
+			`{"from":"2026-01-01T00:00:00Z","to":"2027-01-02T00:00:01Z"}`: 400, // 366 days and a second
+			`{"from":"2026-01-01T00:00:00+05:30","to":"2027-01-01"}`:      400, // from is 18:30 UTC the day before: 366 days and 5 1/2 hours
+			`{"from":"0001-01-01","to":"9999-12-31"}`:                     400, // every order there is
+		} {
+			f.from, f.to = time.Time{}, time.Time{}
+			rec := do(r, http.MethodPost, path, body)
+			if rec.Code != want {
+				t.Errorf("%s %s = %d %s, want %d", path, body, rec.Code, rec.Body, want)
+			}
+			if want == 400 && (decode[errorBody](t, rec).Message != "The window can be at most 366 days." || !f.from.IsZero()) {
+				t.Errorf("%s %s = %s; want the window message and no read", path, body, rec.Body)
+			}
+		}
 	}
 	// A one-day window is a date-only from and to on the same day.
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/product-sales", h.ProductSales)
@@ -119,11 +140,11 @@ func TestReportWindowsAreChecked(t *testing.T) {
 		t.Fatalf("one day = %d", rec.Code)
 	}
 	// A to of the last day there is would end in year 10000; it is held at the last instant the driver can send.
-	if rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"0001-01-01","to":"9999-12-31"}`); rec.Code != 200 {
-		t.Fatalf("whole range = %d %s", rec.Code, rec.Body)
+	if rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"9999-01-01","to":"9999-12-31"}`); rec.Code != 200 {
+		t.Fatalf("last year = %d %s", rec.Code, rec.Body)
 	}
-	if !f.from.Equal(sqlTimeMin) || !f.to.Equal(sqlTimeMax) {
-		t.Fatalf("whole range asked for %v to %v, want %v to %v", f.from, f.to, sqlTimeMin, sqlTimeMax)
+	if !f.from.Equal(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)) || !f.to.Equal(sqlTimeMax) {
+		t.Fatalf("last year asked for %v to %v, want 9999-01-01 to %v", f.from, f.to, sqlTimeMax)
 	}
 }
 

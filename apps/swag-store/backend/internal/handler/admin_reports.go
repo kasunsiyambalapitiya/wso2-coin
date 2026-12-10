@@ -39,6 +39,13 @@ const (
 // maxEmailLen is the longest e-mail address a report takes, as the orders table stores.
 const maxEmailLen = 320
 
+// maxReportWindow is the longest window a report aggregates over, a leap year: enough for a yearly report, and it
+// keeps one request from reading every order there is.
+const (
+	maxReportWindow    = 366 * 24 * time.Hour
+	errMsgReportWindow = "The window can be at most 366 days."
+)
+
 // ReportStore is what Fulfilment Ops' reports read. Only paid orders count.
 type ReportStore interface {
 	ProductSales(ctx context.Context, from, to time.Time) ([]repository.ProductSales, error)
@@ -55,7 +62,8 @@ func NewAdminReportsHandler(s ReportStore) *AdminReportsHandler {
 	return &AdminReportsHandler{store: s}
 }
 
-// windowBody is a report's time window over when orders were placed. A date-only "to" takes in that whole day.
+// windowBody is a report's time window over when orders were placed. A date-only "to" takes in that whole day. The
+// window is at most 366 days.
 type windowBody struct {
 	From string `json:"from"`
 	To   string `json:"to"`
@@ -87,10 +95,15 @@ func (b windowBody) window() (from, to time.Time, err error) {
 	if !from.Before(to) {
 		return from, to, errors.New("from must be before to.")
 	}
+	// After the date-only step, so a whole leap year (1 Jan to 31 Dec) fits. Sub saturates, so no span overflows.
+	if to.Sub(from) > maxReportWindow {
+		return from, to, errors.New(errMsgReportWindow)
+	}
 	return from, to, nil
 }
 
-// ProductSales is the units, orders and coins of every product sold in the window.
+// ProductSales is the units, orders and coins of every product sold in the window, with its slug, since two products
+// may share a name.
 func (h *AdminReportsHandler) ProductSales(c *gin.Context) {
 	var b windowBody
 	if !readJSON(c, &b) {
@@ -106,9 +119,9 @@ func (h *AdminReportsHandler) ProductSales(c *gin.Context) {
 		writeInternal(c, "reports: product sales failed", err)
 		return
 	}
-	out := [][]string{{"product", "unitsSold", "orders", "coins"}}
+	out := [][]string{{"product", "slug", "unitsSold", "orders", "coins"}}
 	for _, r := range rows {
-		out = append(out, []string{csvCell(r.ProductName), i64(r.Units), i64(r.Orders), i64(r.Coins)})
+		out = append(out, []string{csvCell(r.ProductName), csvCell(r.Slug), i64(r.Units), i64(r.Orders), i64(r.Coins)})
 	}
 	writeCSV(c, "swag-product-sales.csv", out)
 }

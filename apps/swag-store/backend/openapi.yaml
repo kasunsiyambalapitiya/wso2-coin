@@ -1056,7 +1056,7 @@ paths:
     post:
       summary: "Units, orders and coins of every product sold in a time window (CSV)"
       description: >-
-        Only paid orders count (confirmed, ready for pickup or collected), by when they were placed. Failed orders are left out, including those failed with payment_mismatch, whose coins may have moved, until they are resolved. Columns: product, unitsSold, orders, coins; most units first.
+        Only paid orders count (confirmed, ready for pickup or collected), by when they were placed. Failed orders are left out, including those failed with payment_mismatch, whose coins may have moved, until they are resolved. Columns: product, slug, unitsSold, orders, coins; most units first. The slug tells apart products of the same name. The window is at most 366 days (400 "The window can be at most 366 days.").
       requestBody:
         required: true
         content:
@@ -1108,7 +1108,7 @@ paths:
     post:
       summary: "The people who spent the most coins in a time window (CSV)"
       description: >-
-        Only paid orders count, by when they were placed; failed orders, payment_mismatch included, are left out until they are resolved. Ties go to more orders, then by email. Columns: rank, email, name, orders, coins.
+        Only paid orders count, by when they were placed; failed orders, payment_mismatch included, are left out until they are resolved. Ties go to more orders, then by email. Columns: rank, email, name, orders, coins. The name is the latest non-blank one on the person's orders, or empty when none has one. The window is at most 366 days (400 "The window can be at most 366 days.").
       requestBody:
         required: true
         content:
@@ -2381,7 +2381,7 @@ components:
           description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
         to:
           type: "string"
-          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant."
+          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant. The window, counted after a date takes in its day, is at most 366 days (as dates, 2025-01-01 to 2026-01-01 is the longest)."
       required:
         - "from"
         - "to"
@@ -2404,7 +2404,7 @@ components:
           description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
         to:
           type: "string"
-          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant."
+          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant. The window, counted after a date takes in its day, is at most 366 days (as dates, 2025-01-01 to 2026-01-01 is the longest)."
         limit:
           type: "integer"
           minimum: 1

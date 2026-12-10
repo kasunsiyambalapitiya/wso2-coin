@@ -31,6 +31,8 @@ const paidStatuses = "'CONFIRMED','READY_FOR_PICKUP','COLLECTED'"
 type ProductSales struct {
 	ProductID   string
 	ProductName string
+	// Slug tells apart products of the same name (a removed product and the one that replaced it).
+	Slug string
 	// Units is how many were sold, across every option.
 	Units int64
 	// Orders is how many orders had the product.
@@ -42,12 +44,12 @@ type ProductSales struct {
 // ProductSales lists every product sold in paid orders placed in [from, to), most units first.
 func (s *Store) ProductSales(ctx context.Context, from, to time.Time) ([]ProductSales, error) {
 	// #nosec G202 -- paidStatuses is a fixed fragment; every value is a parameter.
-	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, CAST(SUM(l.quantity) AS SIGNED) AS units,
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, p.slug, CAST(SUM(l.quantity) AS SIGNED) AS units,
     COUNT(DISTINCT l.order_id), CAST(SUM(l.quantity * l.unit_price_coins) AS SIGNED)
 FROM swag_order_lines l JOIN swag_orders o ON o.id = l.order_id JOIN swag_products p ON p.id = l.product_id
 WHERE o.status IN (`+paidStatuses+`) AND o.placed_at >= ? AND o.placed_at < ?
-GROUP BY p.id, p.name
-ORDER BY units DESC, p.name, p.id`, from, to)
+GROUP BY p.id, p.name, p.slug
+ORDER BY units DESC, p.name, p.slug, p.id`, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +57,7 @@ ORDER BY units DESC, p.name, p.id`, from, to)
 	out := []ProductSales{}
 	for rows.Next() {
 		var r ProductSales
-		if err := rows.Scan(&r.ProductID, &r.ProductName, &r.Units, &r.Orders, &r.Coins); err != nil {
+		if err := rows.Scan(&r.ProductID, &r.ProductName, &r.Slug, &r.Units, &r.Orders, &r.Coins); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -106,7 +108,7 @@ LIMIT ?`, email, limit)
 // Spender is one person's spending in a time window.
 type Spender struct {
 	Email string
-	// Name is the name on their orders (the latest one, if it changed).
+	// Name is the name on their orders: the latest one that isn't blank, if it changed, and "" when none has one.
 	Name   string
 	Orders int64
 	Coins  int64
@@ -117,7 +119,7 @@ type Spender struct {
 func (s *Store) TopSpenders(ctx context.Context, from, to time.Time, limit int) ([]Spender, error) {
 	// #nosec G202 -- paidStatuses is a fixed fragment; every value is a parameter.
 	rows, err := s.db.QueryContext(ctx, `SELECT o.user_email,
-    SUBSTRING_INDEX(GROUP_CONCAT(o.user_name ORDER BY o.placed_at DESC SEPARATOR '\n'), '\n', 1),
+    COALESCE(SUBSTRING_INDEX(GROUP_CONCAT(NULLIF(o.user_name, '') ORDER BY o.placed_at DESC SEPARATOR '\n'), '\n', 1), ''),
     COUNT(*) AS orders, CAST(SUM(o.total_coins) AS SIGNED) AS coins
 FROM swag_orders o
 WHERE o.status IN (`+paidStatuses+`) AND o.placed_at >= ? AND o.placed_at < ?

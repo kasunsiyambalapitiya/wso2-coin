@@ -144,7 +144,8 @@ func TestOrderReportsCountOnlyPaidOrders(t *testing.T) {
 	if err != nil || len(sales) != 1 {
 		t.Fatalf("product sales = %+v, %v; want one product", sales, err)
 	}
-	if s := sales[0]; s.ProductID != f.productID || s.Units != 5 || s.Orders != 2 || s.Coins != ann.Total+bob.Total {
+	if s := sales[0]; s.ProductID != f.productID || s.Slug != "wso2-hoodie" || s.Units != 5 || s.Orders != 2 ||
+		s.Coins != ann.Total+bob.Total {
 		t.Fatalf("product sales = %+v; want 5 units in 2 orders for %d coins", s, ann.Total+bob.Total)
 	}
 	if past, err := f.s.ProductSales(ctx, from.Add(-48*time.Hour), from); err != nil || len(past) != 0 {
@@ -200,6 +201,11 @@ func TestTopSpendersBreaksTiesAndTakesTheLatestName(t *testing.T) {
 	for _, name := range []string{"Kim A", "Kim C", "Kim B"} {
 		paid("kim@example.com", name, 1)
 	}
+	// lee's latest order has no name (the token had none): the latest name there is counts. nan never had one.
+	for _, name := range []string{"Lee A", "Lee B", ""} {
+		paid("lee@example.com", name, 1)
+	}
+	paid("nan@example.com", "", 1)
 	from, to := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 
 	top, err := f.s.TopSpenders(ctx, from, to, 10)
@@ -208,9 +214,11 @@ func TestTopSpendersBreaksTiesAndTakesTheLatestName(t *testing.T) {
 	}
 	want := []repository.Spender{
 		{Email: "kim@example.com", Name: "Kim B", Orders: 3, Coins: 3 * unit},
+		{Email: "lee@example.com", Name: "Lee B", Orders: 3, Coins: 3 * unit},
 		{Email: "zed@example.com", Name: "Zed", Orders: 2, Coins: 2 * unit},
 		{Email: "wes@example.com", Name: "Wes", Orders: 1, Coins: 2 * unit},
 		{Email: "yan@example.com", Name: "Yan", Orders: 1, Coins: 2 * unit},
+		{Email: "nan@example.com", Name: "", Orders: 1, Coins: unit},
 	}
 	if !slices.Equal(top, want) {
 		t.Fatalf("top spenders = %+v\nwant %+v", top, want)

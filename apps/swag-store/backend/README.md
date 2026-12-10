@@ -190,6 +190,10 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
   `/admin/pickup-offices…`, and the CSV reports over paid orders: `/admin/reports/product-sales` and
   `/admin/reports/top-spenders` (a time window), `/admin/reports/user-purchases` (one person, by e-mail). Failed
   orders stay out of them, including `payment_mismatch` ones whose coins may have moved, until they are resolved.
+  - A window is at most 366 days, counted after a date-only `to` takes in its day (400 `The window can be at most
+    366 days.`).
+  - Product sales columns: `product,slug,unitsSold,orders,coins`. The slug tells apart products of the same name.
+  - Top spenders are named by the latest non-blank name on their orders.
 - `GET /health` and `GET /health/dependencies` skip auth.
 
 ## Open items (confirm with the platform teams)
