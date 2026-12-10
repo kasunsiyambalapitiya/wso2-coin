@@ -269,6 +269,130 @@ func TestBearerClientKeepsATokenThatComesAfterItsCallerGaveUp(t *testing.T) {
 	}
 }
 
+// statusOf makes one call with c and returns the status it got back.
+func statusOf(c *http.Client, method, url string) (int, error) {
+	req, err := http.NewRequest(method, url, strings.NewReader(`{"to":["buyer@example.com"]}`))
+	if err != nil {
+		return 0, err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+// An upstream that answers 401 has refused the token (revoked, its signing keys rotated, the app secret regenerated):
+// the kept token is dropped, so the next call fetches a new one instead of failing until the token expires. The
+// refused call is not sent again, since its body may not be replayable: its 401 comes back as it is. Any other answer,
+// a 403 or a 500 included, keeps the token.
+func TestBearerClientDropsATokenTheUpstreamRefuses(t *testing.T) {
+	var fetches, refused atomic.Int32
+	tokens := httpsectest.TokenEndpoint(t, 3600, &fetches)
+	mux := http.NewServeMux()
+	mux.Handle("/token", tokens.Config.Handler)
+	mux.HandleFunc("/refuse", func(w http.ResponseWriter, r *http.Request) {
+		refused.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/forbid", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusForbidden) })
+	mux.HandleFunc("/fail", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	mux.Handle("/", tokens.Config.Handler) // the service: checks the bearer and answers 200
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := bearerClient(srv, 5*time.Second)
+
+	for _, call := range []struct {
+		path    string
+		status  int
+		fetches int32
+	}{
+		{"/service", http.StatusOK, 1},
+		{"/forbid", http.StatusForbidden, 1}, // allowed in, refused the action: the token stands
+		{"/fail", http.StatusInternalServerError, 1},
+		{"/refuse", http.StatusUnauthorized, 1}, // the token is dropped, but no fetch runs for the refused call
+		{"/service", http.StatusOK, 2},          // the next call fetches a new one
+		{"/service", http.StatusOK, 2},          // and keeps it
+	} {
+		status, err := statusOf(c, http.MethodPost, srv.URL+call.path)
+		if err != nil {
+			t.Fatalf("POST %s: %v", call.path, err)
+		}
+		if status != call.status {
+			t.Fatalf("POST %s = %d, want %d", call.path, status, call.status)
+		}
+		if got := fetches.Load(); got != call.fetches {
+			t.Fatalf("after POST %s: token fetches = %d, want %d", call.path, got, call.fetches)
+		}
+	}
+	if got := refused.Load(); got != 1 {
+		t.Errorf("the refused call reached the service %d times, want 1: it is not sent again", got)
+	}
+}
+
+// A 401 drops the token the refused call carried, and only that one. A call that carried an older token and whose
+// 401 comes after a newer token was fetched leaves the newer one alone: the next call uses it, with no new fetch.
+func TestBearerClientA401OnAnOlderTokenKeepsTheNewerOne(t *testing.T) {
+	var fetches atomic.Int32
+	tokens := httpsectest.TokenEndpoint(t, 3600, &fetches)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	mux := http.NewServeMux()
+	mux.Handle("/token", tokens.Config.Handler)
+	mux.HandleFunc("/slow-refuse", func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select { // the 401 comes only once the test lets it
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/refuse", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+	mux.Handle("/", tokens.Config.Handler)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	letItAnswer := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(letItAnswer) // runs before srv.Close, which waits for the held call
+	c := bearerClient(srv, 10*time.Second)
+
+	type result struct {
+		status int
+		err    error
+	}
+	slow := make(chan result, 1)
+	go func() { // carries the first token, and its answer is held
+		status, err := statusOf(c, http.MethodPost, srv.URL+"/slow-refuse")
+		slow <- result{status, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slow call never reached the service")
+	}
+	// Another call is refused with the first token, which is dropped, and the next one fetches the second token.
+	if status, err := statusOf(c, http.MethodPost, srv.URL+"/refuse"); err != nil || status != http.StatusUnauthorized {
+		t.Fatalf("the refused call = %d, %v; want 401", status, err)
+	}
+	if status, err := statusOf(c, http.MethodPost, srv.URL+"/service"); err != nil || status != http.StatusOK {
+		t.Fatalf("the call after the 401 = %d, %v; want 200", status, err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("token fetches = %d, want 2: the 401 dropped the first token", got)
+	}
+
+	letItAnswer() // the slow call's 401 comes now, for the first token
+	if r := <-slow; r.err != nil || r.status != http.StatusUnauthorized {
+		t.Fatalf("the slow call = %d, %v; want 401", r.status, r.err)
+	}
+	if status, err := statusOf(c, http.MethodPost, srv.URL+"/service"); err != nil || status != http.StatusOK {
+		t.Fatalf("the call after the slow 401 = %d, %v; want 200", status, err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Errorf("token fetches = %d, want still 2: a 401 for the first token must not drop the second", got)
+	}
+}
+
 // A failed token fetch carries the status and the RFC 6749 error code and nothing else: the response body and the
 // error_description are the identity provider's text, and the Swag Store logs the error as it is (it has no LogSafe),
 // so they must not be in it. A code that is not a plain token is left out as well. A call cancelled while it waits

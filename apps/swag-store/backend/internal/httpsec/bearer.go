@@ -40,6 +40,12 @@ import (
 // own context lasts, so a call that is cancelled (a job run cancelled at a shutdown, too) or that runs out of time
 // stops waiting for a stalled token endpoint at once.
 //
+// An upstream that answers 401 has refused the token (the identity provider revoked it or rotated its signing keys,
+// or the app secret was regenerated), so the kept token is dropped, if it is still the one that call carried, and the
+// next call fetches a new one instead of failing until the token expires. A 401 to a call that carried an older token
+// leaves a newer one alone. The refused call is not sent again, since its body may not be replayable: its 401 comes
+// back to the caller as it is.
+//
 // AuthStyle is left as conf sets it. At its zero value (auto-detect), until a try succeeds, x/oauth2 sends the client
 // credentials in the Authorization header and, when that fails, sends them again as form params. Both tries run on
 // the one fetch context, so together they take at most tokenTimeout. x/oauth2's own token source is not used: it keeps
@@ -88,7 +94,22 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	signed := req.Clone(req.Context()) // a RoundTripper does not change the request it is given
 	tok.SetAuthHeader(signed)
-	return t.base.RoundTrip(signed)
+	resp, err := t.base.RoundTrip(signed)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+		t.drop(tok)
+	}
+	return resp, err
+}
+
+// drop forgets tok, which the upstream refused with a 401, so the next call fetches a new token. It clears the kept
+// token only while it is still tok: a call refused with an older token, whose answer comes after a newer one was
+// fetched, must not throw the newer one away.
+func (t *tokenTransport) drop(tok *oauth2.Token) {
+	t.mu.Lock()
+	if t.tok == tok {
+		t.tok = nil
+	}
+	t.mu.Unlock()
 }
 
 // token returns the kept token while it is valid (x/oauth2 treats one within ten seconds of its expiry as expired).

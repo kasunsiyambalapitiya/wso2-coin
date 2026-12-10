@@ -68,7 +68,9 @@ request context so slog and the clients never import Gin.
   waits for it only inside its own context and the client's timeout. It refuses redirects on the token call and the
   service call, so none carries the client credentials, the bearer or the user assertion to another origin (a 3xx
   takes the non-2xx path). A refused token fetch is returned as `token endpoint returned <status> (<code>)`, with no
-  response body or error_description: the store logs upstream errors as they are.
+  response body or error_description: the store logs upstream errors as they are. A 401 from the upstream drops the
+  kept token, only while it is still the one that call carried, so the next call fetches a new one; the refused call
+  is not sent again (its body may not be replayable).
 - Integration tests skip unless `SWAG_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `repository`, `checkout` or `migrations`.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
