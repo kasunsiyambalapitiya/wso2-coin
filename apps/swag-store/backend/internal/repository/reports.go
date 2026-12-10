@@ -19,6 +19,8 @@ package repository
 import (
 	"context"
 	"time"
+
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/store"
 )
 
 // paidStatuses are the orders that count as sales: paid, whether or not they have been collected yet. Orders still
@@ -26,6 +28,32 @@ import (
 // payment_mismatch had a payment that did not match it, so its coins may have moved; it stays out of the reports until
 // it is resolved by hand.
 const paidStatuses = "'CONFIRMED','READY_FOR_PICKUP','COLLECTED'"
+
+// The reports, as their admin action rows name them: action "report_<name>", entity type "report", entity id
+// "<name>".
+const (
+	ReportProductSales  = "product_sales"
+	ReportUserPurchases = "user_purchases"
+	ReportTopSpenders   = "top_spenders"
+)
+
+// ReportRun is what the admin action row of a report run records: the window and limit it asked for, and whose
+// purchases. Fields a report doesn't take are left out.
+type ReportRun struct {
+	From  *time.Time `json:"from,omitempty"`
+	To    *time.Time `json:"to,omitempty"`
+	Limit int        `json:"limit,omitempty"`
+	// Email is the person a user-purchases report is about, lower case.
+	Email string `json:"email,omitempty"`
+}
+
+// RecordReportRun writes the admin action row for one run of report (a Report* name). The handler writes it before it
+// reads the report and sends nothing when it fails, so no report goes out unrecorded.
+func (s *Store) RecordReportRun(ctx context.Context, a Actor, report string, run ReportRun) error {
+	return s.inTx(ctx, func(q *store.Queries) error {
+		return audit(ctx, q, a, "report_"+report, "report", report, run)
+	})
+}
 
 // ProductSales is one product's sales in a time window.
 type ProductSales struct {
@@ -79,9 +107,23 @@ type PurchaseLine struct {
 	UnitPrice   int64
 }
 
-// UserPurchases lists the lines of email's paid orders, newest order first, at most limit lines. email is matched as
-// stored: lower case.
-func (s *Store) UserPurchases(ctx context.Context, email string, limit int) ([]PurchaseLine, error) {
+// UserPurchases lists the lines of email's paid orders, newest order first, at most limit lines and whole orders only:
+// an order that doesn't fit in full is left out, so each order's lines add up to what it cost. truncated reports that
+// lines were left out. email is matched as stored: lower case.
+func (s *Store) UserPurchases(ctx context.Context, email string, limit int) (lines []PurchaseLine, truncated bool, err error) {
+	lines, err = s.purchaseLines(ctx, email, limit+1) // one more line tells whether anything is left
+	if err != nil || len(lines) <= limit {
+		return lines, false, err
+	}
+	// lines[limit] is the first line left out. Its order's lines before it are left out with it.
+	cut := limit
+	for cut > 0 && lines[cut-1].OrderNo == lines[limit].OrderNo {
+		cut--
+	}
+	return lines[:cut], true, nil
+}
+
+func (s *Store) purchaseLines(ctx context.Context, email string, limit int) ([]PurchaseLine, error) {
 	// #nosec G202 -- paidStatuses is a fixed fragment; every value is a parameter.
 	rows, err := s.db.QueryContext(ctx, `SELECT o.order_no, o.placed_at, o.status, o.office_name, l.name, l.options_label,
     l.sku, l.quantity, l.unit_price_coins

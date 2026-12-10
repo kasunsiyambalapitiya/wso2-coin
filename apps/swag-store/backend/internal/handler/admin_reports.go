@@ -46,15 +46,22 @@ const (
 	errMsgReportWindow = "The window can be at most 366 days."
 )
 
-// ReportStore is what Fulfilment Ops' reports read. Only paid orders count.
+// ReportTruncatedHeader is "true" on a user-purchases report that left orders out to stay within csvExportLimit
+// lines. It is absent when the report is complete. CORS exposes it (middleware.CORS) so that the webapp can read it.
+const ReportTruncatedHeader = "X-Report-Truncated"
+
+// ReportStore is what Fulfilment Ops' reports read. Only paid orders count. Every run writes an admin action row
+// first.
 type ReportStore interface {
+	RecordReportRun(ctx context.Context, a repository.Actor, report string, run repository.ReportRun) error
 	ProductSales(ctx context.Context, from, to time.Time) ([]repository.ProductSales, error)
-	UserPurchases(ctx context.Context, email string, limit int) ([]repository.PurchaseLine, error)
+	UserPurchases(ctx context.Context, email string, limit int) ([]repository.PurchaseLine, bool, error)
 	TopSpenders(ctx context.Context, from, to time.Time, limit int) ([]repository.Spender, error)
 }
 
 // AdminReportsHandler serves the order reports, each a CSV download. They are POSTs so that an e-mail address never
-// goes into a URL.
+// goes into a URL. Each run is audited (swag_admin_actions) before the report is read: a report reads personal data,
+// so one that can't be recorded is not sent (500).
 type AdminReportsHandler struct{ store ReportStore }
 
 // NewAdminReportsHandler builds the handler.
@@ -102,6 +109,22 @@ func (b windowBody) window() (from, to time.Time, err error) {
 	return from, to, nil
 }
 
+// recordRun writes the report's admin action row. When it fails it answers 500 and returns false: the report is not
+// read.
+func (h *AdminReportsHandler) recordRun(c *gin.Context, report string, run repository.ReportRun) bool {
+	if err := h.store.RecordReportRun(c.Request.Context(), actorOf(c), report, run); err != nil {
+		writeInternal(c, "reports: audit failed", err)
+		return false
+	}
+	return true
+}
+
+// utc is t in UTC, for an audit row.
+func utc(t time.Time) *time.Time {
+	t = t.UTC()
+	return &t
+}
+
 // ProductSales is the units, orders and coins of every product sold in the window, with its slug, since two products
 // may share a name.
 func (h *AdminReportsHandler) ProductSales(c *gin.Context) {
@@ -112,6 +135,9 @@ func (h *AdminReportsHandler) ProductSales(c *gin.Context) {
 	from, to, err := b.window()
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.recordRun(c, repository.ReportProductSales, repository.ReportRun{From: utc(from), To: utc(to)}) {
 		return
 	}
 	rows, err := h.store.ProductSales(c.Request.Context(), from, to)
@@ -130,7 +156,8 @@ type userPurchasesBody struct {
 	Email string `json:"email"`
 }
 
-// UserPurchases is every line of one person's paid orders, newest first, up to 5,000 lines.
+// UserPurchases is every line of one person's paid orders, newest first, up to csvExportLimit (5,000) lines of whole
+// orders. When orders were left out, ReportTruncatedHeader says so.
 func (h *AdminReportsHandler) UserPurchases(c *gin.Context) {
 	var b userPurchasesBody
 	if !readJSON(c, &b) {
@@ -142,10 +169,16 @@ func (h *AdminReportsHandler) UserPurchases(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "email must be an e-mail address.")
 		return
 	}
-	rows, err := h.store.UserPurchases(c.Request.Context(), email, csvExportLimit)
+	if !h.recordRun(c, repository.ReportUserPurchases, repository.ReportRun{Limit: csvExportLimit, Email: email}) {
+		return
+	}
+	rows, truncated, err := h.store.UserPurchases(c.Request.Context(), email, csvExportLimit)
 	if err != nil {
 		writeInternal(c, "reports: user purchases failed", err)
 		return
+	}
+	if truncated {
+		c.Header(ReportTruncatedHeader, "true")
 	}
 	out := [][]string{{"orderNo", "placedAt", "status", "office", "product", "option", "sku", "quantity", "unitPrice", "lineTotal"}}
 	for _, r := range rows {
@@ -178,6 +211,9 @@ func (h *AdminReportsHandler) TopSpenders(c *gin.Context) {
 	}
 	if limit < 1 || limit > maxTopSpenders {
 		writeError(c, http.StatusBadRequest, "limit must be 1 to 500.")
+		return
+	}
+	if !h.recordRun(c, repository.ReportTopSpenders, repository.ReportRun{From: utc(from), To: utc(to), Limit: limit}) {
 		return
 	}
 	rows, err := h.store.TopSpenders(c.Request.Context(), from, to, limit)

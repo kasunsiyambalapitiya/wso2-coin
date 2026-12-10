@@ -134,6 +134,26 @@ func TestRoutesBuild(t *testing.T) {
 		limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
 }
 
+// The webapp is on another origin and reads X-Report-Truncated on a report download: the router's CORS must expose
+// the header the report handler sets.
+func TestRouterExposesTheReportTruncatedHeader(t *testing.T) {
+	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: handler.NewAccessGuard(handler.AccessConfig{}),
+		limiter: middleware.NewLimiter(), corsOrigins: []string{"https://one.example"},
+		app: &app{health: handler.NewHealthHandler(nil)}})
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Origin", "https://one.example")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	found := false
+	for _, h := range strings.Split(rec.Header().Get("Access-Control-Expose-Headers"), ",") {
+		found = found || strings.EqualFold(strings.TrimSpace(h), handler.ReportTruncatedHeader)
+	}
+	if !found {
+		t.Fatalf("Access-Control-Expose-Headers = %q, want %s in it", rec.Header().Get("Access-Control-Expose-Headers"),
+			handler.ReportTruncatedHeader)
+	}
+}
+
 // Every request is logged, one auth refused included, and a panic in auth
 // answers the fixed 500 instead of dropping the connection.
 func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {

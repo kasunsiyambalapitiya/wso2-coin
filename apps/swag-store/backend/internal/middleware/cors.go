@@ -27,6 +27,9 @@ import (
 const (
 	corsAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 	corsAllowHeaders = "Content-Type, Accept, x-jwt-assertion, Idempotency-Key, X-Correlation-ID"
+	// corsExposeHeaders are the response headers a browser lets the webapp read beyond the safelisted ones: the
+	// correlation id, and X-Report-Truncated on a cut user-purchases report (handler.ReportTruncatedHeader).
+	corsExposeHeaders = CorrelationIDHeader + ", X-Report-Truncated"
 )
 
 // CORS allows cross-origin calls from the listed origins only. An empty list
@@ -53,7 +56,7 @@ func CORS(allowed []string) gin.HandlerFunc {
 		}
 		h := c.Writer.Header()
 		h.Set("Access-Control-Allow-Origin", origin)
-		h.Set("Access-Control-Expose-Headers", CorrelationIDHeader)
+		h.Set("Access-Control-Expose-Headers", corsExposeHeaders)
 		if preflight {
 			h.Set("Access-Control-Allow-Methods", corsAllowMethods)
 			h.Set("Access-Control-Allow-Headers", corsAllowHeaders)

@@ -137,6 +137,27 @@ func TestCORSAllowedOrigin(t *testing.T) {
 	}
 }
 
+// The webapp reads X-Report-Truncated on a report download and the correlation id on any answer, so a cross-origin
+// response exposes both.
+func TestCORSExposesTheHeadersTheWebappReads(t *testing.T) {
+	r := gin.New()
+	r.Use(CORS([]string{"http://localhost:3000"}))
+	r.POST("/x", func(c *gin.Context) { c.Header("X-Report-Truncated", "true"); c.Status(http.StatusOK) })
+
+	req := httptest.NewRequest(http.MethodPost, "/x", nil)
+	req.Header.Set("Origin", "http://localhost:3000")
+	rec := serve(r, req)
+	exposed := map[string]bool{}
+	for _, h := range strings.Split(rec.Header().Get("Access-Control-Expose-Headers"), ",") {
+		exposed[http.CanonicalHeaderKey(strings.TrimSpace(h))] = true
+	}
+	for _, want := range []string{"X-Report-Truncated", CorrelationIDHeader} {
+		if !exposed[http.CanonicalHeaderKey(want)] {
+			t.Errorf("%s not exposed: %q", want, rec.Header().Get("Access-Control-Expose-Headers"))
+		}
+	}
+}
+
 func TestLoggerWritesOneLinePerRequestWithIDs(t *testing.T) {
 	var buf bytes.Buffer
 	prev := slog.Default()

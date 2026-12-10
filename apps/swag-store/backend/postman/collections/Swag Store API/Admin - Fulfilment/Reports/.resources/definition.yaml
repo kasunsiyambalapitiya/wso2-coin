@@ -1,3 +1,3 @@
 $kind: collection
-description: 'CSV downloads over paid orders (confirmed, ready for pickup or collected). A date-only "to" takes in that whole day, and a window is at most 366 days.'
+description: 'CSV downloads over paid orders (confirmed, ready for pickup or collected). A date-only "to" takes in that whole day, and a window is at most 366 days. Every run is recorded in the admin actions (report_*) before the report is read.'
 order: 3000
