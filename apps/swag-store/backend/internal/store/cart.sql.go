@@ -435,6 +435,33 @@ func (q *Queries) LockOfficeByHROffice(ctx context.Context, hrOfficeID sql.NullI
 	return i, err
 }
 
+const lockUnlinkedOfficeByName = `-- name: LockUnlinkedOfficeByName :one
+SELECT id, name, address, country, collection_point, hours, lead_time_days, active, sort, created_at, updated_at, hr_office_id FROM swag_pickup_offices WHERE hr_office_id IS NULL AND name = ?
+ORDER BY created_at, id LIMIT 1 FOR UPDATE
+`
+
+// An office added by hand before offices came from HR (no hr_office_id) whose name is the HR office's, compared by
+// the column's collation (utf8mb4_0900_ai_ci: case- and accent-insensitive). The oldest wins when several match.
+func (q *Queries) LockUnlinkedOfficeByName(ctx context.Context, name string) (PickupOffice, error) {
+	row := q.db.QueryRowContext(ctx, lockUnlinkedOfficeByName, name)
+	var i PickupOffice
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Address,
+		&i.Country,
+		&i.CollectionPoint,
+		&i.Hours,
+		&i.LeadTimeDays,
+		&i.Active,
+		&i.Sort,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.HrOfficeID,
+	)
+	return i, err
+}
+
 const paidUnitsForProduct = `-- name: PaidUnitsForProduct :one
 SELECT CAST(COALESCE(SUM(ol.quantity), 0) AS SIGNED)
 FROM swag_order_lines ol JOIN swag_orders o ON o.id = ol.order_id
@@ -475,12 +502,13 @@ func (q *Queries) SetCartLineQuantity(ctx context.Context, arg SetCartLineQuanti
 }
 
 const updateOffice = `-- name: UpdateOffice :execrows
-UPDATE swag_pickup_offices SET name = ?, address = ?, country = ?, collection_point = ?, hours = ?,
+UPDATE swag_pickup_offices SET hr_office_id = ?, name = ?, address = ?, country = ?, collection_point = ?, hours = ?,
     lead_time_days = ?, active = ?, sort = ?
 WHERE id = ?
 `
 
 type UpdateOfficeParams struct {
+	HrOfficeID      sql.NullInt32
 	Name            string
 	Address         string
 	Country         string
@@ -494,6 +522,7 @@ type UpdateOfficeParams struct {
 
 func (q *Queries) UpdateOffice(ctx context.Context, arg UpdateOfficeParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, updateOffice,
+		arg.HrOfficeID,
 		arg.Name,
 		arg.Address,
 		arg.Country,

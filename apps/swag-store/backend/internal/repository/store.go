@@ -115,6 +115,13 @@ func isRetryable(err error) bool {
 
 func isDuplicate(err error) bool { return mysqlNumber(err) == errDuplicateEntry }
 
+// isDuplicateOn reports a duplicate on the unique key named key. MySQL 8 names it 'table.key' at the end of the
+// message.
+func isDuplicateOn(err error, key string) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == errDuplicateEntry && strings.HasSuffix(me.Message, key+"'")
+}
+
 func isReferenced(err error) bool { return mysqlNumber(err) == errRowIsReferred }
 
 // notFound turns sql.ErrNoRows into ErrNotFound.

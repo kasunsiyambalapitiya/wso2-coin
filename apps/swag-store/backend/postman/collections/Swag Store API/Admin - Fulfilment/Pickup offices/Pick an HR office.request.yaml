@@ -1,5 +1,5 @@
 $kind: http-request
-description: Makes an HR office a pickup office, collected at Reception. Picking it again opens it and takes HR's current name, country and address. Run List HR offices first.
+description: 'Makes an HR office a pickup office, collected at Reception (200). Picking it again is the refresh from HR: it opens the office and takes HR''s current name, country and address, keeping its collection point, hours, lead time and sort. An office added by hand with the same name (any case) and no HR office is linked instead of a new one being added; the seeded Colombo office is linked this way when Colombo Office (HR office 7 in the fakes) is picked. Run List HR offices first.'
 method: POST
 url: '{{baseUrl}}/admin/pickup-offices'
 headers:

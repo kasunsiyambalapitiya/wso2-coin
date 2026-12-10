@@ -18,6 +18,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -30,8 +31,9 @@ type employeeJSON struct {
 	OfficeID       int    `json:"officeId"`
 }
 
+// employeeQuery is the store's cached employee query (internal/hr), office id included.
 const employeeQuery = `query employee($email: String!) {
-  employee(email: $email) { workEmail firstName lastName employeeStatus location officeId } }`
+  employee(email: $email) { workEmail firstName lastName employeeStatus officeId } }`
 
 func lookup(t *testing.T, email string) *employeeJSON {
 	t.Helper()
@@ -58,8 +60,8 @@ func TestHRStatusRules(t *testing.T) {
 		"Leaver.Upper@WSO2.com": "Marked leaver",
 	} {
 		e := lookup(t, email)
-		if e == nil || e.EmployeeStatus != want || e.Location != "Sri Lanka" || e.OfficeID != colomboOfficeID {
-			t.Errorf("%s = %+v, want status %q at the Colombo office in Sri Lanka", email, e, want)
+		if e == nil || e.EmployeeStatus != want || e.OfficeID != colomboOfficeID {
+			t.Errorf("%s = %+v, want status %q at the Colombo office", email, e, want)
 		}
 	}
 	for _, email := range []string{"someone@example.com", "jane@wso2.com.evil.io", "@wso2.com", ""} {
@@ -91,7 +93,9 @@ func TestHROffices(t *testing.T) {
 			}
 		}
 	}
-	if colombo == nil || colombo.Location != "Sri Lanka" || len(colombo.WorkingLocations) != 1 {
+	// The seed's "Colombo office" is linked by name when this office is picked, so the names must match in any case.
+	if colombo == nil || !strings.EqualFold(colombo.Office, "Colombo office") || colombo.Location != "Sri Lanka" ||
+		len(colombo.WorkingLocations) != 1 {
 		t.Fatalf("Colombo office = %+v in %s", colombo, body)
 	}
 }

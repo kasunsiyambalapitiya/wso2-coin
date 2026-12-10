@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql" // registers the "mysql" driver
@@ -65,13 +66,12 @@ var products = []seedProduct{
 	{"WSO2 Bluetooth Speaker", "wso2-bluetooth-speaker", "tech", 150, "LIMITED", nil},
 }
 
-// colomboHROfficeID is the id of the Colombo office in the local HR fake (colomboOfficeID in cmd/fakes), so the
-// seeded pickup office is the one the fake's employees default to. It is not an id from the real HR Entity.
-var colomboHROfficeID = 7
-
-// offices start as if Fulfilment Ops had picked them from HR's office list.
+// offices have no HR office id: the seed can't know HR's ids, and a guessed one would link the office to whichever
+// real HR office has it. When Fulfilment Ops pick the HR office of the same name (any case), the pick links the
+// seeded office and takes HR's name, address and country, keeping its hours, lead time and sort. Until then the
+// office is nobody's HR default; shoppers can still choose it.
 var offices = []repository.Office{
-	{HROfficeID: &colomboHROfficeID, Name: "Colombo office", Address: "Colombo, Sri Lanka", Country: "Sri Lanka",
+	{Name: "Colombo office", Address: "Colombo, Sri Lanka", Country: "Sri Lanka",
 		CollectionPoint: repository.DefaultCollectionPoint, Hours: "Mon–Fri 9:00–17:00",
 		LeadTimeDays: repository.DefaultLeadTimeDays, Active: true, Sort: 1},
 }
@@ -174,12 +174,14 @@ func seed(ctx context.Context, s *repository.Store) error {
 	if err != nil {
 		return err
 	}
+	// Names match in any case, as the HR pick does: once a pick has linked the seeded office, it carries HR's
+	// spelling ("Colombo Office"), and nothing in the database keeps a second "Colombo office" out.
 	have := map[string]bool{}
 	for _, o := range existingOffices {
-		have[o.Name] = true
+		have[strings.ToLower(o.Name)] = true
 	}
 	for _, o := range offices {
-		if have[o.Name] {
+		if have[strings.ToLower(o.Name)] {
 			continue
 		}
 		if _, err := s.SaveOffice(ctx, actor, o); err != nil {

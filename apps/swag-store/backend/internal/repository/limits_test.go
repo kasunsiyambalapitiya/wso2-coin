@@ -17,10 +17,15 @@
 package repository
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/store"
 )
@@ -64,5 +69,43 @@ func TestStockOrderSortsByVariant(t *testing.T) {
 	}
 	if lines[0].ID != "l1" {
 		t.Fatal("stockOrder changed the caller's slice")
+	}
+}
+
+// A pick that loses the race hits pickup_offices_hr_office_uq. Only that key means "picked in the meantime"; any other
+// duplicate stays a plain conflict.
+func TestOfficeWriteErrTellsTheHROfficeKeyApart(t *testing.T) {
+	dup := func(key string) error {
+		return fmt.Errorf("insert: %w", &mysql.MySQLError{Number: errDuplicateEntry,
+			Message: "Duplicate entry '7' for key '" + key + "'"})
+	}
+	for _, key := range []string{"swag_pickup_offices.pickup_offices_hr_office_uq", "pickup_offices_hr_office_uq"} {
+		if err := officeWriteErr(dup(key)); !errors.Is(err, errHROfficeTaken) || !errors.Is(err, ErrConflict) {
+			t.Errorf("%s = %v, want errHROfficeTaken (an ErrConflict)", key, err)
+		}
+	}
+	if err := officeWriteErr(dup("swag_pickup_offices.PRIMARY")); errors.Is(err, errHROfficeTaken) || !errors.Is(err, ErrConflict) {
+		t.Errorf("another key = %v, want ErrConflict only", err)
+	}
+	other := errors.New("boom")
+	if err := officeWriteErr(other); err != other {
+		t.Errorf("other error = %v", err)
+	}
+}
+
+// hr_office_id is an INT: an id past it would wrap onto another office's.
+func TestNullHROfficeIDRefusesWhatTheColumnCantHold(t *testing.T) {
+	for _, id := range []int{0, -1, math.MaxInt32 + 1, 1<<32 + 7} {
+		if _, err := nullHROfficeID(&id); !errors.Is(err, errHROfficeIDRange) {
+			t.Errorf("%d = %v, want errHROfficeIDRange", id, err)
+		}
+	}
+	for _, id := range []int{1, 7, math.MaxInt32} {
+		if v, err := nullHROfficeID(&id); err != nil || !v.Valid || int(v.Int32) != id {
+			t.Errorf("%d = %+v, %v", id, v, err)
+		}
+	}
+	if v, err := nullHROfficeID(nil); err != nil || v.Valid {
+		t.Errorf("nil = %+v, %v; want NULL", v, err)
 	}
 }

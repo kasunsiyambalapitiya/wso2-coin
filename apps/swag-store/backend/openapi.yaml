@@ -1170,11 +1170,17 @@ paths:
         "403":
           "$ref": "#/components/responses/Error"
     post:
-      summary: "Make an HR office a pickup office"
+      summary: "Make an HR office a pickup office, or refresh one from HR"
       description: >-
-        Offices come only from the HR Entity. The first pick adds the office with HR's name, country and address,
-        collected at Reception. Picking it again opens it and takes HR's current name, country and address, keeping
-        the collection point. 404 when the id isn't on HR's office list; 503 hr_unavailable when HR can't be read.
+        Offices come only from the HR Entity, and a pick is idempotent: every success is 200 with the office, open.
+        The first pick adds the office with HR's name, country and address, collected at Reception, with no hours,
+        a 2-day lead time and sort 0. Picking an office that was picked before, open or closed, is the refresh from
+        HR: it opens the office and takes HR's current name, country and address, keeping its id, collection point,
+        hours, lead time and sort. When no office has this HR id but an office added by hand before offices came
+        from HR (hrOfficeId null) has the same name, in any case, the pick links that office the same way (the
+        oldest, if several match), so its orders and settings stay. Two picks of the same office at once both
+        return it. 400 when hrOfficeId is missing or not between 1 and 2147483647; 404 when the id isn't on HR's
+        office list; 503 hr_unavailable when HR can't be read.
       requestBody:
         required: true
         content:
@@ -2441,7 +2447,9 @@ components:
           type: "integer"
           format: "int64"
           nullable: true
-          description: "The HR Entity office it was picked from; null for an office added by hand before that."
+          description: >-
+            The HR Entity office it was picked from; null for an office added by hand before offices came from HR,
+            until the HR office of the same name is picked and links it.
         name:
           type: "string"
         address:
@@ -2474,6 +2482,7 @@ components:
           type: "integer"
           format: "int64"
           minimum: 1
+          maximum: 2147483647
       required:
         - "hrOfficeId"
       additionalProperties: false

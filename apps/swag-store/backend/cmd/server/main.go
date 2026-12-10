@@ -147,7 +147,7 @@ func run() error {
 		wallets:      handler.NewWalletsHandler(coinsClient),
 		catalog:      handler.NewCatalogHandler(repo, listCache, cfg.LowStockThreshold, photos),
 		cart:         handler.NewCartHandler(repo, cfg.LowStockThreshold, photos),
-		offices:      handler.NewOfficesHandler(repo, hrClient),
+		offices:      handler.NewOfficesHandler(repo, hrClient, employees),
 		orders:       handler.NewOrdersHandler(svc, repo),
 		alerts:       handler.NewAlertsHandler(repo),
 		admin:        handler.NewAdminHandler(guard, repo, cfg.LowStockThreshold, cfg.Timezone),

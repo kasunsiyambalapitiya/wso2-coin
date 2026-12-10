@@ -37,7 +37,8 @@ type office struct {
 	WorkingLocations []string `json:"workingLocations"`
 }
 
-// colomboOfficeID is the office every fake employee works at. The seed's Colombo pickup office uses it too.
+// colomboOfficeID is the office every fake employee works at. The seed's "Colombo office" has no HR id: picking
+// this office (Admin › Pick an HR office) links it, and the fake's employees then default to it.
 const colomboOfficeID = 7
 
 // fakeCompanies is HR's company list as the companies query returns it: the location is a country, and the
@@ -53,7 +54,9 @@ var fakeCompanies = []map[string]any{
 
 // handleGraphQL is the HR Entity GraphQL fake. It does not parse GraphQL:
 // a query naming __typename is the health check, one naming companies is
-// the office list, anything else is the employee lookup by variables.email.
+// the office list, anything else is the employee lookup by variables.email,
+// answered with every field the store's cached query asks for (officeId
+// included).
 func handleGraphQL(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Query     string `json:"query"`

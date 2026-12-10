@@ -38,6 +38,8 @@ var opsAdmin = &reqctx.User{Email: "ops@example.com", UserID: "u-ops", Groups: [
 
 type fakeOffices struct {
 	offices    []repository.Office
+	lastOrder  string // the open office of the caller's last order, "" when none
+	askedHR    bool
 	hrOfficeID *int
 	selected   *repository.HROffice
 	saved      *repository.Office
@@ -47,9 +49,20 @@ type fakeOffices struct {
 func (f *fakeOffices) Offices(context.Context, bool) ([]repository.Office, error) {
 	return f.offices, nil
 }
-func (f *fakeOffices) DefaultOfficeID(_ context.Context, _ string, hrOfficeID *int) (string, error) {
-	f.hrOfficeID = hrOfficeID
-	return "o1", nil
+
+// DefaultOfficeID follows the store: the last order's office settles it, else the HR office picks one.
+func (f *fakeOffices) DefaultOfficeID(_ context.Context, _ string, hrOfficeID func() *int) (string, error) {
+	f.askedHR, f.hrOfficeID = false, nil
+	if f.lastOrder != "" {
+		return f.lastOrder, nil
+	}
+	f.askedHR, f.hrOfficeID = true, hrOfficeID()
+	for _, o := range f.offices {
+		if f.hrOfficeID != nil && o.HROfficeID != nil && *o.HROfficeID == *f.hrOfficeID {
+			return o.ID, nil
+		}
+	}
+	return "", nil
 }
 func (f *fakeOffices) SelectHROffice(_ context.Context, _ repository.Actor, h repository.HROffice) (*repository.Office, error) {
 	if f.err != nil {
@@ -75,50 +88,76 @@ func (f *fakeOffices) PatchOffice(_ context.Context, _ repository.Actor, id stri
 }
 
 type fakeHROffices struct {
-	offices    []hr.Office
-	officeID   *int
-	err        error
-	officeErr  error
-	officeWait time.Duration
+	offices []hr.Office
+	err     error
 }
 
 func (f *fakeHROffices) GetOffices(context.Context) ([]hr.Office, error) { return f.offices, f.err }
-func (f *fakeHROffices) GetEmployeeOfficeID(ctx context.Context, _ string) (*int, error) {
-	if f.officeWait > 0 {
+
+// fakeEmployeeOffice is the cached HR employee lookup as the office list uses it.
+type fakeEmployeeOffice struct {
+	officeID *int
+	err      error
+	wait     time.Duration
+	calls    int
+}
+
+func (f *fakeEmployeeOffice) Lookup(ctx context.Context, _ string) (*hr.Employee, error) {
+	f.calls++
+	if f.wait > 0 {
 		select {
-		case <-time.After(f.officeWait):
+		case <-time.After(f.wait):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	return f.officeID, f.officeErr
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &hr.Employee{EmployeeStatus: "Active", OfficeID: f.officeID}, nil
 }
 
 func intPtr(v int) *int { return &v }
 
 func TestPickupOfficesDefaultToTheHROfficeAndSurviveHRDown(t *testing.T) {
 	f := &fakeOffices{offices: []repository.Office{{ID: "o1", HROfficeID: intPtr(7), Name: "Colombo office", Active: true}}}
-	h := NewOfficesHandler(f, &fakeHROffices{officeID: intPtr(7)})
+	emp := &fakeEmployeeOffice{officeID: intPtr(7)}
+	h := NewOfficesHandler(f, &fakeHROffices{}, emp)
 	rec := do(testRouter(shopper, http.MethodGet, "/pickup-offices", h.List), http.MethodGet, "/pickup-offices", "")
 	body := decode[map[string]any](t, rec)
-	if rec.Code != 200 || body["defaultOfficeId"] != "o1" || f.hrOfficeID == nil || *f.hrOfficeID != 7 {
-		t.Fatalf("offices = %d %v hrOfficeID=%v", rec.Code, body, f.hrOfficeID)
+	if rec.Code != 200 || body["defaultOfficeId"] != "o1" || f.hrOfficeID == nil || *f.hrOfficeID != 7 || emp.calls != 1 {
+		t.Fatalf("offices = %d %v hrOfficeID=%v, %d HR lookups", rec.Code, body, f.hrOfficeID, emp.calls)
 	}
 	if strings.Contains(rec.Body.String(), "hrOfficeId") {
 		t.Fatal("HR office id leaked to shoppers")
 	}
-	for name, hrDown := range map[string]*fakeHROffices{
-		"error": {officeErr: errDown},
-		"slow":  {officeID: intPtr(7), officeWait: time.Minute},
+	for name, hrDown := range map[string]*fakeEmployeeOffice{
+		"error":     {err: errDown},
+		"slow":      {officeID: intPtr(7), wait: time.Minute},
+		"no office": {},
 	} {
 		employeeOfficeWait = 20 * time.Millisecond
 		t.Cleanup(func() { employeeOfficeWait = 3 * time.Second })
-		f.hrOfficeID = intPtr(1)
-		h = NewOfficesHandler(f, hrDown)
+		h = NewOfficesHandler(f, &fakeHROffices{}, hrDown)
 		rec := do(testRouter(shopper, http.MethodGet, "/pickup-offices", h.List), http.MethodGet, "/pickup-offices", "")
-		if rec.Code != 200 || f.hrOfficeID != nil {
-			t.Fatalf("%s: HR broke the office list: %d, hrOfficeID=%v", name, rec.Code, f.hrOfficeID)
+		body := decode[map[string]any](t, rec)
+		if rec.Code != 200 || !f.askedHR || f.hrOfficeID != nil || body["defaultOfficeId"] != nil {
+			t.Fatalf("%s: = %d %v, hrOfficeID=%v; want 200 with no default", name, rec.Code, body, f.hrOfficeID)
 		}
+	}
+}
+
+// A returning buyer's last order settles the default, so the office list doesn't wait for HR.
+func TestPickupOfficesAskHROnlyWithoutALastOrder(t *testing.T) {
+	f := &fakeOffices{lastOrder: "o2", offices: []repository.Office{
+		{ID: "o1", HROfficeID: intPtr(7), Name: "Colombo Office", Active: true},
+		{ID: "o2", HROfficeID: intPtr(3), Name: "London Office", Active: true},
+	}}
+	emp := &fakeEmployeeOffice{officeID: intPtr(7)}
+	h := NewOfficesHandler(f, &fakeHROffices{}, emp)
+	rec := do(testRouter(shopper, http.MethodGet, "/pickup-offices", h.List), http.MethodGet, "/pickup-offices", "")
+	if body := decode[map[string]any](t, rec); rec.Code != 200 || body["defaultOfficeId"] != "o2" || f.askedHR || emp.calls != 0 {
+		t.Fatalf("last order = %d %v; asked HR %v (%d lookups)", rec.Code, body, f.askedHR, emp.calls)
 	}
 }
 
@@ -132,7 +171,7 @@ func TestAdminHROfficesMarkThePickedOnes(t *testing.T) {
 		{ID: 1, Name: "Austin Office", Country: "United States", Addresses: []string{"100 Example Avenue, Austin"}},
 		{ID: 3, Name: "London Office", Country: "United Kingdom", Addresses: []string{}},
 		{ID: 7, Name: "Colombo Office", Country: "Sri Lanka", Addresses: []string{"Colombo 3"}},
-	}})
+	}}, nil)
 	rec := do(testRouter(opsAdmin, http.MethodGet, "/admin/hr-offices", h.HROfficeList), http.MethodGet, "/admin/hr-offices", "")
 	body := decode[struct {
 		Items []hrOfficeJSON `json:"items"`
@@ -151,7 +190,7 @@ func TestAdminHROfficesMarkThePickedOnes(t *testing.T) {
 		t.Errorf("Colombo = %+v, want picked and open", colombo)
 	}
 
-	h = NewOfficesHandler(f, &fakeHROffices{err: errDown})
+	h = NewOfficesHandler(f, &fakeHROffices{err: errDown}, nil)
 	rec = do(testRouter(opsAdmin, http.MethodGet, "/admin/hr-offices", h.HROfficeList), http.MethodGet, "/admin/hr-offices", "")
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), CodeHRUnavailable) {
 		t.Fatalf("HR down = %d %s", rec.Code, rec.Body)
@@ -164,15 +203,20 @@ func TestAdminOfficeCreateTakesOnlyHROffices(t *testing.T) {
 	h := NewOfficesHandler(f, &fakeHROffices{offices: []hr.Office{
 		{ID: 7, Name: " Colombo Office ", Country: "Sri Lanka", Addresses: []string{" Colombo 3 ", "", "Colombo 7"}},
 		{ID: 9, Name: long, Country: "Spain"},
-	}})
+	}}, nil)
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/pickup-offices", h.Create)
 	for body, want := range map[string]int{
-		`{}`:                     400,
-		`{"hrOfficeId":0}`:       400,
-		`{"name":"Typed"}`:       400,
-		`{"hrOfficeId":"7"}`:     400,
-		`{"hrOfficeId":404}`:     404,
-		`{"hrOfficeId":7,"x":1}`: 400,
+		`{}`:                                 400,
+		`{"hrOfficeId":0}`:                   400,
+		`{"hrOfficeId":-7}`:                  400,
+		`{"hrOfficeId":2147483648}`:          400, // past INT: would wrap onto another office's id
+		`{"hrOfficeId":4294967303}`:          400, // 2^32 + 7 wraps to 7
+		`{"hrOfficeId":9223372036854775808}`: 400,
+		`{"hrOfficeId":2147483647}`:          404,
+		`{"name":"Typed"}`:                   400,
+		`{"hrOfficeId":"7"}`:                 400,
+		`{"hrOfficeId":404}`:                 404,
+		`{"hrOfficeId":7,"x":1}`:             400,
 	} {
 		if rec := do(r, http.MethodPost, "/admin/pickup-offices", body); rec.Code != want || f.selected != nil {
 			t.Errorf("%s = %d, want %d (selected %v)", body, rec.Code, want, f.selected)
@@ -191,12 +235,17 @@ func TestAdminOfficeCreateTakesOnlyHROffices(t *testing.T) {
 	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":9}`); rec.Code != 200 || len([]rune(f.selected.Name)) != 120 {
 		t.Fatalf("long name = %d, %d characters", rec.Code, len([]rune(f.selected.Name)))
 	}
+	// Picking an office again is the refresh from HR: 200 with the office, like the first pick.
+	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`); rec.Code != 200 || f.selected.ID != 7 {
+		t.Fatalf("pick again = %d %s", rec.Code, rec.Body)
+	}
 
 	f.err = repository.ErrConflict
-	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`); rec.Code != 409 {
-		t.Errorf("name taken = %d", rec.Code)
+	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`); rec.Code != 409 ||
+		decode[errorBody](t, rec).ErrorCode != CodeStateConflict {
+		t.Errorf("conflict = %d %s", rec.Code, rec.Body)
 	}
-	h = NewOfficesHandler(&fakeOffices{}, &fakeHROffices{err: errDown})
+	h = NewOfficesHandler(&fakeOffices{}, &fakeHROffices{err: errDown}, nil)
 	r = testRouter(opsAdmin, http.MethodPost, "/admin/pickup-offices", h.Create)
 	if rec := do(r, http.MethodPost, "/admin/pickup-offices", `{"hrOfficeId":7}`); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("HR down = %d", rec.Code)
@@ -206,7 +255,7 @@ func TestAdminOfficeCreateTakesOnlyHROffices(t *testing.T) {
 func TestAdminOfficePatchEditsOnlyCollectionPointAndActive(t *testing.T) {
 	const id = "0192f3a4-5b6c-7d8e-9f01-23456789abcd"
 	f := &fakeOffices{offices: []repository.Office{{ID: id, Name: "Colombo office", CollectionPoint: "Lobby", Hours: "9-5", Active: true}}}
-	h := NewOfficesHandler(f, &fakeHROffices{})
+	h := NewOfficesHandler(f, &fakeHROffices{}, nil)
 	r := testRouter(opsAdmin, http.MethodPatch, "/admin/pickup-offices/:id", h.Update)
 	for _, body := range []string{`{"name":"Renamed"}`, `{"hrLocations":["Colombo"]}`, `{"collectionPoint":"` + strings.Repeat("x", 201) + `"}`} {
 		if rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, body); rec.Code != 400 || f.saved != nil {

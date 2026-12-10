@@ -19,6 +19,7 @@
 ALTER TABLE swag_pickup_offices
     ADD COLUMN hr_office_id INT NULL,
     ADD UNIQUE KEY pickup_offices_hr_office_uq (hr_office_id),
+    DROP INDEX pickup_offices_name_uq,
     ALTER COLUMN collection_point SET DEFAULT 'Reception',
     ALTER COLUMN hr_locations_json SET DEFAULT (JSON_ARRAY());
 

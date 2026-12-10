@@ -77,13 +77,19 @@ SELECT * FROM swag_pickup_offices WHERE id = ? FOR UPDATE;
 -- name: LockOfficeByHROffice :one
 SELECT * FROM swag_pickup_offices WHERE hr_office_id = ? FOR UPDATE;
 
+-- name: LockUnlinkedOfficeByName :one
+-- An office added by hand before offices came from HR (no hr_office_id) whose name is the HR office's, compared by
+-- the column's collation (utf8mb4_0900_ai_ci: case- and accent-insensitive). The oldest wins when several match.
+SELECT * FROM swag_pickup_offices WHERE hr_office_id IS NULL AND name = ?
+ORDER BY created_at, id LIMIT 1 FOR UPDATE;
+
 -- name: CreateOffice :exec
 INSERT INTO swag_pickup_offices (id, hr_office_id, name, address, country, collection_point, hours, lead_time_days,
     active, sort)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: UpdateOffice :execrows
-UPDATE swag_pickup_offices SET name = ?, address = ?, country = ?, collection_point = ?, hours = ?,
+UPDATE swag_pickup_offices SET hr_office_id = ?, name = ?, address = ?, country = ?, collection_point = ?, hours = ?,
     lead_time_days = ?, active = ?, sort = ?
 WHERE id = ?;
 

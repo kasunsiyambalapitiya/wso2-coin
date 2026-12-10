@@ -51,7 +51,7 @@ func fakeHR(t *testing.T, answer func(email string) string) (*Client, *atomic.In
 			Variables map[string]any `json:"variables"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		for _, f := range []string{"employeeStatus", "workEmail"} {
+		for _, f := range []string{"employeeStatus", "workEmail", "officeId"} {
 			if !strings.Contains(req.Query, f) {
 				t.Errorf("query lacks %s: %s", f, req.Query)
 			}
@@ -68,7 +68,9 @@ func TestGetEmployee(t *testing.T) {
 	c, _ := fakeHR(t, func(email string) string {
 		switch email {
 		case "you@wso2.com":
-			return `{"data":{"employee":{"workEmail":"you@wso2.com","firstName":"Your","lastName":"Name","employeeStatus":"Active"}}}`
+			return `{"data":{"employee":{"workEmail":"you@wso2.com","firstName":"Your","lastName":"Name","employeeStatus":"Active","officeId":7}}}`
+		case "remote@wso2.com":
+			return `{"data":{"employee":{"workEmail":"remote@wso2.com","employeeStatus":"Active","officeId":null}}}`
 		case "gone@wso2.com":
 			return `{"data":{"employee":null}}`
 		default:
@@ -76,8 +78,12 @@ func TestGetEmployee(t *testing.T) {
 		}
 	})
 	e, err := c.GetEmployee(ctx(), "you@wso2.com")
-	if err != nil || e == nil || e.EmployeeStatus != "Active" || e.FirstName != "Your" {
+	if err != nil || e == nil || e.EmployeeStatus != "Active" || e.FirstName != "Your" || e.OfficeID == nil || *e.OfficeID != 7 {
 		t.Fatalf("employee = %+v, %v", e, err)
+	}
+	e, err = c.GetEmployee(ctx(), "remote@wso2.com")
+	if err != nil || e == nil || e.OfficeID != nil {
+		t.Fatalf("no office = %+v, %v; want a nil office id", e, err)
 	}
 	e, err = c.GetEmployee(ctx(), "gone@wso2.com")
 	if err != nil || e != nil {
@@ -146,31 +152,6 @@ func TestGetOfficesPassesHRErrorsOn(t *testing.T) {
 	})
 	if _, err := c.GetOffices(ctx()); apierror.Status(err) != http.StatusBadGateway {
 		t.Fatalf("errors[] = %v, want a 502 apierror", err)
-	}
-}
-
-func TestGetEmployeeOfficeID(t *testing.T) {
-	c := fakeGraphQL(t, func(query string, vars map[string]any) string {
-		if !strings.Contains(query, "officeId") {
-			t.Errorf("query lacks officeId: %s", query)
-		}
-		switch vars["email"] {
-		case "you@example.com":
-			return `{"data":{"employee":{"officeId":7}}}`
-		case "remote@example.com":
-			return `{"data":{"employee":{"officeId":null}}}`
-		default:
-			return `{"data":{"employee":null}}`
-		}
-	})
-	id, err := c.GetEmployeeOfficeID(ctx(), "you@example.com")
-	if err != nil || id == nil || *id != 7 {
-		t.Fatalf("office id = %v, %v; want 7", id, err)
-	}
-	for _, email := range []string{"remote@example.com", "gone@example.com"} {
-		if id, err := c.GetEmployeeOfficeID(ctx(), email); err != nil || id != nil {
-			t.Errorf("%s: office id = %v, %v; want nil, nil", email, id, err)
-		}
 	}
 }
 

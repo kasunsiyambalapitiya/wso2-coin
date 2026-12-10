@@ -244,16 +244,20 @@ func migrationFiles(t *testing.T, keep func(path string) bool) fstest.MapFS {
 	return out
 }
 
-// Pickup offices move to HR's office list as an upgrade: hr_office_id arrives (nullable, unique), an empty collection
-// point becomes Reception, and the rows survive. The HR location list stays, with an empty list as its default, so
-// the build before this one still reads and writes it and this one adds offices without it. A replay changes
-// nothing.
+// Pickup offices move to HR's office list as an upgrade: hr_office_id arrives (nullable, unique), the unique key on
+// the name goes (two HR offices may share a name), an empty collection point becomes Reception, and the rows
+// survive. The HR location list stays, with an empty list as its default, so the build before this one still reads
+// and writes it and this one adds offices without it. A replay changes nothing.
 func TestPickupOfficesFromHRMigration(t *testing.T) {
 	db := testdb.OpenEmpty(t)
 	ctx := context.Background()
 	const officesMigration = "0004_pickup_offices_from_hr.sql"
 	if _, err := migrate.Apply(ctx, db, filesBefore(t, officesMigration)); err != nil {
 		t.Fatal(err)
+	}
+	const nameKey = "index swag_pickup_offices.pickup_offices_name_uq#1"
+	if _, ok := snapshotSchema(t, db)[nameKey]; !ok {
+		t.Fatalf("before %s: no %s, so the test can't see it go", officesMigration, nameKey)
 	}
 	for _, q := range []string{
 		`INSERT INTO swag_pickup_offices (id, name, collection_point, hr_locations_json) VALUES ('o-1', 'Colombo', '', '["Colombo"]')`,
@@ -271,6 +275,12 @@ func TestPickupOfficesFromHRMigration(t *testing.T) {
 	schema := snapshotSchema(t, db)
 	if col, ok := schema["swag_pickup_offices.hr_office_id"]; !ok || !strings.Contains(col, " int null=YES ") {
 		t.Errorf("hr_office_id = %q, want a nullable int", col)
+	}
+	if key, ok := schema["index swag_pickup_offices.pickup_offices_hr_office_uq#1"]; !ok || key != "hr_office_id unique=true" {
+		t.Errorf("HR office key = %q, want unique on hr_office_id", key)
+	}
+	if key, ok := schema[nameKey]; ok {
+		t.Errorf("name key still there: %q", key)
 	}
 	if col := strings.ToLower(schema["swag_pickup_offices.hr_locations_json"]); !strings.Contains(col, " json null=no default=json_array() ") {
 		t.Errorf("hr_locations_json = %q, want it kept, not null, with an empty list as its default", col)
@@ -291,6 +301,9 @@ func TestPickupOfficesFromHRMigration(t *testing.T) {
 	for _, q := range []string{
 		`INSERT INTO swag_pickup_offices (id, hr_office_id, name) VALUES ('o-3', 7, 'Colombo Office')`,
 		`INSERT INTO swag_pickup_offices (id, name) VALUES ('o-4', 'Typed by hand')`,
+		// The name is no longer unique: o-1 is "Colombo", and HR may have two offices of one name.
+		`INSERT INTO swag_pickup_offices (id, hr_office_id, name) VALUES ('o-7', 8, 'COLOMBO')`,
+		`INSERT INTO swag_pickup_offices (id, hr_office_id, name) VALUES ('o-8', 9, 'Colombo Office')`,
 	} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -34,30 +35,31 @@ import (
 // OfficeStore is the pickup-office persistence.
 type OfficeStore interface {
 	Offices(ctx context.Context, activeOnly bool) ([]repository.Office, error)
-	DefaultOfficeID(ctx context.Context, email string, hrOfficeID *int) (string, error)
+	DefaultOfficeID(ctx context.Context, email string, hrOfficeID func() *int) (string, error)
 	SelectHROffice(ctx context.Context, a repository.Actor, h repository.HROffice) (*repository.Office, error)
 	PatchOffice(ctx context.Context, a repository.Actor, id string, patch func(*repository.Office) error) (*repository.Office, error)
 }
 
-// HROffices reads offices from the HR Entity (hr.Client).
+// HROffices reads HR's office list (hr.Client).
 type HROffices interface {
 	GetOffices(ctx context.Context) ([]hr.Office, error)
-	GetEmployeeOfficeID(ctx context.Context, email string) (*int, error)
 }
 
-// employeeOfficeWait caps the HR call behind the default pickup office. The
+// employeeOfficeWait caps the HR lookup behind the default pickup office. The
 // default is only a hint, so the office list doesn't wait long for it.
 var employeeOfficeWait = 3 * time.Second
 
 // OfficesHandler serves pickup offices to shoppers and Fulfilment Ops.
 type OfficesHandler struct {
-	store OfficeStore
-	hr    HROffices
+	store     OfficeStore
+	hr        HROffices
+	employees EmployeeLookup
 }
 
-// NewOfficesHandler builds the handler.
-func NewOfficesHandler(s OfficeStore, offices HROffices) *OfficesHandler {
-	return &OfficesHandler{store: s, hr: offices}
+// NewOfficesHandler builds the handler. employees is the cached HR employee
+// lookup (hr.Cache), which carries the employee's office.
+func NewOfficesHandler(s OfficeStore, offices HROffices, employees EmployeeLookup) *OfficesHandler {
+	return &OfficesHandler{store: s, hr: offices, employees: employees}
 }
 
 func actorOf(c *gin.Context) repository.Actor {
@@ -65,8 +67,10 @@ func actorOf(c *gin.Context) repository.Actor {
 	return repository.Actor{Email: u.Email, UserID: u.UserID}
 }
 
-// List returns active offices and the caller's default (backend-spec §7.5).
-// HR is only a hint here: when it fails, the default falls back to the last order.
+// List returns active offices and the caller's default (backend-spec §7.5):
+// the last order's office while it is open, else the office picked from the
+// caller's HR office. HR is asked only when the last order doesn't settle it,
+// and only as a hint: when HR fails, there is no default.
 func (h *OfficesHandler) List(c *gin.Context) {
 	ctx := c.Request.Context()
 	u := reqctx.UserFrom(ctx)
@@ -75,14 +79,7 @@ func (h *OfficesHandler) List(c *gin.Context) {
 		writeInternal(c, "offices: list failed", err)
 		return
 	}
-	hctx, cancel := context.WithTimeout(ctx, employeeOfficeWait)
-	hrOfficeID, err := h.hr.GetEmployeeOfficeID(hctx, u.Email)
-	cancel()
-	if err != nil {
-		slog.WarnContext(ctx, "offices: HR office lookup failed; default office without it", "err", err)
-		hrOfficeID = nil
-	}
-	def, err := h.store.DefaultOfficeID(ctx, u.Email, hrOfficeID)
+	def, err := h.store.DefaultOfficeID(ctx, u.Email, func() *int { return h.employeeOfficeID(ctx, u.Email) })
 	if err != nil {
 		writeInternal(c, "offices: default failed", err)
 		return
@@ -93,6 +90,22 @@ func (h *OfficesHandler) List(c *gin.Context) {
 			Hours: o.Hours, LeadTimeDays: o.LeadTimeDays})
 	}
 	writeJSON(c, http.StatusOK, gin.H{"items": out, "defaultOfficeId": strPtr(def)})
+}
+
+// employeeOfficeID is the caller's HR office id from the cached employee
+// record, or nil when HR has none or doesn't answer within employeeOfficeWait.
+func (h *OfficesHandler) employeeOfficeID(ctx context.Context, email string) *int {
+	hctx, cancel := context.WithTimeout(ctx, employeeOfficeWait)
+	defer cancel()
+	emp, err := h.employees.Lookup(hctx, email)
+	if err != nil {
+		slog.WarnContext(ctx, "offices: HR lookup failed; default office without the HR office", "err", err)
+		return nil
+	}
+	if emp == nil {
+		return nil
+	}
+	return emp.OfficeID
 }
 
 // AdminList returns every pickup office, including closed ones.
@@ -189,15 +202,23 @@ type selectOfficeBody struct {
 	HROfficeID *int `json:"hrOfficeId"`
 }
 
-// Create makes an HR office a pickup office. Offices come only from HR: one
-// that isn't on HR's list is refused.
+// Create makes an HR office a pickup office and answers 200 with it.
+// Offices come only from HR: one that isn't on HR's list is refused. Picking
+// an office again opens it and refreshes it from HR; picking the HR office
+// whose name matches an office added by hand links that office
+// (repository.Store.SelectHROffice).
 func (h *OfficesHandler) Create(c *gin.Context) {
 	var b selectOfficeBody
 	if !readJSON(c, &b) {
 		return
 	}
-	if b.HROfficeID == nil || *b.HROfficeID <= 0 {
+	if b.HROfficeID == nil {
 		writeError(c, http.StatusBadRequest, "hrOfficeId is required.")
+		return
+	}
+	// hr_office_id is an INT: a larger id would wrap onto another office's.
+	if *b.HROfficeID < 1 || *b.HROfficeID > math.MaxInt32 {
+		writeError(c, http.StatusBadRequest, "hrOfficeId must be between 1 and 2147483647.")
 		return
 	}
 	offices, err := h.hr.GetOffices(c.Request.Context())
@@ -265,7 +286,7 @@ func (h *OfficesHandler) Update(c *gin.Context) {
 func (h *OfficesHandler) respond(c *gin.Context, saved *repository.Office, err error, status int) {
 	switch {
 	case errors.Is(err, repository.ErrConflict):
-		writeErrorCode(c, http.StatusConflict, "An office with this name already exists.", CodeStateConflict)
+		writeErrorCode(c, http.StatusConflict, ErrMsgStateConflict, CodeStateConflict)
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(c, http.StatusNotFound, ErrMsgNotFound)
 	case err != nil:

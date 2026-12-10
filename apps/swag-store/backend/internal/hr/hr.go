@@ -14,10 +14,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package hr reads the HR Entity GraphQL service. The store asks for three
-// things only: the employee status (who may buy, cached per email), the
-// employee's office (the default pickup office), and the list of offices
-// (what Fulfilment Ops pick pickup offices from).
+// Package hr reads the HR Entity GraphQL service. The store asks for two
+// things only: the employee record, cached per email (the status says who may
+// buy, the office id gives the default pickup office), and the list of
+// offices (what Fulfilment Ops pick pickup offices from).
 package hr
 
 import (
@@ -62,6 +62,8 @@ type Employee struct {
 	FirstName      string `json:"firstName"`
 	LastName       string `json:"lastName"`
 	EmployeeStatus string `json:"employeeStatus"`
+	// OfficeID is the HR office (Office.ID) the employee works at, nil when HR has none.
+	OfficeID *int `json:"officeId"`
 }
 
 // CanBuy reports whether the HR status allows placing an order.
@@ -102,7 +104,7 @@ func NewClient(cfg Config) *Client {
 func (c *Client) Timeout() time.Duration { return c.timeout }
 
 const employeeQuery = `query employee($email: String!) {
-  employee(email: $email) { workEmail firstName lastName employeeStatus } }`
+  employee(email: $email) { workEmail firstName lastName employeeStatus officeId } }`
 
 // GetEmployee returns the employee with this work email, or (nil, nil) when
 // none matches.
@@ -156,22 +158,6 @@ func (c *Client) GetOffices(ctx context.Context) ([]Office, error) {
 	}
 	slices.SortFunc(out, func(a, b Office) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
-}
-
-const employeeOfficeQuery = `query employeeOffice($email: String!) { employee(email: $email) { officeId } }`
-
-// GetEmployeeOfficeID returns the HR office id of the employee with this work
-// email, or nil when there is no such employee or HR has no office for them.
-func (c *Client) GetEmployeeOfficeID(ctx context.Context, email string) (*int, error) {
-	data, err := doGraphQL[struct {
-		Employee *struct {
-			OfficeID *int `json:"officeId"`
-		} `json:"employee"`
-	}](ctx, c.http, c.baseURL, employeeOfficeQuery, map[string]any{"email": email}, "hr: employee office")
-	if err != nil || data.Employee == nil {
-		return nil, err
-	}
-	return data.Employee.OfficeID, nil
 }
 
 // Health sends a trivial query. It is used by /health/dependencies only.
