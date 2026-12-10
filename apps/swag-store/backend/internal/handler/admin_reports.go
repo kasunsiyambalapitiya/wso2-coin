@@ -78,6 +78,12 @@ func (b windowBody) window() (from, to time.Time, err error) {
 	if len(strings.TrimSpace(b.To)) == len(time.DateOnly) {
 		to = to.AddDate(0, 0, 1)
 	}
+	var okFrom, okTo bool
+	from, okFrom = sqlTime(from)
+	to, okTo = sqlTime(to)
+	if !okFrom || !okTo {
+		return from, to, errors.New("from and to must be in the years 1 to 9999.")
+	}
 	if !from.Before(to) {
 		return from, to, errors.New("from must be before to.")
 	}

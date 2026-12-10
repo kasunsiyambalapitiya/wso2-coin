@@ -105,6 +105,8 @@ func TestReportWindowsAreChecked(t *testing.T) {
 			`{}`, `{"from":"2026-11-01"}`, `{"to":"2026-11-01"}`, `{"from":"yesterday","to":"2026-11-01"}`,
 			`{"from":"2026-11-01","to":"30/11/2026"}`, `{"from":"2026-11-02","to":"2026-11-01"}`,
 			`{"from":"2026-11-01T00:00:00Z","to":"2026-11-01T00:00:00Z"}`, `{"from":"2026-11-01","to":"2026-11-30","extra":1}`,
+			// Before year 1 in UTC, which the MySQL driver cannot send; and a from past the clamped end of year 9999.
+			`{"from":"0001-01-01T00:00:00+05:30","to":"2026-11-01"}`, `{"from":"9999-12-31T23:00:00-05:00","to":"9999-12-31"}`,
 		} {
 			if rec := do(r, http.MethodPost, path, body); rec.Code != http.StatusBadRequest {
 				t.Errorf("%s %s = %d, want 400", path, body, rec.Code)
@@ -115,6 +117,27 @@ func TestReportWindowsAreChecked(t *testing.T) {
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/product-sales", h.ProductSales)
 	if rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"2026-11-01","to":"2026-11-01"}`); rec.Code != 200 {
 		t.Fatalf("one day = %d", rec.Code)
+	}
+	// A to of the last day there is would end in year 10000; it is held at the last instant the driver can send.
+	if rec := do(r, http.MethodPost, "/admin/reports/product-sales", `{"from":"0001-01-01","to":"9999-12-31"}`); rec.Code != 200 {
+		t.Fatalf("whole range = %d %s", rec.Code, rec.Body)
+	}
+	if !f.from.Equal(sqlTimeMin) || !f.to.Equal(sqlTimeMax) {
+		t.Fatalf("whole range asked for %v to %v, want %v to %v", f.from, f.to, sqlTimeMin, sqlTimeMax)
+	}
+}
+
+// The orders search takes the same window ends, so it keeps them in the driver's years the same way.
+func TestOrderSearchTimesStayInTheDriversYears(t *testing.T) {
+	var b searchBody
+	b.Filters.From, b.Filters.To = "0001-01-01T00:00:00+05:30", ""
+	if _, err := b.filter(); err == nil {
+		t.Fatal("a from before year 1 in UTC was taken")
+	}
+	b.Filters.From, b.Filters.To = "2026-11-01", "9999-12-31"
+	f, err := b.filter()
+	if err != nil || f.To == nil || !f.To.Equal(sqlTimeMax) {
+		t.Fatalf("to = %v, %v; want %v", f.To, err, sqlTimeMax)
 	}
 }
 

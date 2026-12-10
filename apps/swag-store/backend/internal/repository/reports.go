@@ -22,7 +22,9 @@ import (
 )
 
 // paidStatuses are the orders that count as sales: paid, whether or not they have been collected yet. Orders still
-// waiting for payment, and failed ones, never moved coins.
+// waiting for payment are left out, and so are failed ones. Most failed orders never moved coins, but one failed with
+// payment_mismatch had a payment that did not match it, so its coins may have moved; it stays out of the reports until
+// it is resolved by hand.
 const paidStatuses = "'CONFIRMED','READY_FOR_PICKUP','COLLECTED'"
 
 // ProductSales is one product's sales in a time window.

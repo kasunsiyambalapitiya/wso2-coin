@@ -77,6 +77,26 @@ func parseTime(s string) (*time.Time, error) {
 	return nil, errors.New("bad time")
 }
 
+// The MySQL driver sends times only in the years 1 to 9999, in UTC; out of that range it refuses the query, which would
+// answer 500. A date-only "to" moves a day on, and an offset moves a time across midnight, so a body that parses can
+// still fall outside it.
+var (
+	sqlTimeMin = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+	sqlTimeMax = time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC)
+)
+
+// sqlTime keeps a window end inside the years the driver can send. A time past the end becomes its last instant, which
+// a window bound by it treats the same; a time before year 1 is refused (false).
+func sqlTime(t time.Time) (time.Time, bool) {
+	switch {
+	case t.Before(sqlTimeMin):
+		return t, false
+	case t.After(sqlTimeMax):
+		return sqlTimeMax, true
+	}
+	return t, true
+}
+
 func (b searchBody) filter() (repository.OrderFilter, error) {
 	f := repository.OrderFilter{Status: b.Filters.Status, OfficeID: strings.ToLower(b.Filters.PickupOfficeID),
 		SearchQuery: strings.TrimSpace(b.Filters.SearchQuery), Limit: b.Pagination.Limit, Offset: b.Pagination.Offset}
@@ -103,6 +123,16 @@ func (b searchBody) filter() (repository.OrderFilter, error) {
 	if f.To != nil && len(strings.TrimSpace(b.Filters.To)) == len(time.DateOnly) {
 		next := f.To.AddDate(0, 0, 1)
 		f.To = &next
+	}
+	for _, end := range []*time.Time{f.From, f.To} {
+		if end == nil {
+			continue
+		}
+		t, ok := sqlTime(*end)
+		if !ok {
+			return f, errors.New("filters.from and filters.to must be in the years 1 to 9999.")
+		}
+		*end = t
 	}
 	if f.Limit == 0 {
 		f.Limit = 20

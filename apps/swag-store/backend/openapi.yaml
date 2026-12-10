@@ -1056,7 +1056,7 @@ paths:
     post:
       summary: "Units, orders and coins of every product sold in a time window (CSV)"
       description: >-
-        Only paid orders count (confirmed, ready for pickup or collected), by when they were placed. Columns: product, unitsSold, orders, coins; most units first.
+        Only paid orders count (confirmed, ready for pickup or collected), by when they were placed. Failed orders are left out, including those failed with payment_mismatch, whose coins may have moved, until they are resolved. Columns: product, unitsSold, orders, coins; most units first.
       requestBody:
         required: true
         content:
@@ -1108,7 +1108,7 @@ paths:
     post:
       summary: "The people who spent the most coins in a time window (CSV)"
       description: >-
-        Only paid orders count, by when they were placed. Ties go to more orders, then by email. Columns: rank, email, name, orders, coins.
+        Only paid orders count, by when they were placed; failed orders, payment_mismatch included, are left out until they are resolved. Ties go to more orders, then by email. Columns: rank, email, name, orders, coins.
       requestBody:
         required: true
         content:
@@ -2381,7 +2381,7 @@ components:
           description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
         to:
           type: "string"
-          description: "A date takes in that whole day (to the next UTC midnight); a time is exclusive. Must be after from."
+          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant."
       required:
         - "from"
         - "to"
@@ -2404,7 +2404,7 @@ components:
           description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
         to:
           type: "string"
-          description: "A date takes in that whole day (to the next UTC midnight); a time is exclusive. Must be after from."
+          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant."
         limit:
           type: "integer"
           minimum: 1
