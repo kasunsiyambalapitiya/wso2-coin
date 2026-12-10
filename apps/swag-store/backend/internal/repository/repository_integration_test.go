@@ -18,6 +18,7 @@ package repository_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -67,7 +68,7 @@ func newFixture(t *testing.T, stock int) *fixture {
 			t.Fatal(err)
 		}
 	}
-	o, err := s.SaveOffice(ctx, admin, repository.Office{Name: "Colombo office", LeadTimeDays: 2, HRLocations: []string{"Colombo"}, Active: true})
+	o, err := s.SelectHROffice(ctx, admin, repository.HROffice{ID: 7, Name: "Colombo office", Country: "Sri Lanka", Address: "Colombo 3"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,6 +591,276 @@ func TestPatchOfficeAppliesToCurrentRow(t *testing.T) {
 	}
 	if got.Active || got.Hours != "9:00-17:00" {
 		t.Fatalf("office = active %v, hours %q; want both patches kept", got.Active, got.Hours)
+	}
+}
+
+func TestSelectHROfficeAddsOnceAndReopens(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	first, err := f.s.Office(ctx, f.officeID)
+	if err != nil || first.HROfficeID == nil || *first.HROfficeID != 7 || first.CollectionPoint != "Reception" ||
+		first.LeadTimeDays != repository.DefaultLeadTimeDays || !first.Active || first.Address != "Colombo 3" {
+		t.Fatalf("picked office = %+v, %v", first, err)
+	}
+	if _, err := f.s.PatchOffice(ctx, admin, f.officeID, func(o *repository.Office) error {
+		o.CollectionPoint, o.Active = "Security desk", false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 7, Name: "Colombo Office", Country: "Sri Lanka", Address: "Colombo 7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != f.officeID || !again.Active || again.Name != "Colombo Office" || again.Address != "Colombo 7" ||
+		again.CollectionPoint != "Security desk" {
+		t.Fatalf("picked again = %+v; want the same office, open, with HR's name and address and its collection point", again)
+	}
+	all, err := f.s.Offices(ctx, false)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("offices = %v, %v; want one", all, err)
+	}
+	// HR's id is the key, not the name: another HR office of the same name is its own pickup office, and an office
+	// already picked from HR is never linked to a second one.
+	other, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 8, Name: "colombo office"})
+	if err != nil || other.ID == f.officeID || other.HROfficeID == nil || *other.HROfficeID != 8 {
+		t.Fatalf("a second HR office with the same name = %+v, %v; want a new office", other, err)
+	}
+}
+
+// Picking an office that is open is the "Refresh from HR": it takes HR's current name, address and country and
+// keeps everything Fulfilment Ops set.
+func TestSelectHROfficeRefreshesAnOpenOffice(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	if _, err := f.s.PatchOffice(ctx, admin, f.officeID, func(o *repository.Office) error {
+		o.CollectionPoint, o.Hours, o.LeadTimeDays, o.Sort = "Security desk", "Mon–Fri 9:00–17:00", 4, 3
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 7, Name: "WSO2 Colombo", Country: "Sri Lanka (HQ)", Address: "Colombo 7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.s.Office(ctx, f.officeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []*repository.Office{got, stored} {
+		if o.ID != f.officeID || o.HROfficeID == nil || *o.HROfficeID != 7 || !o.Active || o.Name != "WSO2 Colombo" ||
+			o.Country != "Sri Lanka (HQ)" || o.Address != "Colombo 7" || o.CollectionPoint != "Security desk" ||
+			o.Hours != "Mon–Fri 9:00–17:00" || o.LeadTimeDays != 4 || o.Sort != 3 {
+			t.Fatalf("refreshed office = %+v; want HR's name, country and address and the rest kept", o)
+		}
+	}
+}
+
+// An office typed in before offices came from HR is linked when the HR office of the same name is picked: it keeps
+// its id (its orders point at it) and what Fulfilment Ops set, takes HR's name, address and country, and opens.
+func TestSelectHROfficeLinksAnOfficeAddedByHand(t *testing.T) {
+	f := newFixture(t, 5)
+	ctx := context.Background()
+	kandy, err := f.s.SaveOffice(ctx, admin, repository.Office{Name: "Kandy office", Country: "LK", CollectionPoint: "Front desk",
+		Hours: "9-5", LeadTimeDays: 4, Sort: 3, Active: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed, err := f.s.SaveOffice(ctx, admin, repository.Office{Name: "Typed by hand", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.officeID = kandy.ID
+	o, err := f.pendingOrder(t, "buyer@example.com", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 9, Name: "KANDY Office", Country: "Sri Lanka", Address: "1 Example Road, Kandy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != kandy.ID || got.HROfficeID == nil || *got.HROfficeID != 9 || !got.Active || got.Name != "KANDY Office" ||
+		got.Country != "Sri Lanka" || got.Address != "1 Example Road, Kandy" || got.CollectionPoint != "Front desk" ||
+		got.Hours != "9-5" || got.LeadTimeDays != 4 || got.Sort != 3 {
+		t.Fatalf("linked office = %+v", got)
+	}
+	if stored, err := f.s.Office(ctx, kandy.ID); err != nil || stored.HROfficeID == nil || *stored.HROfficeID != 9 || !stored.Active {
+		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+	if order, err := f.s.OrderByNo(ctx, o.OrderNo); err != nil || order.OfficeID != kandy.ID {
+		t.Fatalf("order = %+v, %v; want it still at the linked office", order, err)
+	}
+	nine := 9
+	if def, err := f.s.DefaultOfficeID(ctx, "new@example.com", func() *int { return &nine }); err != nil || def != kandy.ID {
+		t.Fatalf("HR office 9's default = %q, %v; want the linked office", def, err)
+	}
+	events, _, err := f.s.AuditEvents(ctx, 1, 0, true)
+	if err != nil || len(events) != 1 || events[0].Action != "office_linked" || events[0].EntityID != kandy.ID {
+		t.Fatalf("audit = %+v, %v; want office_linked", events, err)
+	}
+	var detail struct {
+		HROfficeID *int `json:"hrOfficeId"`
+	}
+	if err := json.Unmarshal(events[0].Detail, &detail); err != nil || detail.HROfficeID == nil || *detail.HROfficeID != 9 {
+		t.Fatalf("audit detail = %s, %v; want hrOfficeId 9", events[0].Detail, err)
+	}
+	if untouched, err := f.s.Office(ctx, typed.ID); err != nil || untouched.HROfficeID != nil || untouched.Name != "Typed by hand" {
+		t.Fatalf("an office of another name = %+v, %v; want it left alone", untouched, err)
+	}
+
+	// Picking it again finds it by HR id; nothing else is linked.
+	if again, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 9, Name: "Kandy Office"}); err != nil || again.ID != kandy.ID {
+		t.Fatalf("pick again = %+v, %v", again, err)
+	}
+	all, err := f.s.Offices(ctx, false)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("offices = %+v, %v; want the fixture's, Kandy and the typed one", all, err)
+	}
+}
+
+// With the name key gone, two offices typed in by hand may share a name. A pick links the oldest.
+func TestSelectHROfficeLinksTheOldestOfSeveralByName(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	var ids []string
+	for _, name := range []string{"Galle office", "GALLE OFFICE"} {
+		o, err := f.s.SaveOffice(ctx, admin, repository.Office{Name: name, Active: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, o.ID)
+	}
+	got, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 11, Name: "Galle Office"})
+	if err != nil || got.ID != ids[0] {
+		t.Fatalf("linked = %+v, %v; want the oldest, %s", got, err, ids[0])
+	}
+	if newer, err := f.s.Office(ctx, ids[1]); err != nil || newer.HROfficeID != nil {
+		t.Fatalf("newer = %+v, %v; want it left unlinked", newer, err)
+	}
+}
+
+// Two picks of the same HR office at once both find nothing under READ COMMITTED; the second write hits the unique
+// HR id. That pick must run again and return the office the first one saved, not fail. The test holds the lock on
+// a same-name office typed in by hand, so the pick has passed its HR-id lookup and waits on that row while
+// "another pick" saves HR office 42 and commits.
+func TestSelectHROfficeSecondOfTwoPicksReturnsTheOffice(t *testing.T) {
+	for name, moveTyped := range map[string]bool{
+		"insert hits the HR id": true,  // the typed office no longer matches: the pick inserts
+		"link hits the HR id":   false, // the typed office still matches: the pick links it
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := testdb.Open(t)
+			s := repository.New(db)
+			ctx := context.Background()
+			typed, err := s.SaveOffice(ctx, admin, repository.Office{Name: "Matara Office", Active: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			// The same lookup the pick runs, so the test holds the locks the pick asks for first and the pick holds
+			// none that the test's writes below need.
+			if _, err := tx.ExecContext(ctx, `SELECT id FROM swag_pickup_offices WHERE hr_office_id IS NULL AND name = ? FOR UPDATE`,
+				typed.Name); err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				o   *repository.Office
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				o, err := s.SelectHROffice(ctx, admin, repository.HROffice{ID: 42, Name: "Matara Office", Address: "Matara"})
+				done <- result{o, err}
+			}()
+			waitForLockWait(t, db, "swag_pickup_offices")
+			firstID := uuid.Must(uuid.NewV7()).String()
+			if _, err := tx.ExecContext(ctx, `INSERT INTO swag_pickup_offices (id, hr_office_id, name) VALUES (?, 42, 'Matara')`, firstID); err != nil {
+				t.Fatal(err)
+			}
+			if moveTyped {
+				if _, err := tx.ExecContext(ctx, `UPDATE swag_pickup_offices SET hr_office_id = 43 WHERE id = ?`, typed.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case r := <-done:
+				if r.err != nil || r.o.ID != firstID || r.o.Name != "Matara Office" || r.o.Address != "Matara" || !r.o.Active {
+					t.Fatalf("second pick = %+v, %v; want the first pick's office, refreshed", r.o, r.err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("pick did not finish")
+			}
+			all, err := s.Offices(ctx, false)
+			if err != nil || len(all) != 2 {
+				t.Fatalf("offices = %+v, %v; want the typed one and HR office 42", all, err)
+			}
+			if got, err := s.Office(ctx, typed.ID); err != nil || (got.HROfficeID == nil) == moveTyped {
+				t.Fatalf("typed office = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+// waitForLockWait returns once a transaction waits on a row lock of table in the test's database. Without access
+// to performance_schema.data_locks, it waits a fixed while instead.
+func waitForLockWait(t *testing.T, db *sql.DB, table string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		err := db.QueryRow(`SELECT COUNT(*) FROM performance_schema.data_locks
+			WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = ? AND LOCK_STATUS = 'WAITING'`, table).Scan(&n)
+		if err != nil {
+			t.Logf("data_locks unreadable (%v); waiting a fixed while", err)
+			time.Sleep(300 * time.Millisecond)
+			return
+		}
+		if n > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("nothing started waiting on a lock in %s", table)
+}
+
+func TestDefaultOfficeIsLastOrderThenHROffice(t *testing.T) {
+	f := newFixture(t, 5)
+	ctx := context.Background()
+	london, err := f.s.SelectHROffice(ctx, admin, repository.HROffice{ID: 3, Name: "London Office", Country: "United Kingdom"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seven, three, nine := 7, 3, 9
+	asked := 0
+	hrOffice := func(id *int) func() *int { return func() *int { asked++; return id } }
+	for _, c := range []struct {
+		hrID *int
+		want string
+	}{{&seven, f.officeID}, {&three, london.ID}, {&nine, ""}, {nil, ""}} {
+		if got, err := f.s.DefaultOfficeID(ctx, "new@example.com", hrOffice(c.hrID)); err != nil || got != c.want {
+			t.Errorf("HR office %v: default = %q, %v; want %q", c.hrID, got, err, c.want)
+		}
+	}
+	if _, err := f.pendingOrder(t, "buyer@example.com", 1); err != nil {
+		t.Fatal(err)
+	}
+	asked = 0
+	if got, err := f.s.DefaultOfficeID(ctx, "buyer@example.com", hrOffice(&three)); err != nil || got != f.officeID || asked != 0 {
+		t.Errorf("after an order at Colombo: default = %q, %v, HR asked %d times; want the last order's office without HR", got, err, asked)
+	}
+	if _, err := f.s.PatchOffice(ctx, admin, f.officeID, func(o *repository.Office) error { o.Active = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.s.DefaultOfficeID(ctx, "buyer@example.com", hrOffice(&three)); err != nil || got != london.ID || asked != 1 {
+		t.Errorf("last order's office closed: default = %q, %v, HR asked %d times; want the HR office", got, err, asked)
 	}
 }
 

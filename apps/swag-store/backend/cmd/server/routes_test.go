@@ -95,6 +95,7 @@ var expectedPerms = map[string]handler.Permission{
 	"PATCH /admin/orders/:orderNo":                  fulfil,
 	"POST /admin/orders/:orderNo/notes":             fulfil,
 	"GET /admin/pickup-offices":                     fulfil,
+	"GET /admin/hr-offices":                         fulfil,
 	"POST /admin/pickup-offices":                    fulfil,
 	"PATCH /admin/pickup-offices/:id":               fulfil,
 }

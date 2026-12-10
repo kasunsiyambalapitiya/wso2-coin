@@ -20,6 +20,7 @@ sql:
         # ("quota" becomes "quotum"), so the keys below are its singular forms.
         rename:
           rw_category: Category
+          rw_category_icon: CategoryIcon
           rw_subcategory: Subcategory
           rw_activity: Activity
           rw_claim: Claim

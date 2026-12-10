@@ -1,7 +1,16 @@
 version: "2"
 sql:
   - engine: mysql
-    schema: migrations
+    # migrations/ is the schema. sqlc/ repeats, after every migration, the DDL a migration runs as a prepared
+    # string (to replay safely), which sqlc can't see; MySQL never runs sqlc/.
+    # sqlc reads all of migrations/ before any of sqlc/, so from 0004 on its schema is out of order: it reads a
+    # later migration before sqlc/0004's changes to swag_pickup_offices (hr_office_id and its unique key, the
+    # collection_point default). Later DDL that touches those columns must also go in sqlc/, numbered after 0004,
+    # or sqlc reads it against the table as it was before 0004 and make generate fails. sqlc/0004 also hides
+    # hr_locations_json from sqlc; it says what the migration that drops that column needs here.
+    schema:
+      - migrations
+      - sqlc
     queries: queries
     gen:
       go:

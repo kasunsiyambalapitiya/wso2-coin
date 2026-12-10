@@ -68,7 +68,7 @@ func newDBRig(t *testing.T, stock int) *dbRig {
 	if _, err := repo.RecordStockMovement(ctx, a, d.Variants[0].ID, repository.MoveReceive, stock, ""); err != nil {
 		t.Fatal(err)
 	}
-	o, err := repo.SaveOffice(ctx, a, repository.Office{Name: "Colombo office", Active: true, HRLocations: []string{}})
+	o, err := repo.SaveOffice(ctx, a, repository.Office{Name: "Colombo office", Active: true})
 	if err != nil {
 		t.Fatal(err)
 	}

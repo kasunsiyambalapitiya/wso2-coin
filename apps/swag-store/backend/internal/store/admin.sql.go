@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -376,21 +377,25 @@ func (q *Queries) MarkAlertNotified(ctx context.Context, id string) error {
 }
 
 const markEmailFailed = `-- name: MarkEmailFailed :exec
-UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ? WHERE id = ?
+UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ?
+WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?
 `
 
 type MarkEmailFailedParams struct {
-	LastError sql.NullString
-	ID        int64
+	LastError   sql.NullString
+	ID          int64
+	LeasedUntil time.Time
 }
 
+// Like ScheduleEmailRetry, it changes a PENDING row only while the row holds the run's lease.
 func (q *Queries) MarkEmailFailed(ctx context.Context, arg MarkEmailFailedParams) error {
-	_, err := q.db.ExecContext(ctx, markEmailFailed, arg.LastError, arg.ID)
+	_, err := q.db.ExecContext(ctx, markEmailFailed, arg.LastError, arg.ID, arg.LeasedUntil)
 	return err
 }
 
 const markEmailRetry = `-- name: MarkEmailRetry :exec
-UPDATE swag_notification_outbox SET attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE id = ?
+UPDATE swag_notification_outbox SET attempts = attempts + 1, next_attempt_at = ?, last_error = ?
+WHERE id = ? AND status = 'PENDING'
 `
 
 type MarkEmailRetryParams struct {
@@ -399,6 +404,7 @@ type MarkEmailRetryParams struct {
 	ID            int64
 }
 
+// The lease, not the retry of a send (ScheduleEmailRetry): the claim puts it on the PENDING rows it has just locked.
 func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) error {
 	_, err := q.db.ExecContext(ctx, markEmailRetry, arg.NextAttemptAt, arg.LastError, arg.ID)
 	return err
@@ -407,9 +413,12 @@ func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) 
 const markEmailSent = `-- name: MarkEmailSent :exec
 UPDATE swag_notification_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), attempts = attempts + 1,
     last_error = NULL
-WHERE id = ?
+WHERE id = ? AND status IN ('PENDING', 'FAILED')
 `
 
+// A delivered email is SENT whoever sent it, so the mark takes no lease: a replica whose lease ran out can finish a
+// send, and its mark still lands on a row another run has leased since, or on one a late failure has made FAILED
+// (the email did go out). It never moves a SENT row: one delivery is recorded once.
 func (q *Queries) MarkEmailSent(ctx context.Context, id int64) error {
 	_, err := q.db.ExecContext(ctx, markEmailSent, id)
 	return err
@@ -488,6 +497,40 @@ func (q *Queries) PendingAlertsForVariant(ctx context.Context, variantID string)
 	return items, nil
 }
 
+const releaseEmails = `-- name: ReleaseEmails :exec
+UPDATE swag_notification_outbox SET attempts = attempts - 1, next_attempt_at = ?
+WHERE id IN (/*SLICE:ids*/?) AND status = 'PENDING' AND attempts > 0 AND next_attempt_at = ?
+`
+
+type ReleaseEmailsParams struct {
+	NextAttemptAt time.Time
+	Ids           []int64
+	LeasedUntil   time.Time
+}
+
+// Hands back rows a run claimed and never tried (it stopped before the lease ended): returns the attempt the lease
+// counted, so the retry budget counts real sends only, and makes them due at once. Only a PENDING row with an
+// attempt to return is touched, so a row settled meanwhile stays settled and a count never goes below zero. And only
+// a row that still holds the lease this run took (next_attempt_at is the lease end it wrote): a run that comes back
+// late, after its lease ran out, finds the rows another run has leased since, with their own lease or backoff, and
+// leaves them alone.
+func (q *Queries) ReleaseEmails(ctx context.Context, arg ReleaseEmailsParams) error {
+	query := releaseEmails
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.NextAttemptAt)
+	if len(arg.Ids) > 0 {
+		for _, v := range arg.Ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(arg.Ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	queryParams = append(queryParams, arg.LeasedUntil)
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
+	return err
+}
+
 const saveJobState = `-- name: SaveJobState :exec
 INSERT INTO swag_job_state (job, job_cursor, last_run_at, last_status) VALUES (?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE job_cursor = VALUES(job_cursor), last_run_at = VALUES(last_run_at),
@@ -507,6 +550,31 @@ func (q *Queries) SaveJobState(ctx context.Context, arg SaveJobStateParams) erro
 		arg.JobCursor,
 		arg.LastRunAt,
 		arg.LastStatus,
+	)
+	return err
+}
+
+const scheduleEmailRetry = `-- name: ScheduleEmailRetry :exec
+UPDATE swag_notification_outbox SET next_attempt_at = ?, last_error = ?
+WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?
+`
+
+type ScheduleEmailRetryParams struct {
+	NextAttemptAt time.Time
+	LastError     sql.NullString
+	ID            int64
+	LeasedUntil   time.Time
+}
+
+// The retry and the failure of a send change a PENDING row that still holds the lease the run took (next_attempt_at
+// is the lease end the claim wrote), as the hand-back does: a run that comes back after its lease ran out leaves a
+// row another run has claimed since alone, with that run's lease, try and outcome. The claim already counted the try.
+func (q *Queries) ScheduleEmailRetry(ctx context.Context, arg ScheduleEmailRetryParams) error {
+	_, err := q.db.ExecContext(ctx, scheduleEmailRetry,
+		arg.NextAttemptAt,
+		arg.LastError,
+		arg.ID,
+		arg.LeasedUntil,
 	)
 	return err
 }

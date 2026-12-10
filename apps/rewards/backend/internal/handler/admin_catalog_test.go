@@ -164,7 +164,7 @@ func asMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 // automatic one.
 func adminTree() []repository.AdminCategory {
 	return []repository.AdminCategory{
-		{ID: "culture", Name: "Culture", Caption: "Onboarding, safety", Active: true, Version: 1, Subcategories: []repository.AdminSubcategory{
+		{ID: "culture", Name: "Culture", Caption: "Onboarding, safety", Icon: "users", Active: true, Version: 1, Subcategories: []repository.AdminSubcategory{
 			{ID: "safety", CategoryID: "culture", Name: "Safety", Active: true, Version: 0, Activities: []repository.AdminActivity{
 				{ID: "fire-marshal", SubcategoryID: "safety", Active: true, Claimed: true, Version: 2, Fields: catalog.ActivityFields{
 					Name: "Fire Marshal (for the year)", Hint: "Ask your lead", Coins: 5, MaxPerYear: intp(1), LimitText: "Once a year",
@@ -202,7 +202,7 @@ func TestAdminCatalogTree(t *testing.T) {
 		t.Fatalf("categories = %v", got.Categories)
 	}
 	culture, tenure := got.Categories[0], got.Categories[1]
-	wantCulture := map[string]any{"id": "culture", "name": "Culture", "caption": "Onboarding, safety", "active": true, "version": float64(1)}
+	wantCulture := map[string]any{"id": "culture", "name": "Culture", "caption": "Onboarding, safety", "icon": "users", "active": true, "version": float64(1)}
 	for k, v := range wantCulture {
 		if culture[k] != v {
 			t.Errorf("culture.%s = %v, want %v", k, culture[k], v)
@@ -210,6 +210,10 @@ func TestAdminCatalogTree(t *testing.T) {
 	}
 	if tenure["active"] != false || tenure["caption"] != "" || tenure["version"] != float64(5) {
 		t.Errorf("retired category = %v", tenure)
+	}
+	// A category with no icon answers icon: null, never leaves it out or sends "".
+	if v, present := tenure["icon"]; !present || v != nil {
+		t.Errorf("tenure icon = %v (present %v), want null", v, present)
 	}
 	subs := culture["subcategories"].([]any)
 	safety, oldShelf := subs[0].(map[string]any), subs[1].(map[string]any)
@@ -289,7 +293,7 @@ func adminOps() []adminOp {
 			wantCall: adminCall{op: "CreateCategory", cat: catalog.CategoryFields{Name: "Learning", Caption: "Grow"}}},
 		{name: "update category", method: http.MethodPut, path: "/admin/categories/learning", body: `{"version": 3, "name": "Learning", "caption": "Grow"}`,
 			status: 200, kind: catalog.KindCategory, wantLogID: "learning", wantLogAction: "updated",
-			wantCall: adminCall{op: "UpdateCategory", id: "learning", version: 3, cat: catalog.CategoryFields{Name: "Learning", Caption: "Grow"}}},
+			wantCall: adminCall{op: "UpdateCategory", id: "learning", version: 3, cat: catalog.CategoryFields{Name: "Learning", Caption: "Grow", KeepIcon: true}}},
 		{name: "create sub-category", method: http.MethodPost, path: "/admin/subcategories", body: `{"categoryId": "learning", "name": "Courses"}`,
 			status: 201, kind: catalog.KindSubcategory, wantLogID: "courses", wantLogAction: "created",
 			wantCall: adminCall{op: "CreateSubcategory", id: "learning", sub: catalog.SubcategoryFields{Name: "Courses"}}},
@@ -437,9 +441,15 @@ func TestAdminCatalogWriteAnswers(t *testing.T) {
 	h := NewAdminCatalogHandler(store)
 
 	cat := asMap(t, serveAdmin(h, catalogManager, http.MethodPost, "/admin/categories", `{"name": "Learning", "caption": "Grow"}`))
-	wantCat := map[string]any{"id": "learning", "name": "Learning", "caption": "Grow", "active": true, "version": float64(1), "subcategories": []any{}}
+	wantCat := map[string]any{"id": "learning", "name": "Learning", "caption": "Grow", "icon": nil, "active": true, "version": float64(1), "subcategories": []any{}}
 	if !reflect.DeepEqual(cat, wantCat) {
 		t.Errorf("category = %v, want %v", cat, wantCat)
+	}
+	store.cat.Icon = "graduation-cap"
+	cat = asMap(t, serveAdmin(h, catalogManager, http.MethodPut, "/admin/categories/learning", `{"version": 1, "name": "Learning", "caption": "Grow", "icon": "graduation-cap"}`))
+	wantCat["icon"] = "graduation-cap"
+	if !reflect.DeepEqual(cat, wantCat) {
+		t.Errorf("category with an icon = %v, want %v", cat, wantCat)
 	}
 	sub := asMap(t, serveAdmin(h, catalogManager, http.MethodPut, "/admin/subcategories/courses", `{"version": 0, "name": "Courses"}`))
 	wantSub := map[string]any{"id": "courses", "categoryId": "learning", "name": "Courses", "active": true, "version": float64(1), "activities": []any{}}
@@ -490,6 +500,50 @@ func TestAdminActivityFieldsReachTheStore(t *testing.T) {
 	}
 }
 
+// A category's icon is optional. On a create, left out and null are both no icon. On an edit, left out keeps the
+// stored icon (KeepIcon), null clears it and a name sets it. The icon reaches the store as the body gave it, "" and a
+// name of the wrong form included: the store's rule refuses those (icon_invalid), as it does for every other field.
+func TestAdminCategoryIconReachesTheStore(t *testing.T) {
+	captureLogs(t) // a write logs its catalog_changed line
+	str := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name, method, path, body string
+		want                     catalog.CategoryFields
+	}{
+		{"create, left out", http.MethodPost, "/admin/categories", `{"name": "A", "caption": ""}`, catalog.CategoryFields{Name: "A"}},
+		{"create, null", http.MethodPost, "/admin/categories", `{"name": "A", "caption": "", "icon": null}`, catalog.CategoryFields{Name: "A"}},
+		{"create, a name", http.MethodPost, "/admin/categories", `{"name": "A", "caption": "", "icon": "graduation-cap"}`, catalog.CategoryFields{Name: "A", Icon: str("graduation-cap")}},
+		{"create, empty", http.MethodPost, "/admin/categories", `{"name": "A", "caption": "", "icon": ""}`, catalog.CategoryFields{Name: "A", Icon: str("")}},
+		{"create, bad form", http.MethodPost, "/admin/categories", `{"name": "A", "caption": "", "icon": " Heart "}`, catalog.CategoryFields{Name: "A", Icon: str(" Heart ")}},
+		{"edit, left out", http.MethodPut, "/admin/categories/learning", `{"version": 2, "name": "A", "caption": ""}`, catalog.CategoryFields{Name: "A", KeepIcon: true}},
+		{"edit, null", http.MethodPut, "/admin/categories/learning", `{"version": 2, "name": "A", "caption": "", "icon": null}`, catalog.CategoryFields{Name: "A"}},
+		{"edit, a name", http.MethodPut, "/admin/categories/learning", `{"version": 2, "name": "A", "caption": "", "icon": "users"}`, catalog.CategoryFields{Name: "A", Icon: str("users")}},
+		{"edit, empty", http.MethodPut, "/admin/categories/learning", `{"version": 2, "name": "A", "caption": "", "icon": ""}`, catalog.CategoryFields{Name: "A", Icon: str("")}},
+	} {
+		store := storeWithItems()
+		rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Errorf("%s: status %d %s", tc.name, rec.Code, rec.Body)
+			continue
+		}
+		if len(store.calls) != 1 || !reflect.DeepEqual(store.calls[0].cat, tc.want) {
+			t.Errorf("%s: the store was asked %+v, want %+v", tc.name, store.calls, tc.want)
+		}
+	}
+
+	// The store's refusal of an icon is 400 icon_invalid with its message, and nothing is logged.
+	logs := captureLogs(t)
+	store := storeWithItems()
+	store.err = &catalog.FieldError{Code: catalog.CodeIconInvalid, Message: "Choose an icon from the list, or none."}
+	rec := serveAdmin(NewAdminCatalogHandler(store), catalogManager, http.MethodPost, "/admin/categories", `{"name": "A", "caption": "", "icon": "Bad Icon"}`)
+	if got := decode[errorBody](t, rec); rec.Code != http.StatusBadRequest || got.ErrorCode != "icon_invalid" || got.Message != "Choose an icon from the list, or none." {
+		t.Errorf("a refused icon: %d %s, want 400 icon_invalid", rec.Code, rec.Body)
+	}
+	if out := logs.String(); out != "" {
+		t.Errorf("a refusal logged %q", out)
+	}
+}
+
 // Each field rule the store refuses is 400 with the rule's own code and message, wrapped or not; every other
 // refusal of the store is its status and code, with a fixed message that holds none of the request.
 func TestAdminCatalogErrorMapping(t *testing.T) {
@@ -502,6 +556,7 @@ func TestAdminCatalogErrorMapping(t *testing.T) {
 		{Code: catalog.CodeCoinsOutOfRange, Message: "Coins must be between 1 and 10000."},
 		{Code: catalog.CodeMaxPerYearOutOfRange, Message: "The yearly limit must be between 1 and 127, or none."},
 		{Code: catalog.CodeApproverNotAllowed, Message: "Choose who approves claims for this activity."},
+		{Code: catalog.CodeIconInvalid, Message: "Choose an icon from the list, or none."},
 	}
 	type want struct {
 		status int
@@ -597,6 +652,13 @@ func TestAdminCatalogBodyRefusals(t *testing.T) {
 		"update category, text version":            {"PUT", "/admin/categories/learning", `{"version": "1", "name": "x", "caption": ""}`},
 		"update category, fraction version":        {"PUT", "/admin/categories/learning", `{"version": 1.5, "name": "x", "caption": ""}`},
 		"update category, unknown field":           {"PUT", "/admin/categories/learning", `{"version": 1, "name": "x", "caption": "", "active": false}`},
+		"create category, icon a number":           {"POST", "/admin/categories", `{"name": "x", "caption": "", "icon": 7}`},
+		"create category, icon a list":             {"POST", "/admin/categories", `{"name": "x", "caption": "", "icon": ["heart"]}`},
+		"update category, icon a boolean":          {"PUT", "/admin/categories/learning", `{"version": 1, "name": "x", "caption": "", "icon": false}`},
+		"update category, icon an object":          {"PUT", "/admin/categories/learning", `{"version": 1, "name": "x", "caption": "", "icon": {}}`},
+		"create sub-category, an icon":             {"POST", "/admin/subcategories", `{"categoryId": "learning", "name": "x", "icon": "heart"}`},
+		"update sub-category, an icon":             {"PUT", "/admin/subcategories/courses", `{"version": 1, "name": "x", "icon": "heart"}`},
+		"update activity, an icon":                 {"PUT", "/admin/activities/fire-warden", `{"version": 1, "icon": "heart", ` + activityRequest[1:]},
 		"create sub-category, no parent":           {"POST", "/admin/subcategories", `{"name": "x"}`},
 		"create sub-category, bad parent":          {"POST", "/admin/subcategories", `{"categoryId": "Bad_Id", "name": "x"}`},
 		"create sub-category, unknown field":       {"POST", "/admin/subcategories", `{"categoryId": "learning", "name": "x", "caption": "c"}`},

@@ -62,3 +62,29 @@ func TestSeedFinishesADraftLeftByAnEarlierRun(t *testing.T) {
 		}
 	}
 }
+
+// The seed can't know HR's office ids, so its office has none. Picking the HR office of the same name links it, and
+// a later run doesn't add the office again under the name it had.
+func TestSeedOfficeIsLinkedByTheHRPick(t *testing.T) {
+	ctx := context.Background()
+	s := repository.New(testdb.Open(t))
+	if err := seed(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	seeded, err := s.Offices(ctx, false)
+	if err != nil || len(seeded) != 1 || seeded[0].HROfficeID != nil || seeded[0].Name != "Colombo office" {
+		t.Fatalf("seeded offices = %+v, %v; want Colombo office with no HR id", seeded, err)
+	}
+	picked, err := s.SelectHROffice(ctx, actor, repository.HROffice{ID: 7, Name: "Colombo Office", Country: "Sri Lanka",
+		Address: "Colombo, Sri Lanka"})
+	if err != nil || picked.ID != seeded[0].ID || picked.HROfficeID == nil || *picked.HROfficeID != 7 ||
+		picked.Hours != seeded[0].Hours || picked.Sort != seeded[0].Sort {
+		t.Fatalf("picked = %+v, %v; want the seeded office linked to HR office 7", picked, err)
+	}
+	if err := seed(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if all, err := s.Offices(ctx, false); err != nil || len(all) != 1 {
+		t.Fatalf("after another run = %+v, %v; want the one office", all, err)
+	}
+}

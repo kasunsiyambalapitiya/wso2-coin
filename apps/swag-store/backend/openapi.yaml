@@ -1234,9 +1234,26 @@ paths:
           "$ref": "#/components/responses/Error"
         "429":
           "$ref": "#/components/responses/Error"
+  /admin/hr-offices:
+    get:
+      summary: "HR's offices, each with the pickup office picked from it"
+      description: "Offices come from the HR Entity (companies { offices }). 503 hr_unavailable when HR can't be read."
+      responses:
+        "200":
+          description: "OK"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HROfficeList"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/Error"
   /admin/pickup-offices:
     get:
-      summary: "Every office, with the HR location mapping"
+      summary: "Every pickup office, open or closed"
       responses:
         "200":
           description: "OK"
@@ -1249,16 +1266,26 @@ paths:
         "403":
           "$ref": "#/components/responses/Error"
     post:
-      summary: "Create an office"
+      summary: "Make an HR office a pickup office, or refresh one from HR"
+      description: >-
+        Offices come only from the HR Entity, and a pick is idempotent: every success is 200 with the office, open.
+        The first pick adds the office with HR's name, country and address, collected at Reception, with no hours,
+        a 2-day lead time and sort 0. Picking an office that was picked before, open or closed, is the refresh from
+        HR: it opens the office and takes HR's current name, country and address, keeping its id, collection point,
+        hours, lead time and sort. When no office has this HR id but an office added by hand before offices came
+        from HR (hrOfficeId null) has the same name, in any case, the pick links that office the same way (the
+        oldest, if several match), so its orders and settings stay. Two picks of the same office at once both
+        return it. 400 when hrOfficeId is missing or not between 1 and 2147483647; 404 when the id isn't on HR's
+        office list; 503 hr_unavailable when HR can't be read.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              "$ref": "#/components/schemas/OfficeInput"
+              "$ref": "#/components/schemas/OfficeSelect"
       responses:
-        "201":
-          description: "Created"
+        "200":
+          description: "OK"
           content:
             application/json:
               schema:
@@ -1269,13 +1296,22 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "404":
+          "$ref": "#/components/responses/Error"
         "409":
           "$ref": "#/components/responses/Error"
         "429":
           "$ref": "#/components/responses/Error"
+        "503":
+          "$ref": "#/components/responses/Error"
   /admin/pickup-offices/{id}:
     patch:
-      summary: "Edit or deactivate an office (never deleted)"
+      summary: "Edit what HR doesn't supply, or open or close an office (never deleted)"
+      description: >-
+        Fulfilment Ops set the collection point (an empty one becomes Reception), the opening hours (empty hides the
+        Hours row in pickup emails), the lead time in days (0 to 60) and the sort order (lower first), and open or
+        close the office. Send any subset; strings are trimmed. The name, address and country come from HR: pick
+        the office again (POST /admin/pickup-offices) to refresh them, so any other field is a 400.
       parameters:
         - name: "id"
           in: "path"
@@ -1288,7 +1324,7 @@ paths:
         content:
           application/json:
             schema:
-              "$ref": "#/components/schemas/OfficeInput"
+              "$ref": "#/components/schemas/OfficePatch"
       responses:
         "200":
           description: "OK"
@@ -2548,6 +2584,13 @@ components:
         id:
           type: "string"
           format: "uuid"
+        hrOfficeId:
+          type: "integer"
+          format: "int64"
+          nullable: true
+          description: >-
+            The HR Entity office it was picked from; null for an office added by hand before offices came from HR,
+            until the HR office of the same name is picked and links it.
         name:
           type: "string"
         address:
@@ -2561,10 +2604,6 @@ components:
         leadTimeDays:
           type: "integer"
           format: "int64"
-        hrLocations:
-          type: "array"
-          items:
-            type: "string"
         active:
           type: "boolean"
         sort:
@@ -2577,29 +2616,70 @@ components:
           type: "array"
           items:
             "$ref": "#/components/schemas/AdminOffice"
-    OfficeInput:
+    OfficeSelect:
       type: "object"
       properties:
-        name:
-          type: "string"
-        address:
-          type: "string"
-        country:
-          type: "string"
+        hrOfficeId:
+          type: "integer"
+          format: "int64"
+          minimum: 1
+          maximum: 2147483647
+      required:
+        - "hrOfficeId"
+      additionalProperties: false
+    OfficePatch:
+      type: "object"
+      properties:
         collectionPoint:
           type: "string"
+          maxLength: 200
+          description: "Where in the office orders are handed over. Empty becomes Reception."
         hours:
           type: "string"
+          maxLength: 200
+          description: "Opening hours for pickup, free text. Empty means none are shown."
         leadTimeDays:
           type: "integer"
           format: "int64"
-        hrLocations:
-          type: "array"
-          items:
-            type: "string"
-        active:
-          type: "boolean"
+          minimum: 0
+          maximum: 60
+          description: "Working days from payment to ready for pickup, shown in the quote and the order email."
         sort:
           type: "integer"
           format: "int64"
+          minimum: -2147483648
+          maximum: 2147483647
+          description: "Order in the shopper's office list, lower first, then by name."
+        active:
+          type: "boolean"
+          description: "False closes the office: shoppers no longer see or pick it. True opens it again."
       additionalProperties: false
+    HROffice:
+      type: "object"
+      properties:
+        hrOfficeId:
+          type: "integer"
+          format: "int64"
+        name:
+          type: "string"
+        country:
+          type: "string"
+        addresses:
+          type: "array"
+          items:
+            type: "string"
+        pickupOfficeId:
+          type: "string"
+          format: "uuid"
+          nullable: true
+          description: "The pickup office picked from it, or null."
+        active:
+          type: "boolean"
+          description: "True while that pickup office is open for pickup."
+    HROfficeList:
+      type: "object"
+      properties:
+        items:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/HROffice"

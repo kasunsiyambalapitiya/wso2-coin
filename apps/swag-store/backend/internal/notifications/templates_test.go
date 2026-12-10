@@ -26,7 +26,7 @@ import (
 // colombo is a fixed +05:30 zone, so the tests need no tzdata.
 var colombo = time.FixedZone("Colombo", 5*3600+1800)
 
-var testCommon = Common{StoreURL: "https://one.example/", ContactEmail: "swag@wso2.com", Timezone: colombo}
+var testCommon = Common{StoreURL: "https://one.example/", ContactEmail: "swag@example.com", Timezone: colombo}
 
 // 20:00 UTC on 10 Nov is 01:30 on 11 Nov in Colombo.
 const orderJSON = `{
@@ -103,6 +103,24 @@ func TestRenderReadyForPickupEmail(t *testing.T) {
 	assertContains(t, r.HTML, "ready for pickup", "Colombo Trace", "Reception, Level 3", "Mon-Fri 9:00-17:00", orderLink)
 }
 
+// An office picked from HR has no hours until Fulfilment Ops set them: the pickup emails then leave the row out
+// instead of printing an empty one.
+func TestPickupDetailsLeaveOutEmptyHours(t *testing.T) {
+	for _, name := range []string{TemplateReadyForPickup, TemplatePickupReminder} {
+		if r := mustRender(t, name, orderJSON); !strings.Contains(r.HTML, ">Hours</td>") {
+			t.Errorf("%s: no Hours row with hours set", name)
+		}
+		for _, hours := range []string{"", "  "} {
+			noHours := strings.Replace(orderJSON, `"hours": "Mon-Fri 9:00-17:00"`, `"hours": "`+hours+`"`, 1)
+			r := mustRender(t, name, noHours)
+			if strings.Contains(r.HTML, ">Hours</td>") {
+				t.Errorf("%s: Hours row printed for hours %q", name, hours)
+			}
+			assertContains(t, r.HTML, ">Office</td>", "Colombo Trace", ">Collect from</td>", "Reception, Level 3")
+		}
+	}
+}
+
 func TestRenderPickupReminderEmail(t *testing.T) {
 	r := mustRender(t, TemplatePickupReminder, orderJSON)
 	if !strings.HasPrefix(r.Subject, "Reminder:") || !strings.Contains(r.Subject, "SS-10482") {
@@ -160,7 +178,7 @@ func TestEveryEmail(t *testing.T) {
 				t.Errorf("html starts with %.40q, want the doctype", h)
 			}
 			assertContains(t, h, wso2LogoURL, `href="https://one.example/store"`,
-				"Something wrong? Contact", `href="mailto:swag@wso2.com"`)
+				"Something wrong? Contact", `href="mailto:swag@example.com"`)
 			if strings.Contains(h, "<!-- [") {
 				t.Error("an unfilled placeholder is left")
 			}

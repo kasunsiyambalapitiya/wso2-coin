@@ -53,7 +53,7 @@ func sampleTree() []repository.CategoryTree {
 	tenure := act("tenure-3-months", 3, catalog.ApproverAutomatic)
 	tenure.LimitText = "Once"
 	return []repository.CategoryTree{
-		{ID: "learning", Name: "Learning", Caption: "Certifications, hackathons", Subcategories: []repository.SubcategoryTree{
+		{ID: "learning", Name: "Learning", Caption: "Certifications, hackathons", Icon: "graduation-cap", Subcategories: []repository.SubcategoryTree{
 			{ID: "certifications", Name: "Certifications", Activities: []repository.Activity{act("external-certification", 10, catalog.ApproverLead)}},
 			{ID: "hackathons", Name: "Hackathons", Activities: []repository.Activity{hack}},
 		}},
@@ -75,9 +75,10 @@ type catalogBody struct {
 	LaunchDate      string `json:"launchDate"`
 	ClaimWindowDays int    `json:"claimWindowDays"`
 	Categories      []struct {
-		ID            string `json:"id"`
-		Name          string `json:"name"`
-		Caption       string `json:"caption"`
+		ID            string  `json:"id"`
+		Name          string  `json:"name"`
+		Caption       string  `json:"caption"`
+		Icon          *string `json:"icon"`
 		Subcategories []struct {
 			ID         string `json:"id"`
 			Name       string `json:"name"`
@@ -116,6 +117,9 @@ func TestCatalogResponse(t *testing.T) {
 	}
 	if len(body.Categories) != 4 || body.Categories[0].ID != "learning" || body.Categories[0].Caption != "Certifications, hackathons" {
 		t.Fatalf("categories = %+v", body.Categories)
+	}
+	if icon := body.Categories[0].Icon; icon == nil || *icon != "graduation-cap" {
+		t.Errorf("learning icon = %v, want graduation-cap", icon)
 	}
 	if n := len(body.Categories[0].Subcategories); n != 2 || body.Categories[0].Subcategories[1].Name != "Hackathons" {
 		t.Fatalf("learning sub-categories = %+v", body.Categories[0].Subcategories)
@@ -179,6 +183,13 @@ func TestCatalogNullFields(t *testing.T) {
 	raw := decode[map[string]any](t, rec)
 	if raw["claimWindowDays"] != float64(0) {
 		t.Errorf("claimWindowDays = %v, want 0", raw["claimWindowDays"])
+	}
+	// A category with no icon: null. One with an icon: its name.
+	for i, want := range []any{"graduation-cap", nil, nil, nil} {
+		cat := raw["categories"].([]any)[i].(map[string]any)
+		if v, present := cat["icon"]; !present || v != want {
+			t.Errorf("category %v icon = %v (present %v), want %v", cat["id"], v, present, want)
+		}
 	}
 	first := raw["categories"].([]any)[0].(map[string]any)["subcategories"].([]any)[0].(map[string]any)["activities"].([]any)[0].(map[string]any)
 	for _, k := range []string{"maxPerYear", "eventGroup", "limitText", "hint"} {

@@ -52,11 +52,12 @@ type SubcategoryTree struct {
 	Activities []Activity
 }
 
-// CategoryTree is a category with its sub-categories.
+// CategoryTree is a category with its sub-categories. Icon is "" for none.
 type CategoryTree struct {
 	ID            string
 	Name          string
 	Caption       string
+	Icon          string
 	Subcategories []SubcategoryTree
 }
 
@@ -85,7 +86,7 @@ func (s *Store) Catalog(ctx context.Context) ([]CategoryTree, error) {
 	tree := []CategoryTree{}
 	for _, r := range rows {
 		if n := len(tree); n == 0 || tree[n-1].ID != r.CategoryID {
-			tree = append(tree, CategoryTree{ID: r.CategoryID, Name: r.CategoryName, Caption: r.CategoryCaption})
+			tree = append(tree, CategoryTree{ID: r.CategoryID, Name: r.CategoryName, Caption: r.CategoryCaption, Icon: r.CategoryIcon.String})
 		}
 		c := &tree[len(tree)-1]
 		if n := len(c.Subcategories); n == 0 || c.Subcategories[n-1].ID != r.SubcategoryID {

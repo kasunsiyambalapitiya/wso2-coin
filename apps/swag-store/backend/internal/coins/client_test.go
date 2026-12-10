@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/apierror"
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/httpsec/httpsectest"
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/reqctx"
 )
 
@@ -310,5 +311,45 @@ func TestNewClientDefaultTimeout(t *testing.T) {
 	}
 	if got := NewClient(Config{Timeout: 7 * time.Second}).http.Timeout; got != 7*time.Second {
 		t.Errorf("configured client timeout = %v, want 7s", got)
+	}
+}
+
+// A call waits for the token only while its own context lasts: a call that is cancelled (a request that went away, a
+// job run at a shutdown) stops waiting for a stalled token endpoint at once, where the token source's own context
+// (Background) kept it waiting for the token call's whole timeout. transaction-service is never called without a token.
+func TestCoinsTokenWaitStopsWhenTheCallIsCancelled(t *testing.T) {
+	tokens := httpsectest.HangingTokenEndpoint(t)
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("transaction-service was called without a token")
+	}))
+	defer svc.Close()
+	c := NewClient(Config{BaseURL: svc.URL, TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s", Timeout: time.Minute})
+
+	ctx, cancel := context.WithCancel(userCtx())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	begun := time.Now()
+	ws, err := c.Wallets(ctx)
+	if !errors.Is(err, context.Canceled) || ws != nil {
+		t.Fatalf("Wallets = %+v, %v; want it to wrap context.Canceled", ws, err)
+	}
+	if took := time.Since(begun); took > 2*time.Second {
+		t.Fatalf("the call took %v after its context was cancelled, want it to stop at once (the token call's timeout is %v)", took, tokenFetchTimeout)
+	}
+	if got := tokens.Calls.Load(); got != 1 {
+		t.Errorf("token endpoint calls = %d, want the one the call started", got)
+	}
+}
+
+// A call's wait for a stalled token fetch is bounded by the client's timeout too, where it is shorter than the token
+// call's own: the timeout covers the whole call, its wait for the token included.
+func TestCoinsTokenWaitIsBoundedByTheClientTimeout(t *testing.T) {
+	tokens := httpsectest.HangingTokenEndpoint(t)
+	c := NewClient(Config{BaseURL: "http://127.0.0.1:1", TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s", Timeout: 200 * time.Millisecond})
+	begun := time.Now()
+	if _, err := c.Wallets(userCtx()); err == nil {
+		t.Fatal("a call with no token was accepted")
+	}
+	if took := time.Since(begun); took > 2*time.Second {
+		t.Fatalf("the call took %v, want it cut off by the 200ms client timeout, not the token call's %v", took, tokenFetchTimeout)
 	}
 }

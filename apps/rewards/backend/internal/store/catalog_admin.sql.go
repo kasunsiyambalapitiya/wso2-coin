@@ -69,13 +69,17 @@ func (q *Queries) AdminListActivities(ctx context.Context) ([]AdminListActivitie
 const adminListCategories = `-- name: AdminListCategories :many
 
 
-SELECT id, name, caption, active FROM rw_categories ORDER BY sort_order, id
+SELECT c.id, c.name, c.caption, ci.icon, c.active
+FROM rw_categories c
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
+ORDER BY c.sort_order, c.id
 `
 
 type AdminListCategoriesRow struct {
 	ID      string
 	Name    string
 	Caption string
+	Icon    sql.NullString
 	Active  bool
 }
 
@@ -99,7 +103,7 @@ type AdminListCategoriesRow struct {
 // skips a step it has no use for (catalog_admin_lock.go): the database's category lock (a MySQL user lock, not a row;
 // for a write to the set of categories), then the parent's row, then the siblings (a move locks them all), then the
 // item's own row. Then it counts the item's audit rows (its version), writes and audits.
-// Every category, retired ones too, in shelf order.
+// Every category, retired ones too, in shelf order, with its icon (NULL for none: no rw_category_icons row).
 func (q *Queries) AdminListCategories(ctx context.Context) ([]AdminListCategoriesRow, error) {
 	rows, err := q.db.QueryContext(ctx, adminListCategories)
 	if err != nil {
@@ -113,6 +117,7 @@ func (q *Queries) AdminListCategories(ctx context.Context) ([]AdminListCategorie
 			&i.ID,
 			&i.Name,
 			&i.Caption,
+			&i.Icon,
 			&i.Active,
 		); err != nil {
 			return nil, err
@@ -283,8 +288,20 @@ DELETE FROM rw_categories WHERE id = ?
 `
 
 // Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+// Its icon row, if any, goes with it (fk_category_icons_category is ON DELETE CASCADE).
 func (q *Queries) DeleteCategory(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, deleteCategory, id)
+	return err
+}
+
+const deleteCategoryIcon = `-- name: DeleteCategoryIcon :exec
+DELETE FROM rw_category_icons WHERE category_id = ?
+`
+
+// Takes a category's icon away (no row is no icon): an edit with icon null. Only under the category's row lock. A
+// category's delete needs no call: fk_category_icons_category cascades.
+func (q *Queries) DeleteCategoryIcon(ctx context.Context, categoryID string) error {
+	_, err := q.db.ExecContext(ctx, deleteCategoryIcon, categoryID)
 	return err
 }
 
@@ -605,18 +622,36 @@ func (q *Queries) LockActivityOrder(ctx context.Context, subcategoryID string) (
 }
 
 const lockCategory = `-- name: LockCategory :one
-SELECT id, name, caption, sort_order, active FROM rw_categories WHERE id = ? FOR UPDATE
+SELECT c.id, c.name, c.caption, c.sort_order, c.active, ci.icon
+FROM rw_categories c
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
+WHERE c.id = ?
+FOR UPDATE OF c
 `
 
-func (q *Queries) LockCategory(ctx context.Context, id string) (Category, error) {
+type LockCategoryRow struct {
+	ID        string
+	Name      string
+	Caption   string
+	SortOrder int32
+	Active    bool
+	Icon      sql.NullString
+}
+
+// The category's row, locked, with its icon (NULL for none). Only the category's row is locked (OF c), so the service
+// needs no UPDATE or DELETE on rw_category_icons for a write that does not change an icon. The icon is a plain read,
+// made once the row lock is held (READ COMMITTED), and it stays as read until commit: every write of an icon row holds
+// the category's row lock first.
+func (q *Queries) LockCategory(ctx context.Context, id string) (LockCategoryRow, error) {
 	row := q.db.QueryRowContext(ctx, lockCategory, id)
-	var i Category
+	var i LockCategoryRow
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
 		&i.Caption,
 		&i.SortOrder,
 		&i.Active,
+		&i.Icon,
 	)
 	return i, err
 }
@@ -780,6 +815,23 @@ type SetCategoryActiveParams struct {
 
 func (q *Queries) SetCategoryActive(ctx context.Context, arg SetCategoryActiveParams) error {
 	_, err := q.db.ExecContext(ctx, setCategoryActive, arg.Active, arg.ID)
+	return err
+}
+
+const setCategoryIcon = `-- name: SetCategoryIcon :exec
+INSERT INTO rw_category_icons (category_id, icon) VALUES (?, ?)
+ON DUPLICATE KEY UPDATE icon = ?
+`
+
+type SetCategoryIconParams struct {
+	CategoryID string
+	Icon       string
+}
+
+// Gives a category its icon, or another one: the category's one row, made or replaced. Only under the category's row
+// lock (a create holds its new row). The value is named once and repeated by name, as in UpsertCategory.
+func (q *Queries) SetCategoryIcon(ctx context.Context, arg SetCategoryIconParams) error {
+	_, err := q.db.ExecContext(ctx, setCategoryIcon, arg.CategoryID, arg.Icon, arg.Icon)
 	return err
 }
 

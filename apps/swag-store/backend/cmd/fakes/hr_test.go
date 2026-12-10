@@ -18,6 +18,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -27,10 +28,12 @@ type employeeJSON struct {
 	LastName       string `json:"lastName"`
 	EmployeeStatus string `json:"employeeStatus"`
 	Location       string `json:"location"`
+	OfficeID       int    `json:"officeId"`
 }
 
+// employeeQuery is the store's cached employee query (internal/hr), office id included.
 const employeeQuery = `query employee($email: String!) {
-  employee(email: $email) { workEmail firstName lastName employeeStatus location } }`
+  employee(email: $email) { workEmail firstName lastName employeeStatus officeId } }`
 
 func lookup(t *testing.T, email string) *employeeJSON {
 	t.Helper()
@@ -57,14 +60,43 @@ func TestHRStatusRules(t *testing.T) {
 		"Leaver.Upper@WSO2.com": "Marked leaver",
 	} {
 		e := lookup(t, email)
-		if e == nil || e.EmployeeStatus != want || e.Location != "Colombo" {
-			t.Errorf("%s = %+v, want status %q in Colombo", email, e, want)
+		if e == nil || e.EmployeeStatus != want || e.OfficeID != colomboOfficeID {
+			t.Errorf("%s = %+v, want status %q at the Colombo office", email, e, want)
 		}
 	}
 	for _, email := range []string{"someone@example.com", "jane@wso2.com.evil.io", "@wso2.com", ""} {
 		if e := lookup(t, email); e != nil {
 			t.Errorf("%q = %+v, want null", email, e)
 		}
+	}
+}
+
+func TestHROffices(t *testing.T) {
+	srv := newTestServer(t)
+	status, body := call(t, srv, http.MethodPost, "/graphql",
+		map[string]any{"query": "query offices { companies { offices { id office location workingLocations } } }"}, "")
+	if status != http.StatusOK {
+		t.Fatalf("graphql = %d %s", status, body)
+	}
+	companies := decode[struct {
+		Data struct {
+			Companies []struct {
+				Offices []office `json:"offices"`
+			} `json:"companies"`
+		} `json:"data"`
+	}](t, body).Data.Companies
+	var colombo *office
+	for _, c := range companies {
+		for i := range c.Offices {
+			if c.Offices[i].ID == colomboOfficeID {
+				colombo = &c.Offices[i]
+			}
+		}
+	}
+	// The seed's "Colombo office" is linked by name when this office is picked, so the names must match in any case.
+	if colombo == nil || !strings.EqualFold(colombo.Office, "Colombo office") || colombo.Location != "Sri Lanka" ||
+		len(colombo.WorkingLocations) != 1 {
+		t.Fatalf("Colombo office = %+v in %s", colombo, body)
 	}
 }
 

@@ -27,23 +27,32 @@ import (
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/store"
 )
 
-// outboxLease is how long a claimed email stays invisible to the next run.
-const outboxLease = 5 * time.Minute
+// OutboxLease is how long a claimed email stays invisible to the next run.
+const OutboxLease = 5 * time.Minute
 
-// OutboxEmail is one queued email.
+// OutboxEmail is one queued email, as the sender job gets it. Attempts is how many were made before this claim (the
+// claim itself counts one more in the row). LeasedUntil is the end of the lease the claim took on the row, the same
+// for the whole batch: the hand-back of a row the run never tried (ReleaseEmails) names it.
 type OutboxEmail struct {
-	ID       int64
-	Template string
-	To       string
-	Payload  []byte
-	Attempts int
+	ID          int64
+	Template    string
+	To          string
+	Payload     []byte
+	Attempts    int
+	LeasedUntil time.Time
 }
 
 // ClaimDueEmails takes up to 20 due rows with SKIP LOCKED and leases them for
-// five minutes, so sending happens outside the transaction.
+// OutboxLease (five minutes), so sending happens outside the transaction. The
+// lease counts one attempt and moves next_attempt_at, so a replica that dies
+// mid-send leaves a row that comes due again; a run that stops before it has
+// tried a row gives that attempt back (ReleaseEmails).
 func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	var out []OutboxEmail
 	now := s.now().UTC()
+	// The column keeps microseconds, so the lease is cut to them here: the value the hand-back compares with is then
+	// the value the row holds, to the digit.
+	leasedUntil := now.Add(OutboxLease).Truncate(time.Microsecond)
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		out = nil // a deadlock retry starts the claim again
 		rows, err := q.DueEmails(ctx, now)
@@ -51,10 +60,11 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 			return err
 		}
 		for _, r := range rows {
-			if _, err := s.leaseEmail(ctx, q, r.ID, now.Add(outboxLease)); err != nil {
+			if _, err := s.leaseEmail(ctx, q, r.ID, leasedUntil); err != nil {
 				return err
 			}
-			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts)})
+			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson, Attempts: int(r.Attempts),
+				LeasedUntil: leasedUntil})
 		}
 		return nil
 	})
@@ -66,19 +76,38 @@ func (s *Store) leaseEmail(ctx context.Context, q *store.Queries, id int64, unti
 	return err == nil, err
 }
 
-// EmailSent marks a row sent.
+// ReleaseEmails hands back rows that ClaimDueEmails leased and the run never tried, because it stopped before the
+// lease ended: it returns the attempt the lease counted and makes the rows due now, so the retry budget counts
+// real sends only and a service that hangs cannot fail emails that were never sent. leasedUntil is the lease the run
+// took (OutboxEmail.LeasedUntil). It touches only a PENDING row that has an attempt to return (a row settled
+// meanwhile stays settled) and that still holds that lease: a run that resumes after its lease ran out, when another
+// run has claimed the row and holds its own lease or has set a backoff, changes nothing. It does nothing for no ids.
+func (s *Store) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids, LeasedUntil: leasedUntil.UTC()})
+}
+
+// The outcomes of a send. A replica whose lease ran out can still finish a send, so each one decides what a late
+// outcome may change. The retry and the failure change a PENDING row only while it still holds the lease the run
+// took (leasedUntil, the claim's OutboxEmail.LeasedUntil), like the hand-back: a run that comes back late cannot
+// write its retry or failure over a row another run has claimed since. The mark of a delivered email takes no
+// lease: it lands on a PENDING or a FAILED row, so a late send that went through replaces a failure another run
+// wrote, but it never moves a SENT row.
+
+// EmailSent marks a row sent: one that is PENDING, or FAILED by a run that did not know this send went through.
 func (s *Store) EmailSent(ctx context.Context, id int64) error { return s.q.MarkEmailSent(ctx, id) }
 
 // EmailRetry schedules the next attempt. The lease already counted one attempt.
-func (s *Store) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE swag_notification_outbox SET next_attempt_at = ?, last_error = ? WHERE id = ?`,
-		next.UTC(), truncate(reason, 256), id)
-	return err
+func (s *Store) EmailRetry(ctx context.Context, id int64, leasedUntil, next time.Time, reason string) error {
+	return s.q.ScheduleEmailRetry(ctx, store.ScheduleEmailRetryParams{NextAttemptAt: next.UTC(), LastError: nullStr(truncate(reason, 256)), ID: id,
+		LeasedUntil: leasedUntil.UTC()})
 }
 
 // EmailFailed gives up on a row.
-func (s *Store) EmailFailed(ctx context.Context, id int64, reason string) error {
-	return s.q.MarkEmailFailed(ctx, store.MarkEmailFailedParams{LastError: nullStr(truncate(reason, 256)), ID: id})
+func (s *Store) EmailFailed(ctx context.Context, id int64, leasedUntil time.Time, reason string) error {
+	return s.q.MarkEmailFailed(ctx, store.MarkEmailFailedParams{LastError: nullStr(truncate(reason, 256)), ID: id, LeasedUntil: leasedUntil.UTC()})
 }
 
 // truncate cuts s to at most n bytes without splitting a UTF-8 character,

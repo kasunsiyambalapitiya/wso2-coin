@@ -356,6 +356,11 @@ type Category struct {
 	Active    bool
 }
 
+type CategoryIcon struct {
+	CategoryID string
+	Icon       string
+}
+
 type Claim struct {
 	ID                string
 	Seq               uint64

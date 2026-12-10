@@ -18,17 +18,25 @@ package notifications
 
 import (
 	"context"
+	"html"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 )
 
 // WithDebugRedirect returns s unchanged when debug holds no address. Otherwise
 // it returns debug mail mode (EMAIL_DEBUG_RECIPIENTS): every email goes only
-// to the debug addresses, Cc and Bcc are dropped, the subject gets "[Test
-// copy] " in front, and the body gets a notice at the top naming whom it was
-// meant for. Set it in every non-production environment so real data can be
-// exercised without reaching real people.
+// to the debug addresses, Cc and Bcc are dropped, the Reply-To is replaced by
+// the debug addresses (a reply to a test copy must not reach the real
+// contact), the "Something wrong? Contact" line of the body names the debug
+// addresses too, the subject gets "[Test copy] " in front, and the body gets a
+// notice at the top naming whom it was meant for and the Reply-To and contact
+// it had. Set it in every non-production environment so real data can be
+// exercised without reaching real people. The server's config refuses an
+// EMAIL_DEBUG_RECIPIENTS that is set but lists no address, or an entry that is
+// not one, so from there debug holds no address only when the variable is
+// unset: production, where the start warns that emails go to real people.
 func WithDebugRedirect(s Sender, debug []string) Sender {
 	d := cleanAddresses(debug)
 	if len(d) == 0 {
@@ -47,8 +55,29 @@ func (r *redirected) SendEmail(ctx context.Context, to, cc, bcc, replyTo []strin
 	// notice and out of the logs.
 	slog.InfoContext(ctx, "email redirected",
 		"originalRecipients", len(to)+len(cc)+len(bcc), "debugRecipients", len(r.debug))
-	return r.inner.SendEmail(ctx, slices.Clone(r.debug), nil, nil, replyTo,
-		"[Test copy] "+subject, withTestCopyNotice(htmlBody, to, cc, bcc), attachments)
+	body, contact := pointContactAt(htmlBody, r.debug)
+	return r.inner.SendEmail(ctx, slices.Clone(r.debug), nil, nil, slices.Clone(r.debug),
+		"[Test copy] "+subject, withTestCopyNotice(body, to, cc, bcc, replyTo, contact), attachments)
+}
+
+// contactLineRE finds the "Something wrong? Contact" sentence of layout.html
+// once its address is filled in, and captures the address as the layout's
+// href holds it (HTML-escaped). The redirect's test renders every real email
+// through it, so a change to the layout that it no longer matches fails there.
+var contactLineRE = regexp.MustCompile(`Something wrong\? Contact <a href="mailto:([^"]*)" style="color:#ff7300;">[^<]*</a>\.`)
+
+// pointContactAt replaces the contact sentence of an email body, when it has
+// one, by one naming addrs, as a link and a list. It returns the body and the
+// address the sentence named (as plain text), or "" when the body has no such
+// sentence, which is then returned as it is.
+func pointContactAt(htmlBody string, addrs []string) (body, original string) {
+	m := contactLineRE.FindStringSubmatch(htmlBody)
+	if m == nil {
+		return htmlBody, ""
+	}
+	line := `Something wrong? Contact <a href="mailto:` + escapeHTML(strings.Join(addrs, ",")) +
+		`" style="color:#ff7300;">` + escapeHTML(strings.Join(addrs, ", ")) + `</a>.`
+	return contactLineRE.ReplaceAllLiteralString(htmlBody, line), html.UnescapeString(m[1])
 }
 
 // cleanAddresses trims the addresses and drops blanks, so a trailing comma in
@@ -64,15 +93,19 @@ func cleanAddresses(in []string) []string {
 }
 
 // withTestCopyNotice puts the notice just inside <body> when there is one, so
-// a full document keeps its head, and at the very start otherwise.
-func withTestCopyNotice(htmlBody string, to, cc, bcc []string) string {
+// a full document keeps its head, and at the very start otherwise. It names
+// the original Reply-To, when there was one, and the original contact, when
+// the body had one, since a reply and the contact line now go to the debug
+// addresses. An address that is both is named once. Every address in it is
+// written as text that mail clients do not link (unlinked).
+func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact string) string {
 	var parts []string
 	for _, l := range []struct {
 		label string
 		addrs []string
 	}{{"To", to}, {"Cc", cc}, {"Bcc", bcc}} {
 		if len(l.addrs) > 0 {
-			parts = append(parts, l.label+": "+strings.Join(l.addrs, ", "))
+			parts = append(parts, l.label+": "+unlinked(l.addrs...))
 		}
 	}
 	intended := "nobody"
@@ -82,7 +115,23 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc []string) string {
 	notice := `<p style="margin:0; padding:12px 16px; background-color:#fff4e5; color:#7a4100; ` +
 		`font-family:Arial, Helvetica, sans-serif; font-size:13px; line-height:18px;">` +
 		`<b>[Test copy]</b> Debug mail mode is on, so this email was not sent to its real recipients. ` +
-		`It was meant for ` + escapeHTML(intended) + `.</p>` + "\n"
+		`It was meant for ` + intended + `.`
+	switch {
+	case contact != "" && len(replyTo) == 1 && strings.EqualFold(replyTo[0], contact):
+		// One address in both places: name it once, as the Reply-To spelled it.
+		notice += ` Original Reply-To and contact: ` + unlinked(replyTo[0]) +
+			` (a reply goes to the debug addresses instead, and the contact line names them).`
+	default:
+		if len(replyTo) > 0 {
+			notice += ` Original Reply-To: ` + unlinked(replyTo...) +
+				` (a reply goes to the debug addresses instead).`
+		}
+		if contact != "" {
+			notice += ` Original contact: ` + unlinked(contact) +
+				` (the contact line names the debug addresses instead).`
+		}
+	}
+	notice += "</p>\n"
 	if i := strings.Index(strings.ToLower(htmlBody), "<body"); i >= 0 {
 		if j := strings.Index(htmlBody[i:], ">"); j >= 0 {
 			at := i + j + 1
@@ -90,4 +139,21 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc []string) string {
 		}
 	}
 	return notice + htmlBody
+}
+
+// unlinked writes addrs, comma-separated, as HTML text that mail clients do not
+// turn into mailto links: each address is escaped (escapeHTML), and a
+// zero-width space (&#8203;) follows its "@". Gmail, Outlook and Apple Mail link
+// a bare address in an HTML body, which would put the real recipient or store
+// contact one click away from a test copy. The zero-width space changes the text
+// itself, so it no longer reads as an address to a linker that scans the
+// rendered text (Apple's data detectors) as well as to one that scans the HTML;
+// wrapping the "@" in a <span> only splits the markup, and the rendered text
+// still holds the whole address. A reader sees the address unchanged.
+func unlinked(addrs ...string) string {
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = strings.ReplaceAll(escapeHTML(a), "@", "@&#8203;")
+	}
+	return strings.Join(out, ", ")
 }

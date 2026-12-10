@@ -51,7 +51,7 @@ func TestMigrationsApplyOnEmptyDB(t *testing.T) {
 	}
 	tables := []string{"rw_categories", "rw_subcategories", "rw_activities", "rw_claims", "rw_claim_links",
 		"rw_claim_events", "rw_claim_quota", "rw_claim_event_keys", "rw_evidence_files", "rw_job_state", "rw_install",
-		"rw_email_outbox", "rw_catalog_audit", "rw_payments", "rw_applied_migrations"}
+		"rw_email_outbox", "rw_catalog_audit", "rw_payments", "rw_category_icons", "rw_applied_migrations"}
 	for _, name := range tables {
 		engine := scalar[string](t, db, `SELECT engine FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, name)
 		collation := scalar[string](t, db, `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, name)

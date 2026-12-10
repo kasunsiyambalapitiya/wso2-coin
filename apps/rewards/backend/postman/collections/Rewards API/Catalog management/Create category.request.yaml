@@ -1,5 +1,5 @@
 $kind: http-request
-description: 'Adds a category at the end of the shelf: 201, id the slug of its name, active, at version 1, no sub-categories. Saves adminCategoryId and its version. The sub-categories and activities the next requests make go under it.'
+description: 'Adds a category at the end of the shelf, with an icon: 201, id the slug of its name, the icon, active, at version 1, no sub-categories. Saves adminCategoryId and its version. The sub-categories and activities the next requests make go under it.'
 method: POST
 url: '{{baseUrl}}/admin/categories'
 headers:
@@ -10,7 +10,8 @@ body:
   content: |-
     {
       "name": "Postman category {{adminSuffix}}",
-      "caption": "Made by the Postman run"
+      "caption": "Made by the Postman run",
+      "icon": "graduation-cap"
     }
 scripts:
 - type: afterResponse
@@ -25,6 +26,7 @@ scripts:
         pm.expect(c.id).to.equal('postman-category-' + pm.collectionVariables.get('adminSuffix'));
         pm.expect(c.name).to.equal('Postman category ' + pm.collectionVariables.get('adminSuffix'));
         pm.expect(c.caption).to.equal('Made by the Postman run');
+        pm.expect(c.icon).to.equal('graduation-cap');
         pm.expect(c.active).to.equal(true);
         pm.expect(c.version).to.equal(1);
         pm.expect(c.subcategories).to.eql([]);

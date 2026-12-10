@@ -17,7 +17,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
                        handler ──► checkout ──► coins (transaction-service: wallets, payments, ledger)
                           │           │
                           │           └──► repository ──► MySQL (sqlc in internal/store)
-                          └──► hr (HR Entity GraphQL, 1 h cache)
+                          └──► hr (HR Entity GraphQL: employee status and office, 1 h cache; office list)
 jobs (GET_LOCK per job): outbox → notifications (email-service), payment reconciler, treasury check
 and reconcile, pickup reminders, uncollected flag, stats, low-stock digest, photo cleanup
 ```
@@ -26,7 +26,7 @@ and reconcile, pickup reminders, uncollected flag, stats, low-stock digest, phot
 |---|---|
 | `cmd/server` | Composition root: config, DB, clients, handlers, route table, jobs, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them |
-| `cmd/seed` | The 7 launch rewards and the pickup offices (idempotent) |
+| `cmd/seed` | The 7 launch rewards and the pickup office, with no HR office id (idempotent) |
 | `cmd/fakes` | Local fakes of transaction-service, HR entity, email-service and a token endpoint |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | One file per resource, the access guard, request/response helpers |
@@ -47,6 +47,37 @@ transaction-service accepts any payee, so the store guarantees it (spec §8.7):
   `/health/dependencies` → `treasury`).
 - An order confirms only when the reply's `toAddress`, `amount` and `reference` match. Otherwise it fails
   with `attention_reason = payment_mismatch`.
+
+### Email outbox
+
+Emails are queued in `swag_notification_outbox` in the same transaction as the change that causes them. The
+`outbox` job (every 15 s, under its job lock) claims up to 20 due rows, leases them for 5 minutes, and sends
+them one at a time.
+
+- **At-least-once.** A row is marked `SENT` after its send. A replica that dies between the send and the
+  mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
+  email arrives twice; one is never lost without a trace (a `FAILED` row keeps its reason).
+- **Shutdown.** On SIGTERM the jobs stop starting runs and the runs in progress finish. If they outlast the
+  15 s shutdown deadline, they are cancelled and the process waits up to 11 s more, so both writes a
+  cancelled run can still make land before the database is closed: the outcome of a send (the mark of a
+  delivered email, or the retry or failure of one that failed) and, right after it, the hand-back of the rows
+  it did not try (each on its own context, 5 s limit). That is 26 s in all, inside the 30 s a pod is given.
+- **Retries.** The claim counts a try for every row it leases. A failed send is retried after 1 min, 5 min,
+  30 min, 2 h and 12 h; the sixth failure is final. No send starts in the last minute of the lease: the rows
+  the run did not reach are handed back at once with the try the lease counted, so a slow or hung
+  email-service cannot spend the tries of emails that were never sent. A send that the shutdown cut off before
+  the email-service answered is not a try either: it is handed back with the rows after it, and no retry is
+  written for it. A send the email-service answered with an error keeps its retry or failure, even when the
+  shutdown came at the same moment. A store error ends the run the same way: the rows it had not tried are
+  handed back, with their tries as they were, and the error is still the run's. A send takes at
+  most 30 s: the email client's timeout is `UPSTREAM_TIMEOUT` but never more than 30 s, which keeps it inside
+  that last minute whatever `UPSTREAM_TIMEOUT` says.
+- **Late outcomes.** A run can outlive its lease (a replica that stalls), so its writes may reach a row another
+  run has claimed since. The retry, the failure and the hand-back change a `PENDING` row only while it still
+  holds the lease the run took (the claim returns it): a run that comes back late leaves such a row as it is,
+  with the other run's lease, try and outcome. The mark of a delivered email takes no lease: it changes a
+  `PENDING` or a `FAILED` row, so a late send that went through replaces a failure (the email did arrive), but a
+  `SENT` row is never moved.
 
 ## Developer guide
 
@@ -79,6 +110,49 @@ run make migrate`). **Run `make migrate` on each environment before deploying a 
 (`'a@x.com' = 'a@x.com '`) and `utf8mb4_0900_bin` is NO PAD. MySQL copies each of the three tables for this
 change, so writes to them wait while it runs; they are small. Existing rows cannot collide on a unique key
 because values only become more distinct. So run `make migrate` first when deploying this change.
+
+`0004_pickup_offices_from_hr.sql` adds `hr_office_id` to the pickup offices and stops using `hr_locations_json`,
+but leaves that column in place with an empty list as its default: the build that is running when `make migrate`
+runs still reads and writes it, and so does a rollback to that build. This build never names it. A later migration
+drops it once this build runs everywhere. It also drops the unique key on the office name: HR's id is the key now,
+and two HR offices may share a name. Offices added by hand before it keep a NULL `hr_office_id` until Fulfilment
+Ops pick the HR office of the same name, which links them (see API surface).
+
+### Database scripts for DevOps
+
+`resources/dbscripts/schema.sql` builds a **new, empty** Swag Store database with the `mysql` client, without Go or
+`make`. It holds every table as the migrations leave them (0001 to the newest) and records each migration in
+`swag_applied_migrations`, so the service starts on it and a later `make migrate` finds nothing to do. Run it once,
+as the schema owner (a user that may create tables and temporary tables), in one session and without `--force`,
+before the first deploy:
+
+```sh
+mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql
+```
+
+Then `SELECT filename FROM swag_applied_migrations ORDER BY filename;` must list every file of `migrations/`.
+
+Every table is `CREATE TABLE IF NOT EXISTS` and every tracking row is `INSERT IGNORE`, so a second run changes
+nothing. Unlike replaying the migrations by hand, it never runs 0002's `DROP TABLE swag_product_images`. Don't run
+the migration files one by one without recording them: `make migrate` re-runs any file that
+`swag_applied_migrations` doesn't list, and 0002 would then drop every product photo row. The launch catalog and
+the pickup offices are not in the script; they come from `make seed`.
+
+A database that already exists (Stage, made by `make migrate`) keeps using `make migrate`. The script refuses one: a
+guard at its top stops it, before it creates any other table or records anything, when the database has a `swag_`
+table but doesn't record the script's newest migration. The error reads
+`Check constraint 'schema_sql_needs_a_new_database' is violated`. Without the guard, `CREATE TABLE IF NOT EXISTS`
+would leave the old tables as they are while the script marked the migrations applied. If a run of the script stops
+with an error on a new database, drop the `swag_` tables it created, fix the cause, and run it again.
+
+Every PR that adds a migration also updates `schema.sql`. Each table the migration changes gets its final form in the
+script's `CREATE TABLE` (a migration that adds a column or key, changes a default or drops an index means editing that
+statement, not only adding a row), the guard names the new migration, and its `INSERT IGNORE` row goes at the end.
+`TestSchemaScriptRecordsEveryMigration`, a unit test, checks only the rows and the guard's name.
+`TestSchemaScriptMatchesTheMigrations` compares every table's `SHOW CREATE TABLE` with a database the migrations
+built, but it is an integration test: it runs only with `make test-integration` against a MySQL server, and no CI job
+runs it (without `SWAG_TEST_DATABASE_URL`, `go test` skips it). Run it by hand whenever `schema.sql` or `migrations/`
+changes.
 
 ### Product photos
 
@@ -136,7 +210,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 |---|---|---|---|
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` · `REST_WRITE_TIMEOUT` | No | `60s` | Server timeouts |
-| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit; an email send is cut off at 30 s at most |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
 | `JOBS_ENABLED` | No | `true` | `false` turns the jobs off on this replica |
 | `AUTH_JWKS_ENDPOINT` · `AUTH_ISSUER` · `AUTH_AUDIENCE` | Yes | — | Token checks. Audience is a comma list |
@@ -152,7 +226,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `HR_ENTITY_TOKEN_URL` · `_CLIENT_ID` · `_CLIENT_SECRET` | No | shared app | HR's own app, if it needs one |
 | `EMAIL_BASE_URL` · `EMAIL_SCOPES` | No | none | email-service; unset = emails wait in the outbox |
 | `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | — | Fixed From address |
-| `EMAIL_DEBUG_RECIPIENTS` | No | none | Every email goes only here as "[Test copy]". Set in every non-production environment |
+| `EMAIL_DEBUG_RECIPIENTS` | Outside production | unset = live | Debug mode (see below): every email goes only here as "[Test copy]". Comma list of addresses; set but blank, or with an entry that is not an address, stops startup. Set in every non-production environment |
 | `STORE_TREASURY_WALLET_ADDRESS` | Yes | — | The only payee a payment can name |
 | `STORE_CONTACT_EMAIL` · `STORE_WEB_URL` | Yes | — | Reply-To and "Something wrong?" · base URL for email links |
 | `HR_CACHE_TTL` | No | `1h` | HR answer cache |
@@ -165,6 +239,20 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `ASSETS_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL |
 
 Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
+
+**Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
+"[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
+copy never reaches the real store contact), the "Something wrong? Contact" line of the body names the same addresses
+instead of `STORE_CONTACT_EMAIL`, and a notice at the top of the body names the people it was meant for, the
+Reply-To it had and the contact it had (as text, not a link: a zero-width space after each `@` keeps mail clients
+from linking the address). Production emails are not changed. Set it in every environment but production, so real
+orders can be tried without writing to real people.
+
+Unset means production: emails go to their real recipients, and when `EMAIL_BASE_URL` is set the start logs a WARN
+saying so. Set means present in the environment, even empty (an `EMAIL_DEBUG_RECIPIENTS=` line in `.env` sets it):
+then it must list at least one address and nothing else. A value that is empty or only spaces and commas (`" , "`),
+or an entry that is not an address (`name@domain`), stops startup with an error that names the variable, so a slip
+in a test environment's config can never turn debug mode off.
 
 ## Authentication
 
@@ -190,9 +278,17 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
 - **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
   `/admin/demand`.
 - **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
-  `/admin/pickup-offices…`, and the CSV reports over paid orders: `/admin/reports/product-sales` and
-  `/admin/reports/top-spenders` (a time window), `/admin/reports/user-purchases` (one person, by e-mail). Failed
-  orders stay out of them, including `payment_mismatch` ones whose coins may have moved, until they are resolved.
+  `/admin/pickup-offices…`, `/admin/hr-offices`, and the CSV reports over paid orders (`/admin/reports/…`). Pickup
+  offices are picked from the HR Entity's office list (`companies { offices }`). A pick always answers 200 with the
+  office, open: the first adds it, a later one refreshes its name, address and country from HR, and when no office has
+  the HR id yet, an office added by hand (no HR id) with the same name in any case is linked instead of a new one
+  being added (audit `office_linked`). Edited here is only what HR doesn't supply: collection point (default
+  Reception), hours, lead time (0 to 60 days), sort, and open/closed. `cmd/seed` adds its Colombo office without an HR
+  id (it can't know HR's ids); picking Colombo Office links it. The shopper's default office is the last order's while
+  it is open, else the office picked from their HR office (from the cached employee record, so HR is asked only then).
+  The reports: `/admin/reports/product-sales` and `/admin/reports/top-spenders` (a time window),
+  `/admin/reports/user-purchases` (one person, by e-mail). Failed orders stay out of them, including
+  `payment_mismatch` ones whose coins may have moved, until they are resolved.
   - Each run writes a `swag_admin_actions` row before the report is read (action `report_product_sales`,
     `report_user_purchases` or `report_top_spenders`, entity type `report`; the detail holds the window, the limit
     and, for user purchases, the e-mail in lower case). If that row can't be written, the answer is 500 and no

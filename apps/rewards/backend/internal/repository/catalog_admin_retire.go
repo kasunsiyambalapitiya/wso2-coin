@@ -171,7 +171,8 @@ func (w catalogWrite) setActive(k catalog.Kind, id string, active bool) error {
 	}
 }
 
-// deleteRow removes a locked item that has nothing under it and no claim.
+// deleteRow removes a locked item that has nothing under it and no claim. A category's icon row goes with it, by the
+// foreign key's cascade (fk_category_icons_category), which needs no privilege on rw_category_icons.
 func (w catalogWrite) deleteRow(k catalog.Kind, id string) error {
 	switch k {
 	case catalog.KindCategory:

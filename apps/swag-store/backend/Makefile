@@ -20,7 +20,7 @@ test-integration:
 build: test
 	go build -o $(BINARY) ./cmd/server
 
-# Regenerates internal/store from migrations/ and queries/. The output is committed.
+# Regenerates internal/store from migrations/, sqlc/ and queries/. The output is committed.
 generate:
 	sqlc generate
 

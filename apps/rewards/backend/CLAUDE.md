@@ -85,7 +85,8 @@ user assertion in the request context so slog and the clients never import Gin.
   the claim took a slot, so a withdrawal gives one back by the claim, not by the live catalog. Duplicate keys are
   told apart by index name (`duplicateKey`), never by the statement alone. Store emails trimmed and lower-cased:
   the columns are `utf8mb4_0900_bin` (NO PAD), so a trailing space or a capital never matches.
-- **Catalog.** The tables are `rw_categories`, `rw_subcategories`, `rw_activities` and the audit `rw_catalog_audit`.
+- **Catalog.** The tables are `rw_categories`, `rw_subcategories`, `rw_activities`, the categories' icons
+  `rw_category_icons` (`0005`: a row only for a category that has an icon) and the audit `rw_catalog_audit`.
   An item's version is its number of audit rows (`CountAudits`, read under the item's row lock): a seeded item is at
   0, a write names the version it read, and a stale one is `ErrVersionConflict` (409). Every catalog write goes
   through `catalogTx` (or `categorySetTx` for a write to the set of categories) and, in one transaction, takes its
@@ -129,7 +130,15 @@ user assertion in the request context so slog and the clients never import Gin.
   `PUT` that leaves the row as it was, which `catalogWrite.written` finds by comparing the snapshots before and
   after, is the same 200 with the item at its current version, no audit row and no version spent). A create or
   `PUT` body carries every field the contract requires, so an edit cannot wipe a hint by leaving it out
-  (`nullableField` tells a field left out from a null). A deleted item's slug is never given to another: `newSlug`
+  (`nullableField` tells a field left out from a null). The one optional field is a category's `icon` (a Lucide icon
+  name, its form checked by `catalog.CheckCategory`, never a list, which the webapp holds): a `PUT` that leaves it out
+  leaves its row alone (`CategoryFields.KeepIcon`), `null` deletes the row and a name makes or replaces it
+  (`setIcon`), always under the category's row lock; `LockCategory` locks that row only (`FOR UPDATE OF c`) and reads
+  the icon without a lock, and an icon statement that would change nothing is not made, so a write that changes no
+  icon needs only `SELECT` on `rw_category_icons`. A category's delete takes its icon row with it by the foreign
+  key's cascade (`ON DELETE CASCADE`; `deleteRow` makes no statement on the table). The icon is in the category's audit
+  snapshot, so an
+  edit of the icon alone is audited and spends a version. A deleted item's slug is never given to another: `newSlug`
   treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
   always at version 1. `SlugCandidate` returns
   `ErrBadSlugSuffix` for a suffix that is not 8 lower-case hex characters: only `randomHex` feeds it. The audit
@@ -289,7 +298,8 @@ user assertion in the request context so slog and the clients never import Gin.
 - A migration file must be safe to replay: MySQL commits each DDL statement on its own, so a run stopped
   halfway is replayed in full (`CREATE TABLE IF NOT EXISTS`).
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
-- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table. An
+- M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an M1 table (a new
+  field of an M1 table goes in a table of its own, as the category icon does in `rw_category_icons`). An
   applied migration is never edited: `rw_applied_migrations` records file names only, so an edited file would not
   run again and nobody would notice.
 - A PR that changes the database also updates `resources/dbscripts/schema.sql` and adds

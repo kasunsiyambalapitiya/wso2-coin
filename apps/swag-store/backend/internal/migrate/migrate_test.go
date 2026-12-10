@@ -17,6 +17,9 @@
 package migrate
 
 import (
+	"os"
+	"regexp"
+	"slices"
 	"testing"
 	"testing/fstest"
 
@@ -66,7 +69,40 @@ func TestFilesRejectsBadNames(t *testing.T) {
 
 func TestEmbeddedMigrationsListed(t *testing.T) {
 	latest, err := Latest(migrations.FS)
-	if err != nil || latest != "0003_email_columns_no_pad.sql" {
+	if err != nil || latest != "0004_pickup_offices_from_hr.sql" {
 		t.Fatalf("latest = %q, %v", latest, err)
+	}
+}
+
+// schemaScript is resources/dbscripts/schema.sql, the script DevOps runs on a new database instead of make migrate.
+const schemaScript = "../../resources/dbscripts/schema.sql"
+
+var (
+	schemaScriptRowRe   = regexp.MustCompile(`(?m)^INSERT IGNORE INTO swag_applied_migrations \(filename\) VALUES \('([^']+)'\);$`)
+	schemaScriptGuardRe = regexp.MustCompile(`OR EXISTS \(SELECT 1 FROM swag_applied_migrations WHERE filename = '([^']+)'\);`)
+)
+
+// The service starts only once the newest migration is recorded, and make migrate re-runs any file that is not, so
+// schema.sql must record every migration, in order, and its guard must name the newest. This checks only those
+// names: TestSchemaScriptMatchesTheMigrations (integration) is what compares the tables.
+func TestSchemaScriptRecordsEveryMigration(t *testing.T) {
+	raw, err := os.ReadFile(schemaScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded []string
+	for _, m := range schemaScriptRowRe.FindAllStringSubmatch(string(raw), -1) {
+		recorded = append(recorded, m[1])
+	}
+	files, err := Files(migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(recorded, files) {
+		t.Fatalf("schema.sql records %v, want every migration in order: %v", recorded, files)
+	}
+	guards := schemaScriptGuardRe.FindAllStringSubmatch(string(raw), -1)
+	if len(guards) != 1 || guards[0][1] != files[len(files)-1] {
+		t.Fatalf("schema.sql guard names %v, want only the newest migration %q", guards, files[len(files)-1])
 	}
 }
