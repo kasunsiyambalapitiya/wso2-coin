@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/mail"
 	"net/url"
 	"os"
 	"regexp"
@@ -122,13 +123,17 @@ func (e *envReader) photoStorage(a *assets.Config) {
 // sqlMode is the strict mode every connection runs with.
 const sqlMode = "'STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY'"
 
-// envReader collects every problem, so one failed start names all of them.
+// envReader collects every problem, so one failed start names all of them. lookup is os.LookupEnv in main: a variable
+// is set when it is present in the environment, even empty (an empty line in .env sets it too).
 type envReader struct {
-	get  func(string) string
-	errs []error
+	lookup func(string) (string, bool)
+	errs   []error
 }
 
-func (e *envReader) str(name string) string { return strings.TrimSpace(e.get(name)) }
+func (e *envReader) str(name string) string {
+	v, _ := e.lookup(name)
+	return strings.TrimSpace(v)
+}
 
 func (e *envReader) or(name, def string) string {
 	if v := e.str(name); v != "" {
@@ -201,6 +206,36 @@ func (e *envReader) secureURL(name, value string) {
 	}
 }
 
+// debugRecipients reads EMAIL_DEBUG_RECIPIENTS, the switch of debug mail mode, which keeps non-production email away
+// from real people. Unset is production: it returns nil, and every email goes to its real recipients (main warns of it
+// at startup). Once the variable is set, it must list at least one address and nothing that is not one, or the start
+// stops: a value that is empty or only spaces and commas would otherwise turn the switch off and send to real people,
+// and a bad entry would be dropped without a word. The error names the variable and the place of a bad entry, never
+// the entry, which may be an address: addresses are not logged.
+func (e *envReader) debugRecipients(name string) []string {
+	raw, set := e.lookup(name)
+	if !set {
+		return nil
+	}
+	entries := splitComma(raw)
+	if len(entries) == 0 {
+		e.errs = append(e.errs, fmt.Errorf("%s is set but lists no address: list the debug addresses, or unset it to send to real recipients", name))
+		return nil
+	}
+	for i, a := range entries {
+		if !bareAddress(a) {
+			e.errs = append(e.errs, fmt.Errorf("%s: entry %d of %d is not an email address (name@domain)", name, i+1, len(entries)))
+		}
+	}
+	return entries
+}
+
+// bareAddress reports whether s is one email address and nothing else: no display name, no angle brackets.
+func bareAddress(s string) bool {
+	a, err := mail.ParseAddress(s)
+	return err == nil && a.Name == "" && a.Address == s
+}
+
 // splitComma splits on commas, trims, and drops empty items.
 func splitComma(s string) []string {
 	var out []string
@@ -212,10 +247,10 @@ func splitComma(s string) []string {
 	return out
 }
 
-// loadConfig reads and checks every setting. The error names each variable
-// that is missing or malformed.
-func loadConfig(get func(string) string) (*Config, error) {
-	e := &envReader{get: get}
+// loadConfig reads and checks every setting, from lookup (os.LookupEnv). The
+// error names each variable that is missing or malformed.
+func loadConfig(lookup func(string) (string, bool)) (*Config, error) {
+	e := &envReader{lookup: lookup}
 	c := &Config{
 		Port:               e.port("PORT", "8080"),
 		ReadTimeout:        e.duration("REST_READ_TIMEOUT", 60*time.Second),
@@ -265,7 +300,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 	if c.Email.BaseURL != "" {
 		c.EmailFromAddress = e.must("EMAIL_FROM_ADDRESS")
 	}
-	c.EmailDebug = splitComma(e.str("EMAIL_DEBUG_RECIPIENTS"))
+	c.EmailDebug = e.debugRecipients("EMAIL_DEBUG_RECIPIENTS")
 
 	c.TreasuryWallet = e.must("STORE_TREASURY_WALLET_ADDRESS")
 	c.ContactEmail = e.must("STORE_CONTACT_EMAIL")

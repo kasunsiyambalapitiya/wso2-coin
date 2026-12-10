@@ -30,7 +30,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/apierror"
@@ -70,9 +69,8 @@ type Sender interface {
 	SendEmail(ctx context.Context, to, cc, bcc, replyTo []string, subject, htmlBody string, attachments []EmailAttachment) error
 }
 
-// EmailClient calls infra email-service. Tokens are fetched and refreshed by
-// x/oauth2. NewEmailClient never fails and contacts nothing, so a missing or
-// wrong config only shows up on the first call.
+// EmailClient calls infra email-service. The client-credentials token is fetched and kept by httpsec.NewBearerClient.
+// NewEmailClient never fails and contacts nothing, so a missing or wrong config only shows up on the first call.
 type EmailClient struct {
 	http        *http.Client
 	baseURL     string
@@ -81,23 +79,20 @@ type EmailClient struct {
 
 // NewEmailClient builds the client.
 func NewEmailClient(cfg EmailConfig) *EmailClient {
-	cc := clientcredentials.Config{
+	timeout := cfg.Timeout
+	if timeout <= 0 { // a negative value would otherwise mean no timeout
+		timeout = 25 * time.Second
+	}
+	// One token fetch is shared by the calls that need it, bounded by tokenFetchTimeout and not by any one call, and a
+	// call waits for it only inside its own context and timeout (httpsec.NewBearerClient). Neither call follows a
+	// redirect: the token call would carry the client credentials to another origin and the service call the bearer
+	// and the email body.
+	hc := httpsec.NewBearerClient(clientcredentials.Config{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
 		TokenURL:     cfg.TokenURL,
 		Scopes:       cfg.Scopes,
-	}
-	// Neither client follows a redirect: the token call would carry the client credentials to
-	// another origin and the service call the bearer and the email body. oauth2 builds its
-	// own client from the token one, so CheckRedirect is set on the returned client explicitly.
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
-		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
-	hc := cc.Client(tokenCtx)
-	hc.CheckRedirect = httpsec.RefuseRedirects
-	hc.Timeout = cfg.Timeout
-	if hc.Timeout <= 0 {
-		hc.Timeout = 25 * time.Second
-	}
+	}, timeout, tokenFetchTimeout)
 	return &EmailClient{http: hc, baseURL: strings.TrimRight(cfg.BaseURL, "/"), fromAddress: cfg.FromAddress}
 }
 

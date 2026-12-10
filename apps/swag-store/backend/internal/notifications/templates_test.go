@@ -26,7 +26,7 @@ import (
 // colombo is a fixed +05:30 zone, so the tests need no tzdata.
 var colombo = time.FixedZone("Colombo", 5*3600+1800)
 
-var testCommon = Common{StoreURL: "https://one.example/", ContactEmail: "swag@wso2.com", Timezone: colombo}
+var testCommon = Common{StoreURL: "https://one.example/", ContactEmail: "swag@example.com", Timezone: colombo}
 
 // 20:00 UTC on 10 Nov is 01:30 on 11 Nov in Colombo.
 const orderJSON = `{
@@ -160,7 +160,7 @@ func TestEveryEmail(t *testing.T) {
 				t.Errorf("html starts with %.40q, want the doctype", h)
 			}
 			assertContains(t, h, wso2LogoURL, `href="https://one.example/store"`,
-				"Something wrong? Contact", `href="mailto:swag@wso2.com"`)
+				"Something wrong? Contact", `href="mailto:swag@example.com"`)
 			if strings.Contains(h, "<!-- [") {
 				t.Error("an unfilled placeholder is left")
 			}

@@ -219,7 +219,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `HR_ENTITY_TOKEN_URL` · `_CLIENT_ID` · `_CLIENT_SECRET` | No | shared app | HR's own app, if it needs one |
 | `EMAIL_BASE_URL` · `EMAIL_SCOPES` | No | none | email-service; unset = emails wait in the outbox |
 | `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | — | Fixed From address |
-| `EMAIL_DEBUG_RECIPIENTS` | No | none | Every email goes only here as "[Test copy]". Set in every non-production environment |
+| `EMAIL_DEBUG_RECIPIENTS` | Outside production | unset = live | Debug mode (see below): every email goes only here as "[Test copy]". Comma list of addresses; set but blank, or with an entry that is not an address, stops startup. Set in every non-production environment |
 | `STORE_TREASURY_WALLET_ADDRESS` | Yes | — | The only payee a payment can name |
 | `STORE_CONTACT_EMAIL` · `STORE_WEB_URL` | Yes | — | Reply-To and "Something wrong?" · base URL for email links |
 | `HR_CACHE_TTL` | No | `1h` | HR answer cache |
@@ -232,6 +232,20 @@ When a route changes, update `openapi.yaml` and the matching request file.
 | `ASSETS_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL |
 
 Every base URL must be `https` (loopback `http` is allowed). Malformed values stop startup and are named.
+
+**Debug mode.** `EMAIL_DEBUG_RECIPIENTS` sends every email only to the addresses it lists: the subject gets
+"[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
+copy never reaches the real store contact), the "Something wrong? Contact" line of the body names the same addresses
+instead of `STORE_CONTACT_EMAIL`, and a notice at the top of the body names the people it was meant for, the
+Reply-To it had and the contact it had (as text, not a link: a zero-width space after each `@` keeps mail clients
+from linking the address). Production emails are not changed. Set it in every environment but production, so real
+orders can be tried without writing to real people.
+
+Unset means production: emails go to their real recipients, and when `EMAIL_BASE_URL` is set the start logs a WARN
+saying so. Set means present in the environment, even empty (an `EMAIL_DEBUG_RECIPIENTS=` line in `.env` sets it):
+then it must list at least one address and nothing else. A value that is empty or only spaces and commas (`" , "`),
+or an entry that is not an address (`name@domain`), stops startup with an error that names the variable, so a slip
+in a test environment's config can never turn debug mode off.
 
 ## Authentication
 

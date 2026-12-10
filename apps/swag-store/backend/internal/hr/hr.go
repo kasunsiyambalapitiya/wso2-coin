@@ -30,7 +30,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/sync/singleflight"
 
@@ -81,19 +80,17 @@ type Client struct {
 
 // NewClient builds the client. It never contacts anything when built.
 func NewClient(cfg Config) *Client {
-	cc := clientcredentials.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes}
-	// Neither client follows a redirect: the token call would carry the client credentials to
-	// another origin and the service call the bearer and the query. oauth2 builds its
-	// own client from the token one, so CheckRedirect is set on the returned client explicitly.
-	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient,
-		&http.Client{Timeout: tokenFetchTimeout, CheckRedirect: httpsec.RefuseRedirects})
-	hc := cc.Client(tokenCtx)
-	hc.CheckRedirect = httpsec.RefuseRedirects
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	hc.Timeout = timeout
+	// One token fetch is shared by the calls that need it, bounded by tokenFetchTimeout and not by any one call, and a
+	// call waits for it only inside its own context and timeout (httpsec.NewBearerClient). Neither call follows a
+	// redirect: the token call would carry the client credentials to another origin and the service call the bearer
+	// and the query.
+	hc := httpsec.NewBearerClient(clientcredentials.Config{
+		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, TokenURL: cfg.TokenURL, Scopes: cfg.Scopes,
+	}, timeout, tokenFetchTimeout)
 	return &Client{http: hc, baseURL: cfg.BaseURL, timeout: timeout}
 }
 
