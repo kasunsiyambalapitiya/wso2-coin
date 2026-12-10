@@ -21,8 +21,11 @@
 -- item's own row. Then it counts the item's audit rows (its version), writes and audits.
 
 -- name: AdminListCategories :many
--- Every category, retired ones too, in shelf order.
-SELECT id, name, caption, active FROM rw_categories ORDER BY sort_order, id;
+-- Every category, retired ones too, in shelf order, with its icon (NULL for none: no rw_category_icons row).
+SELECT c.id, c.name, c.caption, ci.icon, c.active
+FROM rw_categories c
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
+ORDER BY c.sort_order, c.id;
 
 -- name: AdminListSubcategories :many
 -- Every sub-category in shelf order; the caller groups them by category, which keeps each category's own order.
@@ -73,7 +76,15 @@ VALUES (sqlc.arg(entity_type), sqlc.arg(entity_id), sqlc.arg(action), sqlc.arg(a
     sqlc.arg(at), sqlc.arg(before_json), sqlc.arg(after_json));
 
 -- name: LockCategory :one
-SELECT id, name, caption, sort_order, active FROM rw_categories WHERE id = sqlc.arg(id) FOR UPDATE;
+-- The category's row, locked, with its icon (NULL for none). Only the category's row is locked (OF c), so the service
+-- needs no UPDATE or DELETE on rw_category_icons for a write that does not change an icon. The icon is a plain read,
+-- made once the row lock is held (READ COMMITTED), and it stays as read until commit: every write of an icon row holds
+-- the category's row lock first.
+SELECT c.id, c.name, c.caption, c.sort_order, c.active, ci.icon
+FROM rw_categories c
+LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
+WHERE c.id = sqlc.arg(id)
+FOR UPDATE OF c;
 
 -- name: LockSubcategory :one
 SELECT id, category_id, name, sort_order, active FROM rw_subcategories WHERE id = sqlc.arg(id) FOR UPDATE;
@@ -109,6 +120,17 @@ VALUES (sqlc.arg(id), sqlc.arg(subcategory_id), sqlc.arg(name), sqlc.arg(hint), 
 
 -- name: UpdateCategoryFields :exec
 UPDATE rw_categories SET name = sqlc.arg(name), caption = sqlc.arg(caption) WHERE id = sqlc.arg(id);
+
+-- name: SetCategoryIcon :exec
+-- Gives a category its icon, or another one: the category's one row, made or replaced. Only under the category's row
+-- lock (a create holds its new row). The value is named once and repeated by name, as in UpsertCategory.
+INSERT INTO rw_category_icons (category_id, icon) VALUES (sqlc.arg(category_id), sqlc.arg(icon))
+ON DUPLICATE KEY UPDATE icon = sqlc.arg(icon);
+
+-- name: DeleteCategoryIcon :exec
+-- Takes a category's icon away (no row is no icon): an edit with icon null. Only under the category's row lock. A
+-- category's delete needs no call: fk_category_icons_category cascades.
+DELETE FROM rw_category_icons WHERE category_id = sqlc.arg(category_id);
 
 -- name: UpdateSubcategoryFields :exec
 UPDATE rw_subcategories SET name = sqlc.arg(name) WHERE id = sqlc.arg(id);
@@ -173,6 +195,7 @@ SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = sqlc.arg(subca
 
 -- name: DeleteCategory :exec
 -- Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+-- Its icon row, if any, goes with it (fk_category_icons_category is ON DELETE CASCADE).
 DELETE FROM rw_categories WHERE id = sqlc.arg(id);
 
 -- name: DeleteSubcategory :exec

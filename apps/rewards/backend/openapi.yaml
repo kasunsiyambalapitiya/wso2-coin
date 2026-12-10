@@ -830,7 +830,7 @@ paths:
   /admin/categories:
     post:
       summary: "Add a category"
-      description: "Adds a category at the end of the shelf. Its id is the slug of its name (lower-case ASCII, accents dropped, other characters as hyphens; a slug that is taken, or that a deleted item had, gets -2 up to -20, then eight hex digits, so an id is never given to a second item; a name with no Latin letter gets category- and eight hex digits). The name is trimmed and must be 1 to 120 characters, the caption at most 200. The answer is the new category with no sub-categories. A write to the set of categories takes the database's category lock, as does every create and delete of any kind; one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Adds a category at the end of the shelf. Its id is the slug of its name (lower-case ASCII, accents dropped, other characters as hyphens; a slug that is taken, or that a deleted item had, gets -2 up to -20, then eight hex digits, so an id is never given to a second item; a name with no Latin letter gets category- and eight hex digits). The name is trimmed and must be 1 to 120 characters, the caption at most 200. The icon is optional: a Lucide icon name of 1 to 64 characters, lower-case letters and digits in runs split by single hyphens (such as graduation-cap); its form is checked, not a list (the webapp holds the list), not trimmed; left out or null, the category has none and the webapp shows its default icon. The answer is the new category with no sub-categories. A write to the set of categories takes the database's category lock, as does every create and delete of any kind; one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       requestBody:
         required: true
         content:
@@ -851,7 +851,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/AdminCategory"
         "400":
-          description: "a body that is not JSON, has an unknown or mistyped field or leaves out the caption (no errorCode; the store is not asked); or a field a rule refuses, with its own code: name_required, name_too_long or caption_too_long"
+          description: "a body that is not JSON, has an unknown or mistyped field (an icon that is not a string or null included) or leaves out the caption (no errorCode; the store is not asked); or a field a rule refuses, with its own code: name_required, name_too_long, caption_too_long or icon_invalid (an icon that is not a Lucide-style name, the empty string included)"
           content:
             application/json:
               schema:
@@ -875,7 +875,7 @@ paths:
   /admin/categories/{id}:
     put:
       summary: "Edit a category"
-      description: "Replaces the name (1 to 120 characters after trimming) and the caption (at most 200) of the category. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the category sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. The answer is the category as it is now, at its new version, with no children (read the tree again for them). A body that gives the category the values it already has changes nothing: the answer is the same 200 with the category at its current version, with no history entry and no new version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Replaces the name (1 to 120 characters after trimming) and the caption (at most 200) of the category, and its icon when the body has one: an icon left out stays as it is, null clears it (the webapp then shows its default icon), and a name sets it (the rule of POST /admin/categories). A change to the icon alone is an edit like any other: a new version and a history entry. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the category sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. The answer is the category as it is now, at its new version, with no children (read the tree again for them). A body that gives the category the values it already has changes nothing: the answer is the same 200 with the category at its current version, with no history entry and no new version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       parameters:
         - "$ref": "#/components/parameters/CatalogId"
       requestBody:
@@ -898,7 +898,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/AdminCategory"
         "400":
-          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON, has an unknown or mistyped field or leaves out the caption, or a missing, negative or non-integer version (no errorCode; the store is not asked); or name_required, name_too_long or caption_too_long"
+          description: "a path id that is not a catalog id (lower-case letters and digits in runs split by single hyphens, at most 64 characters), a body that is not JSON, has an unknown or mistyped field (an icon that is not a string or null included) or leaves out the caption, or a missing, negative or non-integer version (no errorCode; the store is not asked); or name_required, name_too_long, caption_too_long or icon_invalid"
           content:
             application/json:
               schema:
@@ -1928,6 +1928,10 @@ components:
           type: "string"
         caption:
           type: "string"
+        icon:
+          type: "string"
+          nullable: true
+          description: "The name of the category's icon (a Lucide icon name, such as graduation-cap), which the webapp draws; null for none, when the webapp shows its default icon. Decorative only. The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor (the one key every plain JavaScript object inherits that has this form) can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
         subcategories:
           type: "array"
           items:
@@ -1936,6 +1940,7 @@ components:
         - "id"
         - "name"
         - "caption"
+        - "icon"
         - "subcategories"
     Catalog:
       type: "object"
@@ -2650,6 +2655,10 @@ components:
           type: "string"
         caption:
           type: "string"
+        icon:
+          type: "string"
+          nullable: true
+          description: "The name of the category's icon (a Lucide icon name, such as graduation-cap); null for none, when the webapp shows its default icon. The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor (the one key every plain JavaScript object inherits that has this form) can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
         active:
           type: "boolean"
         version:
@@ -2664,6 +2673,7 @@ components:
         - "id"
         - "name"
         - "caption"
+        - "icon"
         - "active"
         - "version"
         - "subcategories"
@@ -2686,6 +2696,13 @@ components:
         caption:
           type: "string"
           description: "At most 200 characters after trimming; may be empty"
+        icon:
+          type: "string"
+          nullable: true
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+          description: "Optional. The name of the category's icon, a Lucide icon name such as graduation-cap: 1 to 64 characters, lower-case letters and digits in runs split by single hyphens, not trimmed (anything else, the empty string included, is 400 icon_invalid). Only the form is checked, not a list. Left out or null: no icon. The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor (the one key every plain JavaScript object inherits that has this form) can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
       required:
         - "name"
         - "caption"
@@ -2703,6 +2720,13 @@ components:
         caption:
           type: "string"
           description: "At most 200 characters after trimming; may be empty"
+        icon:
+          type: "string"
+          nullable: true
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+          description: "Optional. Left out: the icon stays as it is. null: the icon is cleared (the webapp shows its default). A name sets it, with the rule of CreateCategory.icon (anything else is 400 icon_invalid). The backend checks the name's form only, not that the webapp knows it, so a well-formed name such as constructor (the one key every plain JavaScript object inherits that has this form) can be stored and served: a client must look the name up as an own key (a Map, or Object.hasOwn on a plain object, never icons[name] alone) and show its default icon for a name it does not know"
       required:
         - "version"
         - "name"
@@ -2878,12 +2902,15 @@ components:
           type: "object"
           nullable: true
           additionalProperties: false
-          description: "The item's fields as they were before the change; null for a create. The keys depend on entityType, and every key of the kind is always there: a CATEGORY has name, caption, active and sortOrder; a SUBCATEGORY has name, active and sortOrder; an ACTIVITY has name, hint, limitText, coins, maxPerYear, approver, hackathon, active and sortOrder (a hint, limitText or maxPerYear the activity does not have is null). active and sortOrder are the state of the item itself, which a retire, a restore and a move change; sortOrder is its place among its siblings, counted from 1."
+          description: "The item's fields as they were before the change; null for a create. The keys depend on entityType, and every key of the kind is always there: a CATEGORY has name, caption, icon, active and sortOrder (icon is null for none; an entry written before icons were added has no icon key); a SUBCATEGORY has name, active and sortOrder; an ACTIVITY has name, hint, limitText, coins, maxPerYear, approver, hackathon, active and sortOrder (a hint, limitText or maxPerYear the activity does not have is null). active and sortOrder are the state of the item itself, which a retire, a restore and a move change; sortOrder is its place among its siblings, counted from 1."
           properties:
             name:
               type: "string"
             caption:
               type: "string"
+            icon:
+              type: "string"
+              nullable: true
             hint:
               type: "string"
               nullable: true
@@ -2913,6 +2940,9 @@ components:
               type: "string"
             caption:
               type: "string"
+            icon:
+              type: "string"
+              nullable: true
             hint:
               type: "string"
               nullable: true

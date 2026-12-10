@@ -77,4 +77,6 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] `make seed` still fills a catalog that never had an item only: nothing in `cmd/seed` upserts over, retires or
       deletes a row of a catalog that has any category or any audit row, and `SeedCatalog` runs under the category lock.
 - [ ] A new catalog field is required in the create and `PUT` bodies (`nullableField` or a pointer, with a `validate`
-      message) and in the `openapi.yaml` schema's `required`.
+      message) and in the `openapi.yaml` schema's `required`. The one exception, by design, is a category's `icon`:
+      optional in `CreateCategory` and `EditCategory` (left out of a `PUT` it is kept, `null` clears it), and required
+      in the answers (`CatalogCategory`, `AdminCategory`), where it is `null` for none.

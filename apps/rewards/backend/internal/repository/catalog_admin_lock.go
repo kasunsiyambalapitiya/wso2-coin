@@ -37,7 +37,8 @@ import (
 //     create, move, retire, restore and delete under that parent takes, so they are serial and a check of the
 //     parent's children cannot be overtaken;
 //  3. the item's siblings (a move renumbers them all), then
-//  4. the item's own row.
+//  4. the item's own row (a category's LockCategory locks the category's row only, FOR UPDATE OF c, and reads its
+//     rw_category_icons row without a lock: every write of an icon row holds the category's row first).
 //
 // A write skips a step it has no use for, never reorders them.
 

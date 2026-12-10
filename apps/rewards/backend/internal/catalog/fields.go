@@ -18,6 +18,7 @@ package catalog
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,6 +33,7 @@ const (
 	MaxCategoryNameLength = 120 // a category's or a sub-category's name
 	MaxActivityNameLength = 200
 	MaxCaptionLength      = 200
+	MaxIconLength         = 64 // the width of rw_category_icons.icon; an icon name is ASCII, so bytes are characters
 	MaxHintLength         = 300
 	MaxLimitTextLength    = 60
 	MinCoins              = 1
@@ -50,6 +52,7 @@ const (
 	CodeCoinsOutOfRange      = "coins_out_of_range"
 	CodeMaxPerYearOutOfRange = "max_per_year_out_of_range"
 	CodeApproverNotAllowed   = "approver_not_allowed"
+	CodeIconInvalid          = "icon_invalid"
 )
 
 // FieldError is a catalog field refused by a rule. The handler answers 400 with {message, errorCode} built
@@ -61,8 +64,16 @@ type FieldError struct {
 
 func (e *FieldError) Error() string { return e.Message }
 
-// CategoryFields are the editable fields of a category.
-type CategoryFields struct{ Name, Caption string }
+// CategoryFields are the editable fields of a category. Icon is the name of its icon, nil for none (the webapp then
+// shows its default). The webapp offers the names (Lucide's) and draws the icon; the backend only checks the name's
+// form (validIcon), never against a list, so a new icon needs no backend change. KeepIcon is for an edit whose body
+// left the icon out: the stored icon stays as it is and Icon is not read. A create has no icon to keep, so it makes
+// none.
+type CategoryFields struct {
+	Name, Caption string
+	Icon          *string
+	KeepIcon      bool
+}
 
 // SubcategoryFields are the editable fields of a sub-category.
 type SubcategoryFields struct{ Name string }
@@ -77,8 +88,9 @@ type ActivityFields struct {
 	Hackathon             bool
 }
 
-// CheckCategory trims the fields and checks them against the limits. On a fault it returns the zero value and
-// a *FieldError.
+// CheckCategory trims the name and the caption and checks the fields against the limits, in the order name,
+// caption, icon. The icon is not trimmed: a name with a blank in it is not an icon name. With KeepIcon the icon is not
+// checked and comes back nil. On a fault it returns the zero value and a *FieldError.
 func CheckCategory(f CategoryFields) (CategoryFields, error) {
 	f.Name, f.Caption = strings.TrimSpace(f.Name), strings.TrimSpace(f.Caption)
 	if err := checkName(f.Name, MaxCategoryNameLength); err != nil {
@@ -87,7 +99,24 @@ func CheckCategory(f CategoryFields) (CategoryFields, error) {
 	if utf8.RuneCountInString(f.Caption) > MaxCaptionLength {
 		return CategoryFields{}, tooLong(CodeCaptionTooLong, "The caption", MaxCaptionLength)
 	}
+	if f.KeepIcon {
+		f.Icon = nil
+	} else if f.Icon != nil && !validIcon(*f.Icon) {
+		return CategoryFields{}, &FieldError{CodeIconInvalid, "Choose an icon from the list, or none."}
+	}
 	return f, nil
+}
+
+// IconPattern is the form of an icon name, a Lucide icon name (kebab-case): lower-case ASCII letters and digits in
+// runs split by single hyphens. It is the source of the rule validIcon applies, and openapi.yaml's pattern for the icon
+// must be this string (TestOpenAPICategoryIcon).
+const IconPattern = `^[a-z0-9]+(-[a-z0-9]+)*$`
+
+var iconPattern = regexp.MustCompile(IconPattern)
+
+// validIcon reports whether s is an icon name: 1 to MaxIconLength characters of IconPattern.
+func validIcon(s string) bool {
+	return len(s) <= MaxIconLength && iconPattern.MatchString(s)
 }
 
 // CheckSubcategory trims the name and checks it against the limit. On a fault it returns the zero value and a

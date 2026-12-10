@@ -51,13 +51,13 @@ type Actor struct{ Email, Name string }
 
 // AdminCategory, AdminSubcategory and AdminActivity are a catalog row as the manager sees it: retired rows too,
 // with the version an edit must name. Version is the number of the item's audit rows, so a seeded item is at 0.
-// The writes return an item without its children.
+// The writes return an item without its children. A category's Icon is "" for none.
 type (
 	AdminCategory struct {
-		ID, Name, Caption string
-		Active            bool
-		Version           int
-		Subcategories     []AdminSubcategory
+		ID, Name, Caption, Icon string
+		Active                  bool
+		Version                 int
+		Subcategories           []AdminSubcategory
 	}
 	AdminSubcategory struct {
 		ID, CategoryID, Name string
@@ -119,7 +119,7 @@ func (s *Store) AdminCatalog(ctx context.Context) ([]AdminCategory, error) {
 	for _, c := range cats {
 		catAt[c.ID] = len(tree)
 		tree = append(tree, AdminCategory{
-			ID: c.ID, Name: c.Name, Caption: c.Caption, Active: c.Active,
+			ID: c.ID, Name: c.Name, Caption: c.Caption, Icon: c.Icon.String, Active: c.Active,
 			Version: versions[itemKey{store.RwCatalogAuditEntityTypeCATEGORY, c.ID}],
 		})
 	}

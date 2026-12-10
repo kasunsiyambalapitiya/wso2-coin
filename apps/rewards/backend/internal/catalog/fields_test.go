@@ -18,6 +18,8 @@ package catalog
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -140,6 +142,14 @@ func TestCheckCategory(t *testing.T) {
 		{"blank name", CategoryFields{Name: " \t "}, CategoryFields{}, CodeNameRequired},
 		{"name of 121 characters", CategoryFields{Name: sinhala(121)}, CategoryFields{}, CodeNameTooLong},
 		{"caption of 201 characters", CategoryFields{Name: "A", Caption: sinhala(201)}, CategoryFields{}, CodeCaptionTooLong},
+		{"no icon", CategoryFields{Name: "A", Icon: nil}, CategoryFields{Name: "A"}, ""},
+		{"an icon", CategoryFields{Name: "A", Icon: icon("graduation-cap")}, CategoryFields{Name: "A", Icon: icon("graduation-cap")}, ""},
+		{"a name error comes before an icon error", CategoryFields{Name: " ", Icon: icon("Bad")}, CategoryFields{}, CodeNameRequired},
+		{"a caption error comes before an icon error", CategoryFields{Name: "A", Caption: sinhala(201), Icon: icon("")}, CategoryFields{}, CodeCaptionTooLong},
+		{"an icon error", CategoryFields{Name: "A", Icon: icon("Bad")}, CategoryFields{}, CodeIconInvalid},
+		// An edit that leaves the icon out keeps the stored one: whatever Icon holds is not read, and comes back nil.
+		{"icon kept", CategoryFields{Name: "A", KeepIcon: true}, CategoryFields{Name: "A", KeepIcon: true}, ""},
+		{"icon kept, Icon not read", CategoryFields{Name: "A", Icon: icon("Not An Icon"), KeepIcon: true}, CategoryFields{Name: "A", KeepIcon: true}, ""},
 	} {
 		got, err := CheckCategory(tc.in)
 		if tc.code != "" {
@@ -147,9 +157,65 @@ func TestCheckCategory(t *testing.T) {
 		} else if err != nil {
 			t.Errorf("%s: unexpected error %v", tc.name, err)
 		}
-		if got != tc.want {
+		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: CheckCategory = %+v, want %+v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func icon(s string) *string { return &s }
+
+// An icon is a Lucide icon name: 1 to 64 characters, lower-case ASCII letters and digits in runs split by single
+// hyphens. It is checked for its form only, never against a list (the webapp holds the list), and never trimmed: a
+// name with a blank in it is not a name.
+func TestCheckCategoryIcon(t *testing.T) {
+	for _, tc := range []struct {
+		icon string
+		ok   bool
+	}{
+		{"graduation-cap", true},
+		{"a", true},
+		{"heart", true},
+		{"building-2", true},
+		{"3d", true},
+		{"arrow-up-0-1", true},
+		{strings.Repeat("a", 64), true},
+		{strings.Repeat("ab-", 21) + "a", true}, // 64 characters with hyphens
+		{strings.Repeat("a", 65), false},
+		{strings.Repeat("ab-", 21) + "ab", false}, // 65
+		{"", false},
+		{"Graduation-cap", false},
+		{"GRADUATION-CAP", false},
+		{"-graduation-cap", false},
+		{"graduation-cap-", false},
+		{"graduation--cap", false},
+		{"-", false},
+		{"graduation_cap", false},
+		{"graduation cap", false},
+		{" graduation-cap", false},
+		{"graduation-cap ", false},
+		{"graduation-cap\n", false},
+		{"graduation.cap", false},
+		{"café", false},
+		{"ශ", false},
+		{"<svg>", false},
+	} {
+		got, err := CheckCategory(CategoryFields{Name: "Learning", Icon: icon(tc.icon)})
+		if !tc.ok {
+			wantCode(t, fmt.Sprintf("icon %q", tc.icon), err, CodeIconInvalid)
+			if got.Icon != nil || got.Name != "" {
+				t.Errorf("icon %q: a refused category returned %+v, want the zero value", tc.icon, got)
+			}
+			continue
+		}
+		if err != nil || got.Icon == nil || *got.Icon != tc.icon {
+			t.Errorf("icon %q: CheckCategory = %+v, %v; want the icon kept as it is", tc.icon, got, err)
+		}
+	}
+	// The message is for the catalog manager and holds none of the input.
+	_, err := CheckCategory(CategoryFields{Name: "Learning", Icon: icon("Secret-Icon")})
+	if err == nil || strings.Contains(err.Error(), "Secret-Icon") {
+		t.Errorf("error %v: want a fixed message without the input", err)
 	}
 }
 

@@ -141,6 +141,7 @@ type (
 		ID            string                 `json:"id"`
 		Name          string                 `json:"name"`
 		Caption       string                 `json:"caption"`
+		Icon          *string                `json:"icon"` // null for none
 		Active        bool                   `json:"active"`
 		Version       int                    `json:"version"`
 		Subcategories []adminSubcategoryJSON `json:"subcategories"`
@@ -169,7 +170,7 @@ func toAdminSubcategory(s repository.AdminSubcategory) adminSubcategoryJSON {
 }
 
 func toAdminCategory(c repository.AdminCategory) adminCategoryJSON {
-	out := adminCategoryJSON{ID: c.ID, Name: c.Name, Caption: c.Caption, Active: c.Active, Version: c.Version,
+	out := adminCategoryJSON{ID: c.ID, Name: c.Name, Caption: c.Caption, Icon: nullable(c.Icon), Active: c.Active, Version: c.Version,
 		Subcategories: make([]adminSubcategoryJSON, 0, len(c.Subcategories))}
 	for _, s := range c.Subcategories {
 		out.Subcategories = append(out.Subcategories, toAdminSubcategory(s))
@@ -275,11 +276,14 @@ func (n *nullableField[T]) UnmarshalJSON(raw []byte) error {
 // a parent, is 400. A version is a *int so that a missing one is told from 0, the version of a seeded item. Every
 // field the contract marks required is required here too, except the three whose own rules refuse their absence
 // (name, coins, approver: "", 0 and "" are name_required, coins_out_of_range and approver_not_allowed), so the
-// pointer and nullableField fields below are the ones a missing value could not be told from an empty one.
+// pointer and nullableField fields below are the ones a missing value could not be told from an empty one. A
+// category's icon is the one optional field: a create with none left out or null makes none, and an edit that leaves
+// it out keeps the stored one (categoryEditBody.fields).
 type (
 	categoryBody struct {
-		Name    string  `json:"name"`
-		Caption *string `json:"caption"`
+		Name    string                `json:"name"`
+		Caption *string               `json:"caption"`
+		Icon    nullableField[string] `json:"icon"`
 	}
 	categoryEditBody struct {
 		Version *int `json:"version"`
@@ -392,6 +396,20 @@ func (b moveBody) validate() error {
 	return nil
 }
 
+// fields is the body's category as the rules check it, for a create that validate accepted: an icon that is null
+// or left out is none. The store checks the icon's form; "" reaches it as a value it refuses.
+func (b categoryBody) fields() catalog.CategoryFields {
+	return catalog.CategoryFields{Name: b.Name, Caption: *b.Caption, Icon: b.Icon.value}
+}
+
+// fields is the body's category for an edit: as for a create, but an icon left out keeps the stored one (KeepIcon),
+// while null clears it.
+func (b categoryEditBody) fields() catalog.CategoryFields {
+	f := b.categoryBody.fields()
+	f.KeepIcon = !b.Icon.present
+	return f
+}
+
 // fields is the body's activity as the rules check it, for a body that validate accepted. The store trims and
 // checks every field; a null text is "" and a null yearly limit is none.
 func (b activityBody) fields() catalog.ActivityFields {
@@ -427,14 +445,14 @@ func logChanged(c *gin.Context, k catalog.Kind, id, action string) {
 	slog.InfoContext(c.Request.Context(), "catalog_changed", "kind", string(k), "id", id, "action", action)
 }
 
-// CreateCategory answers POST /admin/categories {name, caption}: 201 and the new category, whose id is the slug of
-// its name, at the end of the shelf.
+// CreateCategory answers POST /admin/categories {name, caption, icon?}: 201 and the new category, whose id is the slug
+// of its name, at the end of the shelf, with the icon given (none when it is left out or null).
 func (h *AdminCatalogHandler) CreateCategory(c *gin.Context) {
 	var body categoryBody
 	if !readJSON(c, &body) {
 		return
 	}
-	cat, err := h.store.CreateCategory(c.Request.Context(), actorOf(c), catalog.CategoryFields{Name: body.Name, Caption: *body.Caption})
+	cat, err := h.store.CreateCategory(c.Request.Context(), actorOf(c), body.fields())
 	if err != nil {
 		writeCatalogError(c, catalog.KindCategory, actionCatalogCreated, err)
 		return
@@ -443,8 +461,9 @@ func (h *AdminCatalogHandler) CreateCategory(c *gin.Context) {
 	writeJSON(c, http.StatusCreated, toAdminCategory(*cat))
 }
 
-// UpdateCategory answers PUT /admin/categories/{id} {version, name, caption}: 200 and the category as it is now. A
-// body that changes nothing is the same 200 with the item at the version the caller named, and nothing is logged.
+// UpdateCategory answers PUT /admin/categories/{id} {version, name, caption, icon?}: 200 and the category as it is
+// now. An icon left out stays as it is, null clears it, a name sets it. A body that changes nothing is the same 200
+// with the item at the version the caller named, and nothing is logged.
 func (h *AdminCatalogHandler) UpdateCategory(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -454,7 +473,7 @@ func (h *AdminCatalogHandler) UpdateCategory(c *gin.Context) {
 	if !readJSON(c, &body) {
 		return
 	}
-	cat, changed, err := h.store.UpdateCategory(c.Request.Context(), actorOf(c), id, *body.Version, catalog.CategoryFields{Name: body.Name, Caption: *body.Caption})
+	cat, changed, err := h.store.UpdateCategory(c.Request.Context(), actorOf(c), id, *body.Version, body.fields())
 	if err != nil {
 		writeCatalogError(c, catalog.KindCategory, actionCatalogUpdated, err)
 		return
