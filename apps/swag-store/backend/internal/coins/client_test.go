@@ -314,10 +314,10 @@ func TestNewClientDefaultTimeout(t *testing.T) {
 	}
 }
 
-// The token is fetched on the call's context: a call that is cancelled (a request that went away, a job run at a
-// shutdown) stops waiting for a stalled token endpoint at once, where the token source's own context (Background)
-// kept it waiting for the token call's whole timeout. transaction-service is never called without a token.
-func TestCoinsTokenFetchStopsWhenTheCallIsCancelled(t *testing.T) {
+// A call waits for the token only while its own context lasts: a call that is cancelled (a request that went away, a
+// job run at a shutdown) stops waiting for a stalled token endpoint at once, where the token source's own context
+// (Background) kept it waiting for the token call's whole timeout. transaction-service is never called without a token.
+func TestCoinsTokenWaitStopsWhenTheCallIsCancelled(t *testing.T) {
 	tokens := httpsectest.HangingTokenEndpoint(t)
 	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("transaction-service was called without a token")
@@ -336,13 +336,13 @@ func TestCoinsTokenFetchStopsWhenTheCallIsCancelled(t *testing.T) {
 		t.Fatalf("the call took %v after its context was cancelled, want it to stop at once (the token call's timeout is %v)", took, tokenFetchTimeout)
 	}
 	if got := tokens.Calls.Load(); got != 1 {
-		t.Errorf("token endpoint calls = %d, want the one that was cut off", got)
+		t.Errorf("token endpoint calls = %d, want the one the call started", got)
 	}
 }
 
-// A stalled token fetch is bounded by the client's timeout too, where it is shorter than the token call's own: the
-// timeout covers the whole call, the token call included.
-func TestCoinsTokenFetchIsBoundedByTheClientTimeout(t *testing.T) {
+// A call's wait for a stalled token fetch is bounded by the client's timeout too, where it is shorter than the token
+// call's own: the timeout covers the whole call, its wait for the token included.
+func TestCoinsTokenWaitIsBoundedByTheClientTimeout(t *testing.T) {
 	tokens := httpsectest.HangingTokenEndpoint(t)
 	c := NewClient(Config{BaseURL: "http://127.0.0.1:1", TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s", Timeout: 200 * time.Millisecond})
 	begun := time.Now()

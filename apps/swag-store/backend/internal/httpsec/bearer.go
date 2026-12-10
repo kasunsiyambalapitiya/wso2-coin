@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -28,22 +29,29 @@ import (
 )
 
 // NewBearerClient is the client of an upstream that is called with a client-credentials bearer token (transaction-
-// service, HR, the email service). timeout bounds one call, the token call included, and tokenTimeout bounds one
-// call to the token endpoint. Neither the token call, which carries the client credentials, nor the service call,
-// which carries the bearer, follows a redirect. It contacts nothing when built.
+// service, HR, the email service). timeout bounds one call, its wait for the token included, and tokenTimeout bounds
+// one token fetch. Neither the token call, which carries the client credentials, nor the service call, which carries
+// the bearer, follows a redirect. It contacts nothing when built.
 //
-// The token is kept while it is valid and fetched again on the context of the call that needs it, so a call that is
-// cancelled (a request that went away, a job run cancelled at a shutdown) or that runs out of time stops waiting for
-// a stalled token endpoint at once. x/oauth2's own token source keeps the context it was built with, which cannot be
-// a call's (it would be Background, and the token call would run to its own timeout, twice, since oauth2 retries a
-// failed call with the other auth style); so it is not used.
+// The token is kept while it is valid. When it is not, one fetch runs for every call that needs it, in a goroutine
+// of its own, bounded by tokenTimeout and not by the context of the call that started it, so a caller that gives up
+// (a request that went away, a 5 s health probe) does not throw the fetch away for the calls behind it, and a token
+// that comes after that caller has gone is still kept for the next call. Each call waits for the fetch only while its
+// own context lasts, so a call that is cancelled (a job run cancelled at a shutdown, too) or that runs out of time
+// stops waiting for a stalled token endpoint at once.
+//
+// AuthStyle is left as conf sets it. At its zero value (auto-detect), until a try succeeds, x/oauth2 sends the client
+// credentials in the Authorization header and, when that fails, sends them again as form params. Both tries run on
+// the one fetch context, so together they take at most tokenTimeout. x/oauth2's own token source is not used: it keeps
+// the context it was built with (Background), so a call waiting behind its fetch could not stop when its own context
+// ends, and each of its two tries would run to the token client's timeout.
 func NewBearerClient(conf clientcredentials.Config, timeout, tokenTimeout time.Duration) *http.Client {
 	return &http.Client{
 		Transport: &tokenTransport{
-			base:   http.DefaultTransport,
-			conf:   conf,
-			client: &http.Client{Timeout: tokenTimeout, CheckRedirect: RefuseRedirects},
-			gate:   make(chan struct{}, 1),
+			base:         http.DefaultTransport,
+			conf:         conf,
+			client:       &http.Client{Timeout: tokenTimeout, CheckRedirect: RefuseRedirects},
+			tokenTimeout: tokenTimeout,
 		},
 		CheckRedirect: RefuseRedirects,
 		Timeout:       timeout,
@@ -52,14 +60,21 @@ func NewBearerClient(conf clientcredentials.Config, timeout, tokenTimeout time.D
 
 // tokenTransport puts the bearer token on every request (see NewBearerClient).
 type tokenTransport struct {
-	base   http.RoundTripper
-	conf   clientcredentials.Config
-	client *http.Client // makes the token calls: a timeout of its own, no redirects
+	base         http.RoundTripper
+	conf         clientcredentials.Config
+	client       *http.Client  // makes the token calls: a timeout of its own, no redirects
+	tokenTimeout time.Duration // bounds one fetch, both of x/oauth2's tries included
 
-	// gate guards tok. It is a channel, not a mutex, so that a call waiting behind another one's token fetch can stop
-	// waiting when its own context ends.
-	gate chan struct{}
+	mu    sync.Mutex // guards tok and fetch; never held while a fetch runs
+	tok   *oauth2.Token
+	fetch *tokenFetch // the fetch in flight, or nil
+}
+
+// tokenFetch is one token fetch, shared by every call that needs the token while it runs.
+type tokenFetch struct {
+	done chan struct{} // closed once tok and err are set
 	tok  *oauth2.Token
+	err  error
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -76,29 +91,55 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(signed)
 }
 
-// token returns the kept token while it is valid (x/oauth2 treats one within ten seconds of its expiry as expired),
-// and otherwise fetches a new one. A failed fetch is returned as tokenFailure makes it, which carries no response
-// text; any other failure (a transport error, a cancellation, a timeout) is returned as it is and carries none.
+// token returns the kept token while it is valid (x/oauth2 treats one within ten seconds of its expiry as expired).
+// Otherwise it starts a fetch, or joins the one in flight, and waits for it while ctx lasts; when ctx ends first it
+// returns ctx's error and the fetch carries on for the other callers (see NewBearerClient).
 func (t *tokenTransport) token(ctx context.Context) (*oauth2.Token, error) {
+	t.mu.Lock()
+	if t.tok.Valid() {
+		tok := t.tok
+		t.mu.Unlock()
+		return tok, nil
+	}
+	f := t.fetch
+	if f == nil {
+		f = &tokenFetch{done: make(chan struct{})}
+		t.fetch = f
+		go t.run(ctx, f)
+	}
+	t.mu.Unlock()
 	select {
-	case t.gate <- struct{}{}:
+	case <-f.done:
+		return f.tok, f.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	defer func() { <-t.gate }()
-	if t.tok.Valid() {
-		return t.tok, nil
-	}
-	tok, err := t.conf.Token(context.WithValue(ctx, oauth2.HTTPClient, t.client))
+}
+
+// run fetches a token for f, keeps it when the fetch succeeds, and ends f. The fetch is shared by every caller, so
+// one caller's cancel or short deadline (a health probe) must not decide it: it runs on ctx's values (the correlation
+// id) but not its cancellation or deadline, and is bounded by tokenTimeout. A refused fetch is returned as
+// tokenFailure makes it, which carries no response text; any other failure (a transport error, a timeout) is returned
+// as it is and carries none. A failure is not kept: the next call starts a new fetch.
+func (t *tokenTransport) run(ctx context.Context, f *tokenFetch) {
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.tokenTimeout)
+	defer cancel()
+	tok, err := t.conf.Token(context.WithValue(fctx, oauth2.HTTPClient, t.client))
 	if err != nil {
 		var re *oauth2.RetrieveError
 		if errors.As(err, &re) {
-			return nil, tokenFailure(re)
+			err = tokenFailure(re)
 		}
-		return nil, err
+		tok = nil
 	}
-	t.tok = tok
-	return tok, nil
+	t.mu.Lock()
+	if err == nil {
+		t.tok = tok
+	}
+	t.fetch = nil
+	t.mu.Unlock()
+	f.tok, f.err = tok, err
+	close(f.done)
 }
 
 // maxCodeLen bounds the error code a failed token fetch reports.

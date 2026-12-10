@@ -174,9 +174,9 @@ func TestBearerClientFollowsNoRedirect(t *testing.T) {
 	}
 }
 
-// A call waiting behind another call's token fetch stops when its own context ends, and one that is cancelled while
-// it fetches stops at once, however long the token endpoint takes.
-func TestBearerClientTokenFetchFollowsTheCallsContext(t *testing.T) {
+// A call waiting for a token fetch stops when its own context ends, however long the token endpoint takes: one that
+// joined another call's fetch, and the call that started it.
+func TestBearerClientTokenWaitFollowsTheCallsContext(t *testing.T) {
 	tokens := httpsectest.HangingTokenEndpoint(t)
 	c := NewBearerClient(clientcredentials.Config{ClientID: "c", ClientSecret: "s", TokenURL: tokens.URL}, time.Minute, 10*time.Second)
 
@@ -209,7 +209,7 @@ func TestBearerClientTokenFetchFollowsTheCallsContext(t *testing.T) {
 		t.Fatalf("the waiting call took %v, want it to give up with its own context", took)
 	}
 	if got := tokens.Calls.Load(); got != 1 {
-		t.Errorf("token endpoint calls = %d, want 1: the second call never asked", got)
+		t.Errorf("token endpoint calls = %d, want 1: the second call joined the first call's fetch", got)
 	}
 	stopFirst()
 	if err := <-firstDone; !errors.Is(err, context.Canceled) {
@@ -217,10 +217,62 @@ func TestBearerClientTokenFetchFollowsTheCallsContext(t *testing.T) {
 	}
 }
 
+// A token endpoint slower than the budget of the call that started the fetch (a 5 s health probe against a 6 s
+// identity provider, a request that went away) still ends with a kept token: the fetch is shared by every caller, so
+// that caller giving up does not throw it away, and the calls that come while it runs join it instead of asking again.
+func TestBearerClientKeepsATokenThatComesAfterItsCallerGaveUp(t *testing.T) {
+	var fetches atomic.Int32
+	tokens := httpsectest.TokenEndpoint(t, 3600, &fetches)
+	var asked atomic.Int32
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		select { // the token endpoint answers only once the test lets it
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		tokens.Config.Handler.ServeHTTP(w, r)
+	})
+	mux.Handle("/", tokens.Config.Handler)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	letItAnswer := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(letItAnswer) // runs before srv.Close, which waits for the held call
+	c := bearerClient(srv, time.Minute)
+
+	call := func(budget time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/service", nil)
+		resp, err := c.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	for i := range 3 {
+		if err := call(50 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("call %d, before the token came = %v, want it to wrap context.DeadlineExceeded", i+1, err)
+		}
+	}
+	letItAnswer()
+	if err := call(5 * time.Second); err != nil {
+		t.Fatalf("the call after the token came = %v, want it to use the token the first call's fetch got", err)
+	}
+	if got := asked.Load(); got != 1 {
+		t.Errorf("token endpoint calls = %d, want 1: one fetch for every caller", got)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Errorf("tokens handed out = %d, want 1", got)
+	}
+}
+
 // A failed token fetch carries the status and the RFC 6749 error code and nothing else: the response body and the
 // error_description are the identity provider's text, and the Swag Store logs the error as it is (it has no LogSafe),
-// so they must not be in it. A code that is not a plain token is left out as well. A cancelled fetch stays a
-// cancellation.
+// so they must not be in it. A code that is not a plain token is left out as well. A call cancelled while it waits
+// for the token stays a cancellation.
 func TestBearerClientTokenFailureCarriesOnlyTheStatusAndCode(t *testing.T) {
 	cases := []struct {
 		name, body, want string

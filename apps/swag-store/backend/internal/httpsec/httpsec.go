@@ -17,7 +17,9 @@
 // Package httpsec guards calls to upstream services: every base URL must be
 // https, except a loopback host used for local fakes, no call follows a
 // redirect, and a client that calls with a client-credentials bearer token
-// fetches the token on the call's own context (NewBearerClient).
+// shares one token fetch, bounded by its own timeout, among the calls that
+// need it, each of which stops waiting when its own context ends
+// (NewBearerClient).
 package httpsec
 
 import (

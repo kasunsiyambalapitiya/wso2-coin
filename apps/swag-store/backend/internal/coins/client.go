@@ -73,9 +73,10 @@ func NewClient(cfg Config) *Client {
 	if timeout <= 0 {
 		timeout = 25 * time.Second
 	}
-	// The token is fetched on the call's own context and inside the call's timeout (httpsec.NewBearerClient), and
-	// neither call follows a redirect: the token call would carry the client credentials to another origin and the
-	// service call the bearer and the user assertion.
+	// One token fetch is shared by the calls that need it, bounded by tokenFetchTimeout and not by any one call, and a
+	// call waits for it only inside its own context and timeout (httpsec.NewBearerClient). Neither call follows a
+	// redirect: the token call would carry the client credentials to another origin and the service call the bearer
+	// and the user assertion.
 	hc := httpsec.NewBearerClient(clientcredentials.Config{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,

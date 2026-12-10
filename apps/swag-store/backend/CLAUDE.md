@@ -62,9 +62,11 @@ request context so slog and the clients never import Gin.
   alert per user and variant.
 - Upstream clients (`coins`, `hr`, `notifications`) are built with `httpsec.NewBearerClient`, never with x/oauth2's
   `Config.Client`: oauth2's token source holds `context.Background()`, so a stalled token endpoint outlasts a
-  cancelled call (a shutdown) until the token call's own timeout. `NewBearerClient` keeps the token while valid,
-  fetches a new one on the call's context inside the client's timeout, and refuses redirects on the token call and
-  the service call, so none carries the client credentials, the bearer or the user assertion to another origin (a 3xx
+  cancelled call (a shutdown) until the token call's own timeout. `NewBearerClient` keeps the token while valid and
+  fetches a new one once for all the calls that need it, in its own goroutine under the token timeout, not on any one
+  call's context (a caller's cancel or short deadline, such as a health probe, must not throw it away); each call
+  waits for it only inside its own context and the client's timeout. It refuses redirects on the token call and the
+  service call, so none carries the client credentials, the bearer or the user assertion to another origin (a 3xx
   takes the non-2xx path). A refused token fetch is returned as `token endpoint returned <status> (<code>)`, with no
   response body or error_description: the store logs upstream errors as they are.
 - Integration tests skip unless `SWAG_TEST_DATABASE_URL` is set. Run them before every PR that touches

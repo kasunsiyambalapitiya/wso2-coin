@@ -284,9 +284,9 @@ func TestEmailTokenEndpointRedirectIsNotFollowed(t *testing.T) {
 	}
 }
 
-// The token is fetched on the send's context: a send that is cancelled (the outbox run, at a shutdown) stops waiting
-// for a stalled token endpoint at once, where the token source's own context (Background) kept it waiting for the
-// token call's whole timeout. The service is never called without a token.
+// A send waits for the token only while its own context lasts: a send that is cancelled (the outbox run, at a
+// shutdown) stops waiting for a stalled token endpoint at once, where the token source's own context (Background) kept
+// it waiting for the token call's whole timeout. The service is never called without a token.
 func TestSendEmailStopsWaitingForTheTokenWhenCancelled(t *testing.T) {
 	tokens := httpsectest.HangingTokenEndpoint(t)
 	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -308,13 +308,13 @@ func TestSendEmailStopsWaitingForTheTokenWhenCancelled(t *testing.T) {
 		t.Fatalf("the send took %v after its context was cancelled, want it to stop at once (the token call's timeout is %v)", took, tokenFetchTimeout)
 	}
 	if got := tokens.Calls.Load(); got != 1 {
-		t.Errorf("token endpoint calls = %d, want the one that was cut off", got)
+		t.Errorf("token endpoint calls = %d, want the one the send started", got)
 	}
 }
 
-// A stalled token fetch is bounded by the email timeout too, where it is shorter than the token call's own: the
-// client's Timeout covers the whole send, the token call included.
-func TestSendEmailTokenFetchIsBoundedByTheEmailTimeout(t *testing.T) {
+// A send's wait for a stalled token fetch is bounded by the email timeout too, where it is shorter than the token
+// call's own: the client's Timeout covers the whole send, its wait for the token included.
+func TestSendEmailTokenWaitIsBoundedByTheEmailTimeout(t *testing.T) {
 	tokens := httpsectest.HangingTokenEndpoint(t)
 	c := NewEmailClient(EmailConfig{BaseURL: "http://127.0.0.1:1", TokenURL: tokens.URL, ClientID: "c", ClientSecret: "s",
 		FromAddress: "store@example.com", Timeout: 200 * time.Millisecond})
