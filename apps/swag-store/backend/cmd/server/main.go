@@ -57,17 +57,27 @@ func main() {
 	}
 }
 
+// warnLiveEmail logs once, at startup, that emails go to their real recipients: email is configured and
+// EMAIL_DEBUG_RECIPIENTS is unset, as it is in production only. A set list is never empty here: loadConfig refuses
+// one with no address.
+func warnLiveEmail(cfg *Config) {
+	if cfg.Email.BaseURL != "" && len(cfg.EmailDebug) == 0 {
+		slog.Warn("EMAIL_DEBUG_RECIPIENTS is unset: emails go to their real recipients (set it in every non-production environment)")
+	}
+}
+
 func run() error {
 	if err := loadDotEnv(".env"); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(os.Getenv)
+	cfg, err := loadConfig(os.LookupEnv)
 	if err != nil {
 		return err
 	}
 	if !cfg.Auth.ValidatorEnabled {
 		slog.Warn("AUTH_TOKEN_VALIDATOR_ENABLED=false: tokens are decoded without a signature check (local only)")
 	}
+	warnLiveEmail(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

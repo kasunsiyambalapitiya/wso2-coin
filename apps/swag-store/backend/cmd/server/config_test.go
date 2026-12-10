@@ -17,8 +17,11 @@
 package main
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,8 +49,12 @@ func baseEnv() map[string]string {
 	}
 }
 
-func envFunc(m map[string]string) func(string) string {
-	return func(k string) string { return m[k] }
+// envFunc looks a variable up in m, as os.LookupEnv does in the environment: a key in m is set, even to "".
+func envFunc(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := m[k]
+		return v, ok
+	}
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
@@ -168,6 +175,142 @@ func TestDatabaseURLWins(t *testing.T) {
 	if !strings.Contains(cfg.DatabaseDSN, "127.0.0.1:3306") || !strings.Contains(cfg.DatabaseDSN, "parseTime=true") ||
 		strings.Contains(cfg.DatabaseDSN, "tls=") {
 		t.Fatalf("DSN = %s", cfg.DatabaseDSN)
+	}
+}
+
+// EMAIL_DEBUG_RECIPIENTS is the switch of debug mail mode. Unset is production: no list, every email goes to its real
+// recipients. Set, it must list at least one address and nothing else: a value that is empty or only spaces and
+// commas would turn the switch off and send to real people, and a bad entry would be dropped without a word, so both
+// stop the start, with an error that names the variable but not the entry (it may be an address). This holds whether
+// email is configured or not.
+func TestLoadConfigEmailDebugRecipients(t *testing.T) {
+	for name, tc := range map[string]struct {
+		value    *string // nil: unset
+		emailOn  bool
+		want     []string
+		errParts []string // the error must hold each; none: no error
+	}{
+		"unset":                       {nil, true, nil, nil},
+		"unset, email off":            {nil, false, nil, nil},
+		"empty":                       {ptr(""), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS is set but lists no address"}},
+		"empty, email off":            {ptr(""), false, nil, []string{"EMAIL_DEBUG_RECIPIENTS is set but lists no address"}},
+		"spaces":                      {ptr("   "), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS is set but lists no address"}},
+		"spaces and commas":           {ptr(" , "), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS is set but lists no address"}},
+		"commas":                      {ptr(",,,"), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS is set but lists no address"}},
+		"not an address":              {ptr("nobody-SECRET"), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS: entry 1 of 1 is not an email address"}},
+		"a bad entry among good ones": {ptr("dev1@example.com, dev2@, dev3@example.com"), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS: entry 2 of 3 is not an email address"}},
+		"a display name":              {ptr("Dev <dev@example.com>"), true, nil, []string{"EMAIL_DEBUG_RECIPIENTS: entry 1 of 1"}},
+		"two bad entries":             {ptr("@example.com,dev@example.com,x"), true, nil, []string{"entry 1 of 3", "entry 3 of 3"}},
+		"one address":                 {ptr("dev@example.com"), true, []string{"dev@example.com"}, nil},
+		"addresses, spaces, a blank":  {ptr(" dev1@example.com, ,dev2@example.com ,"), true, []string{"dev1@example.com", "dev2@example.com"}, nil},
+		"addresses, email off":        {ptr("dev@example.com"), false, []string{"dev@example.com"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := baseEnv()
+			if tc.emailOn {
+				env["EMAIL_BASE_URL"] = "https://mail.example"
+				env["EMAIL_FROM_ADDRESS"] = "noreply@example.com"
+			}
+			if tc.value != nil {
+				env["EMAIL_DEBUG_RECIPIENTS"] = *tc.value
+			}
+			cfg, err := loadConfig(envFunc(env))
+			if len(tc.errParts) == 0 {
+				if err != nil {
+					t.Fatalf("loadConfig = %v, want it to load", err)
+				}
+				if !slices.Equal(cfg.EmailDebug, tc.want) {
+					t.Fatalf("EmailDebug = %q, want %q", cfg.EmailDebug, tc.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("loaded with EMAIL_DEBUG_RECIPIENTS=%q, want the start stopped", *tc.value)
+			}
+			for _, part := range tc.errParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error = %q, want it to hold %q", err, part)
+				}
+			}
+			for _, leak := range []string{"SECRET", "dev2@", "dev@example.com", "@example.com"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("error = %q, want it to name the variable, never its entries", err)
+				}
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// "Set" is present in the environment, so an empty EMAIL_DEBUG_RECIPIENTS= line in .env sets the variable (loadDotEnv
+// sets what the environment does not already hold) and stops the start, while a line that is commented out leaves it
+// unset (production).
+func TestLoadDotEnvEmptyDebugRecipientsIsSet(t *testing.T) {
+	const key = "EMAIL_DEBUG_RECIPIENTS"
+	lookup := func(k string) (string, bool) { // the base settings, and the variable as the environment holds it
+		if k == key {
+			return os.LookupEnv(k)
+		}
+		return envFunc(baseEnv())(k)
+	}
+	for name, tc := range map[string]struct {
+		line    string
+		stopped bool
+	}{
+		"an empty line":       {key + "=\n", true},
+		"an empty quoted one": {key + "=\"\"\n", true},
+		"commented out":       {"# " + key + "=\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(key, "") // restores the variable after the test
+			os.Unsetenv(key)
+			path := filepath.Join(t.TempDir(), ".env")
+			if err := os.WriteFile(path, []byte(tc.line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := loadDotEnv(path); err != nil {
+				t.Fatal(err)
+			}
+			_, err := loadConfig(lookup)
+			if stopped := err != nil && strings.Contains(err.Error(), key); stopped != tc.stopped {
+				t.Fatalf(".env %q: loadConfig = %v, want the start stopped: %v", tc.line, err, tc.stopped)
+			}
+		})
+	}
+}
+
+// With email configured and EMAIL_DEBUG_RECIPIENTS unset, emails go to their real recipients: that is production, and
+// the start says so once, as a WARN. Debug mode, or no email at all, logs nothing.
+func TestWarnLiveEmail(t *testing.T) {
+	for name, tc := range map[string]struct {
+		baseURL string
+		debug   []string
+		warns   bool
+	}{
+		"live":       {"https://mail.example", nil, true},
+		"debug mode": {"https://mail.example", []string{"dev@example.com"}, false},
+		"no email":   {"", nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+			cfg := &Config{Email: upstreamConfig{BaseURL: tc.baseURL}, EmailDebug: tc.debug}
+			warnLiveEmail(cfg)
+			got := buf.String()
+			if !tc.warns {
+				if got != "" {
+					t.Fatalf("log = %q, want nothing", got)
+				}
+				return
+			}
+			if strings.Count(got, "\n") != 1 || !strings.Contains(got, "level=WARN") ||
+				!strings.Contains(got, "EMAIL_DEBUG_RECIPIENTS is unset: emails go to their real recipients") {
+				t.Fatalf("log = %q, want one WARN that emails go to their real recipients", got)
+			}
+		})
 	}
 }
 

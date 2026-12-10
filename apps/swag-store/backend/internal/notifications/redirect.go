@@ -33,7 +33,10 @@ import (
 // addresses too, the subject gets "[Test copy] " in front, and the body gets a
 // notice at the top naming whom it was meant for and the Reply-To and contact
 // it had. Set it in every non-production environment so real data can be
-// exercised without reaching real people.
+// exercised without reaching real people. The server's config refuses an
+// EMAIL_DEBUG_RECIPIENTS that is set but lists no address, or an entry that is
+// not one, so from there debug holds no address only when the variable is
+// unset: production, where the start warns that emails go to real people.
 func WithDebugRedirect(s Sender, debug []string) Sender {
 	d := cleanAddresses(debug)
 	if len(d) == 0 {
