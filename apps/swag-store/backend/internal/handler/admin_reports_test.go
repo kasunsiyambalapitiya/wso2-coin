@@ -122,17 +122,17 @@ func TestUserPurchasesReportMatchesTheAddressInLowerCase(t *testing.T) {
 	f := &fakeReports{purchases: []repository.PurchaseLine{{OrderNo: "SS-10002", PlacedAt: time.Date(2026, 11, 3, 4, 5, 6, 0, time.UTC),
 		Status: "COLLECTED", OfficeName: "Colombo", ProductName: "Hoodie", Options: "Black · M", SKU: "HOODIE-BLK-M", Quantity: 2, UnitPrice: 90}}}
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/user-purchases", NewAdminReportsHandler(f).UserPurchases)
-	rec := do(r, http.MethodPost, "/admin/reports/user-purchases", `{"email":"  You@WSO2.com "}`)
+	rec := do(r, http.MethodPost, "/admin/reports/user-purchases", `{"email":"  You@Example.com "}`)
 	rows := readCSV(t, rec.Code, rec.Header(), rec.Body.String())
-	if f.email != "you@wso2.com" || f.limit != csvExportLimit {
+	if f.email != "you@example.com" || f.limit != csvExportLimit {
 		t.Fatalf("asked for %q, limit %d", f.email, f.limit)
 	}
 	want := "SS-10002,2026-11-03T04:05:06Z,COLLECTED,Colombo,Hoodie,Black · M,HOODIE-BLK-M,2,90,180"
 	if len(rows) != 2 || rows[0][0] != "orderNo" || rows[0][9] != "lineTotal" || strings.Join(rows[1], ",") != want {
 		t.Fatalf("rows = %q", rows)
 	}
-	for _, body := range []string{`{}`, `{"email":""}`, `{"email":"someone"}`, `{"email":"@wso2.com"}`, `{"email":"a@b@c"}`,
-		`{"email":"` + strings.Repeat("a", 321) + `@wso2.com"}`} {
+	for _, body := range []string{`{}`, `{"email":""}`, `{"email":"someone"}`, `{"email":"@example.com"}`, `{"email":"a@b@c"}`,
+		`{"email":"` + strings.Repeat("a", 321) + `@example.com"}`} {
 		if rec := do(r, http.MethodPost, "/admin/reports/user-purchases", body); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s = %d, want 400", body, rec.Code)
 		}
@@ -140,13 +140,13 @@ func TestUserPurchasesReportMatchesTheAddressInLowerCase(t *testing.T) {
 }
 
 func TestTopSpendersReportRanksAndLimits(t *testing.T) {
-	f := &fakeReports{spenders: []repository.Spender{{Email: "a@wso2.com", Name: "Ann", Orders: 3, Coins: 300},
-		{Email: "b@wso2.com", Name: "+Bob", Orders: 1, Coins: 150}}}
+	f := &fakeReports{spenders: []repository.Spender{{Email: "a@example.com", Name: "Ann", Orders: 3, Coins: 300},
+		{Email: "b@example.com", Name: "+Bob", Orders: 1, Coins: 150}}}
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/reports/top-spenders", NewAdminReportsHandler(f).TopSpenders)
 	rec := do(r, http.MethodPost, "/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30"}`)
 	rows := readCSV(t, rec.Code, rec.Header(), rec.Body.String())
 	if f.limit != 20 || len(rows) != 3 || strings.Join(rows[0], ",") != "rank,email,name,orders,coins" ||
-		strings.Join(rows[1], ",") != "1,a@wso2.com,Ann,3,300" || strings.Join(rows[2], ",") != "2,b@wso2.com,'+Bob,1,150" {
+		strings.Join(rows[1], ",") != "1,a@example.com,Ann,3,300" || strings.Join(rows[2], ",") != "2,b@example.com,'+Bob,1,150" {
 		t.Fatalf("limit %d, rows = %q", f.limit, rows)
 	}
 	if rec := do(r, http.MethodPost, "/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30","limit":500}`); rec.Code != 200 || f.limit != 500 {
@@ -166,7 +166,7 @@ func TestReportsHideStoreFailures(t *testing.T) {
 		handle     gin.HandlerFunc
 	}{
 		{"/admin/reports/product-sales", `{"from":"2026-11-01","to":"2026-11-30"}`, h.ProductSales},
-		{"/admin/reports/user-purchases", `{"email":"you@wso2.com"}`, h.UserPurchases},
+		{"/admin/reports/user-purchases", `{"email":"you@example.com"}`, h.UserPurchases},
 		{"/admin/reports/top-spenders", `{"from":"2026-11-01","to":"2026-11-30"}`, h.TopSpenders},
 	} {
 		path := c.path

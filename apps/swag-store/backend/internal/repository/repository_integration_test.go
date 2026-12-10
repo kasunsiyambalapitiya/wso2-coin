@@ -75,12 +75,18 @@ func newFixture(t *testing.T, stock int) *fixture {
 
 func (f *fixture) pendingOrder(t *testing.T, email string, qty int) (*repository.Order, error) {
 	t.Helper()
+	return f.pendingOrderAs(t, email, "Test User", qty)
+}
+
+// pendingOrderAs is pendingOrder with the buyer's name on the order.
+func (f *fixture) pendingOrderAs(t *testing.T, email, name string, qty int) (*repository.Order, error) {
+	t.Helper()
 	ctx := context.Background()
 	if _, err := f.s.AddToCart(ctx, email, f.variantID, qty); err != nil {
 		t.Fatal(err)
 	}
 	return f.s.CreatePendingOrder(ctx, repository.NewOrder{
-		ID: uuid.Must(uuid.NewV7()).String(), UserEmail: email, UserID: "u-" + email, UserName: "Test User",
+		ID: uuid.Must(uuid.NewV7()).String(), UserEmail: email, UserID: "u-" + email, UserName: name,
 		OfficeID: f.officeID, OfficeName: "Colombo office", WalletAddress: "0xuser", IdempotencyKey: uuid.NewString(),
 		Check: func(items []repository.CartItem) (int64, error) {
 			var total int64
@@ -120,10 +126,17 @@ func TestOrderReportsCountOnlyPaidOrders(t *testing.T) {
 		}
 		return o
 	}
-	ann := paid("ann@wso2.com", 2)
-	bob := paid("bob@wso2.com", 3, orders.ReadyForPickup, orders.Collected)
-	if _, err := f.pendingOrder(t, "ann@wso2.com", 1); err != nil { // never paid: not a sale
+	ann := paid("ann@example.com", 2)
+	bob := paid("bob@example.com", 3, orders.ReadyForPickup, orders.Collected)
+	if _, err := f.pendingOrder(t, "ann@example.com", 1); err != nil { // never paid: not a sale
 		t.Fatal(err)
+	}
+	refused, err := f.pendingOrder(t, "cy@example.com", 2) // payment refused: not a sale
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.s.FailOrder(ctx, refused.ID, repository.Failure{Code: "insufficient_funds"}); !ok || err != nil {
+		t.Fatalf("fail = %v %v", ok, err)
 	}
 	from, to := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 
@@ -138,7 +151,7 @@ func TestOrderReportsCountOnlyPaidOrders(t *testing.T) {
 		t.Fatalf("an earlier window = %+v, %v; want none", past, err)
 	}
 
-	lines, err := f.s.UserPurchases(ctx, "ann@wso2.com", 100)
+	lines, err := f.s.UserPurchases(ctx, "ann@example.com", 100)
 	if err != nil || len(lines) != 1 {
 		t.Fatalf("ann's purchases = %+v, %v; want the paid order only", lines, err)
 	}
@@ -146,17 +159,61 @@ func TestOrderReportsCountOnlyPaidOrders(t *testing.T) {
 		l.OfficeName != "Colombo office" || l.UnitPrice*2 != ann.Total {
 		t.Fatalf("ann's line = %+v", l)
 	}
-	if none, err := f.s.UserPurchases(ctx, "nobody@wso2.com", 100); err != nil || len(none) != 0 {
+	if none, err := f.s.UserPurchases(ctx, "nobody@example.com", 100); err != nil || len(none) != 0 {
 		t.Fatalf("nobody's purchases = %+v, %v", none, err)
+	}
+	if none, err := f.s.UserPurchases(ctx, "cy@example.com", 100); err != nil || len(none) != 0 {
+		t.Fatalf("cy's purchases = %+v, %v; want none: the order failed", none, err)
 	}
 
 	top, err := f.s.TopSpenders(ctx, from, to, 10)
-	if err != nil || len(top) != 2 || top[0].Email != "bob@wso2.com" || top[0].Coins != bob.Total || top[0].Orders != 1 ||
-		top[0].Name != "Test User" || top[1].Email != "ann@wso2.com" || top[1].Coins != ann.Total {
+	if err != nil || len(top) != 2 || top[0].Email != "bob@example.com" || top[0].Coins != bob.Total || top[0].Orders != 1 ||
+		top[0].Name != "Test User" || top[1].Email != "ann@example.com" || top[1].Coins != ann.Total {
 		t.Fatalf("top spenders = %+v, %v; want bob then ann, paid orders only", top, err)
 	}
-	if one, err := f.s.TopSpenders(ctx, from, to, 1); err != nil || len(one) != 1 || one[0].Email != "bob@wso2.com" {
+	if one, err := f.s.TopSpenders(ctx, from, to, 1); err != nil || len(one) != 1 || one[0].Email != "bob@example.com" {
 		t.Fatalf("top 1 = %+v, %v", one, err)
+	}
+}
+
+// TopSpenders ranks equal coins by more orders first, then by email, and names each person by their latest order.
+func TestTopSpendersBreaksTiesAndTakesTheLatestName(t *testing.T) {
+	f := newFixture(t, 20)
+	ctx := context.Background()
+	paid := func(email, name string, qty int) *repository.Order {
+		t.Helper()
+		o, err := f.pendingOrderAs(t, email, name, qty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.s.ConfirmOrder(ctx, o.ID); !ok || err != nil {
+			t.Fatalf("confirm = %v %v", ok, err)
+		}
+		return o
+	}
+	// zed spends two units' worth in two orders; yan, then wes, spend the same in one order each.
+	unit := paid("zed@example.com", "Zed", 1).Total
+	paid("yan@example.com", "Yan", 2)
+	paid("wes@example.com", "Wes", 2)
+	paid("zed@example.com", "Zed", 1)
+	// kim's name changes between orders. The latest name is not the first order's, nor the first or last by name.
+	for _, name := range []string{"Kim A", "Kim C", "Kim B"} {
+		paid("kim@example.com", name, 1)
+	}
+	from, to := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+
+	top, err := f.s.TopSpenders(ctx, from, to, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []repository.Spender{
+		{Email: "kim@example.com", Name: "Kim B", Orders: 3, Coins: 3 * unit},
+		{Email: "zed@example.com", Name: "Zed", Orders: 2, Coins: 2 * unit},
+		{Email: "wes@example.com", Name: "Wes", Orders: 1, Coins: 2 * unit},
+		{Email: "yan@example.com", Name: "Yan", Orders: 1, Coins: 2 * unit},
+	}
+	if !slices.Equal(top, want) {
+		t.Fatalf("top spenders = %+v\nwant %+v", top, want)
 	}
 }
 
