@@ -20,4 +20,11 @@ ALTER TABLE swag_pickup_offices
     ADD COLUMN hr_office_id INT NULL,
     ADD UNIQUE KEY pickup_offices_hr_office_uq (hr_office_id),
     ALTER COLUMN collection_point SET DEFAULT 'Reception',
-    DROP COLUMN hr_locations_json;
+    ALTER COLUMN hr_locations_json SET DEFAULT (JSON_ARRAY());
+
+-- sqlc only, not MySQL: hr_locations_json stays in MySQL for the build before this one (see 0004), and this build
+-- must never name it, so that a later migration can drop it while this build runs. sqlc writes out the columns of
+-- each SELECT * when it generates, so the office queries would read the column if sqlc saw it. The migration that
+-- drops the column: as a prepared string, it needs no copy in sqlc/, since this statement drops it already; as plain
+-- DDL, sqlc reads it before this file (see sqlc.yaml), so it takes this DROP and the SET DEFAULT above out.
+ALTER TABLE swag_pickup_offices DROP COLUMN hr_locations_json;

@@ -67,4 +67,8 @@ request context so slog and the clients never import Gin.
   `repository`, `checkout` or `migrations`.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
 - A migration that runs DDL as a prepared string (to replay safely) repeats that DDL in `sqlc/NNNN_*.sql`, which
-  only sqlc reads. Never hide DDL from MySQL in a `/*!NNNNN … */` comment: newer servers run it.
+  only sqlc reads. Never hide DDL from MySQL in a `/*!NNNNN … */` comment: newer servers run it. sqlc reads
+  `sqlc/` only after all of `migrations/`, so from 0004 on its schema is out of order: later DDL that touches the
+  `swag_pickup_offices` columns 0004 changes (`hr_office_id` and its unique key, `collection_point`) must also go in
+  `sqlc/`, numbered after 0004 (see `sqlc.yaml`). `sqlc/0004` hides `hr_locations_json`, which MySQL keeps until a
+  later migration drops it: no query may name it, and that file says what the drop needs there.

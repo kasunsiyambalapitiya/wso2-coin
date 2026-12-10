@@ -244,8 +244,10 @@ func migrationFiles(t *testing.T, keep func(path string) bool) fstest.MapFS {
 	return out
 }
 
-// Pickup offices move to HR's office list as an upgrade: hr_office_id arrives (nullable, unique), the HR location
-// list goes, an empty collection point becomes Reception, and the rows survive. A replay changes nothing.
+// Pickup offices move to HR's office list as an upgrade: hr_office_id arrives (nullable, unique), an empty collection
+// point becomes Reception, and the rows survive. The HR location list stays, with an empty list as its default, so
+// the build before this one still reads and writes it and this one adds offices without it. A replay changes
+// nothing.
 func TestPickupOfficesFromHRMigration(t *testing.T) {
 	db := testdb.OpenEmpty(t)
 	ctx := context.Background()
@@ -270,8 +272,8 @@ func TestPickupOfficesFromHRMigration(t *testing.T) {
 	if col, ok := schema["swag_pickup_offices.hr_office_id"]; !ok || !strings.Contains(col, " int null=YES ") {
 		t.Errorf("hr_office_id = %q, want a nullable int", col)
 	}
-	if _, ok := schema["swag_pickup_offices.hr_locations_json"]; ok {
-		t.Error("hr_locations_json is still there")
+	if col := strings.ToLower(schema["swag_pickup_offices.hr_locations_json"]); !strings.Contains(col, " json null=no default=json_array() ") {
+		t.Errorf("hr_locations_json = %q, want it kept, not null, with an empty list as its default", col)
 	}
 	if col := schema["swag_pickup_offices.collection_point"]; !strings.Contains(col, "default=Reception ") {
 		t.Errorf("collection_point = %q, want default Reception", col)
@@ -300,6 +302,18 @@ func TestPickupOfficesFromHRMigration(t *testing.T) {
 	var cp string
 	if err := db.QueryRowContext(ctx, `SELECT collection_point FROM swag_pickup_offices WHERE id = 'o-3'`).Scan(&cp); err != nil || cp != "Reception" {
 		t.Errorf("new office collection point = %q, %v; want Reception", cp, err)
+	}
+	// The build before this one names hr_locations_json in its office queries: it still writes it, and reads the
+	// list it kept and the empty one an office added by this build gets.
+	if _, err := db.ExecContext(ctx, `INSERT INTO swag_pickup_offices (id, name, address, country, collection_point, hours,
+		lead_time_days, hr_locations_json, active, sort) VALUES ('o-6', 'Kandy', '', '', 'Desk', '', 2, '["Kandy"]', TRUE, 0)`); err != nil {
+		t.Errorf("an insert by the build before this one: %v", err)
+	}
+	for id, want := range map[string]string{"o-1": `["Colombo"]`, "o-3": `[]`, "o-6": `["Kandy"]`} {
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT hr_locations_json FROM swag_pickup_offices WHERE id = ?`, id).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: hr_locations_json = %q, %v; want %q", id, got, err, want)
+		}
 	}
 
 	if _, err := db.ExecContext(ctx, "DELETE FROM swag_applied_migrations WHERE filename = ?", officesMigration); err != nil {

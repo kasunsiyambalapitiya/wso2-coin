@@ -80,6 +80,11 @@ run make migrate`). **Run `make migrate` on each environment before deploying a 
 change, so writes to them wait while it runs; they are small. Existing rows cannot collide on a unique key
 because values only become more distinct. So run `make migrate` first when deploying this change.
 
+`0004_pickup_offices_from_hr.sql` adds `hr_office_id` to the pickup offices and stops using `hr_locations_json`,
+but leaves that column in place with an empty list as its default: the build that is running when `make migrate`
+runs still reads and writes it, and so does a rollback to that build. This build never names it. A later migration
+drops it once this build runs everywhere.
+
 ### Product photos
 
 Photos go to a private Blob container; the API returns each one with a signed, read-only URL for that blob

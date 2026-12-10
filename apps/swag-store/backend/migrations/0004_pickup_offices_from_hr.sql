@@ -17,12 +17,16 @@
 -- Pickup offices now come from the HR Entity: Fulfilment Ops pick them from HR's office list instead of typing
 -- them in. hr_office_id is HR's office id (Office.id), unique so an office is picked once; offices added by hand
 -- before this keep NULL. The default pickup office is the one whose hr_office_id is the shopper's HR officeId, so
--- the hand-kept HR location list is dropped. A collection point left empty becomes 'Reception', the default for
--- offices picked from HR.
+-- the hand-kept HR location list (hr_locations_json) is no longer used. A collection point left empty becomes
+-- 'Reception', the default for offices picked from HR.
+--
+-- hr_locations_json stays, with an empty list as its default. make migrate runs before the new build goes out, and
+-- the build before this one names the column in its office queries: it keeps reading and writing it, and this build,
+-- which never names it, adds offices without it. A later migration drops it once this build runs everywhere.
 --
 -- Replay: the UPDATE changes nothing the second time. MySQL has no ADD COLUMN IF NOT EXISTS, so the ALTER is
 -- prepared and runs only while hr_office_id is missing. It is one statement, and MySQL 8 DDL is atomic, so it is
--- applied in full or not at all. No stored row can fail it: it adds a nullable column and drops another.
+-- applied in full or not at all. No stored row can fail it: it adds a nullable column and changes two defaults.
 --
 -- sqlc can't see inside the prepared string, so it reads the same ALTER from sqlc/0004_pickup_offices_from_hr.sql
 -- (see sqlc.yaml). MySQL never runs that file.
@@ -37,7 +41,7 @@ SET @swag_ddl := IF(@swag_has_hr_office_id = 0,
         ADD COLUMN hr_office_id INT NULL,
         ADD UNIQUE KEY pickup_offices_hr_office_uq (hr_office_id),
         ALTER COLUMN collection_point SET DEFAULT ''Reception'',
-        DROP COLUMN hr_locations_json',
+        ALTER COLUMN hr_locations_json SET DEFAULT (JSON_ARRAY())',
     'DO 0');
 PREPARE swag_stmt FROM @swag_ddl;
 EXECUTE swag_stmt;
