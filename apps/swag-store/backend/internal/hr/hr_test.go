@@ -120,9 +120,9 @@ func TestGetOfficesFlattensSortsAndDedupes(t *testing.T) {
 			}
 		}
 		return `{"data":{"companies":[
-			{"offices":[{"id":7,"office":"Colombo Office","location":"Sri Lanka","workingLocations":["20 Palm Grove, Colombo 3"]}]},
+			{"offices":[{"id":7,"office":"Colombo Office","location":"Sri Lanka","workingLocations":["1 Example Road, Colombo"]}]},
 			{"offices":[{"id":1,"office":"Austin Office","location":"United States","workingLocations":null},
-			            {"id":7,"office":"Colombo Office","location":"Sri Lanka","workingLocations":["20 Palm Grove, Colombo 3"]}]},
+			            {"id":7,"office":"Colombo Office","location":"Sri Lanka","workingLocations":["1 Example Road, Colombo"]}]},
 			{"offices":[]}]}}`
 	})
 	got, err := c.GetOffices(ctx())
@@ -135,7 +135,7 @@ func TestGetOfficesFlattensSortsAndDedupes(t *testing.T) {
 	if got[0].Addresses == nil || len(got[0].Addresses) != 0 {
 		t.Errorf("null workingLocations = %#v, want an empty list", got[0].Addresses)
 	}
-	if got[1].Name != "Colombo Office" || got[1].Country != "Sri Lanka" || got[1].Addresses[0] != "20 Palm Grove, Colombo 3" {
+	if got[1].Name != "Colombo Office" || got[1].Country != "Sri Lanka" || got[1].Addresses[0] != "1 Example Road, Colombo" {
 		t.Errorf("Colombo = %+v", got[1])
 	}
 }
@@ -155,19 +155,19 @@ func TestGetEmployeeOfficeID(t *testing.T) {
 			t.Errorf("query lacks officeId: %s", query)
 		}
 		switch vars["email"] {
-		case "you@wso2.com":
+		case "you@example.com":
 			return `{"data":{"employee":{"officeId":7}}}`
-		case "remote@wso2.com":
+		case "remote@example.com":
 			return `{"data":{"employee":{"officeId":null}}}`
 		default:
 			return `{"data":{"employee":null}}`
 		}
 	})
-	id, err := c.GetEmployeeOfficeID(ctx(), "you@wso2.com")
+	id, err := c.GetEmployeeOfficeID(ctx(), "you@example.com")
 	if err != nil || id == nil || *id != 7 {
 		t.Fatalf("office id = %v, %v; want 7", id, err)
 	}
-	for _, email := range []string{"remote@wso2.com", "gone@wso2.com"} {
+	for _, email := range []string{"remote@example.com", "gone@example.com"} {
 		if id, err := c.GetEmployeeOfficeID(ctx(), email); err != nil || id != nil {
 			t.Errorf("%s: office id = %v, %v; want nil, nil", email, id, err)
 		}

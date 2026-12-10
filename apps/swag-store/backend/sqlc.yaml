@@ -1,7 +1,11 @@
 version: "2"
 sql:
   - engine: mysql
-    schema: migrations
+    # migrations/ is the schema. sqlc/ repeats, after every migration, the DDL a migration runs as a prepared
+    # string (to replay safely), which sqlc can't see; MySQL never runs sqlc/.
+    schema:
+      - migrations
+      - sqlc
     queries: queries
     gen:
       go:

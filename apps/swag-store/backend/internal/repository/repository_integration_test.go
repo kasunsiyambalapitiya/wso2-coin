@@ -360,20 +360,20 @@ func TestDefaultOfficeIsLastOrderThenHROffice(t *testing.T) {
 		hrID *int
 		want string
 	}{{&seven, f.officeID}, {&three, london.ID}, {&nine, ""}, {nil, ""}} {
-		if got, err := f.s.DefaultOfficeID(ctx, "new@wso2.com", c.hrID); err != nil || got != c.want {
+		if got, err := f.s.DefaultOfficeID(ctx, "new@example.com", c.hrID); err != nil || got != c.want {
 			t.Errorf("HR office %v: default = %q, %v; want %q", c.hrID, got, err, c.want)
 		}
 	}
-	if _, err := f.pendingOrder(t, "buyer@wso2.com", 1); err != nil {
+	if _, err := f.pendingOrder(t, "buyer@example.com", 1); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := f.s.DefaultOfficeID(ctx, "buyer@wso2.com", &three); err != nil || got != f.officeID {
+	if got, err := f.s.DefaultOfficeID(ctx, "buyer@example.com", &three); err != nil || got != f.officeID {
 		t.Errorf("after an order at Colombo: default = %q, %v; want the last order's office", got, err)
 	}
 	if _, err := f.s.PatchOffice(ctx, admin, f.officeID, func(o *repository.Office) error { o.Active = false; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := f.s.DefaultOfficeID(ctx, "buyer@wso2.com", &three); err != nil || got != london.ID {
+	if got, err := f.s.DefaultOfficeID(ctx, "buyer@example.com", &three); err != nil || got != london.ID {
 		t.Errorf("last order's office closed: default = %q, %v; want the HR office", got, err)
 	}
 }

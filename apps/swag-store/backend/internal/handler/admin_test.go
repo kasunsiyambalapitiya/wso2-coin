@@ -32,7 +32,7 @@ import (
 const pid = "0192f3a4-0000-7000-8000-0000000000d1"
 
 var catalogAdmin = &reqctx.User{Email: "cm@wso2.com", UserID: "u-cm", Groups: []string{"swag-catalog"}}
-var opsAdmin = &reqctx.User{Email: "ops@wso2.com", UserID: "u-ops", Groups: []string{"swag-ops"}}
+var opsAdmin = &reqctx.User{Email: "ops@example.com", UserID: "u-ops", Groups: []string{"swag-ops"}}
 
 // --- offices ---
 
@@ -129,7 +129,7 @@ func TestAdminHROfficesMarkThePickedOnes(t *testing.T) {
 		{ID: "o3", Name: "Typed by hand", Active: true},
 	}}
 	h := NewOfficesHandler(f, &fakeHROffices{offices: []hr.Office{
-		{ID: 1, Name: "Austin Office", Country: "United States", Addresses: []string{"10900 Stonelake Blvd"}},
+		{ID: 1, Name: "Austin Office", Country: "United States", Addresses: []string{"100 Example Avenue, Austin"}},
 		{ID: 3, Name: "London Office", Country: "United Kingdom", Addresses: []string{}},
 		{ID: 7, Name: "Colombo Office", Country: "Sri Lanka", Addresses: []string{"Colombo 3"}},
 	}})
@@ -141,7 +141,7 @@ func TestAdminHROfficesMarkThePickedOnes(t *testing.T) {
 		t.Fatalf("hr offices = %d %s", rec.Code, rec.Body)
 	}
 	austin, london, colombo := body.Items[0], body.Items[1], body.Items[2]
-	if austin.PickupOfficeID != nil || austin.Active || austin.Addresses[0] != "10900 Stonelake Blvd" {
+	if austin.PickupOfficeID != nil || austin.Active || austin.Addresses[0] != "100 Example Avenue, Austin" {
 		t.Errorf("Austin = %+v, want not picked", austin)
 	}
 	if london.PickupOfficeID == nil || *london.PickupOfficeID != "o2" || london.Active {

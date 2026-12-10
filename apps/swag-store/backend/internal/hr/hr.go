@@ -127,8 +127,10 @@ type Office struct {
 
 const officesQuery = `query offices { companies { offices { id office location workingLocations } } }`
 
-// GetOffices returns every active HR office once, sorted by name. HR lists
-// offices under their companies; an office id seen twice is kept once.
+// GetOffices returns every office HR lists, once each, sorted by name. It
+// neither asks for nor filters on an office status, so an office HR still
+// lists after it closed is returned too. HR lists offices under their
+// companies; an office id seen twice is kept once.
 func (c *Client) GetOffices(ctx context.Context) ([]Office, error) {
 	data, err := doGraphQL[struct {
 		Companies []struct {

@@ -23,6 +23,9 @@
 -- Replay: the UPDATE changes nothing the second time. MySQL has no ADD COLUMN IF NOT EXISTS, so the ALTER is
 -- prepared and runs only while hr_office_id is missing. It is one statement, and MySQL 8 DDL is atomic, so it is
 -- applied in full or not at all. No stored row can fail it: it adds a nullable column and drops another.
+--
+-- sqlc can't see inside the prepared string, so it reads the same ALTER from sqlc/0004_pickup_offices_from_hr.sql
+-- (see sqlc.yaml). MySQL never runs that file.
 
 UPDATE swag_pickup_offices SET collection_point = 'Reception' WHERE collection_point = '';
 
@@ -39,11 +42,3 @@ SET @swag_ddl := IF(@swag_has_hr_office_id = 0,
 PREPARE swag_stmt FROM @swag_ddl;
 EXECUTE swag_stmt;
 DEALLOCATE PREPARE swag_stmt;
-
--- The same ALTER for sqlc, which reads this folder as the schema but can't see inside the prepared string. MySQL
--- runs a /*!NNNNN … */ comment only on server version NNNNN or later; 9.99.99 is never reached, so MySQL skips it.
-/*!99999 ALTER TABLE swag_pickup_offices
-    ADD COLUMN hr_office_id INT NULL,
-    ADD UNIQUE KEY pickup_offices_hr_office_uq (hr_office_id),
-    ALTER COLUMN collection_point SET DEFAULT 'Reception',
-    DROP COLUMN hr_locations_json; */

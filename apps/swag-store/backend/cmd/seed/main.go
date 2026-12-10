@@ -65,7 +65,8 @@ var products = []seedProduct{
 	{"WSO2 Bluetooth Speaker", "wso2-bluetooth-speaker", "tech", 150, "LIMITED", nil},
 }
 
-// colomboHROfficeID is the Colombo office's id in the HR Entity, and in the local HR fake (cmd/fakes).
+// colomboHROfficeID is the id of the Colombo office in the local HR fake (colomboOfficeID in cmd/fakes), so the
+// seeded pickup office is the one the fake's employees default to. It is not an id from the real HR Entity.
 var colomboHROfficeID = 7
 
 // offices start as if Fulfilment Ops had picked them from HR's office list.

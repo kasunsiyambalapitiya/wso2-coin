@@ -66,3 +66,5 @@ request context so slog and the clients never import Gin.
 - Integration tests skip unless `SWAG_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `repository`, `checkout` or `migrations`.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
+- A migration that runs DDL as a prepared string (to replay safely) repeats that DDL in `sqlc/NNNN_*.sql`, which
+  only sqlc reads. Never hide DDL from MySQL in a `/*!NNNNN … */` comment: newer servers run it.
