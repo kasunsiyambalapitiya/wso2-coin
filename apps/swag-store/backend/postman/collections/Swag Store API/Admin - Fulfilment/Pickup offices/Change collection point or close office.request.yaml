@@ -1,5 +1,5 @@
 $kind: http-request
-description: 'Only the collection point and active can change; the rest comes from HR. An empty collection point becomes Reception. Send active: false to close an office.'
+description: 'Edits what HR does not supply. Send any of: collectionPoint (up to 200 characters; empty becomes Reception), hours (up to 200 characters; empty hides the Hours row in pickup emails), leadTimeDays (0 to 60), sort (lower lists first) and active (false closes the office, true opens it). Name, address and country come from HR: pick the office again to refresh them; any other field is a 400.'
 method: PATCH
 url: '{{baseUrl}}/admin/pickup-offices/:id'
 headers:
@@ -13,6 +13,9 @@ body:
   content: |-
     {
       "collectionPoint": "Security desk, ground floor",
+      "hours": "Mon–Fri 9:00–17:00",
+      "leadTimeDays": 3,
+      "sort": 2,
       "active": false
     }
 scripts:

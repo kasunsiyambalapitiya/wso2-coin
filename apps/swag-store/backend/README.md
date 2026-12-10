@@ -198,7 +198,8 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
   (`companies { offices }`). A pick always answers 200 with the office, open: the first adds it, a later one
   refreshes its name, address and country from HR, and when no office has the HR id yet, an office added by hand
   (no HR id) with the same name in any case is linked instead of a new one being added (audit `office_linked`).
-  Edited here are only the collection point (default Reception) and open/closed. `cmd/seed` adds its Colombo office without an HR id (it can't know HR's ids);
+  Edited here is only what HR doesn't supply: collection point (default Reception), hours, lead time (0 to 60
+  days), sort, and open/closed. `cmd/seed` adds its Colombo office without an HR id (it can't know HR's ids);
   picking Colombo Office links it. The shopper's default office is the last order's while it is open, else the
   office picked from their HR office (from the cached employee record, so HR is asked only then).
 - `GET /health` and `GET /health/dependencies` skip auth.

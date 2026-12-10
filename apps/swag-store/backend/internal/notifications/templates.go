@@ -283,11 +283,16 @@ func orderLinesTable(d OrderEmail) string {
 	return b.String()
 }
 
-// pickupDetails is where and when to collect the order.
+// pickupDetails is where and when to collect the order. The Hours row is left
+// out while Fulfilment Ops haven't set the office's hours (HR doesn't give any).
 func pickupDetails(d OrderEmail) string {
 	var b strings.Builder
 	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;">`)
-	for _, row := range [][2]string{{"Office", d.OfficeName}, {"Collect from", d.CollectionPoint}, {"Hours", d.Hours}} {
+	rows := [][2]string{{"Office", d.OfficeName}, {"Collect from", d.CollectionPoint}}
+	if strings.TrimSpace(d.Hours) != "" {
+		rows = append(rows, [2]string{"Hours", d.Hours})
+	}
+	for _, row := range rows {
 		fmt.Fprintf(&b, `<tr><td style="padding:8px 14px; width:110px; color:#8a8f98; vertical-align:top;">%s</td><td style="padding:8px 14px; font-weight:bold;">%s</td></tr>`,
 			row[0], escapeHTML(row[1]))
 	}

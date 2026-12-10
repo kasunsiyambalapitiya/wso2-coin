@@ -164,12 +164,14 @@ func writeHROfficesUnavailable(c *gin.Context, err error) {
 	writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgHROfficesUnavailable, CodeHRUnavailable)
 }
 
-// Column sizes of swag_pickup_offices, in characters.
+// Column sizes of swag_pickup_offices, in characters, and the lead time bound.
 const (
 	maxOfficeName    = 120
 	maxOfficeAddress = 500
 	maxOfficeCountry = 80
 	maxCollection    = 200
+	maxHours         = 200
+	maxLeadTimeDays  = 60
 )
 
 // clip trims s and cuts it to max characters, so a long HR value still fits its column.
@@ -236,8 +238,12 @@ func (h *OfficesHandler) Create(c *gin.Context) {
 	writeError(c, http.StatusNotFound, ErrMsgNotFound)
 }
 
+// officeBody is what Fulfilment Ops set on an office: what HR doesn't supply.
 type officeBody struct {
 	CollectionPoint *string `json:"collectionPoint"`
+	Hours           *string `json:"hours"`
+	LeadTimeDays    *int    `json:"leadTimeDays"`
+	Sort            *int    `json:"sort"`
 	Active          *bool   `json:"active"`
 }
 
@@ -252,14 +258,36 @@ func (b officeBody) apply(o *repository.Office) error {
 		}
 		o.CollectionPoint = cp
 	}
+	if b.Hours != nil {
+		hours := strings.TrimSpace(*b.Hours)
+		if len([]rune(hours)) > maxHours {
+			return errors.New("hours must be at most " + itoa(maxHours) + " characters.")
+		}
+		o.Hours = hours
+	}
+	if b.LeadTimeDays != nil {
+		if *b.LeadTimeDays < 0 || *b.LeadTimeDays > maxLeadTimeDays {
+			return errors.New("leadTimeDays must be between 0 and " + itoa(maxLeadTimeDays) + ".")
+		}
+		o.LeadTimeDays = *b.LeadTimeDays
+	}
+	if b.Sort != nil {
+		// sort is an INT column: a value outside it would wrap.
+		if *b.Sort < math.MinInt32 || *b.Sort > math.MaxInt32 {
+			return errors.New("sort must be between -2147483648 and 2147483647.")
+		}
+		o.Sort = *b.Sort
+	}
 	if b.Active != nil {
 		o.Active = *b.Active
 	}
 	return nil
 }
 
-// Update edits an office's collection point, or opens or closes it. The rest
-// comes from HR. Offices are closed, never deleted.
+// Update edits what HR doesn't supply: the collection point, opening hours,
+// lead time and sort order, and opens or closes the office. The name, address
+// and country come from HR (pick the office again to refresh them). Offices
+// are closed, never deleted.
 func (h *OfficesHandler) Update(c *gin.Context) {
 	id, ok := uuidParam(c, "id")
 	if !ok {

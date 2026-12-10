@@ -1210,8 +1210,12 @@ paths:
           "$ref": "#/components/responses/Error"
   /admin/pickup-offices/{id}:
     patch:
-      summary: "Change an office's collection point, or open or close it (never deleted)"
-      description: "The rest comes from HR. An empty collection point becomes Reception."
+      summary: "Edit what HR doesn't supply, or open or close an office (never deleted)"
+      description: >-
+        Fulfilment Ops set the collection point (an empty one becomes Reception), the opening hours (empty hides the
+        Hours row in pickup emails), the lead time in days (0 to 60) and the sort order (lower first), and open or
+        close the office. Send any subset; strings are trimmed. The name, address and country come from HR: pick
+        the office again (POST /admin/pickup-offices) to refresh them, so any other field is a 400.
       parameters:
         - name: "id"
           in: "path"
@@ -2492,8 +2496,26 @@ components:
         collectionPoint:
           type: "string"
           maxLength: 200
+          description: "Where in the office orders are handed over. Empty becomes Reception."
+        hours:
+          type: "string"
+          maxLength: 200
+          description: "Opening hours for pickup, free text. Empty means none are shown."
+        leadTimeDays:
+          type: "integer"
+          format: "int64"
+          minimum: 0
+          maximum: 60
+          description: "Working days from payment to ready for pickup, shown in the quote and the order email."
+        sort:
+          type: "integer"
+          format: "int64"
+          minimum: -2147483648
+          maximum: 2147483647
+          description: "Order in the shopper's office list, lower first, then by name."
         active:
           type: "boolean"
+          description: "False closes the office: shoppers no longer see or pick it. True opens it again."
       additionalProperties: false
     HROffice:
       type: "object"

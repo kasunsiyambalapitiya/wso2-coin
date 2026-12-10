@@ -252,23 +252,51 @@ func TestAdminOfficeCreateTakesOnlyHROffices(t *testing.T) {
 	}
 }
 
-func TestAdminOfficePatchEditsOnlyCollectionPointAndActive(t *testing.T) {
+func TestAdminOfficePatchEditsWhatHRDoesNotSupply(t *testing.T) {
 	const id = "0192f3a4-5b6c-7d8e-9f01-23456789abcd"
-	f := &fakeOffices{offices: []repository.Office{{ID: id, Name: "Colombo office", CollectionPoint: "Lobby", Hours: "9-5", Active: true}}}
+	f := &fakeOffices{offices: []repository.Office{{ID: id, Name: "Colombo office", CollectionPoint: "Lobby", Hours: "9-5",
+		LeadTimeDays: 2, Sort: 1, Active: true}}}
 	h := NewOfficesHandler(f, &fakeHROffices{}, nil)
 	r := testRouter(opsAdmin, http.MethodPatch, "/admin/pickup-offices/:id", h.Update)
-	for _, body := range []string{`{"name":"Renamed"}`, `{"hrLocations":["Colombo"]}`, `{"collectionPoint":"` + strings.Repeat("x", 201) + `"}`} {
+	for _, body := range []string{
+		`{"name":"Renamed"}`, `{"address":"1 Road"}`, `{"country":"Spain"}`, `{"hrOfficeId":3}`, `{"hrLocations":["Colombo"]}`,
+		`{"collectionPoint":"` + strings.Repeat("x", 201) + `"}`,
+		`{"hours":"` + strings.Repeat("é", 201) + `"}`,
+		`{"leadTimeDays":-1}`, `{"leadTimeDays":61}`, `{"leadTimeDays":"2"}`,
+		`{"sort":2147483648}`, `{"sort":-2147483649}`, `{"sort":1.5}`,
+	} {
 		if rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, body); rec.Code != 400 || f.saved != nil {
 			t.Fatalf("%.40s = %d, saved %v", body, rec.Code, f.saved)
 		}
 	}
 	rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"collectionPoint":"  Security desk "}`)
-	if rec.Code != 200 || f.saved == nil || f.saved.CollectionPoint != "Security desk" || !f.saved.Active || f.saved.Hours != "9-5" {
+	if rec.Code != 200 || f.saved == nil || f.saved.CollectionPoint != "Security desk" || !f.saved.Active || f.saved.Hours != "9-5" ||
+		f.saved.LeadTimeDays != 2 || f.saved.Sort != 1 {
 		t.Fatalf("patch = %d %s, saved %+v", rec.Code, rec.Body, f.saved)
 	}
 	rec = do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"collectionPoint":"  "}`)
 	if rec.Code != 200 || f.saved.CollectionPoint != "Reception" {
 		t.Fatalf("empty collection point = %d, saved %q", rec.Code, f.saved.CollectionPoint)
+	}
+	rec = do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"hours":" Mon–Fri 9:00–17:00 ","leadTimeDays":5,"sort":-3}`)
+	if rec.Code != 200 || f.saved.Hours != "Mon–Fri 9:00–17:00" || f.saved.LeadTimeDays != 5 || f.saved.Sort != -3 ||
+		f.saved.CollectionPoint != "Reception" || !f.saved.Active {
+		t.Fatalf("hours, lead time and sort = %d %s, saved %+v", rec.Code, rec.Body, f.saved)
+	}
+	if body := decode[repository.Office](t, rec); body.Hours != "Mon–Fri 9:00–17:00" || body.LeadTimeDays != 5 || body.Sort != -3 {
+		t.Fatalf("response = %+v", body)
+	}
+	for body, check := range map[string]func(repository.Office) bool{
+		`{"hours":"` + strings.Repeat("é", 200) + `"}`: func(o repository.Office) bool { return len([]rune(o.Hours)) == 200 },
+		`{"hours":"  "}`:       func(o repository.Office) bool { return o.Hours == "" },
+		`{"leadTimeDays":0}`:   func(o repository.Office) bool { return o.LeadTimeDays == 0 },
+		`{"leadTimeDays":60}`:  func(o repository.Office) bool { return o.LeadTimeDays == 60 },
+		`{"sort":2147483647}`:  func(o repository.Office) bool { return o.Sort == 2147483647 },
+		`{"sort":-2147483648}`: func(o repository.Office) bool { return o.Sort == -2147483648 },
+	} {
+		if rec := do(r, http.MethodPatch, "/admin/pickup-offices/"+id, body); rec.Code != 200 || !check(*f.saved) {
+			t.Errorf("%.40s = %d, saved %+v", body, rec.Code, f.saved)
+		}
 	}
 	rec = do(r, http.MethodPatch, "/admin/pickup-offices/"+id, `{"active":false}`)
 	if rec.Code != 200 || f.saved.Active || f.saved.CollectionPoint != "Reception" {
