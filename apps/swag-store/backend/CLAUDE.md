@@ -27,6 +27,29 @@ request context so slog and the clients never import Gin.
 - **Admin writes** run in `inTx` together with an `audit(...)` row.
 - **Emails** are queued with `enqueue` in the same transaction as the change, with a dedupe key. The outbox
   job sends them. No email shows a wallet balance or address.
+- **The outbox is at-least-once.** `Outbox.Run` writes every outcome on a context of its own (`write`, with
+  `markTimeout`, 5 s): the mark SENT, the retry, the failure and the hand-back, so a cancelled run still
+  records a delivery or a failed try. A send that fails once the run's context is done, with no answer from the
+  email service (`apierror.Status(err) == 0`, `cutOff`), was cut off, not refused: it is handed back with the rest,
+  its try unchanged, never retried or failed. A send the service answered (4xx/5xx) keeps its retry or failure,
+  even when the cancellation came at the same moment. One deferred hand-back on every exit after the claim (the
+  lease running out, a cancellation, a store error) gives back every row the
+  run did not try, on its own context, and its error is joined to the run's. A cancelled run lands at most two
+  writes in a row (an outcome, then the hand-back), and `Runner.Stop` waits `StopGrace` (two mark
+  timeouts plus 1 s, 11 s) after cancelling the runs, which with the 15 s drain (`shutdownDrain` in `main.go`)
+  stays under the pod's 30 s (tests hold both, reading the constants). `main.go` closes the databases only after
+  `Stop`: keep that order. A replica that dies before the mark sends the email again after the lease.
+  The claim leases a batch for `OutboxLease` and counts a try per row; a run stops starting sends
+  `OutboxLeaseMargin` before the lease ends and hands the rest back (`ReleaseEmails`: attempts - 1, due now), so
+  a hung email-service cannot burn the six tries. The margin assumes a send ends inside it, so the email client's
+  timeout is `min(UPSTREAM_TIMEOUT, 30s)` (`emailTimeout` in `cmd/server/main.go`): keep the cap under
+  `OutboxLeaseMargin`. The claim returns the lease it set (`OutboxEmail.LeasedUntil`), and the hand-back
+  (`ReleaseEmails`), the retry (`EmailRetry`, query `ScheduleEmailRetry`) and the failure (`EmailFailed`,
+  `MarkEmailFailed`) name it: each changes a row only while it is PENDING and still holds that lease (the hand-back
+  also needs an attempt to return), so a run whose lease ran out leaves a row another run has claimed since alone.
+  The mark (`EmailSent`, `MarkEmailSent`) takes no lease and changes a PENDING or FAILED row, never a SENT one: a
+  late delivery replaces a failure, because the email did go out. `MarkEmailRetry` is the claim's lease, not the
+  retry of a send.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   logged, never returned (`mapUpstreamErrorGeneric`).
 - **Logs.** Never log emails, names, balances, bodies or tokens. `userID` and `correlationID` are added

@@ -48,6 +48,37 @@ transaction-service accepts any payee, so the store guarantees it (spec §8.7):
 - An order confirms only when the reply's `toAddress`, `amount` and `reference` match. Otherwise it fails
   with `attention_reason = payment_mismatch`.
 
+### Email outbox
+
+Emails are queued in `swag_notification_outbox` in the same transaction as the change that causes them. The
+`outbox` job (every 15 s, under its job lock) claims up to 20 due rows, leases them for 5 minutes, and sends
+them one at a time.
+
+- **At-least-once.** A row is marked `SENT` after its send. A replica that dies between the send and the
+  mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
+  email arrives twice; one is never lost without a trace (a `FAILED` row keeps its reason).
+- **Shutdown.** On SIGTERM the jobs stop starting runs and the runs in progress finish. If they outlast the
+  15 s shutdown deadline, they are cancelled and the process waits up to 11 s more, so both writes a
+  cancelled run can still make land before the database is closed: the outcome of a send (the mark of a
+  delivered email, or the retry or failure of one that failed) and, right after it, the hand-back of the rows
+  it did not try (each on its own context, 5 s limit). That is 26 s in all, inside the 30 s a pod is given.
+- **Retries.** The claim counts a try for every row it leases. A failed send is retried after 1 min, 5 min,
+  30 min, 2 h and 12 h; the sixth failure is final. No send starts in the last minute of the lease: the rows
+  the run did not reach are handed back at once with the try the lease counted, so a slow or hung
+  email-service cannot spend the tries of emails that were never sent. A send that the shutdown cut off before
+  the email-service answered is not a try either: it is handed back with the rows after it, and no retry is
+  written for it. A send the email-service answered with an error keeps its retry or failure, even when the
+  shutdown came at the same moment. A store error ends the run the same way: the rows it had not tried are
+  handed back, with their tries as they were, and the error is still the run's. A send takes at
+  most 30 s: the email client's timeout is `UPSTREAM_TIMEOUT` but never more than 30 s, which keeps it inside
+  that last minute whatever `UPSTREAM_TIMEOUT` says.
+- **Late outcomes.** A run can outlive its lease (a replica that stalls), so its writes may reach a row another
+  run has claimed since. The retry, the failure and the hand-back change a `PENDING` row only while it still
+  holds the lease the run took (the claim returns it): a run that comes back late leaves such a row as it is,
+  with the other run's lease, try and outcome. The mark of a delivered email takes no lease: it changes a
+  `PENDING` or a `FAILED` row, so a late send that went through replaces a failure (the email did arrive), but a
+  `SENT` row is never moved.
+
 ## Developer guide
 
 Requires Go 1.27.4 (the toolchain downloads it) and MySQL 8.4.
@@ -172,7 +203,7 @@ When a route changes, update `openapi.yaml` and the matching request file.
 |---|---|---|---|
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` · `REST_WRITE_TIMEOUT` | No | `60s` | Server timeouts |
-| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit |
+| `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call; `POST /payments` also has a 10 s limit; an email send is cut off at 30 s at most |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
 | `JOBS_ENABLED` | No | `true` | `false` turns the jobs off on this replica |
 | `AUTH_JWKS_ENDPOINT` · `AUTH_ISSUER` · `AUTH_AUDIENCE` | Yes | — | Token checks. Audience is a comma list |

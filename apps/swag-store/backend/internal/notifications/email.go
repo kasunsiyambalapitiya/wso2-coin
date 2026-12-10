@@ -54,7 +54,7 @@ type EmailConfig struct {
 	// store email comes from one pre-approved sender.
 	FromAddress string
 
-	Timeout time.Duration // UPSTREAM_TIMEOUT; 0 means 25 s
+	Timeout time.Duration // one send; the server passes UPSTREAM_TIMEOUT capped at 30 s; 0 means 25 s
 }
 
 // EmailAttachment is one file attached to an outgoing email.
