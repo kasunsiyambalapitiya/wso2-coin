@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io/fs"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -161,10 +162,10 @@ func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
 		`INSERT INTO swag_products (id, slug, name, price_coins) VALUES ('p-1', 'hoodie', 'Hoodie', 90)`,
 		`INSERT INTO swag_variants (id, product_id, sku) VALUES ('v-1', 'p-1', 'HOODIE-1')`,
 		`INSERT INTO swag_pickup_offices (id, name, hr_locations_json) VALUES ('o-1', 'Colombo', '[]')`,
-		`INSERT INTO swag_cart_lines (id, user_email, variant_id, quantity) VALUES ('c-1', 'You@wso2.com', 'v-1', 2)`,
-		`INSERT INTO swag_stock_alerts (id, user_email, variant_id) VALUES ('s-1', 'You@wso2.com', 'v-1')`,
+		`INSERT INTO swag_cart_lines (id, user_email, variant_id, quantity) VALUES ('c-1', 'You@example.com', 'v-1', 2)`,
+		`INSERT INTO swag_stock_alerts (id, user_email, variant_id) VALUES ('s-1', 'You@example.com', 'v-1')`,
 		`INSERT INTO swag_orders (id, order_no, user_email, user_id, status, pickup_office_id, office_name, wallet_address,
-			total_coins, payment_reference, idempotency_key) VALUES ('r-1', 'SW-1', 'You@wso2.com', 'u-1', 'CONFIRMED', 'o-1',
+			total_coins, payment_reference, idempotency_key) VALUES ('r-1', 'SW-1', 'You@example.com', 'u-1', 'CONFIRMED', 'o-1',
 			'Colombo', '0xuser', 90, 'ref-1', 'idem-1')`,
 	} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
@@ -208,9 +209,9 @@ func TestEmailCollationMigrationKeepsSchemaAndRows(t *testing.T) {
 		t.Errorf("replay changed the schema:\n%v\n%v", schemaAfter, replayed)
 	}
 	for _, q := range []string{
-		`SELECT COUNT(*) FROM swag_cart_lines WHERE user_email = 'You@wso2.com' AND quantity = 2`,
-		`SELECT COUNT(*) FROM swag_stock_alerts WHERE user_email = 'You@wso2.com' AND status = 'PENDING'`,
-		`SELECT COUNT(*) FROM swag_orders WHERE user_email = 'You@wso2.com' AND order_no = 'SW-1'`,
+		`SELECT COUNT(*) FROM swag_cart_lines WHERE user_email = 'You@example.com' AND quantity = 2`,
+		`SELECT COUNT(*) FROM swag_stock_alerts WHERE user_email = 'You@example.com' AND status = 'PENDING'`,
+		`SELECT COUNT(*) FROM swag_orders WHERE user_email = 'You@example.com' AND order_no = 'SW-1'`,
 	} {
 		var n int
 		if err := db.QueryRowContext(ctx, q).Scan(&n); err != nil || n != 1 {
@@ -381,4 +382,163 @@ func snapshotSchema(t *testing.T, db *sql.DB) map[string]string {
 		t.Fatal(err)
 	}
 	return got
+}
+
+// resources/dbscripts/schema.sql must build the same database as the migrations: the same tables, each exactly as
+// SHOW CREATE TABLE shows it (columns, collations, keys, foreign keys and the AUTO_INCREMENT=10001 that numbers
+// orders from SS-10001), and the same rows in swag_applied_migrations, so the service starts on it and make migrate
+// finds nothing to do. A second run must change nothing.
+func TestSchemaScriptMatchesTheMigrations(t *testing.T) {
+	ctx := context.Background()
+	script, err := os.ReadFile(schemaScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromScript := testdb.OpenEmpty(t)
+	for range 2 {
+		if _, err := fromScript.ExecContext(ctx, string(script)); err != nil {
+			t.Fatalf("run schema.sql: %v", err)
+		}
+	}
+	fromMigrations := testdb.OpenEmpty(t)
+	if _, err := migrate.Apply(ctx, fromMigrations, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	want, got := createStatements(t, fromMigrations), createStatements(t, fromScript)
+	for table, stmt := range want {
+		if got[table] != stmt {
+			t.Errorf("%s differs.\nschema.sql:\n%s\nmigrations:\n%s", table, got[table], stmt)
+		}
+	}
+	for table := range got {
+		if _, ok := want[table]; !ok {
+			t.Errorf("schema.sql creates %s, which the migrations do not", table)
+		}
+	}
+	if w, g := appliedFiles(t, fromMigrations), appliedFiles(t, fromScript); strings.Join(g, ",") != strings.Join(w, ",") {
+		t.Fatalf("schema.sql records %v, migrations record %v", g, w)
+	}
+	if err := migrate.CheckCurrent(ctx, fromScript, migrations.FS); err != nil {
+		t.Fatalf("the startup check refuses a database built by schema.sql: %v", err)
+	}
+	if applied, err := migrate.Apply(ctx, fromScript, migrations.FS); err != nil || len(applied) != 0 {
+		t.Fatalf("make migrate after schema.sql applied %v, %v; want nothing", applied, err)
+	}
+}
+
+// schemaScriptPath is resources/dbscripts/schema.sql, from this package's folder.
+const schemaScriptPath = "../../resources/dbscripts/schema.sql"
+
+// createStatements maps each table of the test database to its SHOW CREATE TABLE text. Both databases are new and
+// hold no rows but the tracking ones, so their AUTO_INCREMENT counters are the starting values and compare too.
+func createStatements(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := db.Query("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, table := range tables {
+		var name, stmt string
+		if err := db.QueryRow("SHOW CREATE TABLE `"+table+"`").Scan(&name, &stmt); err != nil {
+			t.Fatal(err)
+		}
+		out[table] = stmt
+	}
+	return out
+}
+
+func appliedFiles(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query("SELECT filename FROM swag_applied_migrations ORDER BY filename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var files []string
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// schema.sql is for a new database. On one it did not build (Stage, at 0001 and 0002; or tables that no migration
+// recorded) it must stop before it changes anything, rather than record migrations that never ran there.
+func TestSchemaScriptRefusesADatabaseItDidNotBuild(t *testing.T) {
+	ctx := context.Background()
+	script, err := os.ReadFile(schemaScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := mustFiles(t)
+
+	stage := testdb.OpenEmpty(t)
+	upTo0002 := fstest.MapFS{}
+	for _, f := range files {
+		if f >= "0003" {
+			break
+		}
+		body, err := fs.ReadFile(migrations.FS, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		upTo0002[f] = &fstest.MapFile{Data: body}
+	}
+	if _, err := migrate.Apply(ctx, stage, upTo0002); err != nil {
+		t.Fatal(err)
+	}
+	unrecorded := testdb.OpenEmpty(t)
+	first, err := fs.ReadFile(migrations.FS, files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unrecorded.ExecContext(ctx, string(first)); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, db := range map[string]*sql.DB{"a database at 0002": stage, "tables no migration recorded": unrecorded} {
+		tables := createStatements(t, db)
+		var before []string
+		if _, ok := tables["swag_applied_migrations"]; ok {
+			before = appliedFiles(t, db)
+		}
+		_, err := db.ExecContext(ctx, string(script))
+		if err == nil || !strings.Contains(err.Error(), "schema_sql_needs_a_new_database") {
+			t.Fatalf("%s: schema.sql returned %v, want the guard's error", name, err)
+		}
+		if after := appliedFiles(t, db); strings.Join(after, ",") != strings.Join(before, ",") {
+			t.Errorf("%s: swag_applied_migrations went from %v to %v", name, before, after)
+		}
+		after := createStatements(t, db)
+		// The script creates swag_applied_migrations before its guard runs, when it is missing.
+		delete(after, "swag_applied_migrations")
+		delete(tables, "swag_applied_migrations")
+		if len(after) != len(tables) {
+			t.Errorf("%s: the tables went from %d to %d", name, len(tables), len(after))
+		}
+		for table, stmt := range tables {
+			if after[table] != stmt {
+				t.Errorf("%s: %s changed", name, table)
+			}
+		}
+	}
 }
