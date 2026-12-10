@@ -33,15 +33,15 @@ request context so slog and the clients never import Gin.
   refused: it is handed back with the rest, its try unchanged, never retried or failed. One deferred hand-back
   on every exit after the claim (the lease running out, a cancellation, a store error) gives back every row the
   run did not try, on its own context, and its error is joined to the run's. A cancelled run lands at most two
-  writes in a row (an outcome, then the hand-back), and `Runner.Stop` waits `stopGrace` (two mark
-  timeouts plus 1 s, 11 s) after cancelling the runs, which with the 15 s drain stays under the pod's 30 s (tests
-  hold both). `main.go` closes the databases only after `Stop`: keep that order. A replica that dies before the
-  mark sends the email again after the lease.
+  writes in a row (an outcome, then the hand-back), and `Runner.Stop` waits `StopGrace` (two mark
+  timeouts plus 1 s, 11 s) after cancelling the runs, which with the 15 s drain (`shutdownDrain` in `main.go`)
+  stays under the pod's 30 s (tests hold both, reading the constants). `main.go` closes the databases only after
+  `Stop`: keep that order. A replica that dies before the mark sends the email again after the lease.
   The claim leases a batch for `OutboxLease` and counts a try per row; a run stops starting sends
-  `outboxLeaseMargin` before the lease ends and hands the rest back (`ReleaseEmails`: attempts - 1, due now), so
+  `OutboxLeaseMargin` before the lease ends and hands the rest back (`ReleaseEmails`: attempts - 1, due now), so
   a hung email-service cannot burn the six tries. The margin assumes a send ends inside it, so the email client's
   timeout is `min(UPSTREAM_TIMEOUT, 30s)` (`emailTimeout` in `cmd/server/main.go`): keep the cap under
-  `outboxLeaseMargin`. The claim returns the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes
+  `OutboxLeaseMargin`. The claim returns the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes
   a row only while it is PENDING, has an attempt to return and still holds that lease, so a late hand-back leaves
   another run's row alone. The three outcome queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`)
   change a PENDING row only.

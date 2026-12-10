@@ -83,16 +83,16 @@ type LockStore interface {
 	SaveJobState(ctx context.Context, job string, st repository.JobState) error
 }
 
-// stopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
+// StopGrace is how long Stop waits for the runs after cancelling them. A run cancelled at the shutdown deadline can
 // still have writes to land, each on a context of its own that outlives the cancellation: an outcome (the outbox marks
 // a delivered email SENT, or writes the retry or the failure of a send, markTimeout) and then the hand-back of the
 // rows it did not try (markTimeout again), two writes one after the other: a write that fails ends the run, which
 // hands back the rest, so that is two as well. A send the cancellation cut off is handed back without an outcome, so
 // it is one. The grace covers both, and a second more so that a run that takes all of its
 // time still ends inside it; a shorter one would have main close the database under a write that is still landing. It
-// is no longer than that either: main drains requests for up to 15 seconds before it calls Stop, and the process has to
-// be done inside the 30 seconds a pod is given.
-const stopGrace = 2*markTimeout + time.Second
+// is no longer than that either: main drains requests for up to 15 seconds (shutdownDrain) before it calls Stop, and the
+// process has to be done inside the 30 seconds a pod is given (cmd/server's TestShutdownFitsThePodGrace).
+const StopGrace = 2*markTimeout + time.Second
 
 // Runner starts and ticks the jobs.
 type Runner struct {
@@ -105,7 +105,7 @@ type Runner struct {
 
 // NewRunner builds a runner.
 func NewRunner(s LockStore) *Runner {
-	return &Runner{store: s, now: time.Now, grace: stopGrace, cancelRuns: func() {}}
+	return &Runner{store: s, now: time.Now, grace: StopGrace, cancelRuns: func() {}}
 }
 
 // Start runs every job on its own goroutine until ctx is cancelled. A run in
@@ -214,10 +214,10 @@ var retryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minut
 // of a send, and the hand-back of the rows a run left. Each runs on a context of its own (see Outbox.Run).
 const markTimeout = 5 * time.Second
 
-// outboxLeaseMargin is how long before its lease ends a batch stops starting sends: a send that begins later could
+// OutboxLeaseMargin is how long before its lease ends a batch stops starting sends: a send that begins later could
 // still be going when another replica takes the row. It is longer than the email client's own timeout, which is
 // UPSTREAM_TIMEOUT capped at 30 s (emailTimeout in cmd/server), so the send in flight at the cut has finished by then.
-const outboxLeaseMargin = time.Minute
+const OutboxLeaseMargin = time.Minute
 
 // OutboxStore is the outbox persistence. ClaimDueEmails leases the rows it returns, counting a try for each, so a
 // row that is sent, retried or failed here is not claimed again meanwhile. ReleaseEmails hands back rows the run
@@ -255,7 +255,7 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // email arrives twice; one is never lost without a trace (a FAILED row keeps its reason). The retry and the failure
 // of a send are written the same way, on a context of their own.
 //
-// The batch is leased for repository.OutboxLease from its claim, and no send starts in the last outboxLeaseMargin
+// The batch is leased for repository.OutboxLease from its claim, and no send starts in the last OutboxLeaseMargin
 // of it. A batch is up to 20 emails and a send can take the client's whole timeout, so a hung email service can
 // outlast the lease; the job lock keeps a second replica from running the job meanwhile, and this cut-off keeps
 // the lease itself from running out under a send. The lease counted a try for every row it took, so a run that
@@ -289,7 +289,7 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 	if o.replyTo != "" {
 		replyTo = []string{o.replyTo}
 	}
-	stopAt := claimedAt.Add(repository.OutboxLease - outboxLeaseMargin)
+	stopAt := claimedAt.Add(repository.OutboxLease - OutboxLeaseMargin)
 	for i, e := range emails {
 		if ctx.Err() != nil {
 			slog.WarnContext(ctx, "outbox_run_cancelled", "left", len(emails)-i)
@@ -344,7 +344,7 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 // write runs a store write on a context of its own, with markTimeout. It does not take the run's context, which is
 // cancelled at the shutdown deadline, and that can come right after a send: the mark of a delivered email, the retry
 // or the failure of a send, and the hand-back of the rows a run left must still land. A cancelled run lands at most
-// two of them in a row (an outcome, then the hand-back), which is what stopGrace is sized for.
+// two of them in a row (an outcome, then the hand-back), which is what StopGrace is sized for.
 func (o *Outbox) write(ctx context.Context, fn func(context.Context) error) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
 	defer cancel()

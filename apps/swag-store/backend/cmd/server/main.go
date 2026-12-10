@@ -207,21 +207,26 @@ func run() error {
 	}
 	slog.Info("shutting down")
 	stopJobs() // no new job runs; the ones in progress go on
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownDrain)
 	defer cancel()
 	err = srv.Shutdown(shutdownCtx)
 	if runner != nil {
 		// Within the same deadline, then a short grace for the writes a cancelled run still lands (the mark of a
 		// delivered email and the hand-back of the rows it did not try). The deferred closes of the databases run
-		// after this returns, so no write meets a closed pool. The 15 s drain above and that grace stay under the
-		// pod's 30 s (jobs.TestStopGraceCoversTheWholeFinalisation).
+		// after this returns, so no write meets a closed pool. The drain above and that grace stay under the pod's
+		// 30 s (TestShutdownFitsThePodGrace).
 		runner.Stop(shutdownCtx)
 	}
 	return err
 }
 
+// shutdownDrain is how long a shutdown waits for requests in flight and job runs to finish, before Runner.Stop cancels
+// the runs and waits jobs.StopGrace for their last writes. Together they stay under the 30 s a pod is given
+// (TestShutdownFitsThePodGrace).
+const shutdownDrain = 15 * time.Second
+
 // emailTimeoutCap is the longest the email client waits for one send, whatever UPSTREAM_TIMEOUT says. The outbox
-// stops starting sends a minute before its batch's lease ends (jobs.outboxLeaseMargin), so the send in flight at that
+// stops starting sends a minute before its batch's lease ends (jobs.OutboxLeaseMargin), so the send in flight at that
 // cut must end inside the minute, or it can still be going when another replica takes the row. UPSTREAM_TIMEOUT has no
 // upper bound, so the client does not take it as it is. A variable only so a test can lower it.
 var emailTimeoutCap = 30 * time.Second

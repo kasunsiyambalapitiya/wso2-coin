@@ -599,25 +599,21 @@ func TestRunnerStopGivesUpOnARunThatIgnoresItsContext(t *testing.T) {
 	}
 }
 
-// Stop waits stopGrace for the runs it cancelled, and main closes the database as soon as it returns, so the grace must
+// Stop waits StopGrace for the runs it cancelled, and main closes the database as soon as it returns, so the grace must
 // cover the longest run of writes a cancelled run still lands, each on a context of its own: an outcome (the mark of
 // the email whose send had just finished, or the retry or the failure of one that just failed: markTimeout) and then
 // the hand-back of the rows it did not try (markTimeout again). A send the cancellation cut off is handed back without
 // an outcome, one write. With a grace for one write the second was cut off and the untried rows waited out their lease
 // with a try counted. The grace keeps a margin over the two, so a run that takes all of its time still finishes inside
-// it, and it is no longer than that: main drains requests for up to 15 seconds and then calls Stop, and the process
-// must be done inside the 30 seconds a pod is given. TestCancelledOutboxRunLandsAtMostTwoWrites holds the "two".
+// it. TestCancelledOutboxRunLandsAtMostTwoWrites holds the "two"; cmd/server's TestShutdownFitsThePodGrace holds the
+// other side, that main's drain and this grace end inside the 30 seconds a pod is given.
 func TestStopGraceCoversTheWholeFinalisation(t *testing.T) {
-	const drain, podGrace = 15 * time.Second, 30 * time.Second // cmd/server/main.go, and the platform's termination grace
 	longest := 2 * markTimeout
-	if want := longest + time.Second; stopGrace < want {
-		t.Errorf("stopGrace = %v, want at least %v (the two writes, %v, and a second)", stopGrace, want, longest)
+	if want := longest + time.Second; StopGrace < want {
+		t.Errorf("StopGrace = %v, want at least %v (the two writes, %v, and a second)", StopGrace, want, longest)
 	}
-	if drain+stopGrace >= podGrace {
-		t.Errorf("the drain (%v) and stopGrace (%v) add up to %v, want under the %v a pod is given", drain, stopGrace, drain+stopGrace, podGrace)
-	}
-	if got := NewRunner(&fakeLocks{}).grace; got != stopGrace {
-		t.Errorf("a runner's grace = %v, want stopGrace %v", got, stopGrace)
+	if got := NewRunner(&fakeLocks{}).grace; got != StopGrace {
+		t.Errorf("a runner's grace = %v, want StopGrace %v", got, StopGrace)
 	}
 }
 
@@ -684,7 +680,7 @@ func queuedEmails(n int) []repository.OutboxEmail {
 }
 
 // A batch is leased for repository.OutboxLease from its claim, and the claim counted a try for every row in it. A
-// send that would start in the last outboxLeaseMargin of the lease is not started: another replica may take the
+// send that would start in the last OutboxLeaseMargin of the lease is not started: another replica may take the
 // row once the lease is over. The rows left were never tried, so they are handed back at once, with the try the
 // lease counted: a hung email service must not spend the six tries of emails that were never sent.
 func TestOutboxRunStopsBeforeTheLeaseEndsAndHandsBackWhatItNeverTried(t *testing.T) {
@@ -702,7 +698,7 @@ func TestOutboxRunStopsBeforeTheLeaseEndsAndHandsBackWhatItNeverTried(t *testing
 	// The cut is at the claim plus the lease less a minute: 4 minutes. Sends start at 0, 90 and 180 s; the one at
 	// 270 s would end after it, so rows 4 and 5 are left.
 	if want := []int64{1, 2, 3}; !slices.Equal(store.sent, want) {
-		t.Fatalf("sent %v, want %v: nothing starts once claim + lease - %v has passed", store.sent, want, outboxLeaseMargin)
+		t.Fatalf("sent %v, want %v: nothing starts once claim + lease - %v has passed", store.sent, want, OutboxLeaseMargin)
 	}
 	if want := []int64{4, 5}; store.releases != 1 || !slices.Equal(store.released, want) {
 		t.Fatalf("handed back %v in %d call(s), want %v in one", store.released, store.releases, want)
@@ -716,8 +712,8 @@ func TestOutboxRunStopsBeforeTheLeaseEndsAndHandsBackWhatItNeverTried(t *testing
 	if got := logs.String(); !strings.Contains(got, "outbox_lease_nearly_over") || !strings.Contains(got, "left=2") {
 		t.Errorf("log = %q, want a warning that the lease is nearly over with the 2 rows left", got)
 	}
-	if outboxLeaseMargin <= 0 || outboxLeaseMargin >= repository.OutboxLease {
-		t.Fatalf("margin %v, want a part of the %v lease", outboxLeaseMargin, repository.OutboxLease)
+	if OutboxLeaseMargin <= 0 || OutboxLeaseMargin >= repository.OutboxLease {
+		t.Fatalf("margin %v, want a part of the %v lease", OutboxLeaseMargin, repository.OutboxLease)
 	}
 }
 
@@ -977,8 +973,8 @@ func TestCancelledOutboxRunLandsAtMostTwoWrites(t *testing.T) {
 			if store.writes != tc.want {
 				t.Fatalf("%d writes after the cancellation, want %d", store.writes, tc.want)
 			}
-			if time.Duration(store.writes)*markTimeout >= stopGrace {
-				t.Fatalf("%d writes of up to %v do not fit in the grace of %v", store.writes, markTimeout, stopGrace)
+			if time.Duration(store.writes)*markTimeout >= StopGrace {
+				t.Fatalf("%d writes of up to %v do not fit in the grace of %v", store.writes, markTimeout, StopGrace)
 			}
 			if len(sender.sent) > 1 {
 				t.Fatalf("%d sends, want only the first: nothing starts after the cancellation", len(sender.sent))

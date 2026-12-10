@@ -22,6 +22,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/jobs"
 )
 
 // The email client's timeout is UPSTREAM_TIMEOUT, but never more than 30 s: the outbox stops starting sends a
@@ -40,8 +42,8 @@ func TestEmailTimeoutIsCappedBelowTheOutboxLeaseMargin(t *testing.T) {
 			t.Errorf("%s: emailTimeout(%v) = %v, want %v", name, tc.upstream, got, tc.want)
 		}
 	}
-	if emailTimeoutCap >= time.Minute {
-		t.Errorf("the cap %v is not under the outbox's 1 minute lease margin (jobs.outboxLeaseMargin)", emailTimeoutCap)
+	if emailTimeoutCap >= jobs.OutboxLeaseMargin {
+		t.Errorf("the cap %v is not under the outbox's lease margin, jobs.OutboxLeaseMargin (%v)", emailTimeoutCap, jobs.OutboxLeaseMargin)
 	}
 }
 

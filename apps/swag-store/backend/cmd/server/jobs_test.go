@@ -19,8 +19,10 @@ package main
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/checkout"
+	"github.com/wso2/wso2-coin/apps/swag-store/backend/internal/jobs"
 )
 
 type fixedTreasury checkout.TreasuryState
@@ -39,5 +41,15 @@ func TestTreasuryCheckFailsUnlessTheTreasuryMatches(t *testing.T) {
 		if (err != nil) != wantErr {
 			t.Errorf("state %s: err = %v, want error %v", state, err, wantErr)
 		}
+	}
+}
+
+// main drains for shutdownDrain and then calls Runner.Stop, which waits jobs.StopGrace for the writes a cancelled run
+// still lands. The process must be done inside the 30 s the platform gives a pod before it kills it.
+func TestShutdownFitsThePodGrace(t *testing.T) {
+	const podGrace = 30 * time.Second // the platform's termination grace
+	if total := shutdownDrain + jobs.StopGrace; total >= podGrace {
+		t.Errorf("the drain (%v) and jobs.StopGrace (%v) add up to %v, want under the %v a pod is given",
+			shutdownDrain, jobs.StopGrace, total, podGrace)
 	}
 }
