@@ -172,13 +172,19 @@ func strPtr(s sql.NullString) *string {
 }
 
 // setIcon writes a category's icon row as an edit's fields ask, under the category's row lock: KeepIcon leaves it as
-// it is, a nil Icon removes it (no row is no icon), and a name makes or replaces it.
-func (w catalogWrite) setIcon(id string, f catalog.CategoryFields) error {
+// it is, a nil Icon removes it (no row is no icon), and a name makes or replaces it. current is the icon LockCategory
+// read under that lock. No statement is made when the icon would stay as it is (left out, cleared when there is none,
+// or set to the one it has), so an edit that changes no icon needs only SELECT on rw_category_icons (README, grants).
+func (w catalogWrite) setIcon(id string, f catalog.CategoryFields, current sql.NullString) error {
 	switch {
 	case f.KeepIcon:
 		return nil
+	case f.Icon == nil && !current.Valid:
+		return nil
 	case f.Icon == nil:
 		return w.q.DeleteCategoryIcon(w.ctx, id)
+	case current.Valid && current.String == *f.Icon:
+		return nil
 	default:
 		return w.q.SetCategoryIcon(w.ctx, store.SetCategoryIconParams{CategoryID: id, Icon: *f.Icon})
 	}
@@ -309,7 +315,7 @@ func (s *Store) UpdateCategory(ctx context.Context, a Actor, id string, version 
 		if err := w.q.UpdateCategoryFields(w.ctx, store.UpdateCategoryFieldsParams{ID: id, Name: f.Name, Caption: f.Caption}); err != nil {
 			return err
 		}
-		if err := w.setIcon(id, f); err != nil {
+		if err := w.setIcon(id, f, row.Icon); err != nil {
 			return err
 		}
 		after, err := w.q.LockCategory(w.ctx, id) // the row as written; it is still locked

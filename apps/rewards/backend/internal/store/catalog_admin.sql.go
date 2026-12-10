@@ -626,7 +626,7 @@ SELECT c.id, c.name, c.caption, c.sort_order, c.active, ci.icon
 FROM rw_categories c
 LEFT JOIN rw_category_icons ci ON ci.category_id = c.id
 WHERE c.id = ?
-FOR UPDATE
+FOR UPDATE OF c
 `
 
 type LockCategoryRow struct {
@@ -638,8 +638,10 @@ type LockCategoryRow struct {
 	Icon      sql.NullString
 }
 
-// The category's row, locked, with its icon (NULL for none). The lock covers the icon's row too when there is one;
-// every write of an icon row holds the category's row lock first, so the icon read here stays as it is until commit.
+// The category's row, locked, with its icon (NULL for none). Only the category's row is locked (OF c), so the service
+// needs no UPDATE or DELETE on rw_category_icons for a write that does not change an icon. The icon is a plain read,
+// made once the row lock is held (READ COMMITTED), and it stays as read until commit: every write of an icon row holds
+// the category's row lock first.
 func (q *Queries) LockCategory(ctx context.Context, id string) (LockCategoryRow, error) {
 	row := q.db.QueryRowContext(ctx, lockCategory, id)
 	var i LockCategoryRow

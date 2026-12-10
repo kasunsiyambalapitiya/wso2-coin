@@ -133,8 +133,10 @@ user assertion in the request context so slog and the clients never import Gin.
   (`nullableField` tells a field left out from a null). The one optional field is a category's `icon` (a Lucide icon
   name, its form checked by `catalog.CheckCategory`, never a list, which the webapp holds): a `PUT` that leaves it out
   leaves its row alone (`CategoryFields.KeepIcon`), `null` deletes the row and a name makes or replaces it
-  (`setIcon`), always under the category's row lock, which `LockCategory` takes together with the icon's row; a
-  category's delete removes the icon row first (`deleteRow`). The icon is in the category's audit snapshot, so an
+  (`setIcon`), always under the category's row lock; `LockCategory` locks that row only (`FOR UPDATE OF c`) and reads
+  the icon without a lock, and an icon statement that would change nothing is not made, so a write that changes no
+  icon needs only `SELECT` on `rw_category_icons`. A category's delete removes its icon row first (`deleteRow`, only
+  when it has one). The icon is in the category's audit snapshot, so an
   edit of the icon alone is audited and spends a version. A deleted item's slug is never given to another: `newSlug`
   treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
   always at version 1. `SlugCandidate` returns

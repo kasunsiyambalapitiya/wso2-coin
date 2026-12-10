@@ -904,8 +904,12 @@ first deploy, and again for each environment:
   `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
   `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
   as the schema owner; without the writes a catalog write is a 500); `SELECT`, `INSERT`, `UPDATE` and `DELETE` on
-  `rw_category_icons` (`0005`; a create or an edit sets a category's icon, a clear or a category's delete removes it;
-  without them the catalog reads and those writes are a 500); and `SELECT` and `INSERT` on `rw_catalog_audit` (it
+  `rw_category_icons` (`0005`): `SELECT` for every catalog read and write (they join the table; `LockCategory` locks
+  only the category's row, `FOR UPDATE OF c`, so no lock privilege is needed there), `INSERT` and `UPDATE` to give a
+  category an icon or change it (an upsert), `DELETE` to take one away (`icon: null` on a category that has one, or
+  the delete of such a category). A write that leaves the icon as it is makes no statement on the table, so with
+  `SELECT` alone only those icon changes fail, as a 500 (`TestCatalogWritesNeedOnlySelectOnIconsWhenNoIconChanges`);
+  and `SELECT` and `INSERT` on `rw_catalog_audit` (it
   never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send read its activity again
   under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
   user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a

@@ -136,7 +136,7 @@ func (s *Store) DeleteCatalogItem(ctx context.Context, a Actor, k catalog.Kind, 
 				return ErrHasChildren
 			}
 		}
-		if err := w.deleteRow(k, id); err != nil {
+		if err := w.deleteRow(k, id, before); err != nil {
 			return err
 		}
 		return w.audit(k, id, actionDeleted, before.snap, nil)
@@ -171,13 +171,16 @@ func (w catalogWrite) setActive(k catalog.Kind, id string, active bool) error {
 	}
 }
 
-// deleteRow removes a locked item that has nothing under it and no claim. A category's icon row goes first, as its
-// foreign key requires.
-func (w catalogWrite) deleteRow(k catalog.Kind, id string) error {
+// deleteRow removes a locked item that has nothing under it and no claim; item is what snapshot read of it. A
+// category's icon row goes first, as its foreign key requires; a category with none makes no statement on
+// rw_category_icons, so its delete needs only SELECT there (README, grants).
+func (w catalogWrite) deleteRow(k catalog.Kind, id string, item lockedItem) error {
 	switch k {
 	case catalog.KindCategory:
-		if err := w.q.DeleteCategoryIcon(w.ctx, id); err != nil {
-			return err
+		if item.hasIcon {
+			if err := w.q.DeleteCategoryIcon(w.ctx, id); err != nil {
+				return err
+			}
 		}
 		return w.q.DeleteCategory(w.ctx, id)
 	case catalog.KindSubcategory:
