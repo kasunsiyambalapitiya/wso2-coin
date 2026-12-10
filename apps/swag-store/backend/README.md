@@ -170,8 +170,9 @@ Every base URL must be `https` (loopback `http` is allowed). Malformed values st
 "[Test copy] " in front, Cc and Bcc are dropped, the Reply-To is replaced by the same addresses (a reply to a test
 copy never reaches the real store contact), the "Something wrong? Contact" line of the body names the same addresses
 instead of `STORE_CONTACT_EMAIL`, and a notice at the top of the body names the people it was meant for, the
-Reply-To it had and the contact it had (as text, not a link). Production emails are not changed. Set it in every
-environment but production, so real orders can be tried without writing to real people.
+Reply-To it had and the contact it had (as text, not a link: a zero-width space after each `@` keeps mail clients
+from linking the address). Production emails are not changed. Set it in every environment but production, so real
+orders can be tried without writing to real people.
 
 ## Authentication
 

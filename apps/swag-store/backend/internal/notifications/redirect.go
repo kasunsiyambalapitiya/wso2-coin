@@ -93,7 +93,8 @@ func cleanAddresses(in []string) []string {
 // a full document keeps its head, and at the very start otherwise. It names
 // the original Reply-To, when there was one, and the original contact, when
 // the body had one, since a reply and the contact line now go to the debug
-// addresses. An address that is both is named once.
+// addresses. An address that is both is named once. Every address in it is
+// written as text that mail clients do not link (unlinked).
 func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact string) string {
 	var parts []string
 	for _, l := range []struct {
@@ -101,7 +102,7 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact 
 		addrs []string
 	}{{"To", to}, {"Cc", cc}, {"Bcc", bcc}} {
 		if len(l.addrs) > 0 {
-			parts = append(parts, l.label+": "+strings.Join(l.addrs, ", "))
+			parts = append(parts, l.label+": "+unlinked(l.addrs...))
 		}
 	}
 	intended := "nobody"
@@ -111,19 +112,19 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact 
 	notice := `<p style="margin:0; padding:12px 16px; background-color:#fff4e5; color:#7a4100; ` +
 		`font-family:Arial, Helvetica, sans-serif; font-size:13px; line-height:18px;">` +
 		`<b>[Test copy]</b> Debug mail mode is on, so this email was not sent to its real recipients. ` +
-		`It was meant for ` + escapeHTML(intended) + `.`
+		`It was meant for ` + intended + `.`
 	switch {
 	case contact != "" && len(replyTo) == 1 && strings.EqualFold(replyTo[0], contact):
 		// One address in both places: name it once, as the Reply-To spelled it.
-		notice += ` Original Reply-To and contact: ` + escapeHTML(replyTo[0]) +
+		notice += ` Original Reply-To and contact: ` + unlinked(replyTo[0]) +
 			` (a reply goes to the debug addresses instead, and the contact line names them).`
 	default:
 		if len(replyTo) > 0 {
-			notice += ` Original Reply-To: ` + escapeHTML(strings.Join(replyTo, ", ")) +
+			notice += ` Original Reply-To: ` + unlinked(replyTo...) +
 				` (a reply goes to the debug addresses instead).`
 		}
 		if contact != "" {
-			notice += ` Original contact: ` + escapeHTML(contact) +
+			notice += ` Original contact: ` + unlinked(contact) +
 				` (the contact line names the debug addresses instead).`
 		}
 	}
@@ -135,4 +136,21 @@ func withTestCopyNotice(htmlBody string, to, cc, bcc, replyTo []string, contact 
 		}
 	}
 	return notice + htmlBody
+}
+
+// unlinked writes addrs, comma-separated, as HTML text that mail clients do not
+// turn into mailto links: each address is escaped (escapeHTML), and a
+// zero-width space (&#8203;) follows its "@". Gmail, Outlook and Apple Mail link
+// a bare address in an HTML body, which would put the real recipient or store
+// contact one click away from a test copy. The zero-width space changes the text
+// itself, so it no longer reads as an address to a linker that scans the
+// rendered text (Apple's data detectors) as well as to one that scans the HTML;
+// wrapping the "@" in a <span> only splits the markup, and the rendered text
+// still holds the whole address. A reader sees the address unchanged.
+func unlinked(addrs ...string) string {
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = strings.ReplaceAll(escapeHTML(a), "@", "@&#8203;")
+	}
+	return strings.Join(out, ", ")
 }

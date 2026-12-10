@@ -48,6 +48,35 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// zwsp is the zero-width space the notice puts after the "@" of every address it names, so mail clients do not link it.
+const zwsp = "&#8203;"
+
+// noticeOf returns the test-copy notice of a redirected body: the paragraph the redirect puts first.
+func noticeOf(t *testing.T, html string) string {
+	t.Helper()
+	start := strings.Index(html, `<p style="margin:0; padding:12px 16px;`)
+	if start < 0 {
+		t.Fatalf("no notice in:\n%s", html)
+	}
+	end := strings.Index(html[start:], "</p>")
+	if end < 0 {
+		t.Fatalf("the notice does not end:\n%s", html)
+	}
+	return html[start : start+end]
+}
+
+// assertNoLinkableAddress fails when the notice holds an address a mail client would link: every "@" in it must be
+// followed by the zero-width space, and it holds no link.
+func assertNoLinkableAddress(t *testing.T, notice string) {
+	t.Helper()
+	if at, unlinked := strings.Count(notice, "@"), strings.Count(notice, "@"+zwsp); at == 0 || at != unlinked {
+		t.Errorf("the notice holds %d \"@\", %d of them followed by a zero-width space; want every address unlinked:\n%s", at, unlinked, notice)
+	}
+	if strings.Contains(notice, "<a ") || strings.Contains(notice, "mailto:") {
+		t.Errorf("the notice holds a link:\n%s", notice)
+	}
+}
+
 func assertOmits(t *testing.T, html string, unwanted ...string) {
 	t.Helper()
 	for _, u := range unwanted {
@@ -94,11 +123,13 @@ func TestDebugRedirect(t *testing.T) {
 	if bodyAt < 0 || noticeAt < bodyAt || helloAt < noticeAt {
 		t.Errorf("notice must sit just inside <body>, before the content:\n%s", got.html)
 	}
-	for _, want := range []string{"buyer@example.com", "cc.person@example.com", "&lt;evil&gt;@example.com", "Reply-To", "contact@example.com"} {
+	for _, want := range []string{"buyer@" + zwsp + "example.com", "cc.person@" + zwsp + "example.com", "&lt;evil&gt;@" + zwsp + "example.com",
+		"Reply-To", "contact@" + zwsp + "example.com"} {
 		if !strings.Contains(got.html, want) {
 			t.Errorf("notice does not name %q:\n%s", want, got.html)
 		}
 	}
+	assertNoLinkableAddress(t, noticeOf(t, got.html))
 	if strings.Contains(got.html, "<evil>") {
 		t.Error("intended recipients must be HTML-escaped in the notice")
 	}
@@ -136,7 +167,7 @@ func TestDebugRedirectReplacesReplyTo(t *testing.T) {
 	if strings.Join(with.replyTo, ",") != "dev@example.com" {
 		t.Errorf("replyTo = %v, want only the debug address", with.replyTo)
 	}
-	if !strings.Contains(with.html, "Original Reply-To: swag@example.com, &lt;evil&gt;@example.com") || strings.Contains(with.html, "<evil>") {
+	if !strings.Contains(with.html, "Original Reply-To: swag@"+zwsp+"example.com, &lt;evil&gt;@"+zwsp+"example.com") || strings.Contains(with.html, "<evil>") {
 		t.Errorf("the notice does not name the original Reply-To, escaped:\n%s", with.html)
 	}
 	if !strings.Contains(with.html, "a reply goes to the debug addresses instead") {
@@ -172,10 +203,12 @@ func TestDebugRedirectPointsContactLineAtDebugAddresses(t *testing.T) {
 			if strings.Contains(h, "mailto:swag@example.com") {
 				t.Errorf("a link still names the real contact address:\n%s", h)
 			}
-			if got := strings.Count(h, "swag@example.com"); got != 1 {
-				t.Errorf("the real address appears %d times, want once (the notice's original Reply-To and contact):\n%s", got, h)
+			if got := strings.Count(h, "swag@"+zwsp+"example.com"); got != 1 || strings.Contains(h, "swag@example.com") {
+				t.Errorf("the real address appears %d times unlinked, want once (the notice's original Reply-To and contact), "+
+					"and never as a bare address:\n%s", got, h)
 			}
-			assertContains(t, h, "Original Reply-To and contact: swag@example.com")
+			assertContains(t, h, "Original Reply-To and contact: swag@"+zwsp+"example.com")
+			assertNoLinkableAddress(t, noticeOf(t, h))
 			assertOmits(t, h, "Original Reply-To: ", "Original contact: ")
 			if strings.Count(h, "Something wrong?") != 1 {
 				t.Error("the contact line must stay exactly once")
@@ -200,7 +233,8 @@ func TestDebugRedirectNoticeNamesTheOriginalContact(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := inner.got[0].html
-	assertContains(t, h, "Original contact: a&amp;b&lt;c&gt;@example.com", "the contact line names the debug addresses instead")
+	assertContains(t, h, "Original contact: a&amp;b&lt;c&gt;@"+zwsp+"example.com", "the contact line names the debug addresses instead")
+	assertNoLinkableAddress(t, noticeOf(t, h))
 	if strings.Contains(h, "a&b") || strings.Contains(h, "<c>") || strings.Contains(h, "mailto:a") {
 		t.Errorf("the original contact is not escaped, or is still a link:\n%s", h)
 	}
@@ -219,20 +253,20 @@ func TestDebugRedirectNoticeNamesTheSameAddressOnce(t *testing.T) {
 		omit    []string
 	}{
 		{"same", []string{"swag@example.com"},
-			[]string{"Original Reply-To and contact: swag@example.com (a reply goes to the debug addresses instead, and the contact line names them)."},
+			[]string{"Original Reply-To and contact: swag@" + zwsp + "example.com (a reply goes to the debug addresses instead, and the contact line names them)."},
 			[]string{"Original Reply-To: ", "Original contact: "}},
 		{"same in another case", []string{"SWAG@example.com"},
-			[]string{"Original Reply-To and contact: SWAG@example.com ("},
-			[]string{"Original Reply-To: ", "Original contact: ", "swag@example.com"}},
+			[]string{"Original Reply-To and contact: SWAG@" + zwsp + "example.com ("},
+			[]string{"Original Reply-To: ", "Original contact: ", "swag@" + zwsp + "example.com"}},
 		{"different", []string{"ops@example.com"},
-			[]string{"Original Reply-To: ops@example.com (a reply goes to the debug addresses instead).",
-				"Original contact: swag@example.com (the contact line names the debug addresses instead)."},
+			[]string{"Original Reply-To: ops@" + zwsp + "example.com (a reply goes to the debug addresses instead).",
+				"Original contact: swag@" + zwsp + "example.com (the contact line names the debug addresses instead)."},
 			[]string{"Original Reply-To and contact"}},
 		{"the Reply-To lists more", []string{"swag@example.com", "ops@example.com"},
-			[]string{"Original Reply-To: swag@example.com, ops@example.com (", "Original contact: swag@example.com ("},
+			[]string{"Original Reply-To: swag@" + zwsp + "example.com, ops@" + zwsp + "example.com (", "Original contact: swag@" + zwsp + "example.com ("},
 			[]string{"Original Reply-To and contact"}},
 		{"no Reply-To", nil,
-			[]string{"Original contact: swag@example.com ("},
+			[]string{"Original contact: swag@" + zwsp + "example.com ("},
 			[]string{"Original Reply-To"}},
 	}
 	for _, tc := range cases {
@@ -245,8 +279,32 @@ func TestDebugRedirectNoticeNamesTheSameAddressOnce(t *testing.T) {
 			h := inner.got[0].html
 			assertContains(t, h, tc.want...)
 			assertOmits(t, h, tc.omit...)
+			assertNoLinkableAddress(t, noticeOf(t, h))
 		})
 	}
+}
+
+// Gmail, Outlook and Apple Mail turn a bare address in an HTML body into a mailto link, so the notice writes every
+// address it names (the intended recipients, the original Reply-To and the original contact) with a zero-width space
+// after its "@": the real recipient or store contact is then not one click away from a test copy. The address still
+// reads the same, and stays escaped: taking the zero-width spaces out gives the escaped address back.
+func TestDebugRedirectNoticeLinksNoAddress(t *testing.T) {
+	captureLogs(t)
+	inner := &recordingSender{}
+	s := WithDebugRedirect(inner, []string{"dev@example.com"})
+	r := mustRender(t, TemplateOrderConfirmed, orderJSON) // its contact line names swag@example.com
+	if err := s.SendEmail(context.Background(), []string{"buyer@example.com", "<b>@example.com"}, []string{"cc.person@example.com"},
+		[]string{"bcc.person@example.com"}, []string{"ops@example.com"}, r.Subject, r.HTML, nil); err != nil {
+		t.Fatal(err)
+	}
+	n := noticeOf(t, inner.got[0].html)
+	assertNoLinkableAddress(t, n)
+	assertContains(t, n, "It was meant for To: buyer@"+zwsp+"example.com, &lt;b&gt;@"+zwsp+"example.com; Cc: cc.person@"+zwsp+"example.com; "+
+		"Bcc: bcc.person@"+zwsp+"example.com.",
+		"Original Reply-To: ops@"+zwsp+"example.com (", "Original contact: swag@"+zwsp+"example.com (")
+	read := strings.ReplaceAll(n, zwsp, "")
+	assertContains(t, read, "buyer@example.com, &lt;b&gt;@example.com", "cc.person@example.com", "bcc.person@example.com",
+		"ops@example.com", "swag@example.com")
 }
 
 // A body with no contact line gets none from the redirect, and its notice names no contact.
