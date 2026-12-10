@@ -16,23 +16,28 @@
 
 -- Swag Store database: creation script for a new, empty database.
 --
--- It holds the schema as the migrations in migrations/ leave it, 0001 to 0003, written out as one set of tables,
--- and records each of those migrations in swag_applied_migrations. The service refuses to start until the newest
--- migration of its code is recorded there ("database schema is behind; run make migrate"), and make migrate skips
--- every migration recorded there, so this script stands in for running make migrate on an empty database.
+-- It holds the schema as the migrations in migrations/ leave it, from 0001 to the newest one (the last
+-- INSERT IGNORE row at the end names it), written out as one set of tables, and records each of those migrations in
+-- swag_applied_migrations. The service refuses to start until the newest migration of its code is recorded there
+-- ("database schema is behind; run make migrate"), and make migrate skips every migration recorded there, so this
+-- script stands in for running make migrate on an empty database.
 --
--- Run it once, as the schema owner (a user that may create tables), against the empty Swag Store database, before
--- the first deploy: mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql
--- Do not run it with --force: with it, a failed CREATE TABLE would be followed by the tracking rows. Every table is
--- CREATE TABLE IF NOT EXISTS and every tracking row is INSERT IGNORE, so a second run changes nothing; unlike
--- replaying the migrations, it never drops swag_product_images (0002 starts with a DROP TABLE).
+-- Run it once, as the schema owner (a user that may create tables and temporary tables), against the empty Swag
+-- Store database, before the first deploy: mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql
+-- Do not run it with --force: with it, a failed statement would be followed by the rest, the tracking rows
+-- included. The guard below stops the script on a database that already has Swag Store tables it did not build.
+-- Every table is CREATE TABLE IF NOT EXISTS and every tracking row is INSERT IGNORE, so a second run changes
+-- nothing; unlike replaying the migrations, it never drops swag_product_images (0002 starts with a DROP TABLE).
 --
--- The launch catalog and the pickup offices are not here: they come from cmd/seed (make seed), which also creates
--- the photo container.
+-- The launch catalog and the pickup offices are not here: they come from cmd/seed (make seed). Seed creates the
+-- photo container only in the local emulator; on Azure, ops create it.
 --
--- Every PR that adds a migration to migrations/ also updates this file: the tables as the new migration leaves
--- them, and its INSERT IGNORE row below. TestSchemaScriptRecordsEveryMigration fails until it does, and
--- TestSchemaScriptMatchesTheMigrations checks the tables against a database the migrations built.
+-- Every PR that adds a migration to migrations/ also updates this file: each table as the new migration leaves it
+-- (a migration that alters a table means editing that table's CREATE TABLE here), the guard's migration name and
+-- its INSERT IGNORE row at the end. TestSchemaScriptRecordsEveryMigration (a unit test) checks only the rows and the
+-- guard. TestSchemaScriptMatchesTheMigrations compares the tables with a database the migrations built, but it is
+-- an integration test: it runs only with make test-integration against a MySQL server, and no CI job runs it, so run
+-- it by hand whenever this file or migrations/ changes.
 --
 -- Times are DATETIME(6) in UTC. Ids are CHAR(36) ascii, generated in Go (orders use UUIDv7). Every table carries the
 -- swag_ prefix (database team rule); constraint names leave it out. Rows that orders point at are never
@@ -48,6 +53,24 @@ CREATE TABLE IF NOT EXISTS swag_applied_migrations (
     applied_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (filename)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- Guard: the script goes on only on a database with no Swag Store table besides swag_applied_migrations, or one that
+-- already records the newest migration this file holds (a database this script or make migrate built: a second run
+-- then changes nothing). Anywhere else (Stage, an older database, one made by running migration files by hand),
+-- CREATE TABLE IF NOT EXISTS would keep the existing tables as they are while the rows at the end marked migrations
+-- applied that never ran there. The guard stops the script before it creates any other table or records a row, with the
+-- error "Check constraint 'schema_sql_needs_a_new_database' is violated". Update such a database with make migrate.
+-- If an earlier run of this script stopped with an error, drop the swag_ tables it created and run it again.
+CREATE TEMPORARY TABLE swag_schema_guard (
+    ok TINYINT NOT NULL,
+    CONSTRAINT schema_sql_needs_a_new_database CHECK (ok = 1)
+);
+INSERT INTO swag_schema_guard (ok)
+SELECT NOT EXISTS (SELECT 1 FROM information_schema.tables
+                   WHERE table_schema = DATABASE() AND LEFT(table_name, 5) = 'swag_'
+                     AND table_name <> 'swag_applied_migrations')
+    OR EXISTS (SELECT 1 FROM swag_applied_migrations WHERE filename = '0003_email_columns_no_pad.sql');
+DROP TEMPORARY TABLE swag_schema_guard;
 
 CREATE TABLE IF NOT EXISTS swag_categories (
     id         CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

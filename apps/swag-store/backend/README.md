@@ -85,7 +85,8 @@ because values only become more distinct. So run `make migrate` first when deplo
 `resources/dbscripts/schema.sql` builds a **new, empty** Swag Store database with the `mysql` client, without Go or
 `make`. It holds every table as the migrations leave them (0001 to the newest) and records each migration in
 `swag_applied_migrations`, so the service starts on it and a later `make migrate` finds nothing to do. Run it once,
-as the schema owner (a user that may create tables), in one session and without `--force`, before the first deploy:
+as the schema owner (a user that may create tables and temporary tables), in one session and without `--force`,
+before the first deploy:
 
 ```sh
 mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql
@@ -99,12 +100,21 @@ the migration files one by one without recording them: `make migrate` re-runs an
 `swag_applied_migrations` doesn't list, and 0002 would then drop every product photo row. The launch catalog and
 the pickup offices are not in the script; they come from `make seed`.
 
-A database that already exists (Stage, made by `make migrate`) keeps using `make migrate`.
+A database that already exists (Stage, made by `make migrate`) keeps using `make migrate`. The script refuses one: a
+guard at its top stops it, before it creates any other table or records anything, when the database has a `swag_`
+table but doesn't record the script's newest migration. The error reads
+`Check constraint 'schema_sql_needs_a_new_database' is violated`. Without the guard, `CREATE TABLE IF NOT EXISTS`
+would leave the old tables as they are while the script marked the migrations applied. If a run of the script stops
+with an error on a new database, drop the `swag_` tables it created, fix the cause, and run it again.
 
-Every PR that adds a migration also updates `schema.sql`: the tables as the new migration leaves them, and its
-`INSERT IGNORE` row. `TestSchemaScriptRecordsEveryMigration` (unit) fails until the row is there, and
-`TestSchemaScriptMatchesTheMigrations` (integration) compares every table's `SHOW CREATE TABLE` with a database the
-migrations built.
+Every PR that adds a migration also updates `schema.sql`. Each table the migration changes gets its final form in the
+script's `CREATE TABLE` (a migration that adds a column or key, changes a default or drops an index means editing that
+statement, not only adding a row), the guard names the new migration, and its `INSERT IGNORE` row goes at the end.
+`TestSchemaScriptRecordsEveryMigration`, a unit test, checks only the rows and the guard's name.
+`TestSchemaScriptMatchesTheMigrations` compares every table's `SHOW CREATE TABLE` with a database the migrations
+built, but it is an integration test: it runs only with `make test-integration` against a MySQL server, and no CI job
+runs it (without `SWAG_TEST_DATABASE_URL`, `go test` skips it). Run it by hand whenever `schema.sql` or `migrations/`
+changes.
 
 ### Product photos
 

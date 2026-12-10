@@ -77,10 +77,14 @@ func TestEmbeddedMigrationsListed(t *testing.T) {
 // schemaScript is resources/dbscripts/schema.sql, the script DevOps runs on a new database instead of make migrate.
 const schemaScript = "../../resources/dbscripts/schema.sql"
 
-var schemaScriptRowRe = regexp.MustCompile(`(?m)^INSERT IGNORE INTO swag_applied_migrations \(filename\) VALUES \('([^']+)'\);$`)
+var (
+	schemaScriptRowRe   = regexp.MustCompile(`(?m)^INSERT IGNORE INTO swag_applied_migrations \(filename\) VALUES \('([^']+)'\);$`)
+	schemaScriptGuardRe = regexp.MustCompile(`OR EXISTS \(SELECT 1 FROM swag_applied_migrations WHERE filename = '([^']+)'\);`)
+)
 
 // The service starts only once the newest migration is recorded, and make migrate re-runs any file that is not, so
-// schema.sql must record every migration, in order: a PR that adds one and forgets schema.sql fails here.
+// schema.sql must record every migration, in order, and its guard must name the newest. This checks only those
+// names: TestSchemaScriptMatchesTheMigrations (integration) is what compares the tables.
 func TestSchemaScriptRecordsEveryMigration(t *testing.T) {
 	raw, err := os.ReadFile(schemaScript)
 	if err != nil {
@@ -96,5 +100,9 @@ func TestSchemaScriptRecordsEveryMigration(t *testing.T) {
 	}
 	if !slices.Equal(recorded, files) {
 		t.Fatalf("schema.sql records %v, want every migration in order: %v", recorded, files)
+	}
+	guards := schemaScriptGuardRe.FindAllStringSubmatch(string(raw), -1)
+	if len(guards) != 1 || guards[0][1] != files[len(files)-1] {
+		t.Fatalf("schema.sql guard names %v, want only the newest migration %q", guards, files[len(files)-1])
 	}
 }
