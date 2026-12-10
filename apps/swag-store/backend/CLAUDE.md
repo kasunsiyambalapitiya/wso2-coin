@@ -43,6 +43,10 @@ request context so slog and the clients never import Gin.
 - **Applied migrations are never edited** (Stage is live). A schema change is a new `NNNN_*.sql`, and the
   deploy runs `make migrate` before the new build, because the server refuses to start until the newest
   migration is applied.
+- **A new migration also updates `resources/dbscripts/schema.sql`**, the script DevOps runs on a new database:
+  write the tables as the migration leaves them (no `DROP`, no `ALTER`: the script is the final schema, all
+  `CREATE TABLE IF NOT EXISTS`) and add the migration's `INSERT IGNORE INTO swag_applied_migrations` row.
+  `TestSchemaScriptRecordsEveryMigration` and `TestSchemaScriptMatchesTheMigrations` (integration) enforce it.
 
 ## How to add an endpoint
 

@@ -21,6 +21,8 @@ import (
 	"database/sql"
 	"fmt"
 	"io/fs"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -270,4 +272,102 @@ func snapshotSchema(t *testing.T, db *sql.DB) map[string]string {
 		t.Fatal(err)
 	}
 	return got
+}
+
+// resources/dbscripts/schema.sql must build the same database as the migrations: the same tables, each exactly as
+// SHOW CREATE TABLE shows it (columns, collations, keys, foreign keys), and the same rows in swag_applied_migrations, so
+// the service starts on it and make migrate finds nothing to do. A second run must change nothing.
+func TestSchemaScriptMatchesTheMigrations(t *testing.T) {
+	ctx := context.Background()
+	script, err := os.ReadFile(schemaScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromScript := testdb.OpenEmpty(t)
+	for range 2 {
+		if _, err := fromScript.ExecContext(ctx, string(script)); err != nil {
+			t.Fatalf("run schema.sql: %v", err)
+		}
+	}
+	fromMigrations := testdb.OpenEmpty(t)
+	if _, err := migrate.Apply(ctx, fromMigrations, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	want, got := createStatements(t, fromMigrations), createStatements(t, fromScript)
+	for table, stmt := range want {
+		if got[table] != stmt {
+			t.Errorf("%s differs.\nschema.sql:\n%s\nmigrations:\n%s", table, got[table], stmt)
+		}
+	}
+	for table := range got {
+		if _, ok := want[table]; !ok {
+			t.Errorf("schema.sql creates %s, which the migrations do not", table)
+		}
+	}
+	if w, g := appliedFiles(t, fromMigrations), appliedFiles(t, fromScript); strings.Join(g, ",") != strings.Join(w, ",") {
+		t.Fatalf("schema.sql records %v, migrations record %v", g, w)
+	}
+	if err := migrate.CheckCurrent(ctx, fromScript, migrations.FS); err != nil {
+		t.Fatalf("the startup check refuses a database built by schema.sql: %v", err)
+	}
+	if applied, err := migrate.Apply(ctx, fromScript, migrations.FS); err != nil || len(applied) != 0 {
+		t.Fatalf("make migrate after schema.sql applied %v, %v; want nothing", applied, err)
+	}
+}
+
+// schemaScriptPath is resources/dbscripts/schema.sql, from this package's folder.
+const schemaScriptPath = "../../resources/dbscripts/schema.sql"
+
+var autoIncrementRe = regexp.MustCompile(` AUTO_INCREMENT=\d+`)
+
+// createStatements maps each table of the test database to its SHOW CREATE TABLE text, without the AUTO_INCREMENT
+// counter.
+func createStatements(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := db.Query("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, table := range tables {
+		var name, stmt string
+		if err := db.QueryRow("SHOW CREATE TABLE `"+table+"`").Scan(&name, &stmt); err != nil {
+			t.Fatal(err)
+		}
+		out[table] = autoIncrementRe.ReplaceAllString(stmt, "")
+	}
+	return out
+}
+
+func appliedFiles(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query("SELECT filename FROM swag_applied_migrations ORDER BY filename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var files []string
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return files
 }

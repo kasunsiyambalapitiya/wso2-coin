@@ -80,6 +80,32 @@ run make migrate`). **Run `make migrate` on each environment before deploying a 
 change, so writes to them wait while it runs; they are small. Existing rows cannot collide on a unique key
 because values only become more distinct. So run `make migrate` first when deploying this change.
 
+### Database scripts for DevOps
+
+`resources/dbscripts/schema.sql` builds a **new, empty** Swag Store database with the `mysql` client, without Go or
+`make`. It holds every table as the migrations leave them (0001 to the newest) and records each migration in
+`swag_applied_migrations`, so the service starts on it and a later `make migrate` finds nothing to do. Run it once,
+as the schema owner (a user that may create tables), in one session and without `--force`, before the first deploy:
+
+```sh
+mysql -u <schema owner> -p <database> < resources/dbscripts/schema.sql
+```
+
+Then `SELECT filename FROM swag_applied_migrations ORDER BY filename;` must list every file of `migrations/`.
+
+Every table is `CREATE TABLE IF NOT EXISTS` and every tracking row is `INSERT IGNORE`, so a second run changes
+nothing. Unlike replaying the migrations by hand, it never runs 0002's `DROP TABLE swag_product_images`. Don't run
+the migration files one by one without recording them: `make migrate` re-runs any file that
+`swag_applied_migrations` doesn't list, and 0002 would then drop every product photo row. The launch catalog and
+the pickup offices are not in the script; they come from `make seed`.
+
+A database that already exists (Stage, made by `make migrate`) keeps using `make migrate`.
+
+Every PR that adds a migration also updates `schema.sql`: the tables as the new migration leaves them, and its
+`INSERT IGNORE` row. `TestSchemaScriptRecordsEveryMigration` (unit) fails until the row is there, and
+`TestSchemaScriptMatchesTheMigrations` (integration) compares every table's `SHOW CREATE TABLE` with a database the
+migrations built.
+
 ### Product photos
 
 Photos go to a private Blob container; the API returns each one with a signed, read-only URL for that blob

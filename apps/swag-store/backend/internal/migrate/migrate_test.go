@@ -17,6 +17,9 @@
 package migrate
 
 import (
+	"os"
+	"regexp"
+	"slices"
 	"testing"
 	"testing/fstest"
 
@@ -68,5 +71,30 @@ func TestEmbeddedMigrationsListed(t *testing.T) {
 	latest, err := Latest(migrations.FS)
 	if err != nil || latest != "0003_email_columns_no_pad.sql" {
 		t.Fatalf("latest = %q, %v", latest, err)
+	}
+}
+
+// schemaScript is resources/dbscripts/schema.sql, the script DevOps runs on a new database instead of make migrate.
+const schemaScript = "../../resources/dbscripts/schema.sql"
+
+var schemaScriptRowRe = regexp.MustCompile(`(?m)^INSERT IGNORE INTO swag_applied_migrations \(filename\) VALUES \('([^']+)'\);$`)
+
+// The service starts only once the newest migration is recorded, and make migrate re-runs any file that is not, so
+// schema.sql must record every migration, in order: a PR that adds one and forgets schema.sql fails here.
+func TestSchemaScriptRecordsEveryMigration(t *testing.T) {
+	raw, err := os.ReadFile(schemaScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded []string
+	for _, m := range schemaScriptRowRe.FindAllStringSubmatch(string(raw), -1) {
+		recorded = append(recorded, m[1])
+	}
+	files, err := Files(migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(recorded, files) {
+		t.Fatalf("schema.sql records %v, want every migration in order: %v", recorded, files)
 	}
 }
