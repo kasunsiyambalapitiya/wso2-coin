@@ -89,22 +89,25 @@ func (s *Store) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time
 	return s.q.ReleaseEmails(ctx, store.ReleaseEmailsParams{NextAttemptAt: s.now().UTC(), Ids: ids, LeasedUntil: leasedUntil.UTC()})
 }
 
-// The three outcomes below settle a row that is still PENDING and nothing else: a replica whose lease ran out can
-// finish a send that another replica already settled, and a late outcome must not move a SENT or FAILED row.
+// The outcomes of a send. A replica whose lease ran out can still finish a send, so each one decides what a late
+// outcome may change. The retry and the failure change a PENDING row only while it still holds the lease the run
+// took (leasedUntil, the claim's OutboxEmail.LeasedUntil), like the hand-back: a run that comes back late cannot
+// write its retry or failure over a row another run has claimed since. The mark of a delivered email takes no
+// lease: it lands on a PENDING or a FAILED row, so a late send that went through replaces a failure another run
+// wrote, but it never moves a SENT row.
 
-// EmailSent marks a row sent.
+// EmailSent marks a row sent: one that is PENDING, or FAILED by a run that did not know this send went through.
 func (s *Store) EmailSent(ctx context.Context, id int64) error { return s.q.MarkEmailSent(ctx, id) }
 
 // EmailRetry schedules the next attempt. The lease already counted one attempt.
-func (s *Store) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE swag_notification_outbox SET next_attempt_at = ?, last_error = ?
-WHERE id = ? AND status = 'PENDING'`, next.UTC(), truncate(reason, 256), id)
-	return err
+func (s *Store) EmailRetry(ctx context.Context, id int64, leasedUntil, next time.Time, reason string) error {
+	return s.q.ScheduleEmailRetry(ctx, store.ScheduleEmailRetryParams{NextAttemptAt: next.UTC(), LastError: nullStr(truncate(reason, 256)), ID: id,
+		LeasedUntil: leasedUntil.UTC()})
 }
 
 // EmailFailed gives up on a row.
-func (s *Store) EmailFailed(ctx context.Context, id int64, reason string) error {
-	return s.q.MarkEmailFailed(ctx, store.MarkEmailFailedParams{LastError: nullStr(truncate(reason, 256)), ID: id})
+func (s *Store) EmailFailed(ctx context.Context, id int64, leasedUntil time.Time, reason string) error {
+	return s.q.MarkEmailFailed(ctx, store.MarkEmailFailedParams{LastError: nullStr(truncate(reason, 256)), ID: id, LeasedUntil: leasedUntil.UTC()})
 }
 
 // truncate cuts s to at most n bytes without splitting a UTF-8 character,

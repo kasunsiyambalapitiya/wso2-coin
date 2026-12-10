@@ -151,8 +151,10 @@ type fakeOutbox struct {
 	releasedLease  time.Time // the lease the last hand-back named
 
 	// EmailRetry and EmailFailed also refuse a context that is done; outcomeTimeout is the time the last of either
-	// had left. beforeWrite runs as one of them starts: a test's way to cancel the run just then.
+	// had left, and outcomeLease the lease it named. beforeWrite runs as one of them starts: a test's way to cancel
+	// the run just then.
 	outcomeTimeout time.Duration
+	outcomeLease   time.Time
 	beforeWrite    func()
 
 	writes int // every EmailSent, EmailRetry, EmailFailed and ReleaseEmails call, whatever it answered
@@ -202,7 +204,8 @@ func (f *fakeOutbox) ReleaseEmails(ctx context.Context, ids []int64, leasedUntil
 	f.released = append(f.released, ids...)
 	return f.releaseErr
 }
-func (f *fakeOutbox) EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error {
+func (f *fakeOutbox) EmailRetry(ctx context.Context, id int64, leasedUntil, next time.Time, reason string) error {
+	f.outcomeLease = leasedUntil
 	if err := f.outcomeContext(ctx); err != nil {
 		return err
 	}
@@ -213,7 +216,8 @@ func (f *fakeOutbox) EmailRetry(ctx context.Context, id int64, next time.Time, r
 	f.reasons = append(f.reasons, reason)
 	return nil
 }
-func (f *fakeOutbox) EmailFailed(ctx context.Context, id int64, reason string) error {
+func (f *fakeOutbox) EmailFailed(ctx context.Context, id int64, leasedUntil time.Time, reason string) error {
+	f.outcomeLease = leasedUntil
 	if err := f.outcomeContext(ctx); err != nil {
 		return err
 	}
@@ -855,6 +859,9 @@ func TestOutboxRunWritesRetryAndFailureThroughACancel(t *testing.T) {
 			}
 			if store.outcomeTimeout <= 0 || store.outcomeTimeout > markTimeout {
 				t.Fatalf("the write had %v left, want a timeout of its own of at most %v", store.outcomeTimeout, markTimeout)
+			}
+			if !store.outcomeLease.Equal(claimedLease) {
+				t.Fatalf("the write named the lease %v, want the one the claim took, %v: the store writes it only while the row holds it", store.outcomeLease, claimedLease)
 			}
 			// Row 2 was not tried: the cancellation came with row 1's outcome, so the run stops and hands it back.
 			if want := []int64{2}; store.releases != 1 || !slices.Equal(store.released, want) {

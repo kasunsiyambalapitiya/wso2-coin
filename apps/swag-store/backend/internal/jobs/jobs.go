@@ -221,13 +221,15 @@ const OutboxLeaseMargin = time.Minute
 
 // OutboxStore is the outbox persistence. ClaimDueEmails leases the rows it returns, counting a try for each, so a
 // row that is sent, retried or failed here is not claimed again meanwhile. ReleaseEmails hands back rows the run
-// never tried: it returns the try the lease counted and makes them due at once, and only while a row still holds the
-// run's lease (the claim's LeasedUntil), so a late hand-back leaves another run's rows alone.
+// never tried: it returns the try the lease counted and makes them due at once. It, EmailRetry and EmailFailed
+// change a row only while it still holds the run's lease (the claim's LeasedUntil), so a run that comes back after
+// its lease ran out leaves another run's rows alone. EmailSent takes no lease: a delivered email is SENT, even over a
+// FAILED row, but a SENT row is never moved.
 type OutboxStore interface {
 	ClaimDueEmails(ctx context.Context) ([]repository.OutboxEmail, error)
 	EmailSent(ctx context.Context, id int64) error
-	EmailRetry(ctx context.Context, id int64, next time.Time, reason string) error
-	EmailFailed(ctx context.Context, id int64, reason string) error
+	EmailRetry(ctx context.Context, id int64, leasedUntil, next time.Time, reason string) error
+	EmailFailed(ctx context.Context, id int64, leasedUntil time.Time, reason string) error
 	ReleaseEmails(ctx context.Context, ids []int64, leasedUntil time.Time) error
 }
 
@@ -254,6 +256,12 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // the mark, or whose mark fails, leaves the row leased, and it goes out again once the lease is over. Rarely, an
 // email arrives twice; one is never lost without a trace (a FAILED row keeps its reason). The retry and the failure
 // of a send are written the same way, on a context of their own.
+//
+// A run can outlive its lease (a stalled replica), so the outcomes are written for a row the run may no longer hold.
+// The retry and the failure name the run's lease (the claim's LeasedUntil) and change the row only while it holds
+// it: once another run has claimed the row, a late retry or failure changes nothing, and that run's lease, try and
+// outcome stand. The mark of a delivered email names no lease: the email went out, so the mark lands even on a row
+// another run has claimed, or failed, since. It never moves a SENT row.
 //
 // The batch is leased for repository.OutboxLease from its claim, and no send starts in the last OutboxLeaseMargin
 // of it. A batch is up to 20 emails and a send can take the client's whole timeout, so a hung email service can
@@ -303,7 +311,9 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 		if err != nil {
 			next = i + 1
 			slog.ErrorContext(ctx, "outbox_failed", "id", e.ID, "template", e.Template, "err", err)
-			if err := o.write(ctx, func(c context.Context) error { return o.store.EmailFailed(c, e.ID, "render: "+err.Error()) }); err != nil {
+			if err := o.write(ctx, func(c context.Context) error {
+				return o.store.EmailFailed(c, e.ID, e.LeasedUntil, "render: "+err.Error())
+			}); err != nil {
 				return err
 			}
 			continue
@@ -320,14 +330,14 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 			reason := sendFailure(err)
 			if attempt > len(retryBackoff) {
 				slog.ErrorContext(ctx, "outbox_failed", "id", e.ID, "template", e.Template, "attempts", attempt, "err", reason)
-				if err := o.write(ctx, func(c context.Context) error { return o.store.EmailFailed(c, e.ID, reason) }); err != nil {
+				if err := o.write(ctx, func(c context.Context) error { return o.store.EmailFailed(c, e.ID, e.LeasedUntil, reason) }); err != nil {
 					return err
 				}
 				continue
 			}
 			slog.WarnContext(ctx, "outbox send failed; will retry", "id", e.ID, "attempt", attempt, "err", reason)
 			retryAt := o.now().Add(retryBackoff[attempt-1])
-			if err := o.write(ctx, func(c context.Context) error { return o.store.EmailRetry(c, e.ID, retryAt, reason) }); err != nil {
+			if err := o.write(ctx, func(c context.Context) error { return o.store.EmailRetry(c, e.ID, e.LeasedUntil, retryAt, reason) }); err != nil {
 				return err
 			}
 			continue

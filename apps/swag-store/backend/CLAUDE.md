@@ -41,10 +41,13 @@ request context so slog and the clients never import Gin.
   `OutboxLeaseMargin` before the lease ends and hands the rest back (`ReleaseEmails`: attempts - 1, due now), so
   a hung email-service cannot burn the six tries. The margin assumes a send ends inside it, so the email client's
   timeout is `min(UPSTREAM_TIMEOUT, 30s)` (`emailTimeout` in `cmd/server/main.go`): keep the cap under
-  `OutboxLeaseMargin`. The claim returns the lease it set (`OutboxEmail.LeasedUntil`) and `ReleaseEmails` changes
-  a row only while it is PENDING, has an attempt to return and still holds that lease, so a late hand-back leaves
-  another run's row alone. The three outcome queries (`MarkEmailSent`, `MarkEmailRetry`, `MarkEmailFailed`)
-  change a PENDING row only.
+  `OutboxLeaseMargin`. The claim returns the lease it set (`OutboxEmail.LeasedUntil`), and the hand-back
+  (`ReleaseEmails`), the retry (`EmailRetry`, query `ScheduleEmailRetry`) and the failure (`EmailFailed`,
+  `MarkEmailFailed`) name it: each changes a row only while it is PENDING and still holds that lease (the hand-back
+  also needs an attempt to return), so a run whose lease ran out leaves a row another run has claimed since alone.
+  The mark (`EmailSent`, `MarkEmailSent`) takes no lease and changes a PENDING or FAILED row, never a SENT one: a
+  late delivery replaces a failure, because the email did go out. `MarkEmailRetry` is the claim's lease, not the
+  retry of a send.
 - **Errors.** Clients branch on `errorCode`. Messages are fixed `ErrMsg*` constants. Upstream bodies are
   logged, never returned (`mapUpstreamErrorGeneric`).
 - **Logs.** Never log emails, names, balances, bodies or tokens. `userID` and `correlationID` are added

@@ -324,16 +324,18 @@ func (q *Queries) MarkAlertNotified(ctx context.Context, id string) error {
 
 const markEmailFailed = `-- name: MarkEmailFailed :exec
 UPDATE swag_notification_outbox SET status = 'FAILED', attempts = attempts + 1, last_error = ?
-WHERE id = ? AND status = 'PENDING'
+WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?
 `
 
 type MarkEmailFailedParams struct {
-	LastError sql.NullString
-	ID        int64
+	LastError   sql.NullString
+	ID          int64
+	LeasedUntil time.Time
 }
 
+// Like ScheduleEmailRetry, it changes a PENDING row only while the row holds the run's lease.
 func (q *Queries) MarkEmailFailed(ctx context.Context, arg MarkEmailFailedParams) error {
-	_, err := q.db.ExecContext(ctx, markEmailFailed, arg.LastError, arg.ID)
+	_, err := q.db.ExecContext(ctx, markEmailFailed, arg.LastError, arg.ID, arg.LeasedUntil)
 	return err
 }
 
@@ -348,7 +350,7 @@ type MarkEmailRetryParams struct {
 	ID            int64
 }
 
-// Also the lease: the claim puts it on the PENDING rows it has just locked.
+// The lease, not the retry of a send (ScheduleEmailRetry): the claim puts it on the PENDING rows it has just locked.
 func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) error {
 	_, err := q.db.ExecContext(ctx, markEmailRetry, arg.NextAttemptAt, arg.LastError, arg.ID)
 	return err
@@ -357,11 +359,12 @@ func (q *Queries) MarkEmailRetry(ctx context.Context, arg MarkEmailRetryParams) 
 const markEmailSent = `-- name: MarkEmailSent :exec
 UPDATE swag_notification_outbox SET status = 'SENT', sent_at = CURRENT_TIMESTAMP(6), attempts = attempts + 1,
     last_error = NULL
-WHERE id = ? AND status = 'PENDING'
+WHERE id = ? AND status IN ('PENDING', 'FAILED')
 `
 
-// The three outcomes settle a PENDING row and nothing else: a replica whose lease ran out can finish a send that
-// another replica already settled, and a late outcome must not move a SENT or FAILED row.
+// A delivered email is SENT whoever sent it, so the mark takes no lease: a replica whose lease ran out can finish a
+// send, and its mark still lands on a row another run has leased since, or on one a late failure has made FAILED
+// (the email did go out). It never moves a SENT row: one delivery is recorded once.
 func (q *Queries) MarkEmailSent(ctx context.Context, id int64) error {
 	_, err := q.db.ExecContext(ctx, markEmailSent, id)
 	return err
@@ -493,6 +496,31 @@ func (q *Queries) SaveJobState(ctx context.Context, arg SaveJobStateParams) erro
 		arg.JobCursor,
 		arg.LastRunAt,
 		arg.LastStatus,
+	)
+	return err
+}
+
+const scheduleEmailRetry = `-- name: ScheduleEmailRetry :exec
+UPDATE swag_notification_outbox SET next_attempt_at = ?, last_error = ?
+WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?
+`
+
+type ScheduleEmailRetryParams struct {
+	NextAttemptAt time.Time
+	LastError     sql.NullString
+	ID            int64
+	LeasedUntil   time.Time
+}
+
+// The retry and the failure of a send change a PENDING row that still holds the lease the run took (next_attempt_at
+// is the lease end the claim wrote), as the hand-back does: a run that comes back after its lease ran out leaves a
+// row another run has claimed since alone, with that run's lease, try and outcome. The claim already counted the try.
+func (q *Queries) ScheduleEmailRetry(ctx context.Context, arg ScheduleEmailRetryParams) error {
+	_, err := q.db.ExecContext(ctx, scheduleEmailRetry,
+		arg.NextAttemptAt,
+		arg.LastError,
+		arg.ID,
+		arg.LeasedUntil,
 	)
 	return err
 }

@@ -71,10 +71,12 @@ them one at a time.
   error is still the run's. A send takes at
   most 30 s: the email client's timeout is `UPSTREAM_TIMEOUT` but never more than 30 s, which keeps it inside
   that last minute whatever `UPSTREAM_TIMEOUT` says.
-- **Late outcomes.** Sent, retry and failed change a `PENDING` row only, so a replica whose lease ran out
-  cannot move a row another replica already settled. The hand-back changes a row only while it still holds
-  the lease the run took (the claim returns it), so a run that comes back after its lease ran out leaves
-  a row another run has leased since as it is, with that run's try and backoff.
+- **Late outcomes.** A run can outlive its lease (a replica that stalls), so its writes may reach a row another
+  run has claimed since. The retry, the failure and the hand-back change a `PENDING` row only while it still
+  holds the lease the run took (the claim returns it): a run that comes back late leaves such a row as it is,
+  with the other run's lease, try and outcome. The mark of a delivered email takes no lease: it changes a
+  `PENDING` or a `FAILED` row, so a late send that went through replaces a failure (the email did arrive), but a
+  `SENT` row is never moved.
 
 ## Developer guide
 
