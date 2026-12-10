@@ -605,8 +605,8 @@ may leave out: a create without it makes no icon, and a `PUT` without it keeps t
 clears it). Every category object the API answers carries `icon`, `null` for
 none: `GET /catalog`, `GET /admin/catalog` and the answers to a create and an edit. Categories made before icons came
 have none (no backfill). Sub-categories and activities have no icon. The icons are kept in `rw_category_icons`, one row
-for each category that has one (no row is no icon), so `rw_categories` is not altered; a category's delete removes its
-row. Tenure activities are `AUTOMATIC`: the
+for each category that has one (no row is no icon), so `rw_categories` is not altered; a category's delete takes its
+row with it (`ON DELETE CASCADE`), also when an older binary that knows no icons deletes it. Tenure activities are `AUTOMATIC`: the
 system adds them, and every write to one is 409 `automatic_activity`. A change never touches a claim already sent: a
 claim keeps the name, coins, approver and limit it was sent with. A yearly limit added to an activity (or the hackathon
 switch turned on) counts claims from the day it is set: claims already sent that year are not counted against it.
@@ -907,8 +907,9 @@ first deploy, and again for each environment:
   as the schema owner; without the writes a catalog write is a 500); `SELECT`, `INSERT`, `UPDATE` and `DELETE` on
   `rw_category_icons` (`0005`): `SELECT` for every catalog read and write (they join the table; `LockCategory` locks
   only the category's row, `FOR UPDATE OF c`, so no lock privilege is needed there), `INSERT` and `UPDATE` to give a
-  category an icon or change it (an upsert), `DELETE` to take one away (`icon: null` on a category that has one, or
-  the delete of such a category). A write that leaves the icon as it is makes no statement on the table, so with
+  category an icon or change it (an upsert), `DELETE` to take one away (`icon: null` on a category that has one; a
+  category's delete takes its icon by the foreign key's cascade, which needs no privilege there). A write that leaves
+  the icon as it is makes no statement on the table, so with
   `SELECT` alone only those icon changes fail, as a 500 (`TestCatalogWritesNeedOnlySelectOnIconsWhenNoIconChanges`);
   and `SELECT` and `INSERT` on `rw_catalog_audit` (it
   never updates or deletes an audit row). `SELECT` on `rw_activities` is also what lets a send read its activity again

@@ -135,8 +135,9 @@ user assertion in the request context so slog and the clients never import Gin.
   leaves its row alone (`CategoryFields.KeepIcon`), `null` deletes the row and a name makes or replaces it
   (`setIcon`), always under the category's row lock; `LockCategory` locks that row only (`FOR UPDATE OF c`) and reads
   the icon without a lock, and an icon statement that would change nothing is not made, so a write that changes no
-  icon needs only `SELECT` on `rw_category_icons`. A category's delete removes its icon row first (`deleteRow`, only
-  when it has one). The icon is in the category's audit snapshot, so an
+  icon needs only `SELECT` on `rw_category_icons`. A category's delete takes its icon row with it by the foreign
+  key's cascade (`ON DELETE CASCADE`; `deleteRow` makes no statement on the table). The icon is in the category's audit
+  snapshot, so an
   edit of the icon alone is audited and spends a version. A deleted item's slug is never given to another: `newSlug`
   treats an id that has any audit row as taken (under the category lock, which a delete holds too), so a new item is
   always at version 1. `SlugCandidate` returns

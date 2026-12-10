@@ -152,11 +152,10 @@ func siblingsOf[R any](rows []R, f func(R) sibling) []sibling {
 	return out
 }
 
-// lockedItem is an item read under its row lock: its audit snapshot and the facts a write checks.
+// lockedItem is an item read under its row lock: its audit snapshot and the two facts a write checks.
 type lockedItem struct {
 	snap              any
 	active, automatic bool // automatic is only ever true for an activity
-	hasIcon           bool // a category with a rw_category_icons row; false for the other kinds
 }
 
 // snapshot locks the item k, id (the last of the locks of catalog_admin_lock.go) and reads it. ErrNotFound when it
@@ -165,7 +164,7 @@ func (w catalogWrite) snapshot(k catalog.Kind, id string) (lockedItem, error) {
 	switch k {
 	case catalog.KindCategory:
 		r, err := w.q.LockCategory(w.ctx, id)
-		return lockedItem{snap: snapshotCategory(r), active: r.Active, hasIcon: r.Icon.Valid}, notFound(err)
+		return lockedItem{snap: snapshotCategory(r), active: r.Active}, notFound(err)
 	case catalog.KindSubcategory:
 		r, err := w.q.LockSubcategory(w.ctx, id)
 		return lockedItem{snap: snapshotSubcategory(r), active: r.Active}, notFound(err)

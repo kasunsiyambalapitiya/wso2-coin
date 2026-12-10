@@ -128,8 +128,8 @@ INSERT INTO rw_category_icons (category_id, icon) VALUES (sqlc.arg(category_id),
 ON DUPLICATE KEY UPDATE icon = sqlc.arg(icon);
 
 -- name: DeleteCategoryIcon :exec
--- Takes a category's icon away (no row is no icon): an edit with icon null, and a category's delete, which must remove
--- it first (fk_category_icons_category). Only under the category's row lock.
+-- Takes a category's icon away (no row is no icon): an edit with icon null. Only under the category's row lock. A
+-- category's delete needs no call: fk_category_icons_category cascades.
 DELETE FROM rw_category_icons WHERE category_id = sqlc.arg(category_id);
 
 -- name: UpdateSubcategoryFields :exec
@@ -194,8 +194,8 @@ SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = sqlc.arg(subca
 SELECT EXISTS (SELECT 1 FROM rw_activities WHERE subcategory_id = sqlc.arg(subcategory_id) AND active) AS has_children;
 
 -- name: DeleteCategory :exec
--- Only a category with no sub-category (the caller has checked under the row lock) and no icon row (DeleteCategoryIcon
--- first); the foreign keys refuse any other.
+-- Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+-- Its icon row, if any, goes with it (fk_category_icons_category is ON DELETE CASCADE).
 DELETE FROM rw_categories WHERE id = sqlc.arg(id);
 
 -- name: DeleteSubcategory :exec

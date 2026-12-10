@@ -97,13 +97,13 @@ func denied(err error) bool {
 
 // The service's database user needs on rw_category_icons only what its statements touch: SELECT for every read and
 // every catalog write (the reads and LockCategory join the table, and LockCategory locks the category's row only),
-// INSERT and UPDATE to give a category an icon or change it, DELETE to take one away (a clear, or the delete of a
-// category that has one). A user with SELECT alone there, and the README's grants on the other catalog tables, can
-// still make, edit, move, retire, restore and delete categories that have no icon and their sub-categories and
-// activities, and read both catalogs; giving a category an icon is what it is refused.
+// INSERT and UPDATE to give a category an icon or change it, DELETE to clear one. A user with SELECT alone there, and
+// the README's grants on the other catalog tables, can still make, edit, move, retire, restore and delete categories
+// (a category's delete takes its icon by the foreign key's cascade) and their sub-categories and activities, and read
+// both catalogs; giving a category an icon is what it is refused.
 func TestCatalogWritesNeedOnlySelectOnIconsWhenNoIconChanges(t *testing.T) {
 	ctx := context.Background()
-	db, _ := openAdmin(t)
+	db, admin := openAdmin(t)
 	s := storeAsUser(t, db,
 		"SELECT, INSERT, UPDATE, DELETE ON rw_categories",
 		"SELECT, INSERT, UPDATE, DELETE ON rw_subcategories",
@@ -144,6 +144,16 @@ func TestCatalogWritesNeedOnlySelectOnIconsWhenNoIconChanges(t *testing.T) {
 	step("delete the activity", s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, act.ID, 1))
 	step("delete the sub-category", s.DeleteCatalogItem(ctx, ada, catalog.KindSubcategory, sub.ID, 1))
 	step("delete the category", s.DeleteCatalogItem(ctx, ada, catalog.KindCategory, c.ID, 6))
+	// The delete of a category that has an icon takes the icon's row by the foreign key's cascade, which needs no
+	// privilege of the user's on rw_category_icons.
+	iconic, err := admin.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Iconic", Icon: ptr("heart")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step("delete a category that has an icon", s.DeleteCatalogItem(ctx, ada, catalog.KindCategory, iconic.ID, 1))
+	if n := iconRows(t, db); n != 0 {
+		t.Errorf("%d icon rows after the delete, want none", n)
+	}
 
 	// Giving a category an icon is a write of the icons' table: refused without INSERT there, and nothing is left.
 	if _, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Iconic", Icon: ptr("heart")}); !denied(err) {

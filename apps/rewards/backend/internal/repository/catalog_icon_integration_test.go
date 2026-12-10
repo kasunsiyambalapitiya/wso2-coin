@@ -119,6 +119,10 @@ func TestCategoryIconTable(t *testing.T) {
 	if fk != "fk_category_icons_category" || refTable != "rw_categories" || refCol != "id" {
 		t.Errorf("foreign key %s -> %s.%s, want fk_category_icons_category -> rw_categories.id", fk, refTable, refCol)
 	}
+	if rule := scalar[string](t, db, `SELECT DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS
+		WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'fk_category_icons_category'`); rule != "CASCADE" {
+		t.Errorf("fk_category_icons_category ON DELETE %s, want CASCADE", rule)
+	}
 	if n := iconRows(t, db); n != 0 {
 		t.Errorf("%d icon rows after the seed, want none", n)
 	}
@@ -281,6 +285,24 @@ func TestUpdateCategoryIcon(t *testing.T) {
 	}
 	if n := len(rows()); n != 4 {
 		t.Errorf("%d audit rows after two refused edits, want 4", n)
+	}
+}
+
+// A category's delete takes its icon row with it (ON DELETE CASCADE), whatever deletes it: a binary that knows no
+// icons, after a rollback or during a rolling deploy, deletes a category that has one with a plain DELETE, and must not
+// meet the foreign key (1451, a 500).
+func TestCategoryDeleteTakesItsIcon(t *testing.T) {
+	ctx := context.Background()
+	db, s := openAdmin(t)
+	c, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Learning", Icon: ptr("graduation-cap")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM rw_categories WHERE id = ?`, c.ID); err != nil {
+		t.Fatalf("a plain delete of a category with an icon: %v", err)
+	}
+	if n := iconRows(t, db); n != 0 {
+		t.Errorf("%d icon rows after the category's delete, want none", n)
 	}
 }
 

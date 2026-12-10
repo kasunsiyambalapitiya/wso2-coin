@@ -287,8 +287,8 @@ const deleteCategory = `-- name: DeleteCategory :exec
 DELETE FROM rw_categories WHERE id = ?
 `
 
-// Only a category with no sub-category (the caller has checked under the row lock) and no icon row (DeleteCategoryIcon
-// first); the foreign keys refuse any other.
+// Only a category with no sub-category (the caller has checked under the row lock); the foreign key refuses any other.
+// Its icon row, if any, goes with it (fk_category_icons_category is ON DELETE CASCADE).
 func (q *Queries) DeleteCategory(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, deleteCategory, id)
 	return err
@@ -298,8 +298,8 @@ const deleteCategoryIcon = `-- name: DeleteCategoryIcon :exec
 DELETE FROM rw_category_icons WHERE category_id = ?
 `
 
-// Takes a category's icon away (no row is no icon): an edit with icon null, and a category's delete, which must remove
-// it first (fk_category_icons_category). Only under the category's row lock.
+// Takes a category's icon away (no row is no icon): an edit with icon null. Only under the category's row lock. A
+// category's delete needs no call: fk_category_icons_category cascades.
 func (q *Queries) DeleteCategoryIcon(ctx context.Context, categoryID string) error {
 	_, err := q.db.ExecContext(ctx, deleteCategoryIcon, categoryID)
 	return err

@@ -20,13 +20,15 @@
 -- never a list. The icons have a table of their own so that no M1 table is altered (the service's rule: sqlc does not
 -- see a guarded ALTER, and a plain one cannot be replayed). There is a row only for a category that has an icon: no
 -- row is no icon, and the webapp shows its default. Nothing is backfilled, so every existing category, the seeded
--- ones included, starts with none. A category's delete removes its row first (fk_category_icons_category).
--- category_id and icon are ASCII compared byte for byte, like the catalog ids. This file only adds a table (CREATE
--- TABLE IF NOT EXISTS, so a run stopped halfway can be replayed in full); 0001 to 0004 are never edited.
+-- ones included, starts with none. A category's delete takes its row with it (ON DELETE CASCADE on
+-- fk_category_icons_category), so a binary that knows no icons (after a rollback, or during a rolling deploy) can still
+-- delete a category that has one. category_id and icon are ASCII compared byte for byte, like the catalog ids. This
+-- file only adds a table (CREATE TABLE IF NOT EXISTS, so a run stopped halfway can be replayed in full); 0001 to 0004
+-- are never edited.
 
 CREATE TABLE IF NOT EXISTS rw_category_icons (
     category_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     icon        VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (category_id),
-    CONSTRAINT fk_category_icons_category FOREIGN KEY (category_id) REFERENCES rw_categories (id)
+    CONSTRAINT fk_category_icons_category FOREIGN KEY (category_id) REFERENCES rw_categories (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
