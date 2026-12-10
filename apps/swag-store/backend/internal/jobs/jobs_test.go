@@ -810,6 +810,70 @@ func TestOutboxRunHandsBackASendTheShutdownCutOff(t *testing.T) {
 	}
 }
 
+// A send counts as cut off only when the email service gave no answer: the run's context is done and the error
+// carries no HTTP status. A send the service answered, a 4xx or a 5xx, was tried, even when the cancellation came at
+// the same moment: it keeps its retry (with its backoff and reason) or its failure, and only the rows after it are
+// handed back. Otherwise the next replica would send it again at once, get the same answer, and count it only then.
+func TestOutboxRunCutsOffOnlyASendTheServiceDidNotAnswer(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	for name, tc := range map[string]struct {
+		attempts   int
+		err        error
+		retried    bool
+		failed     bool
+		reason     string
+		handedBack []int64
+	}{
+		"a 5xx is retried":                    {0, apierror.New(503, nil), true, false, "email-service returned 503", []int64{2, 3}},
+		"a 4xx on the last try is failed":     {len(retryBackoff), apierror.New(400, nil), false, true, "email-service returned 400", []int64{2, 3}},
+		"a wrapped 5xx is retried":            {2, fmt.Errorf("send: %w", apierror.New(502, nil)), true, false, "email-service returned 502", []int64{2, 3}},
+		"no answer, cancelled, is cut off":    {0, fmt.Errorf("send: %w", context.Canceled), false, false, "", []int64{1, 2, 3}},
+		"no answer, a network error, cut off": {0, errors.New("connection reset by peer"), false, false, "", []int64{1, 2, 3}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			emails := queuedEmails(3)
+			emails[0].Attempts = tc.attempts
+			store := &fakeOutbox{retry: map[int64]time.Time{}, emails: emails}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sender := &fakeSender{onSend: cancel, err: tc.err} // the answer and the shutdown deadline come together
+			o := NewOutbox(store, sender, notifications.Common{StoreURL: "https://one.example"}, "")
+			o.now = func() time.Time { return now }
+			if err := o.Run(ctx); err != nil {
+				t.Fatalf("Run = %v, want a clean stop", err)
+			}
+			if _, ok := store.retry[1]; ok != tc.retried {
+				t.Fatalf("retry %v, want a retry of row 1: %v", store.retry, tc.retried)
+			}
+			if tc.retried && !store.retry[1].Equal(now.Add(retryBackoff[tc.attempts])) {
+				t.Fatalf("row 1 due at +%v, want +%v", store.retry[1].Sub(now), retryBackoff[tc.attempts])
+			}
+			if got := slices.Equal(store.failed, []int64{1}); got != tc.failed {
+				t.Fatalf("failed %v, want row 1 failed: %v", store.failed, tc.failed)
+			}
+			if tc.reason != "" && !slices.Equal(store.reasons, []string{tc.reason}) {
+				t.Fatalf("reasons %v, want %q", store.reasons, tc.reason)
+			}
+			if tc.reason == "" && len(store.reasons) != 0 {
+				t.Fatalf("reasons %v, want none: a send cut off is neither retried nor failed", store.reasons)
+			}
+			if (tc.retried || tc.failed) && !store.outcomeLease.Equal(claimedLease) {
+				t.Fatalf("the outcome named the lease %v, want the claim's, %v", store.outcomeLease, claimedLease)
+			}
+			if store.releases != 1 || !slices.Equal(store.released, tc.handedBack) {
+				t.Fatalf("handed back %v in %d call(s), want %v in one", store.released, store.releases, tc.handedBack)
+			}
+			if len(sender.sent) != 1 {
+				t.Fatalf("%d sends, want 1: nothing starts after the cancellation", len(sender.sent))
+			}
+			if got := logs.String(); !strings.Contains(got, "outbox_run_cancelled") {
+				t.Errorf("log = %q, want a warning that the run was cancelled", got)
+			}
+		})
+	}
+}
+
 // A run cancelled before its first send hands back the whole batch and sends nothing.
 func TestOutboxRunCancelledBeforeTheFirstSend(t *testing.T) {
 	captureLogs(t)
@@ -958,6 +1022,9 @@ func TestCancelledOutboxRunLandsAtMostTwoWrites(t *testing.T) {
 			return &fakeSender{err: apierror.New(503, nil)}
 		}, true, 2, nil},
 		"an email that cannot be rendered": {"nope", func(context.CancelFunc) *fakeSender { return &fakeSender{} }, true, 2, nil},
+		"a send the service refused as the run was cancelled": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender {
+			return &fakeSender{onSend: cancel, err: apierror.New(503, nil)}
+		}, false, 2, nil},
 		"a send cut off": {notifications.TemplateOrderConfirmed, func(cancel context.CancelFunc) *fakeSender {
 			return &fakeSender{onSend: cancel, err: fmt.Errorf("send: %w", context.Canceled)}
 		}, false, 1, nil},

@@ -271,8 +271,10 @@ func NewOutbox(s OutboxStore, sender notifications.Sender, common notifications.
 // whatever the reason: the lease running out, the run's context cancelled (a shutdown), or a store error. A row
 // never tried must not lose one of its six tries, or a service that hangs, or a failed write for another row,
 // would fail emails after a few real sends. They come due again at once, with their tries as they were. A send
-// that failed because the run's context is done was cut off, not refused, so it was not tried either and goes
-// back with them. A failed hand-back is joined to the error the run returns.
+// that failed with no answer from the email service, once the run's context is done, was cut off, not refused, so
+// it was not tried either and goes back with them. A send the service answered (a 4xx or a 5xx) was tried: it keeps
+// its retry or failure even when the cancellation came at the same moment. A failed hand-back is joined to the error
+// the run returns.
 func (o *Outbox) Run(ctx context.Context) (err error) {
 	if o.sender == nil {
 		return nil
@@ -319,8 +321,8 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 			continue
 		}
 		if err := o.sender.SendEmail(ctx, []string{e.To}, nil, nil, replyTo, r.Subject, r.HTML, nil); err != nil {
-			if ctx.Err() != nil {
-				// Cut off by the shutdown, not refused by the service: not a try. This row goes back with the
+			if cutOff(ctx, err) {
+				// Cut off by the shutdown before the service answered: not a try. This row goes back with the
 				// rest.
 				slog.WarnContext(ctx, "outbox_run_cancelled", "left", len(emails)-i)
 				return nil
@@ -371,6 +373,13 @@ func (o *Outbox) release(ctx context.Context, left []repository.OutboxEmail) err
 	// it holds it, so a late release leaves a row another run has leased since alone.
 	leasedUntil := left[0].LeasedUntil
 	return o.write(ctx, func(c context.Context) error { return o.store.ReleaseEmails(c, ids, leasedUntil) })
+}
+
+// cutOff reports whether a failed send was cut off by the run's cancellation rather than refused: the run's context
+// is done and the email service gave no answer (the error carries no HTTP status). A send the service answered, a
+// 4xx or a 5xx, was tried, and keeps its retry or failure even when the cancellation came at the same moment.
+func cutOff(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && apierror.Status(err) == 0
 }
 
 // sendFailure is what the outbox logs and keeps for a failed send: the
