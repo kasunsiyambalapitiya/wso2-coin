@@ -408,11 +408,11 @@ type PickupOffice struct {
 	CollectionPoint string
 	Hours           string
 	LeadTimeDays    int32
-	HrLocationsJson json.RawMessage
 	Active          bool
 	Sort            int32
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	HrOfficeID      sql.NullInt32
 }
 
 type Product struct {

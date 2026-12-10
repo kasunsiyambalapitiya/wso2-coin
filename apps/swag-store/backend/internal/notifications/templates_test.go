@@ -103,6 +103,24 @@ func TestRenderReadyForPickupEmail(t *testing.T) {
 	assertContains(t, r.HTML, "ready for pickup", "Colombo Trace", "Reception, Level 3", "Mon-Fri 9:00-17:00", orderLink)
 }
 
+// An office picked from HR has no hours until Fulfilment Ops set them: the pickup emails then leave the row out
+// instead of printing an empty one.
+func TestPickupDetailsLeaveOutEmptyHours(t *testing.T) {
+	for _, name := range []string{TemplateReadyForPickup, TemplatePickupReminder} {
+		if r := mustRender(t, name, orderJSON); !strings.Contains(r.HTML, ">Hours</td>") {
+			t.Errorf("%s: no Hours row with hours set", name)
+		}
+		for _, hours := range []string{"", "  "} {
+			noHours := strings.Replace(orderJSON, `"hours": "Mon-Fri 9:00-17:00"`, `"hours": "`+hours+`"`, 1)
+			r := mustRender(t, name, noHours)
+			if strings.Contains(r.HTML, ">Hours</td>") {
+				t.Errorf("%s: Hours row printed for hours %q", name, hours)
+			}
+			assertContains(t, r.HTML, ">Office</td>", "Colombo Trace", ">Collect from</td>", "Reception, Level 3")
+		}
+	}
+}
+
 func TestRenderPickupReminderEmail(t *testing.T) {
 	r := mustRender(t, TemplatePickupReminder, orderJSON)
 	if !strings.HasPrefix(r.Subject, "Reminder:") || !strings.Contains(r.Subject, "SS-10482") {

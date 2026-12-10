@@ -15,8 +15,9 @@
 // under the License.
 
 // Package hr reads the HR Entity GraphQL service. The store asks for two
-// things only: the employee status (who may buy) and the location (default
-// pickup office). Results are cached per email.
+// things only: the employee record, cached per email (the status says who may
+// buy, the office id gives the default pickup office), and the list of
+// offices (what Fulfilment Ops pick pickup offices from).
 package hr
 
 import (
@@ -26,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -59,7 +61,8 @@ type Employee struct {
 	FirstName      string `json:"firstName"`
 	LastName       string `json:"lastName"`
 	EmployeeStatus string `json:"employeeStatus"`
-	Location       string `json:"location"`
+	// OfficeID is the HR office (Office.ID) the employee works at, nil when HR has none.
+	OfficeID *int `json:"officeId"`
 }
 
 // CanBuy reports whether the HR status allows placing an order.
@@ -98,7 +101,7 @@ func NewClient(cfg Config) *Client {
 func (c *Client) Timeout() time.Duration { return c.timeout }
 
 const employeeQuery = `query employee($email: String!) {
-  employee(email: $email) { workEmail firstName lastName employeeStatus location } }`
+  employee(email: $email) { workEmail firstName lastName employeeStatus officeId } }`
 
 // GetEmployee returns the employee with this work email, or (nil, nil) when
 // none matches.
@@ -110,6 +113,48 @@ func (c *Client) GetEmployee(ctx context.Context, email string) (*Employee, erro
 		return nil, err
 	}
 	return data.Employee, nil
+}
+
+// Office is one HR office: where Fulfilment Ops can let shoppers collect orders.
+type Office struct {
+	ID      int    `json:"id"`
+	Name    string `json:"office"`
+	Country string `json:"location"`
+	// Addresses are the office's working locations. Most offices have one.
+	Addresses []string `json:"workingLocations"`
+}
+
+const officesQuery = `query offices { companies { offices { id office location workingLocations } } }`
+
+// GetOffices returns every office HR lists, once each, sorted by name. It
+// neither asks for nor filters on an office status, so an office HR still
+// lists after it closed is returned too. HR lists offices under their
+// companies; an office id seen twice is kept once.
+func (c *Client) GetOffices(ctx context.Context) ([]Office, error) {
+	data, err := doGraphQL[struct {
+		Companies []struct {
+			Offices []Office `json:"offices"`
+		} `json:"companies"`
+	}](ctx, c.http, c.baseURL, officesQuery, nil, "hr: offices")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int]bool{}
+	out := []Office{}
+	for _, co := range data.Companies {
+		for _, o := range co.Offices {
+			if seen[o.ID] {
+				continue
+			}
+			seen[o.ID] = true
+			if o.Addresses == nil {
+				o.Addresses = []string{}
+			}
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b Office) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
 }
 
 // Health sends a trivial query. It is used by /health/dependencies only.

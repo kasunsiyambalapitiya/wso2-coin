@@ -1,5 +1,5 @@
 $kind: http-request
-description: Every office, with the HR location mapping.
+description: Every pickup office, open or closed, with the HR office it was picked from (hrOfficeId).
 method: GET
 url: '{{baseUrl}}/admin/pickup-offices'
 scripts:

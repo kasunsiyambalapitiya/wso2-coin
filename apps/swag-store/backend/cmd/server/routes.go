@@ -131,6 +131,7 @@ func routeTable(a *app) []routeDef {
 		{patch, "/admin/orders/:orderNo", permFulfil, limitAdmin, a.adminOrders.Patch},
 		{post, "/admin/orders/:orderNo/notes", permFulfil, limitAdmin, a.adminOrders.AddNote},
 		{get, "/admin/pickup-offices", permFulfil, nil, a.offices.AdminList},
+		{get, "/admin/hr-offices", permFulfil, nil, a.offices.HROfficeList},
 		{post, "/admin/pickup-offices", permFulfil, limitAdmin, a.offices.Create},
 		{patch, "/admin/pickup-offices/:id", permFulfil, limitAdmin, a.offices.Update},
 	}

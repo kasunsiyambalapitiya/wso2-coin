@@ -17,7 +17,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
                        handler ──► checkout ──► coins (transaction-service: wallets, payments, ledger)
                           │           │
                           │           └──► repository ──► MySQL (sqlc in internal/store)
-                          └──► hr (HR Entity GraphQL, 1 h cache)
+                          └──► hr (HR Entity GraphQL: employee status and office, 1 h cache; office list)
 jobs (GET_LOCK per job): outbox → notifications (email-service), payment reconciler, treasury check
 and reconcile, pickup reminders, uncollected flag, stats, low-stock digest, photo cleanup
 ```
@@ -26,7 +26,7 @@ and reconcile, pickup reminders, uncollected flag, stats, low-stock digest, phot
 |---|---|
 | `cmd/server` | Composition root: config, DB, clients, handlers, route table, jobs, shutdown |
 | `cmd/migrate` | `make migrate`: applies `migrations/*.sql` and records them |
-| `cmd/seed` | The 7 launch rewards and the pickup offices (idempotent) |
+| `cmd/seed` | The 7 launch rewards and the pickup office, with no HR office id (idempotent) |
 | `cmd/fakes` | Local fakes of transaction-service, HR entity, email-service and a token endpoint |
 | `internal/middleware` | Gin middleware chain and per-user rate limits |
 | `internal/handler` | One file per resource, the access guard, request/response helpers |
@@ -110,6 +110,13 @@ run make migrate`). **Run `make migrate` on each environment before deploying a 
 (`'a@x.com' = 'a@x.com '`) and `utf8mb4_0900_bin` is NO PAD. MySQL copies each of the three tables for this
 change, so writes to them wait while it runs; they are small. Existing rows cannot collide on a unique key
 because values only become more distinct. So run `make migrate` first when deploying this change.
+
+`0004_pickup_offices_from_hr.sql` adds `hr_office_id` to the pickup offices and stops using `hr_locations_json`,
+but leaves that column in place with an empty list as its default: the build that is running when `make migrate`
+runs still reads and writes it, and so does a rollback to that build. This build never names it. A later migration
+drops it once this build runs everywhere. It also drops the unique key on the office name: HR's id is the key now,
+and two HR offices may share a name. Offices added by hand before it keep a NULL `hr_office_id` until Fulfilment
+Ops pick the HR office of the same name, which links them (see API surface).
 
 ### Database scripts for DevOps
 
@@ -268,7 +275,14 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
 - **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
   `/admin/demand`.
 - **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
-  `/admin/pickup-offices…`.
+  `/admin/pickup-offices…`, `/admin/hr-offices`. Pickup offices are picked from the HR Entity's office list
+  (`companies { offices }`). A pick always answers 200 with the office, open: the first adds it, a later one
+  refreshes its name, address and country from HR, and when no office has the HR id yet, an office added by hand
+  (no HR id) with the same name in any case is linked instead of a new one being added (audit `office_linked`).
+  Edited here is only what HR doesn't supply: collection point (default Reception), hours, lead time (0 to 60
+  days), sort, and open/closed. `cmd/seed` adds its Colombo office without an HR id (it can't know HR's ids);
+  picking Colombo Office links it. The shopper's default office is the last order's while it is open, else the
+  office picked from their HR office (from the cached employee record, so HR is asked only then).
 - `GET /health` and `GET /health/dependencies` skip auth.
 
 ## Open items (confirm with the platform teams)

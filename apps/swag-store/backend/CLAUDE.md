@@ -59,6 +59,11 @@ request context so slog and the clients never import Gin.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`; order numbers with `orderNoParam`.
 - **Another user's row** answers 404, never 403.
+- **Pickup offices** come from HR: `hr_office_id` is the key, names aren't unique. `SelectHROffice` is the only
+  way an admin adds one; a pick is idempotent (refreshes an office already picked, links a same-name office that
+  has no HR id, and retries once when a concurrent pick wins the unique HR id). PATCH edits only what HR doesn't
+  supply. The shopper's HR office comes from the cached `hr.Employee`, asked only when the last order doesn't
+  settle the default.
 - **Email columns** (`user_email`) use `utf8mb4_0900_bin`, never `utf8mb4_bin`: both compare byte for byte, but
   `utf8mb4_bin` is PAD SPACE in MySQL 8.4, so a trailing space would be the same address. The auth middleware
   already trims and lower-cases the email; MySQL must not fold anything further. Migration 0003 made the
@@ -103,3 +108,9 @@ request context so slog and the clients never import Gin.
 - Integration tests skip unless `SWAG_TEST_DATABASE_URL` is set. Run them before every PR that touches
   `repository`, `checkout` or `migrations`.
 - After changing `migrations/` or `queries/`, run `make generate` and commit `internal/store`.
+- A migration that runs DDL as a prepared string (to replay safely) repeats that DDL in `sqlc/NNNN_*.sql`, which
+  only sqlc reads. Never hide DDL from MySQL in a `/*!NNNNN … */` comment: newer servers run it. sqlc reads
+  `sqlc/` only after all of `migrations/`, so from 0004 on its schema is out of order: later DDL that touches the
+  `swag_pickup_offices` columns 0004 changes (`hr_office_id` and its unique key, `collection_point`) must also go in
+  `sqlc/`, numbered after 0004 (see `sqlc.yaml`). `sqlc/0004` hides `hr_locations_json`, which MySQL keeps until a
+  later migration drops it: no query may name it, and that file says what the drop needs there.

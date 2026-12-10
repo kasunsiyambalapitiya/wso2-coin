@@ -69,7 +69,7 @@ INSERT INTO swag_schema_guard (ok)
 SELECT NOT EXISTS (SELECT 1 FROM information_schema.tables
                    WHERE table_schema = DATABASE() AND LEFT(table_name, 5) = 'swag_'
                      AND table_name <> 'swag_applied_migrations')
-    OR EXISTS (SELECT 1 FROM swag_applied_migrations WHERE filename = '0003_email_columns_no_pad.sql');
+    OR EXISTS (SELECT 1 FROM swag_applied_migrations WHERE filename = '0004_pickup_offices_from_hr.sql');
 DROP TEMPORARY TABLE swag_schema_guard;
 
 CREATE TABLE IF NOT EXISTS swag_categories (
@@ -222,16 +222,19 @@ CREATE TABLE IF NOT EXISTS swag_pickup_offices (
     name              VARCHAR(120) NOT NULL,
     address           VARCHAR(500) NOT NULL DEFAULT '',
     country           VARCHAR(80)  NOT NULL DEFAULT '',
-    collection_point  VARCHAR(200) NOT NULL DEFAULT '',
+    collection_point  VARCHAR(200) NOT NULL DEFAULT 'Reception',
     hours             VARCHAR(200) NOT NULL DEFAULT '',
     lead_time_days    INT          NOT NULL DEFAULT 2,
-    hr_locations_json JSON         NOT NULL,
+    -- Unused since 0004 and kept for a rollback to the build before it; a later migration drops it.
+    hr_locations_json JSON         NOT NULL DEFAULT (JSON_ARRAY()),
     active            BOOLEAN      NOT NULL DEFAULT TRUE,
     sort              INT          NOT NULL DEFAULT 0,
     created_at        DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at        DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    -- The HR Entity's office id (0004). NULL only on an office added by hand before offices came from HR.
+    hr_office_id      INT          NULL,
     PRIMARY KEY (id),
-    UNIQUE KEY pickup_offices_name_uq (name),
+    UNIQUE KEY pickup_offices_hr_office_uq (hr_office_id),
     CONSTRAINT pickup_offices_lead_time_ck CHECK (lead_time_days >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
@@ -382,3 +385,4 @@ CREATE TABLE IF NOT EXISTS swag_job_state (
 INSERT IGNORE INTO swag_applied_migrations (filename) VALUES ('0001_swag_store_schema.sql');
 INSERT IGNORE INTO swag_applied_migrations (filename) VALUES ('0002_product_photo_paths.sql');
 INSERT IGNORE INTO swag_applied_migrations (filename) VALUES ('0003_email_columns_no_pad.sql');
+INSERT IGNORE INTO swag_applied_migrations (filename) VALUES ('0004_pickup_offices_from_hr.sql');

@@ -1,0 +1,14 @@
+$kind: http-request
+description: HR's offices, each with the pickup office picked from it (pickupOfficeId, active). Pickup offices come only from this list.
+method: GET
+url: '{{baseUrl}}/admin/hr-offices'
+scripts:
+- type: afterResponse
+  code: |-
+    pm.test('Status is 2xx', () => pm.expect(pm.response.code).to.be.within(200, 299));
+    if (pm.response.code < 300) {
+      const first = (pm.response.json().items || [])[0];
+      if (first) { pm.collectionVariables.set('hrOfficeId', String(first.hrOfficeId)); }
+    }
+  language: text/javascript
+order: 1500
