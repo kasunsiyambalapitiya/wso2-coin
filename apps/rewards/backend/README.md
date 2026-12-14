@@ -326,7 +326,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/queue` | The waiting claims routed to the caller, oldest first (`?activityId=&categoryId=&limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/waiting` | Every waiting claim but the caller's, oldest first, same filters; People Operations only (403 without the group) | |
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
-| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
+| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs (only while it waits or for 30 days after its decision, never for a withdrawn claim, and only for a caller who may decide it); 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
@@ -416,7 +416,10 @@ catalog slug (anything else is 400 before the database is asked); a retired acti
 its claims still wait. `GET /approvals/claims/{claimNo}` answers who may open it: People Operations (any claim but
 their own), the approver it is routed to, and whoever decided it. The caller's own claim is 403 `own_claim`; a claim
 they may not open and an unknown number are the same 404, never a 403. `canDecide` is true when the claim is waiting
-and the caller may decide it.
+and the caller may decide it. Its files carry read URLs only while the claim waits or for 30 days after its decision
+(`approvals.EvidenceWindow`), never once it is withdrawn, and only for a caller who may decide it now: a decider who has
+lost the role still opens the claim, but its files are listed without a URL (`approvals.MayOpenEvidence`). The rejection
+and approval answers follow the same rule. The employee's own `GET /claims/{claimNo}` is not limited.
 
 `POST /approvals/claims/{claimNo}/rejection` takes `{version, reason}` (`version` of 1 or more, as `GET` returned it; an
 unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the catalog writes share. The

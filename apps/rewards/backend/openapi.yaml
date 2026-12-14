@@ -581,7 +581,7 @@ paths:
   /approvals/claims/{claimNo}:
     get:
       summary: "One claim, as its approver sees it"
-      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key, and null unless the caller may decide the claim and it is waiting or was decided less than 30 days ago: a withdrawn claim's files, an older decision's and those of a claim the caller decided but may no longer decide are listed without a URL), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
       parameters:
         - name: "claimNo"
           in: "path"
@@ -2223,7 +2223,7 @@ components:
         url:
           type: "string"
           nullable: true
-          description: "A 15-minute read URL, given by GET /claims/{claimNo} and the withdrawal response; null in POST /claims and in lists, and null everywhere when evidence storage is off or holds no signing key. It downloads the file (never shown inline) with contentType as its type, saved under fileName with the extension of contentType (.pdf, .jpg or .png) appended unless fileName already ends with it (.jpeg counts as .jpg)"
+          description: "A 15-minute read URL, given by GET /claims/{claimNo} and the withdrawal response; null in POST /claims and in lists, and null everywhere when evidence storage is off or holds no signing key. On GET /approvals/claims/{claimNo} and the decision answers it is also null unless the caller may decide the claim and it is waiting or was decided less than 30 days ago. It downloads the file (never shown inline) with contentType as its type, saved under fileName with the extension of contentType (.pdf, .jpg or .png) appended unless fileName already ends with it (.jpeg counts as .jpg)"
       required:
         - "id"
         - "fileName"

@@ -85,11 +85,12 @@ type ApprovalsHandler struct {
 	svc    ApprovalService
 	queues ApprovalQueues
 	urls   ReadSigner
+	now    func() time.Time
 }
 
 // NewApprovalsHandler builds the handler. guard builds the approvals.Viewer from the token on every request.
 func NewApprovalsHandler(guard *AccessGuard, svc ApprovalService, queues ApprovalQueues, urls ReadSigner) *ApprovalsHandler {
-	return &ApprovalsHandler{guard: guard, svc: svc, queues: queues, urls: urls}
+	return &ApprovalsHandler{guard: guard, svc: svc, queues: queues, urls: urls, now: time.Now}
 }
 
 // approvalEmployeeJSON is the claimant, as an approver sees them: the name the token gave when the claim was
@@ -215,7 +216,8 @@ func (h *ApprovalsHandler) Decided(c *gin.Context) {
 }
 
 // Get answers GET /approvals/claims/{claimNo}: the claim with its claimant, version, evidence (each file with a
-// 15-minute read URL, null when storage is off) and whether the caller can decide it now. A malformed number is
+// 15-minute read URL, null when storage is off or approvals.MayOpenEvidence says no) and whether the caller can
+// decide it now. A malformed number is
 // 400 before the service is asked; the caller's own claim is 403 own_claim; one they may not view, and an
 // unknown number, are the same 404.
 func (h *ApprovalsHandler) Get(c *gin.Context) {
@@ -240,11 +242,16 @@ func (h *ApprovalsHandler) Get(c *gin.Context) {
 	}
 }
 
-// approvalClaim is claim as its approver u (the viewer v) sees it: the claimant's Claim with its read URLs and
-// "you" on the caller's own history lines, who sent it, its version and whether v can decide it now.
+// approvalClaim is claim as its approver u (the viewer v) sees it: the claimant's Claim with "you" on the caller's
+// own history lines and its read URLs, which are null unless approvals.MayOpenEvidence lets v open the files now
+// (security review TM-20), who sent it, its version and whether v can decide it now.
 func (h *ApprovalsHandler) approvalClaim(claim *repository.Claim, u *reqctx.User, v approvals.Viewer) approvalClaimJSON {
+	sign := noReadURL
+	if approvals.MayOpenEvidence(v, claim, h.now()) {
+		sign = h.readURL
+	}
 	return approvalClaimJSON{
-		claimJSON: claimToJSON(claim, u.Email, h.readURL),
+		claimJSON: claimToJSON(claim, u.Email, sign),
 		Employee:  approvalEmployee(claim),
 		Version:   claim.Version,
 		CanDecide: claim.Status == claims.StatusWaiting && approvals.MayDecide(v, approvals.RouteOf(claim)),
@@ -378,3 +385,6 @@ func alreadyDecidedMessage(d repository.ErrAlreadyDecided) string {
 func (h *ApprovalsHandler) readURL(path, fileName string) *string {
 	return h.urls.ReadURL(path, fileName, evidenceReadTTL)
 }
+
+// noReadURL signs nothing: the files of a claim the caller may not open are listed with a null URL.
+func noReadURL(string, string) *string { return nil }

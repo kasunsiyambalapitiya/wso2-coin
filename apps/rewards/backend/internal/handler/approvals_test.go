@@ -31,6 +31,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/approvals"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
@@ -142,8 +143,13 @@ func decidedItem() repository.Claim {
 	return c
 }
 
+// approvalsNow is the handlers' clock: six days after decidedItem's decision, so its files are still open.
+var approvalsNow = time.Date(2027, 3, 10, 9, 30, 0, 0, time.UTC)
+
 func approvalsHandler(svc ApprovalService, queues ApprovalQueues, urls ReadSigner) *ApprovalsHandler {
-	return NewApprovalsHandler(NewAccessGuard(testAccess()), svc, queues, urls)
+	h := NewApprovalsHandler(NewAccessGuard(testAccess()), svc, queues, urls)
+	h.now = func() time.Time { return approvalsNow }
+	return h
 }
 
 // getAs serves path (with its query) through h's route for it, as user.
@@ -375,17 +381,30 @@ func TestApprovalDetail(t *testing.T) {
 	decided := decidedItem()
 	withdrawn := waitingItem()
 	withdrawn.Status = claims.StatusWithdrawn
+	// TM-20: a claim decided 30 days ago or more is shown without its files, and so is one decided by someone who
+	// may no longer decide it (a People Operations claim decided by a member who has left the group).
+	old := decidedItem()
+	longAgo := approvalsNow.Add(-30 * 24 * time.Hour)
+	old.DecidedAt = &longAgo
+	formerPO := &reqctx.User{Email: "former-po@wso2.com", UserID: "u-9", FirstName: "Kamal", LastName: "Silva"}
+	lostRole := decidedItem()
+	lostRole.ApproverKind, lostRole.ApproverEmail, lostRole.ApproverName = catalog.ApproverPeopleOps, "", ""
+	lostRole.DecidedByEmail, lostRole.DecidedByName = formerPO.Email, "Kamal Silva"
+	lostRole.History[1].ActorEmail, lostRole.History[1].ActorName = formerPO.Email, "Kamal Silva"
 	for name, tc := range map[string]struct {
 		user      *reqctx.User
 		claim     repository.Claim
 		canDecide bool
 		by        []string // history[].by, in order
+		files     bool     // the files are signed
 	}{
-		"a routed waiting claim":                 {leadUser, waiting, true, []string{"Sam Fernando"}},
-		"people ops, a waiting claim not theirs": {peopleOpsHouse, waiting, true, []string{"Sam Fernando"}},
-		"a decided claim, by the caller":         {leadUser, decided, false, []string{"Sam Fernando", "you"}},
-		"a decided claim, seen by someone else":  {peopleOpsHouse, decided, false, []string{"Sam Fernando", "Nimal Perera"}},
-		"a withdrawn claim":                      {peopleOpsHouse, withdrawn, false, []string{"Sam Fernando"}},
+		"a routed waiting claim":                 {leadUser, waiting, true, []string{"Sam Fernando"}, true},
+		"people ops, a waiting claim not theirs": {peopleOpsHouse, waiting, true, []string{"Sam Fernando"}, true},
+		"a decided claim, by the caller":         {leadUser, decided, false, []string{"Sam Fernando", "you"}, true},
+		"a decided claim, seen by someone else":  {peopleOpsHouse, decided, false, []string{"Sam Fernando", "Nimal Perera"}, true},
+		"a withdrawn claim":                      {peopleOpsHouse, withdrawn, false, []string{"Sam Fernando"}, false},
+		"a claim decided 30 days ago":            {leadUser, old, false, []string{"Sam Fernando", "you"}, false},
+		"a decider who lost the role":            {formerPO, lostRole, false, []string{"Sam Fernando", "you"}, false},
 	} {
 		signer := &fakeSigner{}
 		svc := &fakeApprovalService{claim: &tc.claim}
@@ -410,13 +429,16 @@ func TestApprovalDetail(t *testing.T) {
 		if !reflect.DeepEqual(by, tc.by) {
 			t.Errorf("%s: history by %v, want %v", name, by, tc.by)
 		}
-		// The files are signed for 15 minutes, each once.
-		if len(got.Evidence) != 1 || got.Evidence[0].URL == nil || !strings.HasPrefix(*got.Evidence[0].URL, "https://blob.example/claims/2027/03/0d5c0e5e") ||
-			len(signer.calls) != 1 || !strings.HasSuffix(signer.calls[0], "|aws-certificate.pdf|15m0s") {
+		// The files are signed for 15 minutes, each once, or listed with a null URL and never signed.
+		switch {
+		case tc.files && (len(got.Evidence) != 1 || got.Evidence[0].URL == nil || !strings.HasPrefix(*got.Evidence[0].URL, "https://blob.example/claims/2027/03/0d5c0e5e") ||
+			len(signer.calls) != 1 || !strings.HasSuffix(signer.calls[0], "|aws-certificate.pdf|15m0s")):
 			t.Errorf("%s: evidence %+v, signed %v", name, got.Evidence, signer.calls)
+		case !tc.files && (len(got.Evidence) != 1 || got.Evidence[0].ID != "0d5c0e5e-6a1d-4b0e-9a8e-0f6c2a3d9b11" || got.Evidence[0].URL != nil || len(signer.calls) != 0):
+			t.Errorf("%s: evidence %+v, signed %v; want the file listed with no URL", name, got.Evidence, signer.calls)
 		}
 		// No address in the answer: not the approver's, the decider's or the caller's.
-		if raw := rec.Body.String(); strings.Contains(raw, "lead@wso2.com") || strings.Contains(raw, "po@wso2.com") {
+		if raw := rec.Body.String(); strings.Contains(raw, "lead@wso2.com") || strings.Contains(raw, "po@wso2.com") || strings.Contains(raw, formerPO.Email) {
 			t.Errorf("%s: an address is in the answer: %s", name, raw)
 		}
 		if cc := rec.Header().Get("Cache-Control"); cc != "" {

@@ -46,7 +46,7 @@ user assertion in the request context so slog and the clients never import Gin.
   `approvals.MayView`, and the rejection and the approval `approvals.MayDecide`. A claim the caller may not reach is the same 404
   as an unknown one; their own claim is 403 `own_claim`. The three lists filter in SQL instead (the waiting list
   is `PermPeopleOps`).
-- **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `CheckReason`), built
+- **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `MayOpenEvidence`, `CheckReason`), built
   from a `Viewer` that `AccessGuard.Viewer` makes from the token on each request. The routed queue's SQL
   (`queries/approvals.sql`) mirrors `RoutedTo`; `TestQueueMatchesRoutingRule` keeps the two in step, so change
   both together. The repository always adds `-1` (`noHouse`) to the list of Houses that have a group, because
@@ -72,7 +72,9 @@ user assertion in the request context so slog and the clients never import Gin.
   extension appended unless it already ends with it: a PDF named `claim.hta` downloads as `claim.hta.pdf`; the type
   comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition.
   The claim's `fileName` stays the name as given. Read URLs are signed only by `GET /claims/{claimNo}` and the withdrawal response
-  (deliberate: it returns the whole claim); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
+  (deliberate: it returns the whole claim), and by the approver detail and decision answers when
+  `approvals.MayOpenEvidence` allows it (someone who may decide the claim, while it waits or for 30 days after its
+  decision, never once withdrawn; otherwise the files are listed with a null URL); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
   stored blob with no row (the client's own timeout still bounds it); a blob that cannot be removed after a failed
   row insert is logged by upload id (`removeBlob`), never by path or name, and the cleanup sweep takes it later.
 - **No approver email** in any response. The claimant's email (`employee.email`) is returned on the approver

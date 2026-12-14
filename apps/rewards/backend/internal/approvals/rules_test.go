@@ -21,8 +21,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -123,6 +125,48 @@ func TestMayDecideAndView(t *testing.T) {
 		if got := MayView(tc.v, tc.r); got != tc.view {
 			t.Errorf("%s: MayView = %v, want %v", tc.name, got, tc.view)
 		}
+	}
+}
+
+// TM-20: the files of a claim are signed on the approver routes only for someone who may decide it, only while it
+// waits or for less than 30 days after its decision, and never once it is withdrawn.
+func TestMayOpenEvidence(t *testing.T) {
+	now := time.Date(2027, 4, 10, 12, 0, 0, 0, time.UTC)
+	ago := func(d time.Duration) *time.Time { at := now.Add(-d); return &at }
+	claim := func(status string, decidedAt *time.Time, decidedBy string) *repository.Claim {
+		return &repository.Claim{UserEmail: claimant, Status: status, ApproverKind: catalog.ApproverLead,
+			ApproverEmail: "lead@wso2.com", DecidedAt: decidedAt, DecidedByEmail: decidedBy}
+	}
+	lead := Viewer{Email: "lead@wso2.com"}
+	po := Viewer{Email: "po@wso2.com", PeopleOps: true}
+	formerPO := Viewer{Email: "po@wso2.com"} // decided as People Operations, and no longer in the group
+	for name, tc := range map[string]struct {
+		v    Viewer
+		c    *repository.Claim
+		want bool
+	}{
+		"waiting, routed":                  {lead, claim(claims.StatusWaiting, nil, ""), true},
+		"waiting, people ops":              {po, claim(claims.StatusWaiting, nil, ""), true},
+		"approved yesterday":               {lead, claim(claims.StatusApproved, ago(24*time.Hour), "lead@wso2.com"), true},
+		"rejected 29 days ago":             {po, claim(claims.StatusRejected, ago(29*24*time.Hour), "po@wso2.com"), true},
+		"just inside the window":           {lead, claim(claims.StatusApproved, ago(EvidenceWindow-time.Second), "lead@wso2.com"), true},
+		"exactly 30 days after":            {lead, claim(claims.StatusApproved, ago(EvidenceWindow), "lead@wso2.com"), false},
+		"rejected 31 days ago":             {po, claim(claims.StatusRejected, ago(31*24*time.Hour), "po@wso2.com"), false},
+		"decided with no decided_at":       {lead, claim(claims.StatusApproved, nil, "lead@wso2.com"), false},
+		"withdrawn":                        {po, claim(claims.StatusWithdrawn, nil, ""), false},
+		"withdrawn, routed":                {lead, claim(claims.StatusWithdrawn, nil, ""), false},
+		"decider who lost the role":        {formerPO, claim(claims.StatusRejected, ago(time.Hour), "po@wso2.com"), false},
+		"not routed, not people ops":       {Viewer{Email: "other@wso2.com"}, claim(claims.StatusWaiting, nil, ""), false},
+		"own claim, though people ops":     {Viewer{Email: claimant, PeopleOps: true}, claim(claims.StatusWaiting, nil, ""), false},
+		"a status this code does not know": {po, claim("ARCHIVED", ago(time.Hour), "po@wso2.com"), false},
+	} {
+		if got := MayOpenEvidence(tc.v, tc.c, now); got != tc.want {
+			t.Errorf("%s: MayOpenEvidence = %v, want %v", name, got, tc.want)
+		}
+	}
+	// The decider who lost the role still views the claim: only its files are kept from them.
+	if !MayView(formerPO, RouteOf(claim(claims.StatusRejected, ago(time.Hour), "po@wso2.com"))) {
+		t.Error("the former decider can no longer view the claim")
 	}
 }
 
