@@ -69,7 +69,8 @@ var (
 )
 
 // routeTable is the whole API except /health and /health/dependencies, which
-// skip auth. Gin params use the same name as their neighbours in a segment.
+// skip auth. /health/dependencies is not in openapi.yaml, so the gateway does not
+// publish it (containerOnly in routes_test.go). Gin params use the same name as their neighbours in a segment.
 // Each feature adds its rows here, with its permission and rate limit.
 func routeTable(a *app) []routeDef {
 	const (

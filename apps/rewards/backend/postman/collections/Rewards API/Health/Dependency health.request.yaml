@@ -1,5 +1,5 @@
 $kind: http-request
-description: '200 when every dependency is ok or not configured, 503 when one failed. Cached 10 s. evidence is not_configured without EVIDENCE_ACCOUNT_URL.'
+description: '200 when every dependency is ok or not configured, 503 when one failed. Cached 10 s. evidence is not_configured without EVIDENCE_ACCOUNT_URL. Served by the container only: openapi.yaml leaves it out, so the Choreo gateway does not publish it.'
 method: GET
 url: '{{baseUrl}}/health/dependencies'
 auth:

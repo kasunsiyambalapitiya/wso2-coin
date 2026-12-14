@@ -235,7 +235,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `HR_CACHE_TTL` | No | `1h` | One employee's status and lead |
 | `HR_DIRECTORY_TTL` | No | `24h` | The active-employee list behind the organizer search; an older copy is served while HR is down |
 | `REWARDS_LAUNCH_DATE` | Yes | none | `YYYY-MM-DD`. The earliest date a claim may name. Malformed stops startup |
-| `REWARDS_TREASURY_WALLET_ADDRESS` | Yes | none | The address of the wallet Rewards pays from: its master wallet in transaction-service. A payment goes out only while transaction-service reports this very wallet as Rewards' own (a case-insensitive match, checked at the first payment and every 10 minutes, 30 seconds after a failed check); otherwise it waits and `/health/dependencies` says `treasury: mismatch`. Requires transaction-service with transfer references (wso2-coin #56). Startup does not call it. Unset stops startup |
+| `REWARDS_TREASURY_WALLET_ADDRESS` | Yes | none | The address of the wallet Rewards pays from: its master wallet in transaction-service. A payment goes out only while transaction-service reports this very wallet as Rewards' own (a case-insensitive match, checked at the first payment and every 10 minutes, 30 seconds after a failed check); otherwise it waits and `GET /admin/treasury` shows `pinState` `mismatch` (as does `/health/dependencies`, on the container). Requires transaction-service with transfer references (wso2-coin #56). Startup does not call it. Unset stops startup |
 | `REWARDS_TREASURY_LOW_BALANCE` | No | `1000` | A whole number of coins, 0 or more. The treasury balance under which People Operations is warned that it is low; `0` turns the warning off. A negative or non-numeric value stops startup |
 | `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
 | `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
@@ -301,7 +301,8 @@ with a wallet address from `GET /wallets` and a link), then `GET /approvals/queu
 
 ## API surface
 
-`openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete,
+`openapi.yaml` documents every route but `GET /health/dependencies`, and the Choreo gateway publishes only what it
+documents; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and keeps that route out,
 `TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain, a valid user, and People
 Operations and Catalog Manager tokens against the row's `Perm`, and `TestReadmeListsEveryRoute` keeps this table
 complete. There is no `/api` prefix and no version segment. Every
@@ -311,7 +312,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | Route | What it does | Limit |
 |---|---|---|
 | `GET /health` | Liveness; skips auth | |
-| `GET /health/dependencies` | `database`, `transactionService`, `treasury` (`ok`, `mismatch`, `error` or `unknown`; anything but `ok` is a 503), `hrEntity`, `evidence`, `email`; skips auth | |
+| `GET /health/dependencies` | `database`, `transactionService`, `treasury` (`ok`, `mismatch`, `error` or `unknown`; anything but `ok` is a 503), `hrEntity`, `evidence`, `email`; skips auth. On the container only: it is not in `openapi.yaml`, so the gateway does not publish it (it answers without a token) | |
 | `GET /catalog` | The launch date, the claim window and the active activity tree | |
 | `GET /users/me` | The caller, their `canClaim`, lead name and House, and their roles; never fails because of HR | |
 | `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | |
@@ -469,8 +470,10 @@ management).
 Rewards pays from one wallet, its master wallet in transaction-service, pinned by `REWARDS_TREASURY_WALLET_ADDRESS`.
 `payout.TreasuryGuard` asks transaction-service which wallet it reports as Rewards' own (`GET /wallets/master/balance`)
 at the first payment and every 10 minutes after, and again 30 seconds after a failed check; no coins move unless it is
-the pinned one (`ok`). `/health/dependencies` shows the state as `treasury`: `ok`, `unknown` (not checked yet),
-`mismatch` (another wallet) or `error` (the check failed); the last three make it a 503, as the Swag Store's does.
+the pinned one (`ok`). People Operations see the state as `pinState` on `GET /admin/treasury` (the payments page).
+On the container, `/health/dependencies` shows it as `treasury`: `ok`, `unknown` (not checked yet), `mismatch` (another
+wallet) or `error` (the check failed); the last three make it a 503, as the Swag Store's does. That route is not
+published through the gateway.
 
 **Treasury setup (once per environment, outside this code).** Rewards has its own OAuth client and master wallet in
 transaction-service, set up as the Swag Store's treasury is: a wallet created in the WSO2 Wallet app, a
@@ -966,8 +969,10 @@ first deploy, and again for each environment:
   **Treasury.** Create Rewards' master wallet in the WSO2 Wallet app, add the `client_master_wallet` row in
   transaction-service that maps the client id of Rewards' OAuth2 app (`OAUTH2_CLIENT_ID`) to it, and fund it. Set
   `REWARDS_TREASURY_WALLET_ADDRESS` to that wallet's address (the pin; the service refuses to start without it) and
-  `REWARDS_TREASURY_LOW_BALANCE`. `GET /health/dependencies` must say `treasury: ok` before the first approval:
-  `mismatch` means the address is not the wallet transaction-service maps to Rewards' client, and the payments wait.
+  `REWARDS_TREASURY_LOW_BALANCE`. `GET /admin/treasury` (the payments page) must show `pinState` `ok` before the first
+  approval: `mismatch` means the address is not the wallet transaction-service maps to Rewards' client, and the payments
+  wait. (`GET /health/dependencies` says the same as `treasury`, but only on the container: the gateway does not
+  publish it.)
   **Payout requires transaction-service with transfer references (wso2-coin #56) merged and deployed**: without it the
   transfer is refused (the older service rejects the unknown `reference` field with a 400, recorded as `rejected`: no coins
   move and nothing retries it by itself), so deploy this only after it. Payments approved before #56 is deployed each need a

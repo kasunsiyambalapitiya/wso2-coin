@@ -7,6 +7,10 @@ servers:
   - url: "/"
 security:
   - jwtAssertion: []
+# The Choreo gateway publishes the paths below and nothing else. GET /health/dependencies is served by the container
+# (local runs, Choreo's probes, which reach the container directly) and left out of this file on purpose, so it is not
+# published (security review CL-1): it answers without a token and tells the state of every dependency. People
+# Operations see the treasury's state on GET /admin/treasury. TestEveryRegisteredRouteIsInOpenAPI keeps it out.
 paths:
   /health:
     get:
@@ -15,23 +19,6 @@ paths:
       responses:
         "200":
           description: "The process is up"
-  /health/dependencies:
-    get:
-      summary: "Dependency health (cached 10 s)"
-      security: []
-      responses:
-        "200":
-          description: "Every dependency is ok or not configured"
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/DependencyHealth"
-        "503":
-          description: "A dependency failed"
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/DependencyHealth"
   /users/me:
     get:
       summary: "The signed-in user, their roles and what HR says about them"
@@ -2985,25 +2972,6 @@ components:
       required:
         - "items"
         - "total"
-    DependencyHealth:
-      type: "object"
-      description: "One entry per dependency: ok, error or not_configured (evidence also key_unavailable; treasury also unknown or mismatch). email is not_configured while EMAIL_BASE_URL is unset"
-      properties:
-        database:
-          type: "string"
-        transactionService:
-          type: "string"
-        treasury:
-          type: "string"
-          description: "ok when transaction-service reports REWARDS_TREASURY_WALLET_ADDRESS as Rewards' own wallet. mismatch when it reports another wallet: no coins are paid until it matches. error when the check failed, unknown before the first one. Anything but ok makes the answer 503"
-        hrEntity:
-          type: "string"
-        evidence:
-          type: "string"
-          description: "ok, not_configured, or key_unavailable when read URLs cannot be signed (no delegation key)"
-        email:
-          type: "string"
-          description: "ok or error, or not_configured when EMAIL_BASE_URL is unset (no email is queued then)"
     AdminPayment:
       type: "object"
       description: "A payment as People Operations sees it. The wallet that paid is not returned"
