@@ -67,8 +67,11 @@ user assertion in the request context so slog and the clients never import Gin.
   Swag Store's too, with its two `err` log fields changed to `LogSafe`.
 - **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
   browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or
-  name. A file name is text only: never in a blob path, a log line or a URL. Read URLs are signed per request,
-  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`, and only by `GET /claims/{claimNo}` and the withdrawal response
+  name. A file name is text only: never in a blob path or a log line, and in a URL only inside the signed `rscd`. Read URLs are signed per request,
+  15 minutes, `sp=r`, `sr=b`, `rscd=attachment` saved under `evidence.DownloadName` (the name with the sniffed type's
+  extension appended unless it already ends with it: a PDF named `claim.hta` downloads as `claim.hta.pdf`; the type
+  comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition.
+  The claim's `fileName` stays the name as given. Read URLs are signed only by `GET /claims/{claimNo}` and the withdrawal response
   (deliberate: it returns the whole claim); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
   stored blob with no row (the client's own timeout still bounds it); a blob that cannot be removed after a failed
   row insert is logged by upload id (`removeBlob`), never by path or name, and the cleanup sweep takes it later.

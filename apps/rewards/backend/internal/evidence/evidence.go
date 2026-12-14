@@ -175,7 +175,8 @@ func accountName(u *url.URL) string {
 }
 
 // Put stores one file under path as a block blob, with the sniffed content type and a download disposition
-// that carries fileName. It never overwrites: a blob that already exists is an error.
+// that carries fileName's DownloadName for the path's extension. It never overwrites: a blob that already exists
+// is an error.
 func (c *Client) Put(ctx context.Context, path string, body []byte, contentType, fileName string) error {
 	if c.disabled {
 		return ErrNotConfigured
@@ -185,7 +186,7 @@ func (c *Client) Put(ctx context.Context, path string, body []byte, contentType,
 	_, err := c.blobs.NewBlockBlobClient(path).Upload(ctx, streaming.NopCloser(bytes.NewReader(body)), &blockblob.UploadOptions{
 		HTTPHeaders: &blob.HTTPHeaders{
 			BlobContentType:        to.Ptr(contentType),
-			BlobContentDisposition: to.Ptr(contentDisposition(fileName)),
+			BlobContentDisposition: to.Ptr(contentDisposition(DownloadName(fileName, extOf(path)))),
 		},
 		AccessConditions: &blob.AccessConditions{
 			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},

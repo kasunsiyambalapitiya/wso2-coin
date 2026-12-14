@@ -2223,7 +2223,7 @@ components:
         url:
           type: "string"
           nullable: true
-          description: "A 15-minute read URL, given by GET /claims/{claimNo} and the withdrawal response; null in POST /claims and in lists, and null everywhere when evidence storage is off or holds no signing key"
+          description: "A 15-minute read URL, given by GET /claims/{claimNo} and the withdrawal response; null in POST /claims and in lists, and null everywhere when evidence storage is off or holds no signing key. It downloads the file (never shown inline) with contentType as its type, saved under fileName with the extension of contentType (.pdf, .jpg or .png) appended unless fileName already ends with it (.jpeg counts as .jpg)"
       required:
         - "id"
         - "fileName"

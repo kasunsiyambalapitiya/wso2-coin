@@ -49,8 +49,8 @@ func SniffType(b []byte) (ext, contentType string, ok bool) {
 
 // CleanFileName is the name shown back to people: the base name only (a browser may send a whole path, with
 // either kind of separator), without control characters or bidirectional overrides, valid UTF-8, at most 120
-// characters, and "file" when nothing is left. It is only ever shown as text and never becomes part of a blob
-// path.
+// characters, and "file" when nothing is left. It is shown as text, and a download is saved under its
+// DownloadName; it never becomes part of a blob path.
 func CleanFileName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || isBidiOverride(r) {
@@ -68,6 +68,38 @@ func CleanFileName(name string) string {
 		return "file"
 	}
 	return name
+}
+
+// contentTypes are the types SniffType accepts, by the blob extension it gives them.
+var contentTypes = map[string]string{"pdf": "application/pdf", "jpg": "image/jpeg", "png": "image/png"}
+
+// extOf is the blob extension of an evidence path ("pdf", "jpg" or "png"), and "" for any other path.
+func extOf(p string) string {
+	ext := strings.TrimPrefix(path.Ext(p), ".")
+	if _, ok := contentTypes[ext]; !ok {
+		return ""
+	}
+	return ext
+}
+
+// DownloadName is the name a file is saved under when it is downloaded: the name the claimant gave it, with the
+// extension of the type its bytes were found to be (ext, as SniffType gives it) appended unless the name already
+// ends with that extension. A PDF named claim.hta downloads as claim.hta.pdf, so a file is never saved under an
+// extension that would open it as something it is not. The extension's case does not matter, and .jpeg counts as
+// jpg. An ext that is not one of SniffType's changes nothing. The name shown in a claim stays the one given.
+func DownloadName(fileName, ext string) string {
+	if _, ok := contentTypes[ext]; !ok || hasExt(fileName, ext) || (ext == "jpg" && hasExt(fileName, "jpeg")) {
+		return fileName
+	}
+	return fileName + "." + ext
+}
+
+// hasExt reports whether name ends with a dot and ext, in any case. ext is ASCII, and so the tail it is compared
+// with must be: a look-alike letter (U+212A, the Kelvin sign, folds to k) is longer than one byte and never
+// matches.
+func hasExt(name, ext string) bool {
+	suffix := "." + ext
+	return len(name) >= len(suffix) && strings.EqualFold(name[len(name)-len(suffix):], suffix)
 }
 
 // isBidiOverride is U+202A to U+202E and U+2066 to U+2069: the marks that make a name read backwards or

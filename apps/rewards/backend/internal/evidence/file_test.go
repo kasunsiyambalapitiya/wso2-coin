@@ -162,6 +162,38 @@ func TestValidInstallID(t *testing.T) {
 	}
 }
 
+// TM-21: a file is saved under the extension of the type its bytes are, whatever its name says.
+func TestDownloadName(t *testing.T) {
+	for name, tc := range map[string]struct{ in, ext, want string }{
+		"matches":         {"receipt.pdf", "pdf", "receipt.pdf"},
+		"upper case":      {"Scan.PNG", "png", "Scan.PNG"},
+		"jpeg is jpg":     {"photo.jpeg", "jpg", "photo.jpeg"},
+		"JPEG is jpg":     {"photo.JPEG", "jpg", "photo.JPEG"},
+		"hta":             {"claim.hta", "pdf", "claim.hta.pdf"},
+		"exe":             {"setup.exe", "png", "setup.exe.png"},
+		"no extension":    {"receipt", "pdf", "receipt.pdf"},
+		"other image":     {"photo.jpg", "png", "photo.jpg.png"},
+		"jpeg is not png": {"photo.jpeg", "png", "photo.jpeg.png"},
+		"pdf in middle":   {"a.pdf.hta", "pdf", "a.pdf.hta.pdf"},
+		"no dot":          {"pdf", "pdf", "pdf.pdf"},
+		"trailing dot":    {"claim.hta.", "pdf", "claim.hta..pdf"},
+		"kelvin sign":     {"a.jpgK", "jpg", "a.jpgK.jpg"},
+		"fallback name":   {"file", "jpg", "file.jpg"},
+		"long name":       {strings.Repeat("අ", 120), "pdf", strings.Repeat("අ", 120) + ".pdf"},
+		"unknown ext":     {"claim.hta", "hta", "claim.hta"},
+		"no ext":          {"claim.hta", "", "claim.hta"},
+	} {
+		if got := DownloadName(tc.in, tc.ext); got != tc.want {
+			t.Errorf("%s: DownloadName(%q, %q) = %q, want %q", name, tc.in, tc.ext, got, tc.want)
+		}
+	}
+	for p, want := range map[string]string{testPath: "pdf", "a/b.jpg": "jpg", "a/b.png": "png", "a/b.hta": "", "a/b": "", "a/b.PDF": ""} {
+		if got := extOf(p); got != want {
+			t.Errorf("extOf(%q) = %q, want %q", p, got, want)
+		}
+	}
+}
+
 func TestContentDisposition(t *testing.T) {
 	for name, tc := range map[string]struct{ in, want string }{
 		"ascii":    {"receipt.pdf", `attachment; filename="receipt.pdf"`},

@@ -130,6 +130,20 @@ func TestEvidencePut(t *testing.T) {
 	}
 }
 
+// TM-21: the stored disposition saves the file under the sniffed type's extension (the path's), whatever its name.
+func TestEvidencePutDownloadName(t *testing.T) {
+	srv, reqs := fakeBlob(t, nil)
+	c := newSharedKeyClient(t, srv.URL+"/devstoreaccount1", testContainer)
+	if err := c.Put(context.Background(), testPath, pdfBytes, "application/pdf", "claim.hta"); err != nil {
+		t.Fatal(err)
+	}
+	got := reqs()
+	if len(got) != 1 {
+		t.Fatalf("requests = %d", len(got))
+	}
+	assertEq(t, got[0].header.Get("x-ms-blob-content-disposition"), `attachment; filename="claim.hta.pdf"`)
+}
+
 func TestEvidenceDelete(t *testing.T) {
 	const gone = "claims/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c50.pdf"
 	const broken = "claims/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c51.pdf"
