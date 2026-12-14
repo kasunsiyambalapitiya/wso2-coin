@@ -234,8 +234,16 @@ func reasonColumn(reason string) sql.NullString {
 
 // DeleteSettledEmails deletes up to limit SENT or FAILED rows created before the cutoff, oldest first, and returns
 // how many it deleted. It is the outbox's retention: a settled row holds an address and a name, and nothing reads
-// it once the email is delivered or given up on. A PENDING row is never deleted.
+// it once the email is delivered or given up on. A PENDING row is DeleteUnsentEmails'.
 func (s *Store) DeleteSettledEmails(ctx context.Context, before time.Time, limit int) (int, error) {
 	n, err := s.q.DeleteSettledEmails(ctx, store.DeleteSettledEmailsParams{CreatedAt: before.UTC(), Limit: int32(limit)}) // #nosec G115 -- the job passes 500
+	return int(n), err
+}
+
+// DeleteUnsentEmails deletes up to limit PENDING rows created before the cutoff, oldest first, and returns how many
+// it deleted: an email that has waited that long is stale, and its row holds an address and a name (security review
+// TM-11). A sender that holds one of them finds no row to mark afterwards.
+func (s *Store) DeleteUnsentEmails(ctx context.Context, before time.Time, limit int) (int, error) {
+	n, err := s.q.DeleteUnsentEmails(ctx, store.DeleteUnsentEmailsParams{CreatedAt: before.UTC(), Limit: int32(limit)}) // #nosec G115 -- the job passes 500
 	return int(n), err
 }

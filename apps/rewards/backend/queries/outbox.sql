@@ -69,6 +69,13 @@ UPDATE rw_email_outbox SET status = 'FAILED', last_error = ? WHERE id = ? AND st
 
 -- name: DeleteSettledEmails :execrows
 -- The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
--- PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name. The
--- retention job runs it once an hour over a small table, so no index serves this scan.
+-- PENDING row is DeleteUnsentEmails'. The rows hold an address and a name. The retention job runs it once an hour
+-- over a small table, so no index serves this scan.
 DELETE FROM rw_email_outbox WHERE status IN ('SENT', 'FAILED') AND created_at < ? ORDER BY id LIMIT ?;
+
+-- name: DeleteUnsentEmails :execrows
+-- The retention's other half: PENDING rows created before the cutoff, oldest first, one batch. An email that has
+-- not gone out in that time (queued before email was turned off, or while every replica had jobs off) is stale, and
+-- its row still holds an address and a name, so it is dropped unsent. A row a sender holds the lease of goes too:
+-- the sender's outcome then changes no row. Same scan as DeleteSettledEmails.
+DELETE FROM rw_email_outbox WHERE status = 'PENDING' AND created_at < ? ORDER BY id LIMIT ?;

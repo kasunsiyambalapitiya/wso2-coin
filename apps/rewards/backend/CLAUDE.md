@@ -234,16 +234,18 @@ user assertion in the request context so slog and the clients never import Gin.
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
   `email_outbox` (`jobs.Outbox`) sends what the outbox holds. `email_outbox_retention` (`jobs.OutboxRetention`)
-  deletes SENT and FAILED rows created more than 30 days ago (500 a run; they hold an address and a name, and the
-  claim's history is the record); the hourly scan needs no index. Their logs carry the outbox id and the template,
+  deletes every row created more than 30 days ago: SENT and FAILED ones (`DeleteSettledEmails`, 500 a run; they hold
+  an address and a name, and the claim's history is the record) and then PENDING ones (`DeleteUnsentEmails`, 500 a run:
+  an email that has not gone out in 30 days is stale and dropped unsent, security review TM-11); the hourly scan needs
+  no index. Their logs carry the outbox id and the template,
   or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_run_cancelled`,
-  `outbox_skipped`, `outbox_pruned`), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
+  `outbox_skipped`, `outbox_pruned`, and the `outbox_expired` WARN for dropped unsent rows), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
   subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
   only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
-  turned off. A dedupe key (`<template>:<claim id>`) is required, so a replayed step never queues twice. A
+  turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`) is required, so a replayed step never queues twice. A
   recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
   rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
   address) and never fails the change. A payload holds what the template needs and never evidence content: no

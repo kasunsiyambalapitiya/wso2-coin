@@ -23,34 +23,46 @@ import (
 )
 
 const (
-	// RetentionPeriod is how long a SENT or FAILED outbox row is kept: a row holds an address and a name, and
-	// nothing reads it once the email is settled (the claim's history is the record).
+	// RetentionPeriod is how long an outbox row is kept, whatever its status: a row holds an address and a name.
+	// Nothing reads a SENT or FAILED row once the email is settled (the claim's history is the record), and an
+	// email still PENDING after that long is stale: it is dropped unsent (security review TM-11).
 	RetentionPeriod = 30 * 24 * time.Hour
 
-	// RetentionBatch is how many rows one run deletes. The job runs hourly, so that is 12,000 a day, far more
-	// than the emails Rewards queues in one.
+	// RetentionBatch is how many rows of each kind (settled, unsent) one run deletes. The job runs hourly, so that
+	// is 12,000 a day, far more than the emails Rewards queues in one.
 	RetentionBatch = 500
 )
 
-// RetentionStore deletes the outbox's settled rows (repository.Store). DeleteSettledEmails deletes up to limit
-// SENT or FAILED rows created before the given time, and says how many.
+// RetentionStore deletes the outbox's old rows (repository.Store). DeleteSettledEmails deletes up to limit SENT or
+// FAILED rows created before the given time, DeleteUnsentEmails up to limit PENDING ones, and each says how many.
 type RetentionStore interface {
 	DeleteSettledEmails(ctx context.Context, before time.Time, limit int) (int, error)
+	DeleteUnsentEmails(ctx context.Context, before time.Time, limit int) (int, error)
 }
 
-// OutboxRetention is the hourly job that deletes the SENT and FAILED outbox rows created more than
-// RetentionPeriod ago, RetentionBatch a run (backend-spec §9). A PENDING row is never deleted, however old: it is
-// still to be sent. It is a job of its own, not a step of the sender, so the promise holds while email is off or
-// the sender is down; it takes its own lock like any job. It scans the table once an hour and adds no index for
-// that: the table is small. It logs how many went (a count, nothing else), and nothing when none did.
+// OutboxRetention is the hourly job that deletes the outbox rows created more than RetentionPeriod ago,
+// RetentionBatch settled (SENT or FAILED) and RetentionBatch unsent (PENDING) a run (backend-spec §9). An unsent
+// row that old was queued before email was turned off, or has waited while every replica had jobs off: its email
+// is no longer worth sending. It is a job of its own, not a step of the sender, so the promise holds while email is
+// off or the sender is down; it takes its own lock like any job. It scans the table once an hour and adds no index
+// for that: the table is small. It logs how many settled rows went (outbox_pruned, INFO) and how many unsent ones
+// (outbox_expired, a WARN: someone never got an email), counts and nothing else, and nothing when none did.
 func OutboxRetention(store RetentionStore, now func() time.Time) func(context.Context) error {
 	return func(ctx context.Context) error {
-		n, err := store.DeleteSettledEmails(ctx, now().Add(-RetentionPeriod), RetentionBatch)
+		before := now().Add(-RetentionPeriod)
+		n, err := store.DeleteSettledEmails(ctx, before, RetentionBatch)
 		if err != nil {
 			return err
 		}
 		if n > 0 {
 			slog.InfoContext(ctx, "outbox_pruned", "deleted", n)
+		}
+		n, err = store.DeleteUnsentEmails(ctx, before, RetentionBatch)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			slog.WarnContext(ctx, "outbox_expired", "deleted", n)
 		}
 		return nil
 	}

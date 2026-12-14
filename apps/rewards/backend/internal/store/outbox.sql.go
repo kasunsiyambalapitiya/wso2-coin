@@ -23,10 +23,31 @@ type DeleteSettledEmailsParams struct {
 }
 
 // The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
-// PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name. The
-// retention job runs it once an hour over a small table, so no index serves this scan.
+// PENDING row is DeleteUnsentEmails'. The rows hold an address and a name. The retention job runs it once an hour
+// over a small table, so no index serves this scan.
 func (q *Queries) DeleteSettledEmails(ctx context.Context, arg DeleteSettledEmailsParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteSettledEmails, arg.CreatedAt, arg.Limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteUnsentEmails = `-- name: DeleteUnsentEmails :execrows
+DELETE FROM rw_email_outbox WHERE status = 'PENDING' AND created_at < ? ORDER BY id LIMIT ?
+`
+
+type DeleteUnsentEmailsParams struct {
+	CreatedAt time.Time
+	Limit     int32
+}
+
+// The retention's other half: PENDING rows created before the cutoff, oldest first, one batch. An email that has
+// not gone out in that time (queued before email was turned off, or while every replica had jobs off) is stale, and
+// its row still holds an address and a name, so it is dropped unsent. A row a sender holds the lease of goes too:
+// the sender's outcome then changes no row. Same scan as DeleteSettledEmails.
+func (q *Queries) DeleteUnsentEmails(ctx context.Context, arg DeleteUnsentEmailsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteUnsentEmails, arg.CreatedAt, arg.Limit)
 	if err != nil {
 		return 0, err
 	}
