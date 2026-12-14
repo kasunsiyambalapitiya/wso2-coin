@@ -1,0 +1,59 @@
+# Security scans for the Swag Store backend: gosec (static analysis) and
+# govulncheck (known vulnerabilities in the Go modules and the standard library).
+# A merged pull request is a push to main, so the scans run on every merge that
+# touches the backend. They can also be started by hand from the Actions tab.
+name: Swag Store backend security
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/swag-store/backend/**
+      - .github/workflows/swag-store-backend-security.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swag-store-backend-security-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: apps/swag-store/backend
+
+env:
+  GOSEC_VERSION: v2.30.0
+  GOVULNCHECK_VERSION: v1.11.0
+
+jobs:
+  gosec:
+    name: gosec
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/swag-store/backend/go.mod
+          cache-dependency-path: apps/swag-store/backend/go.sum
+      - name: Run gosec
+        run: go run "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}" -fmt=text ./...
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/swag-store/backend/go.mod
+          cache-dependency-path: apps/swag-store/backend/go.sum
+      - name: Run govulncheck
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...

@@ -81,7 +81,7 @@ them one at a time.
 
 ## Developer guide
 
-Requires Go 1.27.4 (the toolchain downloads it) and MySQL 8.4.
+Requires Go 1.27.5 (the toolchain downloads it) and MySQL 8.4.
 
 ```bash
 cp .env.example .env
