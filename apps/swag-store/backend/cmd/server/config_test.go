@@ -163,6 +163,39 @@ func TestValidatorOffRejectsRemoteHRTokenURL(t *testing.T) {
 	}
 }
 
+func TestValidatorOffChecksPhotoStorage(t *testing.T) {
+	local := func() map[string]string {
+		env := baseEnv()
+		env["AUTH_TOKEN_VALIDATOR_ENABLED"] = "false"
+		env["TRANSACTION_SERVICE_BASE_URL"] = "http://localhost:8081"
+		env["HR_ENTITY_BASE_URL"] = "http://127.0.0.1:8081/graphql"
+		env["OAUTH2_TOKEN_URL"] = "http://localhost:8081/token"
+		return env
+	}
+
+	env := local()
+	env["ASSETS_ACCOUNT_URL"] = "http://127.0.0.1:10000/devstoreaccount1"
+	env["ASSETS_ACCOUNT_KEY"] = "a2V5"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Fatalf("local emulator refused: %v", err)
+	}
+
+	for name, tc := range map[string]struct{ url, key, want string }{
+		"remote account":         {"https://assets.example.com", "", "ASSETS_ACCOUNT_URL"},
+		"loopback without a key": {"https://127.0.0.1:10000", "", "Entra ID"},
+	} {
+		env := local()
+		env["ASSETS_ACCOUNT_URL"] = tc.url
+		if tc.key != "" {
+			env["ASSETS_ACCOUNT_KEY"] = tc.key
+		}
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to name %s", name, err, tc.want)
+		}
+	}
+}
+
 func TestDatabaseURLWins(t *testing.T) {
 	env := baseEnv()
 	delete(env, "DB_HOST")
