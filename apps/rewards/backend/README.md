@@ -38,7 +38,7 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 
 ## Developer guide
 
-Requires Go 1.27.4 (the toolchain downloads it), MySQL 8.4 and `openssl` (for the test token).
+Requires Go 1.27.5 (the toolchain downloads it), MySQL 8.4 and `openssl` (for the test token).
 
 ```bash
 cp .env.example .env

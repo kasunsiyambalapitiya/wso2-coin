@@ -1,0 +1,101 @@
+# Checks for the Rewards backend: go vet and the tests (unit tests, then the MySQL 8.4
+# integration tests on a throwaway service container), gosec (static analysis) and
+# govulncheck (known vulnerabilities in the Go modules and the standard library).
+# They run on every pull request and every merge that touches the backend, so they
+# can be required before merge. A weekly run catches advisories published against
+# code that hasn't changed. They can also be started by hand from the Actions tab.
+name: Rewards backend checks
+
+on:
+  pull_request:
+    paths:
+      - apps/rewards/backend/**
+      - .github/workflows/rewards-backend-checks.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/rewards/backend/**
+      - .github/workflows/rewards-backend-checks.yml
+  schedule:
+    - cron: "23 3 * * 1" # Mondays 03:23 UTC, on the default branch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rewards-backend-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: apps/rewards/backend
+
+env:
+  GOSEC_VERSION: v2.30.0
+  GOVULNCHECK_VERSION: v1.11.0
+
+jobs:
+  test:
+    name: vet and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      # Lives only for this job, on the runner. The integration tests create and drop their own rw_test_* databases.
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/rewards/backend/go.mod
+          cache-dependency-path: apps/rewards/backend/go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: Unit tests
+        run: go test -race -count=1 ./...
+      - name: Integration tests (MySQL 8.4)
+        env:
+          REWARDS_TEST_DATABASE_URL: root@tcp(127.0.0.1:3306)/?parseTime=true&loc=UTC&multiStatements=true
+        run: go test -race -count=1 -p 1 ./internal/migrate/... ./internal/repository/... ./internal/jobs/... ./cmd/seed/...
+
+  gosec:
+    name: gosec
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/rewards/backend/go.mod
+          cache-dependency-path: apps/rewards/backend/go.sum
+      - name: Run gosec
+        run: go run "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}" -fmt=text ./...
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/rewards/backend/go.mod
+          cache-dependency-path: apps/rewards/backend/go.sum
+      - name: Run govulncheck
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
