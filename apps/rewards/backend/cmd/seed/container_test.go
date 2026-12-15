@@ -95,7 +95,7 @@ func TestEvidenceContainerSkippedWithoutAKey(t *testing.T) {
 // A key with a real account URL is refused before anything is sent.
 func TestEvidenceContainerRefusesAKeyOffLoopback(t *testing.T) {
 	err := evidenceContainer(context.Background(), env(map[string]string{
-		"EVIDENCE_ACCOUNT_URL": "https://acc.blob.core.windows.net", "EVIDENCE_ACCOUNT_KEY": emulatorKey,
+		"EVIDENCE_ACCOUNT_URL": "https://evidence.example.com", "EVIDENCE_ACCOUNT_KEY": emulatorKey,
 	}))
 	if err == nil || !strings.Contains(err.Error(), "EVIDENCE_ACCOUNT_KEY") {
 		t.Fatalf("err = %v, want a refusal naming EVIDENCE_ACCOUNT_KEY", err)

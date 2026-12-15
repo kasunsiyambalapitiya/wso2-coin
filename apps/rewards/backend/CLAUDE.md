@@ -72,7 +72,10 @@ user assertion in the request context so slog and the clients never import Gin.
   extension appended unless it already ends with it: a PDF named `claim.hta` downloads as `claim.hta.pdf`; the type
   comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition
   and content type, both from the path's extension. `contentTypes` in `evidence/file.go` is the one list of accepted
-  types: `SniffType` reads it, so a new type is added there and nowhere else.
+  types: `SniffType` reads it, so a new type is added there and nowhere else. `ReadURL` takes the request's
+  context and logs each URL it signs (`evidence_url_signed`: the evidence id, the expiry and, with a delegation key,
+  the URL's `scid`, which Azure's storage logs record on each read; security review TM-19), so a download in the
+  storage log traces back to the request (correlationID, userID) that was given the link.
   The claim's `fileName` stays the name as given. Read URLs are signed only by `GET /claims/{claimNo}` and the withdrawal response
   (deliberate: it returns the whole claim), and by the approver detail and decision answers when
   `approvals.MayOpenEvidence` allows it (someone who may decide the claim, while it waits or for 30 days after its
@@ -178,6 +181,8 @@ user assertion in the request context so slog and the clients never import Gin.
   while `payout.TreasuryGuard` confirms transaction-service reports `REWARDS_TREASURY_WALLET_ADDRESS` as Rewards' own
   wallet (the config refuses to start without it), and a transfer found under the reference counts as paid only when
   it is from that wallet, to the claim's wallet and for the claim's coins; anything else is `reference_conflict`.
+  A transfer this attempt made (not a lookup's or a replay's answer) under the reference from another wallet also calls `Guard.SourceMismatch`, which sets the guard to
+  `mismatch` at once (security review TM-8), so the rest of the run is held instead of paid from that wallet.
   A guard that does not confirm the treasury (`mismatch`, `error`, `unknown`) **holds** the payment, it does not fail
   an attempt: `Pay` calls `hold`, which writes `Store.MarkHeld` (`MarkPaymentHeld`): FAILED with `treasury_mismatch` or
   `treasury_unavailable`, `attempts` unchanged, `next_attempt_at` a fixed `payout.HoldRetryAfter` (1 minute) away (never
@@ -283,7 +288,9 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every
-  bad variable at once. Nothing at startup calls an upstream.
+  bad variable at once. Nothing at startup calls an upstream. `cmd/server/startup.go` logs the one
+  `security_settings` INFO line (no secret, no person's address, no whole wallet address: add a new setting that
+  decides access or where data goes to it) and the decode-only warnings.
 
 ## How to add an endpoint
 

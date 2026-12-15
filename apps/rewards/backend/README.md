@@ -43,7 +43,7 @@ Requires Go 1.27.4 (the toolchain downloads it), MySQL 8.4 and `openssl` (for th
 ```bash
 cp .env.example .env
 docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
-  -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
+  -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 127.0.0.1:3306:3306 mysql:8.4   # the user and password .env.example uses; this machine only
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills a catalog that never had an item; one with a category or an audit row is left as it is
 make fakes            # in another terminal: fakes on 127.0.0.1:8081
@@ -96,7 +96,12 @@ curl -H "x-jwt-assertion: $JWT" http://localhost:8080/wallets
 curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
 ```
 
-Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream is loopback. To act as another
+Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream and the evidence storage are loopback, and
+the server then listens on `127.0.0.1` only and answers 403 to a request whose `Host` is not `localhost`, `127.0.0.1`
+or `[::1]` (a web page that rebinds its own name to 127.0.0.1 cannot reach it), so a hand-made token works only from
+your machine. The database may be
+elsewhere, for a run that debugs against Stage data: startup then warns that any token made on this machine can read
+and change that database's data. To act as another
 employee, change `email`; the fakes' special names are listed under "API surface".
 
 ### Postman
@@ -206,7 +211,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
-| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream is loopback |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream and the evidence storage are loopback; the server then listens on `127.0.0.1` only. A remote database is allowed, with a warning |
 | `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Comma list; other domains get 403 `not_wso2` |
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
@@ -214,12 +219,12 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
-| `DB_HOST` | With `DB_*` | none | MySQL host |
+| `DB_HOST` | With `DB_*` | none | MySQL host name or IP address (an IPv6 address bracketed or not); a port goes in `DB_PORT`, and one in `DB_HOST` stops startup |
 | `DB_PORT` | No | `3306` | MySQL port |
 | `DB_USER` | With `DB_*` | none | MySQL user (DML only in Choreo) |
 | `DB_PASSWORD` | With `DB_*` | none | MySQL password (a Choreo secret) |
 | `DB_NAME` | With `DB_*` | none | Database name |
-| `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database |
+| `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database. `false` also clears a `tls=` in `DATABASE_URL`, and startup warns then |
 | `DB_CA_CERT` | No | none | PEM of a private CA for the MySQL server; `\n` is allowed in a one-line value |
 | `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle is half. The job locks use a small pool of their own |
 | `OAUTH2_CLIENT_ID` | Yes | none | Rewards' own client-credentials app |
@@ -249,12 +254,22 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again, unless they are 30 days old by then: the sender never sends an email queued more than 30 days ago, and the retention job deletes every row 30 days after it was queued, sent or not. Startup logs that once. It uses the shared OAuth2 app |
 | `EMAIL_SCOPES` | No | none | Scopes asked for the email service; a comma list |
 | `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email. One plain ASCII address (the rule of the recipient settings: no list, bracket, quote or colon characters); anything else stops startup, naming the variable but not the address. It is sent as written |
-| `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
+| `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). A value with no address in it (`,`) also stops startup, since it would turn the redirect off. `security_settings` logs how many there are. When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
 | `REWARDS_WEB_URL` | With `EMAIL_BASE_URL` | none | One WSO2's address, the base of the links in emails (`https`; loopback `http` is allowed). A link is this value plus a path, so it takes no query or fragment. A value that is not a secure URL, or that carries a query or a fragment, stops startup |
 
 Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is allowed). With
-`AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` included, must be loopback. Startup never calls
+`AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` and `EVIDENCE_ACCOUNT_URL` included, must be
+loopback, and the server listens on `127.0.0.1` only. Startup never calls
 Azure or the email service: an outage or a missing role cannot stop the service from starting.
+
+Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
+what you expect shows at once: the listener, the token validator, issuer, audiences and JWKS host, the allowed
+domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
+client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
+last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
+how many debug recipients get every email (0 = none, real recipients), and the claim window. It
+holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
+in `DATABASE_URL` is a WARN.
 
 ## Authentication
 
@@ -390,7 +405,11 @@ the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has 
 `GET /claims/{claimNo}` is the whole `Claim`, each file with a 15-minute read URL (`null` when evidence storage is off
 or has no signing key). A read URL downloads the file, as the type its bytes are: it is saved under its name with that
 type's extension appended unless the name already ends with it (`claim.hta` holding a PDF is saved as `claim.hta.pdf`),
-and served with that content type; read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`. A claim number
+and served with that content type; read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`.
+Each URL signed is one `evidence_url_signed` INFO line with the request's `correlationID` and `userID`, the evidence id
+and the expiry; in Azure (a user-delegation key) the URL also carries its own id, `scid`, which the line holds and the
+storage account's read logs record, so a download can be traced to the request that was given the link (no file name
+or URL is logged). A claim number
 that is not `RW-` and four or more digits is 400; someone else's claim is 404. Both answer `Cache-Control: no-store`.
 Every `Claim`, a list item included, carries `payment`: `null` unless the claim is `APPROVED`, then `{status, paidAt}` with
 `status` `PENDING` (the coins are on the way) or `PAID` (`paidAt` is when they arrived). A payment that failed is
@@ -478,13 +497,13 @@ published through the gateway.
 **Treasury setup (once per environment, outside this code).** Rewards has its own OAuth client and master wallet in
 transaction-service, set up as the Swag Store's treasury is: a wallet created in the WSO2 Wallet app, a
 `client_master_wallet` row in transaction-service that maps Rewards' client id to that wallet, and the wallet's address
-pinned here as `REWARDS_TREASURY_WALLET_ADDRESS`. Someone must fund the wallet before the first approval (who and with
-how much is an open item outside this code: the M2 design spec, section 13); `GET /admin/treasury` shows its balance and
+pinned here as `REWARDS_TREASURY_WALLET_ADDRESS`. Someone must fund the wallet before the first approval (who funds it,
+and with how much, is decided outside this code); `GET /admin/treasury` shows its balance and
 `REWARDS_TREASURY_LOW_BALANCE` sets when the page warns that it is low. Payout also needs transaction-service with transfer
 references (wso2-coin #56) merged and deployed. Without it the transfer is refused: the older service rejects the unknown
 `reference` field with a 400, which is `rejected` (no coins move, and it is never retried by itself), so payments approved
 before #56 is deployed stay `FAILED` with `rejected` until People Operations retries each one by hand after it is. See
-"Deployment and open items".
+"Deployment checklist".
 
 A payment is one attempt at a time: the transfer (`POST /wallets/master/transfer`) carries the reference
 `rewards:claim:` and the claim's id (one per claim, 50 characters), which transaction-service records, so a repeat of the
@@ -501,8 +520,13 @@ reference first and answers it as a replay. A transfer found, or answered, under
 answered under the reference that was sent, is from the treasury, to the claim's wallet and for the claim's coins; any
 other transfer under that reference is `reference_conflict` (never paid, never retried by itself). A `reference_conflict`
 can also hide a payment that was made: if transaction-service's mapping of Rewards' client to its master wallet changes
-between two treasury checks (up to 10 minutes), a transfer can leave from the new wallet, and the payment is recorded as
-`reference_conflict` although the employee was paid. Before paying one outside Rewards, look its reference up in
+between two treasury checks, a transfer can leave from the new wallet, and the payment is recorded as
+`reference_conflict` although the employee was paid. That first transfer from another wallet also pauses every payment
+at once, as a mismatched check does (`treasury_mismatch`, an ERROR with no address), so no second one leaves from it;
+the pause lifts when a check finds the pin again (the next regular one, 10 minutes later, or a re-check by hand). Only
+a transfer the attempt made counts: a lookup or a replay that finds an older transfer from another wallet (one made
+before the pin was changed on purpose) is `reference_conflict` without the pause.
+Before paying one outside Rewards, look its reference up in
 transaction-service (`GET /transactions/{reference}`). An attempt that does not pay leaves the payment `FAILED` with a code, never what transaction-service said:
 `insufficient_funds`, `wallet_not_found`, `not_registered`, `reference_conflict`, `service_unavailable` or `rejected`.
 `wallet_not_found`, `reference_conflict` and `rejected` wait for a person; the rest are tried again after 1 minute,
@@ -891,7 +915,7 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
   old blobs of uploads the restore lost (up to 500 an hour, claims' files included if their claims were lost
   too). Blob soft delete is the safety net. See "Evidence storage" below.
 
-## Deployment and open items
+## Deployment checklist
 
 Where this checklist says `make migrate` or `make seed`, DevOps run the scripts of "Database scripts for DevOps" instead
 (`make` is for local work). The service's database user needs DML on the Rewards tables, as the bullets below list; a
@@ -902,10 +926,10 @@ first deploy, and again for each environment:
 
 - **Build variable `GOOGLE_BUILDABLE=./cmd/server`.** Without it the buildpack builds `.`, which has no Go files.
 - **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
-- **transaction-service audience.** It reads `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and
-  checks it only when set. Not set in any environment (confirmed 2026-12-04), so nothing to do. If it is ever set to
-  another app's client id, Rewards' `GET /wallets/me` gets 401, which surfaces as 503 `coins_unavailable`, and nobody
-  can claim.
+- **transaction-service audience (each environment, and whenever transaction-service's settings change).** It reads
+  `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and checks it only when set. Confirm it is unset, or
+  that it accepts Rewards' assertion: set to another app's client id, Rewards' `GET /wallets/me` gets 401, which
+  surfaces as 503 `coins_unavailable`, and nobody can claim.
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
@@ -929,16 +953,15 @@ first deploy, and again for each environment:
   under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
   user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a
   first claim for the same activity) from any other foreign key failure: without it MySQL leaves the constraint name out
-  of the error, the send cannot recognise the foreign key and the answer is a 500. The grants of each environment have
-  not been checked: confirm them (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants
+  of the error, the send cannot recognise the foreign key and the answer is a 500. Confirm the grants of each environment
+  (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants
   are under Email and the payments' (`rw_payments`) under Payout.
-  A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database, as the environments
-  have) covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
+  A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database)
+  covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
   under Email and Payout needs making then; the lists say what each table must at least have. `make seed` is for a new, empty
   database only; on one that has, or had, a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
-- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
-  for its own upload endpoint, so confirm it for this one.
+- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; confirm it in each environment.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
 - **HR entity fields (checked against the HR entity source, 2026-12-07).** `employee(email: String!)` returns an
   `Employee` or null, and `workEmail`, `firstName`, `lastName`, `employeeStatus`, `managerEmail`, `houseId` (an

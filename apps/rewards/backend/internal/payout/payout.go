@@ -159,11 +159,13 @@ type Coins interface {
 	Transaction(ctx context.Context, reference string) (*coins.Transaction, error)
 }
 
-// Guard is the treasury check (TreasuryGuard).
+// Guard is the treasury check (TreasuryGuard). SourceMismatch pauses payments at once, when a transfer is seen to
+// come from a wallet other than the pin.
 type Guard interface {
 	Allow(ctx context.Context) bool
 	State() TreasuryState
 	IsPin(addr string) bool
+	SourceMismatch(ctx context.Context)
 }
 
 // Service pays claims.
@@ -213,7 +215,7 @@ func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Pa
 			// may have moved.
 			return s.fail(ctx, p, FailureCode(err), err)
 		case tx != nil:
-			return s.settle(ctx, p, found{tx.Reference, tx.FromAddress, tx.ToAddress, tx.Amount}, resultPaid)
+			return s.settle(ctx, p, found{tx.Reference, tx.FromAddress, tx.ToAddress, tx.Amount, false}, resultPaid)
 		}
 	}
 	t, err := s.coins.Transfer(ctx, coins.TransferRequest{ToAddress: p.ToAddress, Amount: strconv.Itoa(p.Amount), Reference: p.Reference})
@@ -224,16 +226,27 @@ func (s *Service) Pay(ctx context.Context, p repository.Payment) (*repository.Pa
 	if t.Replayed {
 		result = resultReplayed
 	}
-	return s.settle(ctx, p, found{t.Reference, t.FromAddress, t.ToAddress, t.Amount}, result)
+	return s.settle(ctx, p, found{t.Reference, t.FromAddress, t.ToAddress, t.Amount, !t.Replayed}, result)
 }
 
 // found is the transfer transaction-service holds under a reference, as a transfer or a lookup answered it.
-type found struct{ reference, from, to, amount string }
+// fresh is a transfer this attempt made (not a lookup's or a replay's answer, which may predate a change of the pin).
+type found struct {
+	reference, from, to, amount string
+	fresh                       bool
+}
 
 // settle records the transfer transaction-service holds under p's reference: paid when it is this payment (under the
 // reference that was sent, from the treasury, to the claim's wallet, for the claim's coins), a reference conflict when
 // it is not. A service that answers under another reference, or under none, did not record this payment's transfer.
+// A transfer this attempt made under this reference from a wallet other than the pin also pauses every payment at
+// once (Guard.SourceMismatch): transaction-service now pays Rewards' transfers from another wallet, and the next
+// payment would go out from it too. A lookup or a replay does not: it can show a transfer made before the pin was
+// changed on purpose, which says nothing about where new transfers go out from.
 func (s *Service) settle(ctx context.Context, p repository.Payment, t found, result string) (*repository.Payment, error) {
+	if t.fresh && t.reference == p.Reference && t.from != "" && !s.guard.IsPin(t.from) {
+		s.guard.SourceMismatch(ctx)
+	}
 	if t.reference != p.Reference || !s.guard.IsPin(t.from) || !strings.EqualFold(t.to, p.ToAddress) || !coins.AmountEquals(t.amount, p.Amount) {
 		slog.ErrorContext(ctx, "payout_reference_conflict", "claimNo", p.ClaimNo,
 			"detail", "the reference holds a transfer that is not this payment; it is not paid again")

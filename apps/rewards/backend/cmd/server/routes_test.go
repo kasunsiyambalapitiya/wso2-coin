@@ -226,6 +226,33 @@ func TestRoutesBuild(t *testing.T) {
 	}
 }
 
+// TM-6: with localOnly (decode-only mode) the router refuses a Host that is not this machine before auth runs;
+// without it any Host is served, as the gateway in front of a deployment decides that.
+func TestRouterLocalOnly(t *testing.T) {
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	defer slog.SetDefault(prev)
+	for _, localOnly := range []bool{true, false} {
+		authRan := false
+		r := newRouter(routerDeps{auth: func(c *gin.Context) { authRan = true }, guard: quietGuard(),
+			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}, localOnly: localOnly})
+		for host, local := range map[string]bool{"localhost:8080": true, "rebind.example:8080": false} {
+			authRan = false
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.Host = host
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			want := http.StatusOK
+			if localOnly && !local {
+				want = http.StatusForbidden
+			}
+			if rec.Code != want || authRan != (want == http.StatusOK) {
+				t.Errorf("localOnly %v, Host %s: %d, auth ran %v; want %d", localOnly, host, rec.Code, authRan, want)
+			}
+		}
+	}
+}
+
 // Every request is logged, one auth refused included, and a panic in auth
 // answers the fixed 500 instead of dropping the connection.
 func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {

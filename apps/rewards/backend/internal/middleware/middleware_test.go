@@ -218,3 +218,30 @@ func TestContextHandlerAddsIDs(t *testing.T) {
 		t.Fatalf("ids missing: %s", buf.String())
 	}
 }
+
+// TM-6: in decode-only mode a request whose Host is not this machine is refused before auth, so a page that
+// rebinds its own name to 127.0.0.1 cannot send a hand-made token from the browser.
+func TestLocalHostOnly(t *testing.T) {
+	r := gin.New()
+	r.Use(LocalHostOnly())
+	r.GET("/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for host, want := range map[string]int{
+		"localhost:8080":       http.StatusNoContent,
+		"LOCALHOST:8080":       http.StatusNoContent,
+		"localhost":            http.StatusNoContent,
+		"127.0.0.1:8080":       http.StatusNoContent,
+		"[::1]:8080":           http.StatusNoContent,
+		"[::1]":                http.StatusNoContent,
+		"rebind.example:8080":  http.StatusForbidden,
+		"rebind.example":       http.StatusForbidden,
+		"192.168.1.20:8080":    http.StatusForbidden,
+		"localhost.example:80": http.StatusForbidden,
+		"":                     http.StatusForbidden,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Host = host
+		if rec := serve(r, req); rec.Code != want {
+			t.Errorf("Host %q: %d, want %d", host, rec.Code, want)
+		}
+	}
+}

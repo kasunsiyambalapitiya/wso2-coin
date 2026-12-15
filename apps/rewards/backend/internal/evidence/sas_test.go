@@ -17,9 +17,14 @@
 package evidence
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/url"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +68,7 @@ func at(s string) func() time.Time {
 func TestEvidenceReadSAS(t *testing.T) {
 	c := newSharedKeyClient(t, "http://127.0.0.1:10000/devstoreaccount1", testContainer)
 	c.now = at("2027-03-10T10:00:30Z")
-	u := *c.ReadURL(testPath, "Q1 receipt.pdf", 15*time.Minute)
+	u := *c.ReadURL(context.Background(), testPath, "Q1 receipt.pdf", 15*time.Minute)
 	if !strings.HasPrefix(u, "http://127.0.0.1:10000/devstoreaccount1/"+testContainer+"/"+testPath+"?") {
 		t.Fatalf("url = %s", u)
 	}
@@ -81,34 +86,34 @@ func TestEvidenceReadSAS(t *testing.T) {
 
 	// The expiry follows the clock and the ttl, with no per-day sharing: evidence URLs are never cached.
 	c.now = at("2027-03-10T10:05:00Z")
-	next := *c.ReadURL(testPath, "Q1 receipt.pdf", 15*time.Minute)
+	next := *c.ReadURL(context.Background(), testPath, "Q1 receipt.pdf", 15*time.Minute)
 	assertEq(t, parsedQuery(t, next).Get("se"), "2027-03-10T10:20:00Z")
 	if next == u {
 		t.Fatal("two URLs five minutes apart are the same")
 	}
-	assertEq(t, parsedQuery(t, *c.ReadURL(testPath, "a.pdf", 5*time.Minute)).Get("se"), "2027-03-10T10:10:00Z")
+	assertEq(t, parsedQuery(t, *c.ReadURL(context.Background(), testPath, "a.pdf", 5*time.Minute)).Get("se"), "2027-03-10T10:10:00Z")
 
 	// One URL reads one blob: another path gets another signature.
 	other := "claims/" + testInstall + "/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4e.png"
-	if parsedQuery(t, *c.ReadURL(other, "Q1 receipt.pdf", ReadTTL)).Get("sig") == parsedQuery(t, next).Get("sig") {
+	if parsedQuery(t, *c.ReadURL(context.Background(), other, "Q1 receipt.pdf", ReadTTL)).Get("sig") == parsedQuery(t, next).Get("sig") {
 		t.Fatal("two blobs share a signature")
 	}
 	// A different file name is a different rscd and so a different signature.
-	if parsedQuery(t, *c.ReadURL(testPath, "other.pdf", ReadTTL)).Get("sig") == parsedQuery(t, next).Get("sig") {
+	if parsedQuery(t, *c.ReadURL(context.Background(), testPath, "other.pdf", ReadTTL)).Get("sig") == parsedQuery(t, next).Get("sig") {
 		t.Fatal("the signature does not cover the file name")
 	}
 
 	// TM-21: the download is saved under the sniffed type's extension, from the path, so a stored PDF named
 	// claim.hta downloads as claim.hta.pdf, and a PNG named as a PDF as a PNG.
-	q = parsedQuery(t, *c.ReadURL(testPath, "claim.hta", ReadTTL))
+	q = parsedQuery(t, *c.ReadURL(context.Background(), testPath, "claim.hta", ReadTTL))
 	assertEq(t, q.Get("rscd"), `attachment; filename="claim.hta.pdf"`)
 	assertEq(t, q.Get("rsct"), "application/pdf")
-	q = parsedQuery(t, *c.ReadURL(other, "Q1 receipt.pdf", ReadTTL))
+	q = parsedQuery(t, *c.ReadURL(context.Background(), other, "Q1 receipt.pdf", ReadTTL))
 	assertEq(t, q.Get("rscd"), `attachment; filename="Q1 receipt.pdf.png"`)
 	assertEq(t, q.Get("rsct"), "image/png")
 
 	// A name that is not plain ASCII goes into rscd as the header Put stores.
-	rscd := parsedQuery(t, *c.ReadURL(testPath, "රිසිට්.pdf", ReadTTL)).Get("rscd")
+	rscd := parsedQuery(t, *c.ReadURL(context.Background(), testPath, "රිසිට්.pdf", ReadTTL)).Get("rscd")
 	assertEq(t, rscd, contentDisposition("රිසිට්.pdf"))
 	if !strings.HasPrefix(rscd, "attachment;") {
 		t.Fatalf("rscd = %q", rscd)
@@ -116,17 +121,17 @@ func TestEvidenceReadSAS(t *testing.T) {
 
 	for _, bad := range []string{"claims/" + testInstall + "/2027/03/../" + testID + ".pdf", "", testPath + "?a=b",
 		"products/" + testID + "/front-3f9a2c1d.jpg", "claims/2027/03/" + testID + ".pdf"} {
-		if c.ReadURL(bad, "a.pdf", ReadTTL) != nil {
+		if c.ReadURL(context.Background(), bad, "a.pdf", ReadTTL) != nil {
 			t.Errorf("signed %q", bad)
 		}
 	}
 }
 
 func TestEvidenceReadSASHTTPSOnlyOffLoopback(t *testing.T) {
-	c := newSharedKeyClient(t, "https://acc.blob.core.windows.net", "rewards-evidence")
+	c := newSharedKeyClient(t, "https://evidence.example.com", "rewards-evidence")
 	c.now = at("2027-03-10T10:00:00Z")
-	u := *c.ReadURL(testPath, "a.pdf", ReadTTL)
-	if !strings.HasPrefix(u, "https://acc.blob.core.windows.net/rewards-evidence/"+testPath+"?") {
+	u := *c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL)
+	if !strings.HasPrefix(u, "https://evidence.example.com/rewards-evidence/"+testPath+"?") {
 		t.Fatalf("url = %s", u)
 	}
 	assertEq(t, parsedQuery(t, u).Get("spr"), "https")
@@ -134,7 +139,7 @@ func TestEvidenceReadSASHTTPSOnlyOffLoopback(t *testing.T) {
 
 func TestDisabledClient(t *testing.T) {
 	d := Disabled()
-	if d.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
+	if d.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) != nil {
 		t.Fatal("disabled client signed a URL")
 	}
 	if err := d.Put(context.Background(), testPath, []byte{1}, "a.pdf"); !errors.Is(err, ErrNotConfigured) {
@@ -145,10 +150,10 @@ func TestDisabledClient(t *testing.T) {
 }
 
 func TestDelegationKeyRenewal(t *testing.T) {
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
 	var calls []struct{ start, expiry time.Time }
 	fail := false
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS,
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS,
 		fetchKey: func(_ context.Context, start, expiry time.Time) (signFunc, error) {
 			calls = append(calls, struct{ start, expiry time.Time }{start, expiry})
 			if fail {
@@ -158,7 +163,7 @@ func TestDelegationKeyRenewal(t *testing.T) {
 		}}
 	c.now = at("2027-03-10T10:00:00Z")
 	assertEq(t, c.Health(), HealthKeyMissing)
-	if c.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
+	if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) != nil {
 		t.Fatal("signed without a key")
 	}
 
@@ -174,7 +179,7 @@ func TestDelegationKeyRenewal(t *testing.T) {
 		t.Fatalf("key window = %v, want under 7 days", span)
 	}
 	assertEq(t, c.Health(), HealthOK)
-	if c.ReadURL(testPath, "a.pdf", ReadTTL) == nil {
+	if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) == nil {
 		t.Fatal("no URL with a key")
 	}
 
@@ -193,16 +198,16 @@ func TestDelegationKeyRenewal(t *testing.T) {
 	c.now = at("2027-03-27T00:00:00Z") // key long expired and renewal fails
 	c.refreshKey(context.Background())
 	assertEq(t, c.Health(), HealthKeyMissing)
-	if c.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
+	if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) != nil {
 		t.Fatal("signed with an expired key")
 	}
 }
 
 func TestKeyRetryBackoff(t *testing.T) {
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
 	fails := 0
 	deadlines := 0
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS, timeout: time.Second,
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS, timeout: time.Second,
 		fetchKey: func(ctx context.Context, _, _ time.Time) (signFunc, error) {
 			if _, ok := ctx.Deadline(); ok {
 				deadlines++
@@ -240,23 +245,74 @@ func TestKeyRetryBackoff(t *testing.T) {
 
 // Health says whether a URL can be signed right now, so it follows the key's end by the read lifetime.
 func TestHealthMatchesSigning(t *testing.T) {
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS,
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS,
 		fetchKey: func(context.Context, time.Time, time.Time) (signFunc, error) { return signer, nil }}
 	c.now = at("2027-03-10T10:00:00Z")
 	c.refreshKey(context.Background()) // key until 2027-03-16T23:25
 
 	c.now = at("2027-03-16T23:09:00Z") // a 15-minute URL still ends inside the key
 	assertEq(t, c.Health(), HealthOK)
-	if c.ReadURL(testPath, "a.pdf", ReadTTL) == nil {
+	if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) == nil {
 		t.Fatal("no URL while the key covers it")
 	}
 	c.now = at("2027-03-16T23:20:00Z") // the key is valid, but a URL from now would outlive it
-	if c.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
+	if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) != nil {
 		t.Fatal("signed past the key's end")
 	}
 	assertEq(t, c.Health(), HealthKeyMissing)
-	if c.ReadURL(testPath, "a.pdf", 3*time.Minute) == nil {
+	if c.ReadURL(context.Background(), testPath, "a.pdf", 3*time.Minute) == nil {
 		t.Fatal("a shorter URL that fits the key was refused")
+	}
+}
+
+// TM-19: every URL signed is logged once, through the request's context, with the file's id and when the URL
+// expires, and nothing that names the file or carries the URL. A delegation-key URL carries its own id (scid),
+// which Azure's storage logs record on each read, and the log line has the same id; a shared-key URL has none.
+func TestReadURLLogsEachSignedURL(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	lines := func() []map[string]any {
+		var out []map[string]any
+		for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(l), &m); err != nil {
+				t.Fatalf("log line %q: %v", l, err)
+			}
+			out = append(out, m)
+		}
+		buf.Reset()
+		return out
+	}
+	wantID := strings.TrimSuffix(path.Base(testPath), ".pdf")
+
+	shared := newSharedKeyClient(t, "http://127.0.0.1:10000/devstoreaccount1", testContainer)
+	shared.now = at("2027-03-10T10:00:30Z")
+	u := *shared.ReadURL(context.Background(), testPath, "Q1 receipt.pdf", 15*time.Minute)
+	got := lines()
+	if len(got) != 1 || got[0]["msg"] != "evidence_url_signed" || got[0]["evidenceId"] != wantID ||
+		got[0]["expiresAt"] != "2027-03-10T10:15:30Z" || got[0]["scid"] != nil || parsedQuery(t, u).Get("scid") != "" {
+		t.Fatalf("shared key: log %v, url %s; want one evidence_url_signed line with the id and expiry, no scid", got, u)
+	}
+
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS,
+		fetchKey: func(context.Context, time.Time, time.Time) (signFunc, error) { return signer, nil }}
+	c.now = at("2027-03-10T10:00:00Z")
+	c.refreshKey(context.Background())
+	buf.Reset()
+	first := parsedQuery(t, *c.ReadURL(context.Background(), testPath, "Q1 receipt.pdf", ReadTTL)).Get("scid")
+	second := parsedQuery(t, *c.ReadURL(context.Background(), testPath, "Q1 receipt.pdf", ReadTTL)).Get("scid")
+	got = lines()
+	if first == "" || first == second || len(got) != 2 || got[0]["scid"] != first || got[1]["scid"] != second {
+		t.Fatalf("delegation key: scids %q, %q, log %v; want a new scid per URL, the same one in its log line", first, second, got)
+	}
+	raw := buf.String() + fmt.Sprint(got)
+	for _, leak := range []string{"receipt", "sig=", "evidence.example", testPath} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("the log holds %q: %v", leak, got)
+		}
 	}
 }

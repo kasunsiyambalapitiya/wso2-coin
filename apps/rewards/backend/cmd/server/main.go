@@ -67,9 +67,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if !cfg.Auth.ValidatorEnabled {
-		slog.Warn("AUTH_TOKEN_VALIDATOR_ENABLED=false: tokens are decoded without a signature check (local only)")
-	}
+	logSecuritySettings(cfg)
+	warnDecodeOnly(cfg)
 	warnMissingRecipients(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -190,10 +189,11 @@ func run() error {
 		limiter:     middleware.NewLimiter(),
 		corsOrigins: cfg.CORSAllowedOrigins,
 		app:         a,
+		localOnly:   !cfg.Auth.ValidatorEnabled,
 	})
 
 	srv := &http.Server{
-		Addr:              net.JoinHostPort("", cfg.Port),
+		Addr:              net.JoinHostPort(cfg.ListenHost, cfg.Port),
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.ReadTimeout,
@@ -203,7 +203,7 @@ func run() error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("rewards listening", "port", cfg.Port)
+		slog.Info("rewards listening", "host", cfg.ListenHost, "port", cfg.Port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

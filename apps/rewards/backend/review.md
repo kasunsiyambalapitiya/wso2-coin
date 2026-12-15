@@ -39,7 +39,7 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] An evidence container serves exactly one database (the cleanup sweep deletes upload-shaped blobs without a
       row), and `EVIDENCE_ORPHAN_TTL` is the same on every replica.
 - [ ] A background job takes the job lock, logs a failure through `apierror.LogSafe`, and deletes nothing a
-      request can still use (the cleanup's cutoff is the orphan TTL plus the margin; blob before row).
+      request can still use (the cleanup's cutoff is the orphan TTL plus the margin; the row first, only while unattached, then the blob).
 - [ ] An email row is queued through `s.enqueue` in the transaction of the change that causes it, with a dedupe key,
       and nothing is queued while email is off.
 - [ ] No evidence content in an email or its payload (no note, link or file; of the wallet only its last four

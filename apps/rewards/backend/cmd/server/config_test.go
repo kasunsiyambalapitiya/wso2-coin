@@ -29,6 +29,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -552,7 +553,19 @@ func TestConfigDebugRecipientsAreChecked(t *testing.T) {
 			}
 		}
 	}
+	// TM-12: a value with no address in it would turn the redirect off silently, so it stops startup too.
+	for _, empty := range []string{",", " , ,", ",,"} {
+		env := emailEnv()
+		env["EMAIL_DEBUG_RECIPIENTS"] = empty
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EMAIL_DEBUG_RECIPIENTS is set but holds no address") {
+			t.Errorf("%q: err = %v, want it refused as holding no address", empty, err)
+		}
+	}
 	env := emailEnv()
+	env["EMAIL_DEBUG_RECIPIENTS"] = "   " // blank is unset: no redirect
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.EmailDebug != nil {
+		t.Errorf("blank: %v, %v; want no redirect and no error", cfg.EmailDebug, err)
+	}
 	env["EMAIL_DEBUG_RECIPIENTS"] = " Dev@EXAMPLE.com , ,qa@example.com,"
 	if cfg, err := loadConfig(envFunc(env)); err != nil || !reflect.DeepEqual(cfg.EmailDebug, []string{"dev@example.com", "qa@example.com"}) {
 		t.Errorf("good addresses: %+v, %v", cfg, err)
@@ -679,6 +692,99 @@ func TestValidatorOffRejectsRemoteHRTokenURL(t *testing.T) {
 	}
 }
 
+// decodeOnlyEnv is baseEnv with the validator off and every upstream on this machine.
+func decodeOnlyEnv() map[string]string {
+	env := baseEnv()
+	env["AUTH_TOKEN_VALIDATOR_ENABLED"] = "false"
+	env["TRANSACTION_SERVICE_BASE_URL"] = "http://localhost:8081"
+	env["HR_ENTITY_BASE_URL"] = "http://127.0.0.1:8081/graphql"
+	env["OAUTH2_TOKEN_URL"] = "http://localhost:8081/token"
+	return env
+}
+
+// TM-6: with tokens decoded unchecked the server listens on 127.0.0.1 only, and the evidence storage joins the
+// upstreams that must be loopback. The database may be elsewhere (debugging against Stage data); the config says
+// whether it is this machine, for the startup warning. With the validator on it listens everywhere.
+func TestDecodeOnlyListensOnLoopback(t *testing.T) {
+	cfg, err := loadConfig(envFunc(baseEnv()))
+	if err != nil || cfg.ListenHost != "" {
+		t.Fatalf("validator on: ListenHost %q, %v; want every interface", cfg.ListenHost, err)
+	}
+	env := decodeOnlyEnv() // DB_HOST is db.example: a remote database is allowed
+	cfg, err = loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatalf("decode-only with a remote database: %v", err)
+	}
+	if cfg.ListenHost != "127.0.0.1" || cfg.DB.Host != "db.example" || cfg.DB.Loopback {
+		t.Fatalf("decode-only: ListenHost %q, DB %+v; want 127.0.0.1 and a remote db.example", cfg.ListenHost, cfg.DB)
+	}
+	env["EVIDENCE_ACCOUNT_URL"] = "https://evidence.example.com"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EVIDENCE_ACCOUNT_URL") {
+		t.Fatalf("decode-only with remote evidence storage: err = %v, want EVIDENCE_ACCOUNT_URL named", err)
+	}
+	env["EVIDENCE_ACCOUNT_URL"] = "http://127.0.0.1:10000/devstoreaccount1"
+	env["EVIDENCE_ACCOUNT_KEY"] = "a2V5"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Fatalf("decode-only with the local emulator: %v", err)
+	}
+	// An IPv6 address works bracketed or not, and the DSN brackets it once.
+	for host, want := range map[string]struct{ host, addr string }{
+		"127.0.0.1": {"127.0.0.1", "127.0.0.1:3306"},
+		"localhost": {"localhost", "localhost:3306"},
+		"::1":       {"::1", "[::1]:3306"},
+		"[::1]":     {"::1", "[::1]:3306"},
+	} {
+		env := decodeOnlyEnv()
+		env["DB_HOST"] = host
+		cfg, err := loadConfig(envFunc(env))
+		if err != nil || !cfg.DB.Loopback || cfg.DB.Host != want.host {
+			t.Errorf("DB_HOST %s: DB %+v, %v; want %s, on this machine", host, cfg.DB, err, want.host)
+			continue
+		}
+		if mc, err := mysql.ParseDSN(cfg.DatabaseDSN); err != nil || mc.Addr != want.addr {
+			t.Errorf("DB_HOST %s: DSN address %v, %v; want %s", host, mc, err, want.addr)
+		}
+	}
+	// A port in DB_HOST stops startup: it goes in DB_PORT.
+	for _, host := range []string{"db.example:3306", "127.0.0.1:3306", "[::1]:3306"} {
+		env := baseEnv()
+		env["DB_HOST"] = host
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "DB_HOST must be a host name or IP address, without a port") {
+			t.Errorf("DB_HOST %s: err = %v, want it refused", host, err)
+		}
+	}
+}
+
+// warnDecodeOnly: nothing with the validator on; with it off, one warning that names the loopback listener, and
+// one more naming the database host when the database is not on this machine.
+func TestWarnDecodeOnly(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	lines := func() []string {
+		out := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		buf.Reset()
+		if len(out) == 1 && out[0] == "" {
+			return nil
+		}
+		return out
+	}
+
+	warnDecodeOnly(&Config{Auth: middleware.AuthConfig{ValidatorEnabled: true}, DB: dbSettings{Host: "db.example"}})
+	if got := lines(); got != nil {
+		t.Fatalf("validator on: %q, want nothing", got)
+	}
+	warnDecodeOnly(&Config{DB: dbSettings{Host: "127.0.0.1", Loopback: true}})
+	if got := lines(); len(got) != 1 || !strings.Contains(got[0], "level=WARN") || !strings.Contains(got[0], "127.0.0.1 only") {
+		t.Fatalf("decode-only, local database: %q, want one WARN naming the loopback listener", got)
+	}
+	warnDecodeOnly(&Config{DB: dbSettings{Host: "db.example"}})
+	if got := lines(); len(got) != 2 || !strings.Contains(got[1], "dbHost=db.example") {
+		t.Fatalf("decode-only, remote database: %q, want a second WARN naming the host", got)
+	}
+}
+
 func TestDatabaseURLWins(t *testing.T) {
 	env := baseEnv()
 	delete(env, "DB_HOST")
@@ -757,11 +863,11 @@ func TestLoadDotEnvStripsOneMatchingPairOfOuterQuotes(t *testing.T) {
 }
 
 func TestEvidenceConfigChecks(t *testing.T) {
-	const azure = "https://acc.blob.core.windows.net"
+	const azure = "https://evidence.example.com"
 	bad := map[string]map[string]string{
 		"EVIDENCE_ACCOUNT_URL query":       {"EVIDENCE_ACCOUNT_URL": azure + "?x=1"},
 		"EVIDENCE_ACCOUNT_URL path":        {"EVIDENCE_ACCOUNT_URL": azure + "/acc"},
-		"EVIDENCE_ACCOUNT_URL http":        {"EVIDENCE_ACCOUNT_URL": "http://acc.blob.core.windows.net"},
+		"EVIDENCE_ACCOUNT_URL http":        {"EVIDENCE_ACCOUNT_URL": "http://evidence.example.com"},
 		"EVIDENCE_CONTAINER":               {"EVIDENCE_ACCOUNT_URL": azure, "EVIDENCE_CONTAINER": "Rewards--Evidence"},
 		"EVIDENCE_CONTAINER short":         {"EVIDENCE_ACCOUNT_URL": azure, "EVIDENCE_CONTAINER": "ab"},
 		"EVIDENCE_ACCOUNT_KEY":             {"EVIDENCE_ACCOUNT_URL": azure, "EVIDENCE_ACCOUNT_KEY": "a2V5"},

@@ -17,6 +17,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func TestEvidenceClientFromConfig(t *testing.T) {
 	if err != nil || off.Health() != evidence.HealthNotConfigured {
 		t.Fatalf("unset = %v, %v", off.Health(), err)
 	}
-	if off.ReadURL("claims/6ccd780c-baba-1026-9564-5b8c656024db/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4d.pdf", "a.pdf", evidence.ReadTTL) != nil {
+	if off.ReadURL(context.Background(), "claims/6ccd780c-baba-1026-9564-5b8c656024db/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4d.pdf", "a.pdf", evidence.ReadTTL) != nil {
 		t.Fatal("storage that is off signed a URL")
 	}
 
@@ -44,15 +45,15 @@ func TestEvidenceClientFromConfig(t *testing.T) {
 	if err != nil || emu.Health() != evidence.HealthOK {
 		t.Fatalf("emulator = %v, %v", emu.Health(), err)
 	}
-	u := emu.ReadURL("claims/6ccd780c-baba-1026-9564-5b8c656024db/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4d.pdf", "a.pdf", evidence.ReadTTL)
+	u := emu.ReadURL(context.Background(), "claims/6ccd780c-baba-1026-9564-5b8c656024db/2027/03/0192f3c4-7d1e-7a40-9b2c-5e8f1a2b3c4d.pdf", "a.pdf", evidence.ReadTTL)
 	if u == nil || !strings.HasPrefix(*u, "http://127.0.0.1:10000/devstoreaccount1/my-evidence/claims/6ccd780c-baba-1026-9564-5b8c656024db/2027/03/") {
 		t.Fatalf("emulator URL = %v", u)
 	}
 
 	// Entra identities need a key from Azure first (Start fetches it), so nothing is signed yet.
 	for name, ev := range map[string]EvidenceConfig{
-		"managed identity": {AccountURL: "https://acc.blob.core.windows.net", Container: "rewards-evidence"},
-		"app registration": {AccountURL: "https://acc.blob.core.windows.net", Container: "rewards-evidence", TenantID: "t", ClientID: "c", ClientSecret: "s"},
+		"managed identity": {AccountURL: "https://evidence.example.com", Container: "rewards-evidence"},
+		"app registration": {AccountURL: "https://evidence.example.com", Container: "rewards-evidence", TenantID: "t", ClientID: "c", ClientSecret: "s"},
 	} {
 		c, err := newEvidenceClient(ev, time.Second)
 		if err != nil || c.Health() != evidence.HealthKeyMissing {

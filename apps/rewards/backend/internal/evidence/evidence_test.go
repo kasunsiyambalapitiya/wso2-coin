@@ -201,8 +201,8 @@ func TestEvidenceDelete(t *testing.T) {
 }
 
 func TestDescribeKeepsReasonsNotQueries(t *testing.T) {
-	ue := &url.Error{Op: "Put", URL: "https://acc.blob.core.windows.net/c/p.pdf?sv=1&sig=SECRET",
-		Err: errors.New("dial tcp: lookup acc.blob.core.windows.net: no such host")}
+	ue := &url.Error{Op: "Put", URL: "https://evidence.example.com/c/p.pdf?sv=1&sig=SECRET",
+		Err: errors.New("dial tcp: lookup evidence.example.com: no such host")}
 	got := describe("upload", ue).Error()
 	if !strings.Contains(got, "no such host") || strings.Contains(got, "SECRET") || strings.Contains(got, "sig=") {
 		t.Fatalf("url error = %q", got)
@@ -222,7 +222,7 @@ func TestNewRefusesBadSettings(t *testing.T) {
 	for name, cfg := range map[string]Config{
 		"no URL":          {Container: testContainer},
 		"URL no host":     {AccountURL: "not a url", Container: testContainer},
-		"no container":    {AccountURL: "https://acc.blob.core.windows.net"},
+		"no container":    {AccountURL: "https://evidence.example.com"},
 		"bad account key": {AccountURL: "http://127.0.0.1:10000/devstoreaccount1", Container: testContainer, AccountKey: "***"},
 	} {
 		if c, err := New(cfg); err == nil {
@@ -231,9 +231,9 @@ func TestNewRefusesBadSettings(t *testing.T) {
 	}
 	// Building a client calls nothing: the first key is fetched by Start.
 	for name, cfg := range map[string]Config{
-		"managed identity":       {AccountURL: "https://acc.blob.core.windows.net", Container: testContainer},
-		"user-assigned identity": {AccountURL: "https://acc.blob.core.windows.net", Container: testContainer, ClientID: "c"},
-		"app registration": {AccountURL: "https://acc.blob.core.windows.net", Container: testContainer,
+		"managed identity":       {AccountURL: "https://evidence.example.com", Container: testContainer},
+		"user-assigned identity": {AccountURL: "https://evidence.example.com", Container: testContainer, ClientID: "c"},
+		"app registration": {AccountURL: "https://evidence.example.com", Container: testContainer,
 			TenantID: "t", ClientID: "c", ClientSecret: "s"},
 	} {
 		c, err := New(cfg)
@@ -243,7 +243,7 @@ func TestNewRefusesBadSettings(t *testing.T) {
 		}
 		// No key has been fetched yet, so nothing can be signed.
 		assertEq(t, c.Health(), HealthKeyMissing)
-		if c.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
+		if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) != nil {
 			t.Errorf("%s: signed without a key", name)
 		}
 	}

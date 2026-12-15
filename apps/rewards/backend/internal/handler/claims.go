@@ -89,7 +89,7 @@ type ClaimStore interface {
 // ReadSigner signs the read URL of an evidence file (evidence.Client). It answers nil when evidence storage is
 // off or holds no signing key.
 type ReadSigner interface {
-	ReadURL(path, fileName string, ttl time.Duration) *string
+	ReadURL(ctx context.Context, path, fileName string, ttl time.Duration) *string
 }
 
 // evidenceReadTTL is how long a read URL on GET /claims/{claimNo} works (backend-spec §8.4).
@@ -448,12 +448,13 @@ func (h *ClaimsHandler) Get(c *gin.Context) {
 		writeInternal(c, "claims: read failed", err)
 		return
 	}
-	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, h.readURL))
+	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, h.readURL(ctx)))
 }
 
-// readURL is the 15-minute read URL of an evidence file (nil when evidence storage is off).
-func (h *ClaimsHandler) readURL(path, fileName string) *string {
-	return h.urls.ReadURL(path, fileName, evidenceReadTTL)
+// readURL signs 15-minute read URLs of evidence files for the request in ctx, which the log line of each names (nil
+// when evidence storage is off).
+func (h *ClaimsHandler) readURL(ctx context.Context) func(path, fileName string) *string {
+	return func(path, fileName string) *string { return h.urls.ReadURL(ctx, path, fileName, evidenceReadTTL) }
 }
 
 // Withdraw answers POST /claims/{claimNo}/withdrawal (backend-spec §8.2): it withdraws the caller's waiting
@@ -483,7 +484,7 @@ func (h *ClaimsHandler) Withdraw(c *gin.Context) {
 		return
 	}
 	slog.InfoContext(ctx, "claim_withdrawn", "claimNo", claim.ClaimNo, "activityId", claim.ActivityID)
-	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, h.readURL))
+	writeJSON(c, http.StatusOK, claimToJSON(claim, u.Email, h.readURL(ctx)))
 }
 
 // displayName is the caller's "first last" as the token names them, trimmed; "" when it names neither.

@@ -140,6 +140,9 @@ type routerDeps struct {
 	limiter     *middleware.Limiter
 	corsOrigins []string
 	app         *app
+	// localOnly refuses a request whose Host is not this machine (middleware.LocalHostOnly): set when tokens are
+	// decoded without a signature check.
+	localOnly bool
 }
 
 // newRouter builds the Gin engine with the middleware chain, outermost first.
@@ -155,6 +158,11 @@ func newRouter(d routerDeps) *gin.Engine {
 		middleware.CorrelationID(),
 		middleware.Logger(),
 		middleware.Recovery(),
+	)
+	if d.localOnly {
+		r.Use(middleware.LocalHostOnly())
+	}
+	r.Use(
 		middleware.CORS(d.corsOrigins),
 		d.auth,
 	)

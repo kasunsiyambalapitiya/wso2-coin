@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -65,7 +67,11 @@ type EvidenceConfig struct {
 
 // Config is every setting the service reads. All of it comes from env vars.
 type Config struct {
-	Port               string
+	Port string
+	// ListenHost is the address the server listens on: every interface (""), or only 127.0.0.1 when tokens are
+	// decoded without a signature check (AUTH_TOKEN_VALIDATOR_ENABLED=false), so a hand-made token works only on
+	// this machine (security review TM-6).
+	ListenHost         string
 	ReadTimeout        time.Duration
 	WriteTimeout       time.Duration
 	UpstreamTimeout    time.Duration
@@ -78,6 +84,8 @@ type Config struct {
 
 	DatabaseDSN    string
 	DBMaxOpenConns int
+	// DB is what the DSN says about where the database is and how it is reached, for the startup log.
+	DB dbSettings
 
 	OAuth2TokenURL     string
 	TransactionService upstreamConfig
@@ -337,9 +345,15 @@ func badAddress(name string) error {
 
 // addressList checks a comma-separated list of email addresses (EMAIL_DEBUG_RECIPIENTS) and returns them
 // lower-cased, empty items dropped. Each goes through the same rule as the other recipient settings, so a debug
-// address the mail service would refuse stops startup instead of losing every email in a debug run. The error
-// names the variable and the item's position, never the address.
+// address the mail service would refuse stops startup instead of losing every email in a debug run. A value that is
+// set but holds no address at all (",", " , ") also stops startup: it would turn the redirect off silently, and
+// every email would go to its real recipients (security review TM-12). The error names the variable and the item's
+// position, never the address.
 func (e *envReader) addressList(name, value string) []string {
+	if strings.TrimSpace(value) != "" && len(splitComma(value)) == 0 {
+		e.errs = append(e.errs, fmt.Errorf("%s is set but holds no address; unset it to send to the real recipients", name))
+		return nil
+	}
 	var out []string
 	for i, item := range splitComma(value) {
 		addr, ok := mailAddress(item)
@@ -389,7 +403,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 	c.HouseApproverEmails = houseEmails
 	c.PeopleOpsEmail = e.optionalAddress("REWARDS_PEOPLE_OPS_EMAIL", e.str("REWARDS_PEOPLE_OPS_EMAIL"))
 
-	c.DatabaseDSN = databaseDSN(e)
+	c.DatabaseDSN, c.DB = databaseDSN(e)
 	c.DBMaxOpenConns = e.count("DB_MAX_OPEN_CONNS", 10, 1)
 
 	clientID := e.must("OAUTH2_CLIENT_ID")
@@ -454,17 +468,21 @@ func loadConfig(get func(string) string) (*Config, error) {
 	}
 	c.EmailDebug = e.addressList("EMAIL_DEBUG_RECIPIENTS", e.str("EMAIL_DEBUG_RECIPIENTS"))
 
-	// Decode-only tokens are for local runs: every upstream must be loopback.
+	// Decode-only tokens are for local runs: the server listens on 127.0.0.1 only, and every upstream and the
+	// evidence storage must be loopback. The database may be elsewhere (a run that debugs against Stage data):
+	// startup warns then (warnDecodeOnly).
 	if !c.Auth.ValidatorEnabled {
+		c.ListenHost = "127.0.0.1"
 		for name, u := range map[string]string{
 			"TRANSACTION_SERVICE_BASE_URL": c.TransactionService.BaseURL,
 			"HR_ENTITY_BASE_URL":           c.HR.BaseURL,
 			"OAUTH2_TOKEN_URL":             c.OAuth2TokenURL,
 			"HR_ENTITY_TOKEN_URL":          c.HR.TokenURL,
 			"EMAIL_BASE_URL":               c.Email.BaseURL,
+			"EVIDENCE_ACCOUNT_URL":         c.Evidence.AccountURL,
 		} {
 			if u != "" && !httpsec.IsLoopbackURL(u) {
-				e.errs = append(e.errs, fmt.Errorf("AUTH_TOKEN_VALIDATOR_ENABLED=false is allowed only when every upstream is loopback; %s is not", name))
+				e.errs = append(e.errs, fmt.Errorf("AUTH_TOKEN_VALIDATOR_ENABLED=false is allowed only when every upstream and the evidence storage are loopback; %s is not", name))
 			}
 		}
 	}
@@ -503,21 +521,32 @@ func warnMissingRecipients(cfg *Config) {
 	}
 }
 
+// dbSettings is what the startup log says about the database: its host and name, whether that is this machine, the TLS
+// mode ("off", "on", or "custom-ca" with DB_CA_CERT), and whether DB_TLS=false cleared a tls= that DATABASE_URL
+// asked for. None of it is secret.
+type dbSettings struct {
+	Host          string
+	Name          string
+	Loopback      bool
+	TLS           string
+	TLSOverridden bool
+}
+
 // databaseDSN builds the go-sql-driver DSN from DATABASE_URL, or from the
 // DB_* variables, and forces the session settings the service relies on.
-func databaseDSN(e *envReader) string {
+func databaseDSN(e *envReader) (string, dbSettings) {
 	var mc *mysql.Config
 	if raw := e.str("DATABASE_URL"); raw != "" {
 		parsed, err := mysql.ParseDSN(raw)
 		if err != nil {
 			e.errs = append(e.errs, fmt.Errorf("DATABASE_URL is not a valid go-sql-driver DSN: %w", err))
-			return ""
+			return "", dbSettings{}
 		}
 		mc = parsed
 	} else {
 		mc = mysql.NewConfig()
 		mc.Net = "tcp"
-		mc.Addr = e.must("DB_HOST") + ":" + e.port("DB_PORT", "3306")
+		mc.Addr = net.JoinHostPort(e.dbHostSetting(), e.port("DB_PORT", "3306")) // brackets an IPv6 address
 		mc.User = e.must("DB_USER")
 		mc.Passwd = e.must("DB_PASSWORD")
 		mc.DBName = e.must("DB_NAME")
@@ -530,6 +559,8 @@ func databaseDSN(e *envReader) string {
 	mc.Params["time_zone"] = "'+00:00'"
 	mc.Params["transaction_isolation"] = "'READ-COMMITTED'"
 	mc.Params["sql_mode"] = sqlMode
+	db := dbSettings{Host: dbHost(mc), Name: mc.DBName, TLS: "off"}
+	db.Loopback = mc.Net == "unix" || httpsec.IsLoopbackHost(db.Host)
 	if e.boolOn("DB_TLS") {
 		if pem := e.str("DB_CA_CERT"); pem != "" {
 			name, err := dbconn.TrustCA(pem)
@@ -537,13 +568,40 @@ func databaseDSN(e *envReader) string {
 				e.errs = append(e.errs, err)
 			}
 			mc.TLSConfig = name
+			db.TLS = "custom-ca"
 		} else {
 			mc.TLSConfig = "true"
+			db.TLS = "on"
 		}
 	} else {
+		db.TLSOverridden = mc.TLSConfig != "" && mc.TLSConfig != "false"
 		mc.TLSConfig = ""
 	}
-	return mc.FormatDSN()
+	return mc.FormatDSN(), db
+}
+
+// dbHostSetting is DB_HOST without one pair of surrounding brackets, so ::1 and [::1] are the same host. A value that
+// still holds a colon and is not an IP address carries a port, which belongs in DB_PORT: it stops startup.
+func (e *envReader) dbHostSetting() string {
+	h := e.must("DB_HOST")
+	if len(h) > 1 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if _, err := netip.ParseAddr(h); err != nil && strings.Contains(h, ":") {
+		e.errs = append(e.errs, fmt.Errorf("DB_HOST must be a host name or IP address, without a port (set DB_PORT)"))
+	}
+	return h
+}
+
+// dbHost is the database's host name or address, without the port ("" for a Unix socket).
+func dbHost(mc *mysql.Config) string {
+	if mc.Net == "unix" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(mc.Addr); err == nil {
+		return host
+	}
+	return mc.Addr
 }
 
 // loadDotEnv reads KEY=VALUE lines from path for local runs. A missing file

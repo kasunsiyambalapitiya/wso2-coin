@@ -93,6 +93,20 @@ func (g *TreasuryGuard) Allow(ctx context.Context) bool {
 	return g.state == TreasuryOK
 }
 
+// SourceMismatch records that transaction-service moved a payment's coins from a wallet other than the pin: the
+// wallet it maps to Rewards changed since the last check. Payments pause at once, as after a check that found a
+// mismatch, instead of going on until the next check (up to treasuryRefreshEvery later) finds it. The pause lasts
+// until a check finds the pin again: the regular one, treasuryRefreshEvery from now, or a re-check by hand (security
+// review TM-8). The log names no address.
+func (g *TreasuryGuard) SourceMismatch(ctx context.Context) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.state = TreasuryMismatch
+	g.lastAttempt = g.now()
+	slog.ErrorContext(ctx, "treasury_mismatch",
+		"detail", "a payment's transfer came from a wallet other than REWARDS_TREASURY_WALLET_ADDRESS; payments paused")
+}
+
 // Refresh forces a check now (for the periodic job).
 func (g *TreasuryGuard) Refresh(ctx context.Context) TreasuryState {
 	g.mu.Lock()
