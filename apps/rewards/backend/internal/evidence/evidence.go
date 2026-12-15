@@ -174,18 +174,23 @@ func accountName(u *url.URL) string {
 	return strings.Split(u.Hostname(), ".")[0]
 }
 
-// Put stores one file under path as a block blob, with the sniffed content type and a download disposition
-// that carries fileName. It never overwrites: a blob that already exists is an error.
-func (c *Client) Put(ctx context.Context, path string, body []byte, contentType, fileName string) error {
+// Put stores one file under path as a block blob. The path's extension (BlobPath's, the sniffed type's) is the
+// one source of its content type and of the extension of fileName's DownloadName in its download disposition; a
+// path without an accepted extension is refused. It never overwrites: a blob that already exists is an error.
+func (c *Client) Put(ctx context.Context, path string, body []byte, fileName string) error {
 	if c.disabled {
 		return ErrNotConfigured
+	}
+	ext := extOf(path)
+	if ext == "" {
+		return fmt.Errorf("evidence: upload: %q has no accepted extension", path)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	_, err := c.blobs.NewBlockBlobClient(path).Upload(ctx, streaming.NopCloser(bytes.NewReader(body)), &blockblob.UploadOptions{
 		HTTPHeaders: &blob.HTTPHeaders{
-			BlobContentType:        to.Ptr(contentType),
-			BlobContentDisposition: to.Ptr(contentDisposition(fileName)),
+			BlobContentType:        to.Ptr(contentTypes[ext]),
+			BlobContentDisposition: to.Ptr(contentDisposition(DownloadName(fileName, ext))),
 		},
 		AccessConditions: &blob.AccessConditions{
 			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},

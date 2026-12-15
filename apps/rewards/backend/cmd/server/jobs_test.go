@@ -37,16 +37,19 @@ import (
 // was asked for), an outbox that holds one email and notes the cutoff and limit of its retention delete, and the
 // failing payments the digest reads, with the emails it queues.
 type jobStub struct {
-	cutoff      time.Time
-	emails      []repository.OutboxEmail
-	claimed     int
-	sent        []int64
-	pruneBefore time.Time
-	pruneLimit  int
-	prunes      int
-	failing     []repository.Payment
-	failedAsked []time.Time
-	queued      []queuedEmail
+	cutoff       time.Time
+	emails       []repository.OutboxEmail
+	claimed      int
+	sent         []int64
+	pruneBefore  time.Time
+	pruneLimit   int
+	prunes       int
+	expireBefore time.Time
+	expireLimit  int
+	expires      int
+	failing      []repository.Payment
+	failedAsked  []time.Time
+	queued       []queuedEmail
 }
 
 type queuedEmail struct{ template, to, dedupe string }
@@ -106,6 +109,11 @@ func (f *jobStub) DeleteSettledEmails(_ context.Context, before time.Time, limit
 	f.pruneBefore, f.pruneLimit = before, limit
 	return 0, nil
 }
+func (f *jobStub) DeleteUnsentEmails(_ context.Context, before time.Time, limit int) (int, error) {
+	f.expires++
+	f.expireBefore, f.expireLimit = before, limit
+	return 0, nil
+}
 
 // mailer is a sender that keeps what it was asked to send.
 type mailer struct{ to [][]string }
@@ -161,8 +169,8 @@ func jobNames(list []jobs.Job) []string {
 }
 
 // The job table (backend-spec §9): email_outbox every 15 seconds, only when there is a sender (email is set up);
-// email_outbox_retention hourly, whenever jobs are on (rows already queued are deleted after 30 days even when
-// email is later turned off, and a row holds an address and a name); evidence_cleanup hourly, only when evidence
+// email_outbox_retention hourly, whenever jobs are on (rows already queued are deleted after 30 days, sent or not,
+// even when email is later turned off, and a row holds an address and a name); evidence_cleanup hourly, only when evidence
 // storage is set up, and running with EVIDENCE_ORPHAN_TTL; and, whenever jobs are on, payment_retry every minute and
 // payments_failed_digest daily at 03:00 UTC.
 func TestBackgroundJobs(t *testing.T) {
@@ -203,12 +211,15 @@ func TestBackgroundJobs(t *testing.T) {
 	if first := retention.FirstAfter; first <= 0 || first > 5*time.Minute {
 		t.Fatalf("email_outbox_retention first run %v after the start, want a few minutes", first)
 	}
-	// It deletes the settled rows older than 30 days, 500 a run, and nothing is sent or claimed by it.
+	// It deletes the rows older than 30 days, settled and unsent, 500 of each a run, and nothing is sent or claimed by it.
 	if cursor, err := retention.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
 		t.Fatalf("Run = %q, %v", cursor, err)
 	}
 	if want := time.Now().Add(-30 * 24 * time.Hour); stub.prunes != 1 || stub.pruneLimit != 500 || stub.pruneBefore.Sub(want).Abs() > 5*time.Second {
 		t.Fatalf("pruned %d times before %v, limit %d; want once, before about %v, limit 500", stub.prunes, stub.pruneBefore, stub.pruneLimit, want)
+	}
+	if want := stub.pruneBefore.Add(-repository.OutboxLease); stub.expires != 1 || stub.expireLimit != 500 || !stub.expireBefore.Equal(want) {
+		t.Fatalf("expired unsent rows %d times before %v, limit %d; want once, before %v (a lease before the settled cutoff), limit 500", stub.expires, stub.expireBefore, stub.expireLimit, want)
 	}
 	if stub.claimed != 0 {
 		t.Fatalf("the retention claimed %d batches of emails, want none", stub.claimed)
@@ -227,7 +238,7 @@ func TestBackgroundJobs(t *testing.T) {
 	}
 	// It runs the outbox: one queued email goes to its recipient, with the sender the job was given. It does not
 	// delete anything: the retention is a job of its own.
-	stub.prunes = 0
+	stub.prunes, stub.expires = 0, 0
 	stub.emails = []repository.OutboxEmail{{ID: 9, Template: notifications.TemplateClaimWaiting, To: "lead@example.com",
 		Payload: []byte(`{"claimNo":"RW-0001","employeeName":"Sam","activityName":"Talk","coins":5,"approverKind":"LEAD"}`)}}
 	if cursor, err := outbox.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
@@ -236,8 +247,8 @@ func TestBackgroundJobs(t *testing.T) {
 	if stub.claimed != 1 || !slices.Equal(stub.sent, []int64{9}) || len(mail.to) != 1 || !slices.Equal(mail.to[0], []string{"lead@example.com"}) {
 		t.Fatalf("claimed %d, sent %v, mailed %v; want the one email sent to its recipient", stub.claimed, stub.sent, mail.to)
 	}
-	if stub.prunes != 0 {
-		t.Fatalf("the email_outbox run deleted settled rows %d times, want none (email_outbox_retention does)", stub.prunes)
+	if stub.prunes != 0 || stub.expires != 0 {
+		t.Fatalf("the email_outbox run deleted settled rows %d times and unsent ones %d times, want none (email_outbox_retention does)", stub.prunes, stub.expires)
 	}
 	// The run logged the email by id and template, and nothing of the address.
 	if got := logs.String(); !strings.Contains(got, "msg=outbox_sent id=9 template=claim_waiting") || strings.Contains(got, "@") {

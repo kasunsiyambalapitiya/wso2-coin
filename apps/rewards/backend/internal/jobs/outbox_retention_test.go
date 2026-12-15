@@ -19,60 +19,86 @@ package jobs
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
 
-// fakeRetention is the outbox's settled rows: what the delete was asked, and what it answers.
+// fakeRetention is the outbox's old rows: what each delete was asked, and what it answers, in the order asked.
 type fakeRetention struct {
-	before time.Time
-	limit  int
-	n      int
-	err    error
-	calls  int
+	settled, unsent       int // rows each delete answers
+	settledErr, unsentErr error
+
+	calls  []string // "settled" or "unsent", in order
+	before []time.Time
+	limit  []int
 }
 
 func (f *fakeRetention) DeleteSettledEmails(_ context.Context, before time.Time, limit int) (int, error) {
-	f.calls++
-	f.before, f.limit = before, limit
-	return f.n, f.err
+	f.calls = append(f.calls, "settled")
+	f.before, f.limit = append(f.before, before), append(f.limit, limit)
+	return f.settled, f.settledErr
 }
 
-// What the retention keeps: SENT and FAILED rows for 30 days, then they go, 500 a run. A count is logged and
-// nothing else, and none when nothing went. The store's error is the run's error.
-func TestOutboxRetentionDeletesSettledRowsAfter30Days(t *testing.T) {
+func (f *fakeRetention) DeleteUnsentEmails(_ context.Context, before time.Time, limit int) (int, error) {
+	f.calls = append(f.calls, "unsent")
+	f.before, f.limit = append(f.before, before), append(f.limit, limit)
+	return f.unsent, f.unsentErr
+}
+
+// msgs is the log lines with msg, each as it was written.
+func msgs(lines []map[string]any, msg string) []map[string]any {
+	var out []map[string]any
+	for _, l := range lines {
+		if l["msg"] == msg {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// What the retention keeps: every row for 30 days, then it goes, 500 settled and 500 unsent a run (TM-11: an
+// email still PENDING after 30 days is dropped unsent). A count is logged and nothing else: outbox_pruned for the
+// settled rows, an outbox_expired WARN for the unsent ones, and none when nothing went. The store's error is the
+// run's error.
+func TestOutboxRetentionDeletesRowsAfter30Days(t *testing.T) {
 	lines := logLines(t)
 	now := time.Unix(1_800_000_000, 0)
-	store := &fakeRetention{n: 7}
+	store := &fakeRetention{settled: 7, unsent: 2}
 	if err := OutboxRetention(store, func() time.Time { return now })(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if want := now.Add(-30 * 24 * time.Hour); store.calls != 1 || !store.before.Equal(want) || store.limit != 500 {
-		t.Fatalf("deleted %d times before %v, limit %d; want once before %v, limit 500", store.calls, store.before, store.limit, want)
+	// Unsent rows go one lease (5 minutes) later than settled ones: past any lease a claim took before they went stale.
+	want, wantUnsent := now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour-5*time.Minute)
+	if !slices.Equal(store.calls, []string{"settled", "unsent"}) || !slices.Equal(store.limit, []int{500, 500}) ||
+		!store.before[0].Equal(want) || !store.before[1].Equal(wantUnsent) {
+		t.Fatalf("deleted %v before %v, limits %v; want settled before %v then unsent before %v, limit 500", store.calls, store.before, store.limit, want, wantUnsent)
 	}
-	var pruned []map[string]any
-	for _, l := range lines() {
-		if l["msg"] == "outbox_pruned" {
-			pruned = append(pruned, l)
-		}
+	got := lines()
+	if pruned := msgs(got, "outbox_pruned"); len(pruned) != 1 || pruned[0]["deleted"] != float64(7) || pruned[0]["level"] != "INFO" || len(pruned[0]) != 4 {
+		t.Fatalf("log = %v, want one outbox_pruned INFO with the count and nothing else", got)
 	}
-	if len(pruned) != 1 || pruned[0]["deleted"] != float64(7) || len(pruned[0]) != 4 {
-		t.Fatalf("log = %v, want one outbox_pruned with the count and nothing else", pruned)
+	if expired := msgs(got, "outbox_expired"); len(expired) != 1 || expired[0]["deleted"] != float64(2) || expired[0]["level"] != "WARN" || len(expired[0]) != 4 {
+		t.Fatalf("log = %v, want one outbox_expired WARN with the count and nothing else", got)
 	}
 
 	// Nothing to delete logs nothing.
 	lines = logLines(t)
 	store = &fakeRetention{}
-	if err := OutboxRetention(store, func() time.Time { return now })(context.Background()); err != nil || store.calls != 1 {
-		t.Fatalf("nothing to delete: Run = %v, %d calls; want nil and 1", err, store.calls)
+	if err := OutboxRetention(store, func() time.Time { return now })(context.Background()); err != nil || len(store.calls) != 2 {
+		t.Fatalf("nothing to delete: Run = %v, calls %v; want nil and both deletes", err, store.calls)
 	}
 	if got := lines(); len(got) != 0 {
 		t.Fatalf("log = %v, want nothing", got)
 	}
 
-	// A failed delete is the run's error (the runner logs it through LogSafe).
+	// A failed delete is the run's error (the runner logs it through LogSafe); a failed first one stops the run.
 	boom := errors.New("db down")
-	store = &fakeRetention{err: boom}
+	store = &fakeRetention{settledErr: boom}
+	if err := OutboxRetention(store, func() time.Time { return now })(context.Background()); !errors.Is(err, boom) || !slices.Equal(store.calls, []string{"settled"}) {
+		t.Fatalf("Run = %v after %v, want the store's error and no second delete", err, store.calls)
+	}
+	store = &fakeRetention{settled: 3, unsentErr: boom}
 	if err := OutboxRetention(store, func() time.Time { return now })(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("Run = %v, want the store's error", err)
 	}

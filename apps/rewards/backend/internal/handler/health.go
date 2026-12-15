@@ -65,7 +65,9 @@ func NewHealthHandler(probes []Probe) *HealthHandler {
 func (h *HealthHandler) Live(c *gin.Context) { c.Status(http.StatusOK) }
 
 // Dependencies runs every probe at once (5 s each) and caches the result for
-// 10 s. It answers 503 when any dependency is neither ok nor not_configured.
+// 10 s. It answers 503 when any dependency is neither ok nor not_configured. It
+// needs no token, so openapi.yaml leaves it out and the gateway does not publish
+// it: only the container serves it.
 func (h *HealthHandler) Dependencies(c *gin.Context) {
 	result := h.result(c.Request.Context())
 	status := http.StatusOK

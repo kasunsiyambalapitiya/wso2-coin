@@ -43,9 +43,11 @@ const (
 	keyRetryFirst = time.Minute
 )
 
-// ReadURL is the signed, read-only URL of one file, valid for ttl from now: sr=b (this blob only), sp=r, and
-// a response disposition that makes it a download with the file's name. It is nil when evidence storage is
-// off, no key is held that lasts that long, ttl is not positive, or path is not an evidence path.
+// ReadURL is the signed, read-only URL of one file, valid for ttl from now: sr=b (this blob only), sp=r, a
+// response disposition that makes it a download saved under the file's DownloadName (rscd), and the type its
+// bytes were found to be as the response's content type (rsct). Both come from the path's extension, which is
+// the sniffed type, so a file stored before the download name was fixed is covered too. It is nil when evidence
+// storage is off, no key is held that lasts that long, ttl is not positive, or path is not an evidence path.
 func (c *Client) ReadURL(path, fileName string, ttl time.Duration) *string {
 	if c.disabled || ttl <= 0 {
 		return nil
@@ -69,7 +71,8 @@ func (c *Client) ReadURL(path, fileName string, ttl time.Duration) *string {
 		Permissions:        (&sas.BlobPermissions{Read: true}).String(),
 		ContainerName:      c.container,
 		BlobName:           path,
-		ContentDisposition: contentDisposition(fileName),
+		ContentDisposition: contentDisposition(DownloadName(fileName, extOf(path))),
+		ContentType:        contentTypes[extOf(path)],
 	})
 	if err != nil {
 		slog.Error("evidence_sign_failed", "err", err)

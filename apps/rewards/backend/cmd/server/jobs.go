@@ -96,9 +96,11 @@ type jobDeps struct {
 // backgroundJobs is the job table (backend-spec §9):
 //   - email_outbox, every 15 seconds, sends the queued emails; it exists only when there is a sender, that is, when
 //     email is configured. While it is not, nothing is queued either, so nothing waits for it.
-//   - email_outbox_retention, hourly with its first run firstCleanup after the start, deletes the SENT and FAILED
-//     rows older than 30 days. It exists whenever jobs are on, with or without email: rows queued before email was
-//     turned off still hold an address and a name, and the 30 days are a promise about them. It takes its own lock.
+//   - email_outbox_retention, hourly with its first run firstCleanup after the start, deletes the rows older than 30
+//     days, SENT and FAILED ones and then PENDING ones (an email not sent in 30 days is dropped unsent; the sender
+//     stops taking it at 30 days, repository.OutboxMaxAge). It exists
+//     whenever jobs are on, with or without email: rows queued before email was turned off still hold an address and
+//     a name, and the 30 days are a promise about them. It takes its own lock.
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
 //   - payment_retry, every 30 seconds with its first run 30 seconds after the start, pays the payments that are due

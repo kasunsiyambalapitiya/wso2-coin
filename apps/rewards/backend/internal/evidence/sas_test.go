@@ -74,6 +74,7 @@ func TestEvidenceReadSAS(t *testing.T) {
 	assertEq(t, q.Get("se"), "2027-03-10T10:15:30Z") // 15 minutes from now
 	assertEq(t, q.Get("st"), "2027-03-10T09:55:30Z") // a little before, for clock skew
 	assertEq(t, q.Get("rscd"), `attachment; filename="Q1 receipt.pdf"`)
+	assertEq(t, q.Get("rsct"), "application/pdf") // the sniffed type, from the path
 	if q.Get("sig") == "" {
 		t.Fatal("no signature")
 	}
@@ -96,6 +97,15 @@ func TestEvidenceReadSAS(t *testing.T) {
 	if parsedQuery(t, *c.ReadURL(testPath, "other.pdf", ReadTTL)).Get("sig") == parsedQuery(t, next).Get("sig") {
 		t.Fatal("the signature does not cover the file name")
 	}
+
+	// TM-21: the download is saved under the sniffed type's extension, from the path, so a stored PDF named
+	// claim.hta downloads as claim.hta.pdf, and a PNG named as a PDF as a PNG.
+	q = parsedQuery(t, *c.ReadURL(testPath, "claim.hta", ReadTTL))
+	assertEq(t, q.Get("rscd"), `attachment; filename="claim.hta.pdf"`)
+	assertEq(t, q.Get("rsct"), "application/pdf")
+	q = parsedQuery(t, *c.ReadURL(other, "Q1 receipt.pdf", ReadTTL))
+	assertEq(t, q.Get("rscd"), `attachment; filename="Q1 receipt.pdf.png"`)
+	assertEq(t, q.Get("rsct"), "image/png")
 
 	// A name that is not plain ASCII goes into rscd as the header Put stores.
 	rscd := parsedQuery(t, *c.ReadURL(testPath, "රිසිට්.pdf", ReadTTL)).Get("rscd")
@@ -127,7 +137,7 @@ func TestDisabledClient(t *testing.T) {
 	if d.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
 		t.Fatal("disabled client signed a URL")
 	}
-	if err := d.Put(context.Background(), testPath, []byte{1}, "application/pdf", "a.pdf"); !errors.Is(err, ErrNotConfigured) {
+	if err := d.Put(context.Background(), testPath, []byte{1}, "a.pdf"); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("put = %v", err)
 	}
 	assertEq(t, d.Health(), HealthNotConfigured)

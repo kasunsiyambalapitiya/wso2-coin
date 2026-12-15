@@ -33,6 +33,10 @@ const (
 	// OutboxLease is how long a claimed email stays invisible to the next claim.
 	OutboxLease = 5 * time.Minute
 
+	// OutboxMaxAge is how long a queued email may wait to go out. A PENDING row created longer ago is stale: the
+	// claim never takes it, so it is never sent, and the retention job deletes it (security review TM-11).
+	OutboxMaxAge = 30 * 24 * time.Hour
+
 	// reasonRunes is the length of rw_email_outbox.last_error, in characters.
 	reasonRunes = 256
 )
@@ -147,7 +151,8 @@ func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any
 	return queued, nil
 }
 
-// ClaimDueEmails takes up to 20 due rows, the one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases
+// ClaimDueEmails takes up to 20 due rows created within OutboxMaxAge (an older one is stale and never sent), the
+// one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases
 // them for OutboxLease in the same transaction, so sending happens outside it. The lease counts one attempt and
 // moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again; a run that stops
 // before it has tried a row gives that attempt back (ReleaseEmails). What keeps two replicas from sending the
@@ -161,7 +166,7 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 	leasedUntil := now.Add(OutboxLease).Truncate(time.Microsecond)
 	err := s.inTx(ctx, func(q *store.Queries) error {
 		out = nil // a deadlock retry starts the claim again
-		rows, err := q.DueEmails(ctx, now)
+		rows, err := q.DueEmails(ctx, store.DueEmailsParams{NextAttemptAt: now, CreatedAt: now.Add(-OutboxMaxAge)})
 		if err != nil || len(rows) == 0 {
 			return err
 		}
@@ -234,8 +239,16 @@ func reasonColumn(reason string) sql.NullString {
 
 // DeleteSettledEmails deletes up to limit SENT or FAILED rows created before the cutoff, oldest first, and returns
 // how many it deleted. It is the outbox's retention: a settled row holds an address and a name, and nothing reads
-// it once the email is delivered or given up on. A PENDING row is never deleted.
+// it once the email is delivered or given up on. A PENDING row is DeleteUnsentEmails'.
 func (s *Store) DeleteSettledEmails(ctx context.Context, before time.Time, limit int) (int, error) {
 	n, err := s.q.DeleteSettledEmails(ctx, store.DeleteSettledEmailsParams{CreatedAt: before.UTC(), Limit: int32(limit)}) // #nosec G115 -- the job passes 500
+	return int(n), err
+}
+
+// DeleteUnsentEmails deletes up to limit PENDING rows created before the cutoff, oldest first, and returns how many
+// it deleted: an email that has waited that long is stale, and its row holds an address and a name (security review
+// TM-11). A sender that holds one of them finds no row to mark afterwards.
+func (s *Store) DeleteUnsentEmails(ctx context.Context, before time.Time, limit int) (int, error) {
+	n, err := s.q.DeleteUnsentEmails(ctx, store.DeleteUnsentEmailsParams{CreatedAt: before.UTC(), Limit: int32(limit)}) // #nosec G115 -- the job passes 500
 	return int(n), err
 }

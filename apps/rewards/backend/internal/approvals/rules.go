@@ -25,9 +25,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -119,6 +121,29 @@ func MayDecide(v Viewer, r Route) bool {
 // did decide it, who keeps seeing it after losing the right to decide (the group changed, the lead moved).
 func MayView(v Viewer, r Route) bool {
 	return !IsOwn(v, r) && (MayDecide(v, r) || sameEmail(v.Email, r.DecidedByEmail))
+}
+
+// EvidenceWindow is how long after its decision an approved or rejected claim's files can still be opened on the
+// approver routes (security review TM-20): long enough to answer a question about a decision, and no longer. The
+// claimant's own routes are not limited by it.
+const EvidenceWindow = 30 * 24 * time.Hour
+
+// MayOpenEvidence reports whether the viewer is given read URLs for the claim's files on the approver routes, at
+// now: only someone who may decide the claim (it is routed to them, or they are People Operations), so a decider
+// who has since lost the right to decide it still sees the claim, but not its files; only while it waits, or for
+// less than EvidenceWindow after its decision; and never for a withdrawn claim. When it is false the claim is
+// answered as usual, its files listed by name with a null URL.
+func MayOpenEvidence(v Viewer, c *repository.Claim, now time.Time) bool {
+	if !MayDecide(v, RouteOf(c)) {
+		return false
+	}
+	switch c.Status {
+	case claims.StatusWaiting:
+		return true
+	case claims.StatusApproved, claims.StatusRejected:
+		return c.DecidedAt != nil && now.Sub(*c.DecidedAt) < EvidenceWindow
+	}
+	return false
 }
 
 // sameEmail is an exact match of two non-empty addresses.

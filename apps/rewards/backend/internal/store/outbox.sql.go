@@ -23,8 +23,8 @@ type DeleteSettledEmailsParams struct {
 }
 
 // The retention: SENT and FAILED rows created before the cutoff, oldest first, one batch (the caller's LIMIT). A
-// PENDING row is never deleted, however old; it is still to be sent. The rows hold an address and a name. The
-// retention job runs it once an hour over a small table, so no index serves this scan.
+// PENDING row is DeleteUnsentEmails'. The rows hold an address and a name. The retention job runs it once an hour
+// over a small table, so no index serves this scan.
 func (q *Queries) DeleteSettledEmails(ctx context.Context, arg DeleteSettledEmailsParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteSettledEmails, arg.CreatedAt, arg.Limit)
 	if err != nil {
@@ -33,11 +33,39 @@ func (q *Queries) DeleteSettledEmails(ctx context.Context, arg DeleteSettledEmai
 	return result.RowsAffected()
 }
 
+const deleteUnsentEmails = `-- name: DeleteUnsentEmails :execrows
+DELETE FROM rw_email_outbox WHERE status = 'PENDING' AND created_at < ? ORDER BY id LIMIT ?
+`
+
+type DeleteUnsentEmailsParams struct {
+	CreatedAt time.Time
+	Limit     int32
+}
+
+// The retention's other half: PENDING rows created before the cutoff, oldest first, one batch. An email that has
+// not gone out in that time (queued before email was turned off, or while every replica had jobs off) is stale, and
+// its row still holds an address and a name, so it is dropped unsent. The claim stops taking a row once it is stale
+// (DueEmails), and the job's cutoff is one lease older than that, so a row is past any lease a claim took on it; a
+// row a sender still holds anyway goes too, and the sender's outcome then changes no row. Same scan as
+// DeleteSettledEmails.
+func (q *Queries) DeleteUnsentEmails(ctx context.Context, arg DeleteUnsentEmailsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteUnsentEmails, arg.CreatedAt, arg.Limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const dueEmails = `-- name: DueEmails :many
 SELECT id, template, to_email, payload_json, attempts FROM rw_email_outbox
-WHERE status = 'PENDING' AND next_attempt_at <= ?
+WHERE status = 'PENDING' AND next_attempt_at <= ? AND created_at >= ?
 ORDER BY next_attempt_at, id LIMIT 20 FOR UPDATE SKIP LOCKED
 `
+
+type DueEmailsParams struct {
+	NextAttemptAt time.Time
+	CreatedAt     time.Time
+}
 
 type DueEmailsRow struct {
 	ID          int64
@@ -49,9 +77,11 @@ type DueEmailsRow struct {
 
 // At most 20 PENDING rows that are due, the one due longest ago first (then by id). That is the order of
 // idx_email_outbox_due (status, next_attempt_at), so the index serves the scan and the sort. SKIP LOCKED lets
-// two claims run side by side without waiting for each other's rows.
-func (q *Queries) DueEmails(ctx context.Context, nextAttemptAt time.Time) ([]DueEmailsRow, error) {
-	rows, err := q.db.QueryContext(ctx, dueEmails, nextAttemptAt)
+// two claims run side by side without waiting for each other's rows. A row created before the caller's cutoff is
+// stale and never claimed, so it is never sent (security review TM-11); the retention deletes it. The index does
+// not hold created_at, so the claim reads past the stale rows the retention has not deleted yet.
+func (q *Queries) DueEmails(ctx context.Context, arg DueEmailsParams) ([]DueEmailsRow, error) {
+	rows, err := q.db.QueryContext(ctx, dueEmails, arg.NextAttemptAt, arg.CreatedAt)
 	if err != nil {
 		return nil, err
 	}

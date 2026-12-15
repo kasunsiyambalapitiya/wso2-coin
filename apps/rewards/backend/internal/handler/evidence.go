@@ -65,7 +65,7 @@ type EvidenceStore interface {
 // timeout, whatever its context. Delete treats a file that is already gone as deleted. Health is "ok",
 // "not_configured" or "key_unavailable".
 type EvidenceBlobs interface {
-	Put(ctx context.Context, path string, body []byte, contentType, fileName string) error
+	Put(ctx context.Context, path string, body []byte, fileName string) error
 	Delete(ctx context.Context, path string) error
 	Health() string
 }
@@ -136,7 +136,7 @@ func (h *EvidenceHandler) Upload(c *gin.Context) {
 	// The browser may give up while the file is on its way to storage, and storage may keep it anyway: the put
 	// goes on without the request's cancellation, so a blob is never stored that nothing records. The client's
 	// own timeout (UPSTREAM_TIMEOUT) still bounds it.
-	if err := h.blobs.Put(context.WithoutCancel(ctx), path, body, contentType, fileName); err != nil {
+	if err := h.blobs.Put(context.WithoutCancel(ctx), path, body, fileName); err != nil {
 		h.writeBlobError(c, "evidence: upload failed", err)
 		return
 	}

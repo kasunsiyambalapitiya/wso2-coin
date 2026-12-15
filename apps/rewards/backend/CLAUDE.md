@@ -46,7 +46,7 @@ user assertion in the request context so slog and the clients never import Gin.
   `approvals.MayView`, and the rejection and the approval `approvals.MayDecide`. A claim the caller may not reach is the same 404
   as an unknown one; their own claim is 403 `own_claim`. The three lists filter in SQL instead (the waiting list
   is `PermPeopleOps`).
-- **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `CheckReason`), built
+- **Approver rules.** They live in `internal/approvals` (`RoutedTo`, `MayDecide`, `MayView`, `MayOpenEvidence`, `CheckReason`), built
   from a `Viewer` that `AccessGuard.Viewer` makes from the token on each request. The routed queue's SQL
   (`queries/approvals.sql`) mirrors `RoutedTo`; `TestQueueMatchesRoutingRule` keeps the two in step, so change
   both together. The repository always adds `-1` (`noHouse`) to the list of Houses that have a group, because
@@ -67,9 +67,16 @@ user assertion in the request context so slog and the clients never import Gin.
   Swag Store's too, with its two `err` log fields changed to `LogSafe`.
 - **Evidence uploads.** Read the whole multipart body before any refusal (a reply sent mid-upload can reach the
   browser as a reset). The file type comes from its bytes (`evidence.SniffType`), never from the part's type or
-  name. A file name is text only: never in a blob path, a log line or a URL. Read URLs are signed per request,
-  15 minutes, `sp=r`, `sr=b`, `rscd=attachment`, and only by `GET /claims/{claimNo}` and the withdrawal response
-  (deliberate: it returns the whole claim); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
+  name. A file name is text only: never in a blob path or a log line, and in a URL only inside the signed `rscd`. Read URLs are signed per request,
+  15 minutes, `sp=r`, `sr=b`, `rscd=attachment` saved under `evidence.DownloadName` (the name with the sniffed type's
+  extension appended unless it already ends with it: a PDF named `claim.hta` downloads as `claim.hta.pdf`; the type
+  comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition
+  and content type, both from the path's extension. `contentTypes` in `evidence/file.go` is the one list of accepted
+  types: `SniffType` reads it, so a new type is added there and nowhere else.
+  The claim's `fileName` stays the name as given. Read URLs are signed only by `GET /claims/{claimNo}` and the withdrawal response
+  (deliberate: it returns the whole claim), and by the approver detail and decision answers when
+  `approvals.MayOpenEvidence` allows it (someone who may decide the claim, while it waits or for 30 days after its
+  decision, never once withdrawn; otherwise the files are listed with a null URL); `POST /claims` and lists answer `url: null`. The upload's `Put` runs on `context.WithoutCancel`, so a browser that disconnects cannot leave a
   stored blob with no row (the client's own timeout still bounds it); a blob that cannot be removed after a failed
   row insert is logged by upload id (`removeBlob`), never by path or name, and the cleanup sweep takes it later.
 - **No approver email** in any response. The claimant's email (`employee.email`) is returned on the approver
@@ -228,17 +235,21 @@ user assertion in the request context so slog and the clients never import Gin.
   `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after the job chose it: the job keeps the
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
-  `email_outbox` (`jobs.Outbox`) sends what the outbox holds. `email_outbox_retention` (`jobs.OutboxRetention`)
-  deletes SENT and FAILED rows created more than 30 days ago (500 a run; they hold an address and a name, and the
-  claim's history is the record); the hourly scan needs no index. Their logs carry the outbox id and the template,
+  `email_outbox` (`jobs.Outbox`) sends what the outbox holds, except a row queued more than 30 days ago
+  (`repository.OutboxMaxAge`): `ClaimDueEmails` never takes it, so a stale email is never sent, however long jobs or
+  email were off. `email_outbox_retention` (`jobs.OutboxRetention`)
+  deletes every row created more than 30 days ago: SENT and FAILED ones (`DeleteSettledEmails`, 500 a run; they hold
+  an address and a name, and the claim's history is the record) and then PENDING ones (`DeleteUnsentEmails`, 500 a run,
+  one `OutboxLease` later so no lease is live: an email that has not gone out in 30 days is stale and dropped unsent,
+  security review TM-11); the hourly scan needs no index. Their logs carry the outbox id and the template,
   or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_run_cancelled`,
-  `outbox_skipped`, `outbox_pruned`), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
+  `outbox_skipped`, `outbox_pruned`, and the `outbox_expired` WARN for dropped unsent rows), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
   subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
   only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
-  turned off. A dedupe key (`<template>:<claim id>`) is required, so a replayed step never queues twice. A
+  turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`) is required, so a replayed step never queues twice. A
   recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
   rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
   address) and never fails the change. A payload holds what the template needs and never evidence content: no

@@ -33,24 +33,27 @@ const MaxUnattached = 10
 // maxNameRunes is the longest file name kept, in characters.
 const maxNameRunes = 120
 
+// contentTypes are the types evidence may be (PDF, JPEG and PNG), by the blob extension each is stored under. It
+// is the only list: SniffType accepts exactly these, and the blob's content type, the read link's and the download
+// name's extension all come from it, so a type added here is added everywhere at once.
+var contentTypes = map[string]string{"pdf": "application/pdf", "jpg": "image/jpeg", "png": "image/png"}
+
 // SniffType decides what a file is from its first bytes alone: the part's own content type and file name are
-// not trusted. It accepts PDF, JPEG and PNG and returns the blob extension and the content type to store.
+// not trusted. It accepts the types in contentTypes and returns the blob extension and the content type to store.
 func SniffType(b []byte) (ext, contentType string, ok bool) {
-	switch ct := http.DetectContentType(b); ct {
-	case "application/pdf":
-		return "pdf", ct, true
-	case "image/jpeg":
-		return "jpg", ct, true
-	case "image/png":
-		return "png", ct, true
+	ct := http.DetectContentType(b)
+	for ext, t := range contentTypes {
+		if t == ct {
+			return ext, ct, true
+		}
 	}
 	return "", "", false
 }
 
 // CleanFileName is the name shown back to people: the base name only (a browser may send a whole path, with
 // either kind of separator), without control characters or bidirectional overrides, valid UTF-8, at most 120
-// characters, and "file" when nothing is left. It is only ever shown as text and never becomes part of a blob
-// path.
+// characters, and "file" when nothing is left. It is shown as text, and a download is saved under its
+// DownloadName; it never becomes part of a blob path.
 func CleanFileName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || isBidiOverride(r) {
@@ -68,6 +71,35 @@ func CleanFileName(name string) string {
 		return "file"
 	}
 	return name
+}
+
+// extOf is the blob extension of an evidence path ("pdf", "jpg" or "png"), and "" for any other path.
+func extOf(p string) string {
+	ext := strings.TrimPrefix(path.Ext(p), ".")
+	if _, ok := contentTypes[ext]; !ok {
+		return ""
+	}
+	return ext
+}
+
+// DownloadName is the name a file is saved under when it is downloaded: the name the claimant gave it, with the
+// extension of the type its bytes were found to be (ext, as SniffType gives it) appended unless the name already
+// ends with that extension. A PDF named claim.hta downloads as claim.hta.pdf, so a file is never saved under an
+// extension that would open it as something it is not. The extension's case does not matter, and .jpeg counts as
+// jpg. An ext that is not one of SniffType's changes nothing. The name shown in a claim stays the one given.
+func DownloadName(fileName, ext string) string {
+	if _, ok := contentTypes[ext]; !ok || hasExt(fileName, ext) || (ext == "jpg" && hasExt(fileName, "jpeg")) {
+		return fileName
+	}
+	return fileName + "." + ext
+}
+
+// hasExt reports whether name ends with a dot and ext, in any case. ext is ASCII, and so the tail it is compared
+// with must be: a look-alike letter (U+212A, the Kelvin sign, folds to k) is longer than one byte and never
+// matches. No accepted extension has a k today; the test case for it guards a type added later.
+func hasExt(name, ext string) bool {
+	suffix := "." + ext
+	return len(name) >= len(suffix) && strings.EqualFold(name[len(name)-len(suffix):], suffix)
 }
 
 // isBidiOverride is U+202A to U+202E and U+2066 to U+2069: the marks that make a name read backwards or

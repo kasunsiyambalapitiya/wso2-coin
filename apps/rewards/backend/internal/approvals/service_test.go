@@ -90,7 +90,7 @@ func waitingClaim(kind catalog.Approver, approverEmail string, house *int) *repo
 func TestDetailRules(t *testing.T) {
 	grouped := []int{3}
 	decided := waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3))
-	decided.Status, decided.DecidedByEmail = claims.StatusApproved, "h3@wso2.com"
+	decided.Status, decided.DecidedByEmail = claims.StatusApproved, "h3@example.com"
 
 	for _, tc := range []struct {
 		name  string
@@ -98,18 +98,18 @@ func TestDetailRules(t *testing.T) {
 		claim *repository.Claim
 		err   error // the error Detail returns; nil when it returns the claim
 	}{
-		{"routed lead", Viewer{Email: "lead@wso2.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), nil},
-		{"people ops, any claim", Viewer{Email: "po@wso2.com", PeopleOps: true, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), nil},
-		{"house organizer", Viewer{Email: "h3@wso2.com", Houses: []int{3}, GroupedHouses: grouped}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), nil},
-		{"decider who left the group", Viewer{Email: "h3@wso2.com", GroupedHouses: grouped}, decided, nil},
-		{"own claim", Viewer{Email: claimant, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), ErrOwnClaim},
+		{"routed lead", Viewer{Email: "lead@example.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), nil},
+		{"people ops, any claim", Viewer{Email: "po@example.com", PeopleOps: true, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), nil},
+		{"house organizer", Viewer{Email: "h3@example.com", Houses: []int{3}, GroupedHouses: grouped}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), nil},
+		{"decider who left the group", Viewer{Email: "h3@example.com", GroupedHouses: grouped}, decided, nil},
+		{"own claim", Viewer{Email: claimant, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), ErrOwnClaim},
 		{"own claim, people ops", Viewer{Email: claimant, PeopleOps: true, GroupedHouses: grouped}, waitingClaim(catalog.ApproverPeopleOps, "", nil), ErrOwnClaim},
 		{"own claim, named as its approver too", Viewer{Email: claimant}, waitingClaim(catalog.ApproverLead, claimant, nil), ErrOwnClaim},
 		{"own claim, decided", Viewer{Email: claimant}, decided, ErrOwnClaim},
-		{"stranger", Viewer{Email: "nobody@wso2.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
-		{"another house's organizer", Viewer{Email: "h4@wso2.com", Houses: []int{4}, GroupedHouses: []int{3, 4}}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), repository.ErrNotFound},
-		{"someone else decided it", Viewer{Email: "nobody@wso2.com"}, decided, repository.ErrNotFound},
-		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
+		{"stranger", Viewer{Email: "nobody@example.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
+		{"another house's organizer", Viewer{Email: "h4@example.com", Houses: []int{4}, GroupedHouses: []int{3, 4}}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), repository.ErrNotFound},
+		{"someone else decided it", Viewer{Email: "nobody@example.com"}, decided, repository.ErrNotFound},
+		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
 	} {
 		st := &fakeStore{claim: tc.claim}
 		got, err := NewService(st).Detail(context.Background(), tc.v, "RW-0012")
@@ -129,7 +129,7 @@ func TestDetailRules(t *testing.T) {
 // What the store says is passed on: an unknown number is ErrNotFound as it is, and any other failure comes
 // back for the handler to log, with no claim.
 func TestDetailStoreErrors(t *testing.T) {
-	v := Viewer{Email: "po@wso2.com", PeopleOps: true}
+	v := Viewer{Email: "po@example.com", PeopleOps: true}
 	if c, err := NewService(&fakeStore{err: repository.ErrNotFound}).Detail(context.Background(), v, "RW-0999"); !errors.Is(err, repository.ErrNotFound) || c != nil {
 		t.Errorf("unknown claim: %+v, %v; want ErrNotFound", c, err)
 	}
@@ -139,12 +139,12 @@ func TestDetailStoreErrors(t *testing.T) {
 	}
 }
 
-var nimal = repository.Decider{Email: "lead@wso2.com", Name: "Nimal Perera"}
+var nimal = repository.Decider{Email: "lead@example.com", Name: "Nimal Perera"}
 
 // A reason is checked before the store is asked anything: a bad one is the rule's *Error (its code and message
 // are the answer), and neither the claim nor a rejection is read or written.
 func TestRejectRules(t *testing.T) {
-	v := Viewer{Email: "lead@wso2.com"}
+	v := Viewer{Email: "lead@example.com"}
 	for _, tc := range []struct {
 		name, reason, code string
 	}{
@@ -152,7 +152,7 @@ func TestRejectRules(t *testing.T) {
 		{"blanks", " \t\n ", CodeReasonRequired},
 		{"too long", strings.Repeat("ශ", MaxReasonLength+1), CodeReasonTooLong},
 	} {
-		st := &fakeStore{claim: waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil)}
+		st := &fakeStore{claim: waitingClaim(catalog.ApproverLead, "lead@example.com", nil)}
 		c, err := NewService(st).Reject(context.Background(), v, nimal, "RW-0012", 1, tc.reason)
 		var rule *Error
 		if !errors.As(err, &rule) || rule.Code != tc.code || c != nil {
@@ -168,12 +168,12 @@ func TestRejectRules(t *testing.T) {
 // the decider and the trimmed reason, and returns what the store returns. A refusal or a failure of the store
 // comes back as it is.
 func TestRejectHandsOverToTheStore(t *testing.T) {
-	claim := waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil)
+	claim := waitingClaim(catalog.ApproverLead, "lead@example.com", nil)
 	claim.ID = "0192f3c4-0000-7000-8000-000000000001"
 	done := &repository.Claim{ClaimNo: "RW-0012", Status: claims.StatusRejected}
 
 	st := &fakeStore{claim: claim, rejected: done}
-	got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 7, "  Not job-related. \n")
+	got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 7, "  Not job-related. \n")
 	if err != nil || got != done {
 		t.Fatalf("Reject = %+v, %v; want the store's claim", got, err)
 	}
@@ -187,7 +187,7 @@ func TestRejectHandsOverToTheStore(t *testing.T) {
 		repository.ErrStateConflict, repository.ErrNotFound, errors.New("connection refused"),
 	} {
 		st := &fakeStore{claim: claim, rejectErr: refusal}
-		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@wso2.com"}, nimal, "RW-0012", 1, "No."); !errors.Is(err, refusal) || got != nil {
+		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1, "No."); !errors.Is(err, refusal) || got != nil {
 			t.Errorf("a store refusal %v: Reject = %+v, %v", refusal, got, err)
 		}
 	}
@@ -199,7 +199,7 @@ func TestRejectHandsOverToTheStore(t *testing.T) {
 func TestRejectOwnClaim(t *testing.T) {
 	grouped := []int{3}
 	decided := waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3))
-	decided.Status, decided.DecidedByEmail = claims.StatusApproved, "h3@wso2.com"
+	decided.Status, decided.DecidedByEmail = claims.StatusApproved, "h3@example.com"
 
 	for _, tc := range []struct {
 		name  string
@@ -207,17 +207,17 @@ func TestRejectOwnClaim(t *testing.T) {
 		claim *repository.Claim
 		err   error // what Reject returns; nil when it hands over to the store
 	}{
-		{"routed lead", Viewer{Email: "lead@wso2.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), nil},
-		{"people ops, any claim", Viewer{Email: "po@wso2.com", PeopleOps: true, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), nil},
-		{"house organizer", Viewer{Email: "h3@wso2.com", Houses: []int{3}, GroupedHouses: grouped}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), nil},
-		{"own claim", Viewer{Email: claimant, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), ErrOwnClaim},
+		{"routed lead", Viewer{Email: "lead@example.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), nil},
+		{"people ops, any claim", Viewer{Email: "po@example.com", PeopleOps: true, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), nil},
+		{"house organizer", Viewer{Email: "h3@example.com", Houses: []int{3}, GroupedHouses: grouped}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), nil},
+		{"own claim", Viewer{Email: claimant, GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), ErrOwnClaim},
 		{"own claim, people ops", Viewer{Email: claimant, PeopleOps: true, GroupedHouses: grouped}, waitingClaim(catalog.ApproverPeopleOps, "", nil), ErrOwnClaim},
 		{"own claim, named as its approver too", Viewer{Email: claimant}, waitingClaim(catalog.ApproverLead, claimant, nil), ErrOwnClaim},
 		{"own claim, decided", Viewer{Email: claimant, PeopleOps: true}, decided, ErrOwnClaim},
-		{"may view, may not decide", Viewer{Email: "h3@wso2.com", GroupedHouses: grouped}, decided, repository.ErrNotFound},
-		{"stranger", Viewer{Email: "nobody@wso2.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
-		{"another house's organizer", Viewer{Email: "h4@wso2.com", Houses: []int{4}, GroupedHouses: []int{3, 4}}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), repository.ErrNotFound},
-		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@wso2.com", nil), repository.ErrNotFound},
+		{"may view, may not decide", Viewer{Email: "h3@example.com", GroupedHouses: grouped}, decided, repository.ErrNotFound},
+		{"stranger", Viewer{Email: "nobody@example.com", GroupedHouses: grouped}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
+		{"another house's organizer", Viewer{Email: "h4@example.com", Houses: []int{4}, GroupedHouses: []int{3, 4}}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), repository.ErrNotFound},
+		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
 	} {
 		st := &fakeStore{claim: tc.claim, rejected: &repository.Claim{}}
 		got, err := NewService(st).Reject(context.Background(), tc.v, nimal, "RW-0012", 1, "Not job-related.")
@@ -236,7 +236,7 @@ func TestRejectOwnClaim(t *testing.T) {
 	boom := errors.New("connection refused")
 	for _, e := range []error{repository.ErrNotFound, boom} {
 		st := &fakeStore{err: e}
-		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "po@wso2.com", PeopleOps: true}, nimal, "RW-0999", 1, "No."); !errors.Is(err, e) || got != nil || len(st.rejects) != 0 {
+		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "po@example.com", PeopleOps: true}, nimal, "RW-0999", 1, "No."); !errors.Is(err, e) || got != nil || len(st.rejects) != 0 {
 			t.Errorf("reading the claim failed with %v: Reject = %+v, %v, %d rejections", e, got, err, len(st.rejects))
 		}
 	}

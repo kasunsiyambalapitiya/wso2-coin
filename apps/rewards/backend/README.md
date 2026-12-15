@@ -25,13 +25,13 @@ One WSO2 ──► Choreo gateway ──x-jwt-assertion──► Gin router
 | `internal/handler` | The access guard (permissions, roles and the approvals `Viewer`, all read from the token's groups), request/response helpers, health, `GET /catalog`, `GET /users/me`, `GET /users/me/limits`, `GET /wallets`, `GET /employees`, `POST /evidence`, `DELETE /evidence/{id}`, `POST /claims`, `GET /claims`, `GET /claims/{claimNo}`, `POST /claims/{claimNo}/withdrawal`, `GET /approvals/queue`, `GET /approvals/waiting`, `GET /approvals/decided`, `GET /approvals/claims/{claimNo}`, `POST /approvals/claims/{claimNo}/rejection`, `POST /approvals/claims/{claimNo}/approval`, the catalog management routes under `/admin` (`AdminCatalogHandler`) and the People Operations payments under `/admin` (`PaymentsHandler`: the list, a retry by hand, which queues the payment for the retry job, and the treasury); `NoStore` |
 | `internal/coins` | transaction-service client: the caller's own wallets (`Wallets`), the treasury's `Transfer` (idempotent on its reference), `Transaction` (a lookup by reference), `MasterBalance` and `Treasury` (the master wallet's address), and `Health` |
 | `internal/hr` | HR Entity GraphQL client (status, lead, House) and its per-email cache; the paged list of active employees (`Employees`) and the `Directory` behind the organizer search (`Search`, `Find`) |
-| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SeedCatalog` (`SyncCatalog` is the same writes without the empty check, for test fixtures), the catalog management (`AdminCatalog`, `CatalogAudit`, `CreateCategory` and its two siblings, `UpdateCategory` and its two siblings, `MoveCatalogItem`, `RetireCatalogItem`, `RestoreCatalogItem`, `DeleteCatalogItem`), the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the approval transaction (`ApproveClaim`: the same `decide`, then the claim's payment row, due at once) and the payments (`rw_payments`: `DuePayments`, `QueuePayment`, `MarkPaid`, `MarkFailed`, `PaymentsForClaims`, `ListPayments`, `FailedPaymentsSince`), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
+| `internal/repository` | MySQL access over the sqlc queries: the catalog read, the seed's `SeedCatalog` (`SyncCatalog` is the same writes without the empty check, for test fixtures), the catalog management (`AdminCatalog`, `CatalogAudit`, `CreateCategory` and its two siblings, `UpdateCategory` and its two siblings, `MoveCatalogItem`, `RetireCatalogItem`, `RestoreCatalogItem`, `DeleteCatalogItem`), the evidence uploads (`CreateUpload`, `CountUnattached`, `DeleteUnattached`), the send transaction (`InsertClaim`, `ClaimByRequest`), the withdrawal transaction (`WithdrawClaim`), the reads (`ListClaims`, `ClaimDetail`), the approver's reads (`IsNamedApprover`, `RoutedQueue`, `WaitingQueue`, `DecidedBy`, `ClaimForApproval`) the rejection transaction (`RejectClaim`, over `decide` and `releaseHolds`, which `WithdrawClaim` shares), the approval transaction (`ApproveClaim`: the same `decide`, then the claim's payment row, due at once) and the payments (`rw_payments`: `DuePayments`, `QueuePayment`, `MarkPaid`, `MarkFailed`, `PaymentsForClaims`, `ListPayments`, `FailedPaymentsSince`), the yearly limits (`Limits`), the email outbox (`QueueEmail`, and the sender's `ClaimDueEmails`, `ReleaseEmails`, `EmailSent`, `EmailRetry`, `EmailFailed`, and the retention's `DeleteSettledEmails` and `DeleteUnsentEmails`; nothing is queued until `EnableEmail`), and what the jobs need: the job lock and state (`WithJobLock`, `GetJobState`, `SaveJobState`) and the cleanup's reads and deletes (`OrphanUploads`, `DeleteUpload`, `KnownBlobPaths`) |
 | `internal/catalog` | Catalog rules that need no database (the `Approver` kinds, `ResolveApprover`, `ValidSlug`, the field rules `CheckCategory`, `CheckSubcategory` and `CheckActivity`, and the id slugs `Slug` and `SlugCandidate`) |
-| `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`), rejects one (`Reject`) and approves one (`Approve`: it writes the payment, and the retry job pays it) |
+| `internal/approvals` | Approver rules that need no database (`Viewer`, `RoutedTo`, `MayDecide`, `MayView`, `MayOpenEvidence` and its `EvidenceWindow`, `CheckReason`) and the `Service` that opens a claim for its approver (`Detail`), rejects one (`Reject`) and approves one (`Approve`: it writes the payment, and the retry job pays it) |
 | `internal/payout` | Pays an approved claim from the treasury, once per claim: the transfer reference (`Reference`), the pinned-wallet check (`TreasuryGuard`), one attempt (`Pay`), the due payments (`RunDue`, what the `payment_retry` job runs and the only place a payment is paid), and the failure codes and their back-off |
 | `internal/claims` | Claim rules that need no database: dates, note, evidence and links, organizer, hackathon name and its key, claim numbers |
 | `internal/submit` | Sending a claim: the rules, HR (status, lead, House), the organizer directory, the wallets, then `InsertClaim` |
-| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, `CleanFileName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
+| `internal/evidence` | Azure Blob client for evidence files: `Put` (never overwrites; the content type and download name's extension come from the path's), `Delete`, `List` (the cleanup's view of its own `claims/{installId}/`), `EnsureContainer` (the local seed), 15-minute read SAS from a user-delegation key, `Health`; and the file rules (`SniffType`, over the one table of accepted types, `CleanFileName`, `DownloadName`, `BlobPath`, `Prefix`, `ValidInstallID`) |
 | `internal/jobs` | The job runner (one goroutine per job, a MySQL `GET_LOCK` per job so one replica runs it), `Outbox`, the email sender every 15 seconds, `OutboxRetention`, the hourly delete of settled emails, `EvidenceCleanup`, the hourly cleanup, and `FailedPaymentsDigest`, the daily email about payments that keep failing (see Background jobs) |
 | `internal/notifications` | The email-service client (`NewEmailClient`, `SendEmail`, `Health`), the debug redirect (`WithDebugRedirect`) and Rewards' four email templates (`Render`); copied from the Swag Store, with Rewards' changes (see CLAUDE.md) |
 | `internal/reqctx`, `apierror`, `httpsec`, `dbconn`, `migrate`, `testdb` | Shared plumbing, copied from the Swag Store backend |
@@ -235,7 +235,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `HR_CACHE_TTL` | No | `1h` | One employee's status and lead |
 | `HR_DIRECTORY_TTL` | No | `24h` | The active-employee list behind the organizer search; an older copy is served while HR is down |
 | `REWARDS_LAUNCH_DATE` | Yes | none | `YYYY-MM-DD`. The earliest date a claim may name. Malformed stops startup |
-| `REWARDS_TREASURY_WALLET_ADDRESS` | Yes | none | The address of the wallet Rewards pays from: its master wallet in transaction-service. A payment goes out only while transaction-service reports this very wallet as Rewards' own (a case-insensitive match, checked at the first payment and every 10 minutes, 30 seconds after a failed check); otherwise it waits and `/health/dependencies` says `treasury: mismatch`. Requires transaction-service with transfer references (wso2-coin #56). Startup does not call it. Unset stops startup |
+| `REWARDS_TREASURY_WALLET_ADDRESS` | Yes | none | The address of the wallet Rewards pays from: its master wallet in transaction-service. A payment goes out only while transaction-service reports this very wallet as Rewards' own (a case-insensitive match, checked at the first payment and every 10 minutes, 30 seconds after a failed check); otherwise it waits and `GET /admin/treasury` shows `pinState` `mismatch` (as does `/health/dependencies`, on the container). Requires transaction-service with transfer references (wso2-coin #56). Startup does not call it. Unset stops startup |
 | `REWARDS_TREASURY_LOW_BALANCE` | No | `1000` | A whole number of coins, 0 or more. The treasury balance under which People Operations is warned that it is low; `0` turns the warning off. A negative or non-numeric value stops startup |
 | `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
 | `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
@@ -246,7 +246,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
 | `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL. Required with an `http` account URL |
-| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again (the retention job still deletes the settled ones after 30 days). Startup logs that once. It uses the shared OAuth2 app |
+| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again, unless they are 30 days old by then: the sender never sends an email queued more than 30 days ago, and the retention job deletes every row 30 days after it was queued, sent or not. Startup logs that once. It uses the shared OAuth2 app |
 | `EMAIL_SCOPES` | No | none | Scopes asked for the email service; a comma list |
 | `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email. One plain ASCII address (the rule of the recipient settings: no list, bracket, quote or colon characters); anything else stops startup, naming the variable but not the address. It is sent as written |
 | `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
@@ -301,7 +301,8 @@ with a wallet address from `GET /wallets` and a link), then `GET /approvals/queu
 
 ## API surface
 
-`openapi.yaml` documents every route; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete,
+`openapi.yaml` documents every route but `GET /health/dependencies`, and the Choreo gateway publishes only what it
+documents; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and keeps that route out,
 `TestRoutePermissionMatrix` checks every route for a missing token, a foreign email domain, a valid user, and People
 Operations and Catalog Manager tokens against the row's `Perm`, and `TestReadmeListsEveryRoute` keeps this table
 complete. There is no `/api` prefix and no version segment. Every
@@ -311,7 +312,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | Route | What it does | Limit |
 |---|---|---|
 | `GET /health` | Liveness; skips auth | |
-| `GET /health/dependencies` | `database`, `transactionService`, `treasury` (`ok`, `mismatch`, `error` or `unknown`; anything but `ok` is a 503), `hrEntity`, `evidence`, `email`; skips auth | |
+| `GET /health/dependencies` | `database`, `transactionService`, `treasury` (`ok`, `mismatch`, `error` or `unknown`; anything but `ok` is a 503), `hrEntity`, `evidence`, `email`; skips auth. On the container only: it is not in `openapi.yaml`, so the gateway does not publish it (it answers without a token) | |
 | `GET /catalog` | The launch date, the claim window and the active activity tree | |
 | `GET /users/me` | The caller, their `canClaim`, lead name and House, and their roles; never fails because of HR | |
 | `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | |
@@ -326,7 +327,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/queue` | The waiting claims routed to the caller, oldest first (`?activityId=&categoryId=&limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/waiting` | Every waiting claim but the caller's, oldest first, same filters; People Operations only (403 without the group) | |
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
-| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs; 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
+| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs (only while it waits or for 30 days after its decision, never for a withdrawn claim, and only for a caller who may decide it); 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
@@ -387,7 +388,9 @@ year (the current UTC year by default).
 the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says
 (`status` takes `WAITING`, `APPROVED`, `REJECTED` or `WITHDRAWN`, in either case; anything else is 400).
 `GET /claims/{claimNo}` is the whole `Claim`, each file with a 15-minute read URL (`null` when evidence storage is off
-or has no signing key); read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`. A claim number
+or has no signing key). A read URL downloads the file, as the type its bytes are: it is saved under its name with that
+type's extension appended unless the name already ends with it (`claim.hta` holding a PDF is saved as `claim.hta.pdf`),
+and served with that content type; read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`. A claim number
 that is not `RW-` and four or more digits is 400; someone else's claim is 404. Both answer `Cache-Control: no-store`.
 Every `Claim`, a list item included, carries `payment`: `null` unless the claim is `APPROVED`, then `{status, paidAt}` with
 `status` `PENDING` (the coins are on the way) or `PAID` (`paidAt` is when they arrived). A payment that failed is
@@ -414,7 +417,10 @@ catalog slug (anything else is 400 before the database is asked); a retired acti
 its claims still wait. `GET /approvals/claims/{claimNo}` answers who may open it: People Operations (any claim but
 their own), the approver it is routed to, and whoever decided it. The caller's own claim is 403 `own_claim`; a claim
 they may not open and an unknown number are the same 404, never a 403. `canDecide` is true when the claim is waiting
-and the caller may decide it.
+and the caller may decide it. Its files carry read URLs only while the claim waits or for 30 days after its decision
+(`approvals.EvidenceWindow`), never once it is withdrawn, and only for a caller who may decide it now: a decider who has
+lost the role still opens the claim, but its files are listed without a URL (`approvals.MayOpenEvidence`). The rejection
+and approval answers follow the same rule. The employee's own `GET /claims/{claimNo}` is not limited.
 
 `POST /approvals/claims/{claimNo}/rejection` takes `{version, reason}` (`version` of 1 or more, as `GET` returned it; an
 unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the catalog writes share. The
@@ -464,8 +470,10 @@ management).
 Rewards pays from one wallet, its master wallet in transaction-service, pinned by `REWARDS_TREASURY_WALLET_ADDRESS`.
 `payout.TreasuryGuard` asks transaction-service which wallet it reports as Rewards' own (`GET /wallets/master/balance`)
 at the first payment and every 10 minutes after, and again 30 seconds after a failed check; no coins move unless it is
-the pinned one (`ok`). `/health/dependencies` shows the state as `treasury`: `ok`, `unknown` (not checked yet),
-`mismatch` (another wallet) or `error` (the check failed); the last three make it a 503, as the Swag Store's does.
+the pinned one (`ok`). People Operations see the state as `pinState` on `GET /admin/treasury` (the payments page).
+On the container, `/health/dependencies` shows it as `treasury`: `ok`, `unknown` (not checked yet), `mismatch` (another
+wallet) or `error` (the check failed); the last three make it a 503, as the Swag Store's does. That route is not
+published through the gateway.
 
 **Treasury setup (once per environment, outside this code).** Rewards has its own OAuth client and master wallet in
 transaction-service, set up as the Swag Store's treasury is: a wallet created in the WSO2 Wallet app, a
@@ -719,8 +727,9 @@ replica that stops between the send and the mark), and one is not lost without a
 row is never changed again. A `claim_waiting` email says the claim waits for a decision, so just before it is sent the
 job checks that the claim still does: a row whose claim was withdrawn, rejected or decided in the meantime (an outage
 can last hours) is settled `FAILED` with the reason `skipped: the claim is no longer waiting`, and is not sent.
-The `email_outbox_retention` job deletes `SENT` and `FAILED` rows created more than 30 days ago (they hold an
-address and a name), whether email is on or not. No log line holds an address, a subject or a body; the jobs log the
+The `email_outbox_retention` job deletes the rows created more than 30 days ago (they hold an address and a name),
+`PENDING` ones included, whether email is on or not: an email that has not gone out in 30 days is dropped unsent, and
+the sender never sends one that old, even before the retention gets to it. No log line holds an address, a subject or a body; the jobs log the
 outbox id and the template, or a count.
 
 **After a long email outage.** The backoff covers about 15 hours, so an outage longer than that leaves its emails
@@ -803,11 +812,15 @@ transaction-service clients fetch their token the same way, inside their own tim
 ### email_outbox_retention
 
 Each run deletes up to 500 `SENT` and `FAILED` rows created more than 30 days ago, oldest first, because a row holds
-an address and a name and nothing reads it once the email is settled (the claim's history is the record). A `PENDING`
-row is never deleted, however old. It is a job of its own, with its own lock, so the 30 days hold whether email is
-on, off or down. 500 an hour is 12,000 a day, far more than Rewards queues. It scans the table once an hour and
-needs no index for that. Its log line, `outbox_pruned`, carries `deleted`, a count,
-and is written only when something was deleted.
+an address and a name and nothing reads it once the email is settled (the claim's history is the record), and then up
+to 500 `PENDING` rows created more than 30 days ago: an email that has waited that long (queued before email was
+turned off, or while every replica had jobs off) is stale, so it is dropped unsent. The sender already stops taking a
+row once it is 30 days old, so a stale backlog never goes out; unsent rows are deleted 5 minutes (one send lease) after
+that, so none is deleted while a send holds it. It is a job of its own, with its own
+lock, so the 30 days hold whether email is on, off or down. 500 an hour is 12,000 a day, far more than Rewards queues.
+It scans the table once an hour and needs no index for that. Its log lines carry `deleted`, a count, and are written
+only when something was deleted: `outbox_pruned` (INFO) for settled rows and `outbox_expired` (WARN: someone never got
+an email) for unsent ones.
 
 ### payment_retry
 
@@ -959,8 +972,10 @@ first deploy, and again for each environment:
   **Treasury.** Create Rewards' master wallet in the WSO2 Wallet app, add the `client_master_wallet` row in
   transaction-service that maps the client id of Rewards' OAuth2 app (`OAUTH2_CLIENT_ID`) to it, and fund it. Set
   `REWARDS_TREASURY_WALLET_ADDRESS` to that wallet's address (the pin; the service refuses to start without it) and
-  `REWARDS_TREASURY_LOW_BALANCE`. `GET /health/dependencies` must say `treasury: ok` before the first approval:
-  `mismatch` means the address is not the wallet transaction-service maps to Rewards' client, and the payments wait.
+  `REWARDS_TREASURY_LOW_BALANCE`. `GET /admin/treasury` (the payments page) must show `pinState` `ok` before the first
+  approval: `mismatch` means the address is not the wallet transaction-service maps to Rewards' client, and the payments
+  wait. (`GET /health/dependencies` says the same as `treasury`, but only on the container: the gateway does not
+  publish it.)
   **Payout requires transaction-service with transfer references (wso2-coin #56) merged and deployed**: without it the
   transfer is refused (the older service rejects the unknown `reference` field with a 400, recorded as `rejected`: no coins
   move and nothing retries it by itself), so deploy this only after it. Payments approved before #56 is deployed each need a

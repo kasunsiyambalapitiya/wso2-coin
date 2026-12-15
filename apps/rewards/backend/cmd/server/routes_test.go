@@ -295,9 +295,20 @@ func loadOpenAPI(t *testing.T) openapiDoc {
 	return doc
 }
 
+// containerOnly are the routes the server registers but openapi.yaml leaves out, so the Choreo gateway does not
+// publish them: GET /health/dependencies answers without a token and tells every dependency's state (security
+// review CL-1). Local runs and Choreo's probes reach the container directly.
+var containerOnly = []string{"GET /health/dependencies"}
+
 func TestEveryRegisteredRouteIsInOpenAPI(t *testing.T) {
 	doc := loadOpenAPI(t)
-	registered := map[string]bool{"GET /health": true, "GET /health/dependencies": true}
+	for _, key := range containerOnly {
+		method, path, _ := strings.Cut(key, " ")
+		if _, ok := doc.Paths[path][strings.ToLower(method)]; ok {
+			t.Errorf("openapi.yaml documents %s, which must stay off the gateway", key)
+		}
+	}
+	registered := map[string]bool{"GET /health": true}
 	for _, r := range routeTable(&app{}) {
 		registered[r.Method+" "+gin2openapi(r.Path)] = true
 	}
