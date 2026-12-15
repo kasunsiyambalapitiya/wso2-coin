@@ -55,11 +55,22 @@ const paymentsFailedJSON = `{
   ]
 }`
 
+// The extra keys are claim and evidence data the catalog notice never carries; they are here to show that a payload
+// which did hold them would still not reach the email.
+const catalogChangedJSON = `{
+  "action": "changed", "activityName": "Fire drill lead", "categoryName": "Culture", "subcategoryName": "Safety",
+  "before": {"coins": 5, "maxPerYear": 1, "approver": "PEOPLE_OPS"},
+  "after": {"coins": 50, "maxPerYear": 1, "approver": "PEOPLE_OPS"},
+  "changedBy": "Ada Admin", "changedAt": "2027-05-01T10:00:00.123456Z",
+  "claimNo": "RW-0012", "note": "private-note-text"
+}`
+
 var allTemplates = []struct{ name, payload string }{
 	{TemplateClaimWaiting, waitingJSON},
 	{TemplateClaimRejected, rejectedJSON},
 	{TemplateClaimPaid, paidJSON},
 	{TemplatePaymentsFailed, paymentsFailedJSON},
+	{TemplateCatalogChanged, catalogChangedJSON},
 }
 
 func mustRender(t *testing.T, name, payload string) Rendered {
@@ -297,6 +308,180 @@ func TestRenderPaymentsFailedCapsTheList(t *testing.T) {
 	assertOmits(t, r.HTML, fmt.Sprintf("RW-%04d", maxDigestRows+1))
 }
 
+// catalogEmail renders a catalog_changed email for d.
+func catalogEmail(t *testing.T, d CatalogChangedEmail) Rendered {
+	t.Helper()
+	payload, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustRender(t, TemplateCatalogChanged, string(payload))
+}
+
+func limitOf(n int) *int { return &n }
+
+// The label cells of the catalog notice's rows, as detailsTable writes them.
+const (
+	coinsRow    = ">Coins</td>"
+	limitRow    = ">Yearly limit</td>"
+	approverRow = ">Approver</td>"
+)
+
+// arrow is " → " as the email writes it: every non-ASCII rune is a character reference.
+const arrow = " &#8594; "
+
+// A new activity is reported with where it sits, its three terms, who made it and when, and no button: People
+// Operations cannot open the catalog's page or its history, so the email says where the change is recorded instead.
+// It holds no claim or evidence data, even when the payload does.
+func TestRenderCatalogCreated(t *testing.T) {
+	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogCreated, ActivityName: "Fire drill lead", CategoryName: "Culture",
+		SubcategoryName: "Safety", After: ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"},
+		ChangedBy: "Ada Admin", ChangedAt: time.Date(2027, 5, 1, 10, 0, 0, 123456000, time.UTC)})
+	if r.Subject != "Rewards activity created: Fire drill lead" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, "Activity created", "Ada Admin created the Rewards activity <strong>Fire drill lead</strong> on 1 May 2027 10:00 UTC.",
+		">Category</td>", "Culture", ">Sub-category</td>", "Safety", coinsRow, ">5 coins<", limitRow, ">Once a year<",
+		approverRow, ">People Operations<", "The change is recorded in the catalog history.")
+	assertOmits(t, r.HTML, arrow, "changed the Rewards activity", "PEOPLE_OPS", "display:inline-block", "/admin")
+	assertOnlyURLs(t, r.HTML, "")
+
+	r = mustRender(t, TemplateCatalogChanged, catalogChangedJSON)
+	assertOmits(t, r.HTML, "RW-0012", "private-note-text")
+	assertOnlyURLs(t, r.HTML, "")
+}
+
+// An edit shows "before → after" for each of the three terms that changed, one, two or all three, and leaves out the
+// ones that did not.
+func TestRenderCatalogChangedShowsWhatChanged(t *testing.T) {
+	before := ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"}
+	for name, tc := range map[string]struct {
+		after      ActivityTerms
+		want, omit []string
+	}{
+		"coins": {ActivityTerms{Coins: 50, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"},
+			[]string{coinsRow, ">5 coins" + arrow + "50 coins<"}, []string{limitRow, approverRow}},
+		"coins and limit": {ActivityTerms{Coins: 1, MaxPerYear: limitOf(4), Approver: "PEOPLE_OPS"},
+			[]string{coinsRow, ">5 coins" + arrow + "1 coin<", limitRow, ">Once a year" + arrow + "Up to 4 times a year<"}, []string{approverRow}},
+		"all three": {ActivityTerms{Coins: 6, MaxPerYear: limitOf(2), Approver: "LEAD"},
+			[]string{coinsRow, ">5 coins" + arrow + "6 coins<", limitRow, ">Once a year" + arrow + "Up to twice a year<",
+				approverRow, ">People Operations" + arrow + "Lead<"}, nil},
+		"approver": {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "ORGANIZER"},
+			[]string{approverRow, ">People Operations" + arrow + "Organizer<"}, []string{coinsRow, limitRow}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := before
+			r := catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Fire drill lead", CategoryName: "Culture",
+				SubcategoryName: "Safety", Before: &b, After: tc.after, ChangedBy: "ada@example.com",
+				ChangedAt: time.Date(2027, 5, 1, 10, 0, 0, 0, time.UTC)})
+			if r.Subject != "Rewards activity changed: Fire drill lead" {
+				t.Errorf("subject = %q", r.Subject)
+			}
+			assertContains(t, r.HTML, "Activity changed", "ada@example.com changed the Rewards activity <strong>Fire drill lead</strong> on 1 May 2027 10:00 UTC.",
+				"Culture", "Safety")
+			assertContains(t, r.HTML, tc.want...)
+			assertOmits(t, r.HTML, tc.omit...)
+			assertOmits(t, r.HTML, "display:inline-block")
+		})
+	}
+}
+
+// No yearly limit reads as the catalog words it, "No yearly limit", in a create and on either side of an edit.
+func TestRenderCatalogChangedNoYearlyLimit(t *testing.T) {
+	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogCreated, ActivityName: "Talk", After: ActivityTerms{Coins: 5, Approver: "LEAD"}})
+	assertContains(t, r.HTML, limitRow, ">No yearly limit<")
+
+	r = catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Talk",
+		Before: &ActivityTerms{Coins: 5, Approver: "LEAD"}, After: ActivityTerms{Coins: 5, MaxPerYear: limitOf(3), Approver: "LEAD"}})
+	assertContains(t, r.HTML, ">No yearly limit"+arrow+"Up to 3 times a year<")
+	assertOmits(t, r.HTML, coinsRow, approverRow)
+
+	r = catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Talk",
+		Before: &ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "LEAD"}, After: ActivityTerms{Coins: 5, Approver: "LEAD"}})
+	assertContains(t, r.HTML, ">Once a year"+arrow+"No yearly limit<")
+}
+
+// Every approver kind an activity can be given reads in words, as the catalog manager's form names it, never as the
+// stored value. The kinds are the catalog's own constants, so a kind renamed or added there fails here. AUTOMATIC
+// (never written through the catalog) and a kind this list does not know are shown as stored, so an approver change
+// is never a blank row.
+func TestRenderCatalogChangedApproverInWords(t *testing.T) {
+	words := map[catalog.Approver]string{
+		catalog.ApproverLead:                 "Lead",
+		catalog.ApproverPeopleOps:            "People Operations",
+		catalog.ApproverHouseOrPeopleOps:     "House organizer or People Operations",
+		catalog.ApproverOrganizer:            "Organizer",
+		catalog.ApproverOrganizerOrPeopleOps: "Organizer or People Operations",
+	}
+	for _, kind := range []catalog.Approver{catalog.ApproverLead, catalog.ApproverPeopleOps, catalog.ApproverHouseOrPeopleOps,
+		catalog.ApproverOrganizer, catalog.ApproverOrganizerOrPeopleOps, catalog.ApproverAutomatic} {
+		if !kind.Valid() {
+			t.Fatalf("%s is not a catalog kind", kind)
+		}
+		want, ok := words[kind]
+		if !ok {
+			if kind != catalog.ApproverAutomatic {
+				t.Errorf("%s has no words here", kind)
+			}
+			continue
+		}
+		r := catalogEmail(t, CatalogChangedEmail{Action: CatalogCreated, ActivityName: "Talk", After: ActivityTerms{Coins: 5, Approver: string(kind)}})
+		assertContains(t, r.HTML, approverRow, ">"+want+"<")
+		assertOmits(t, r.HTML, string(kind)+"<")
+	}
+
+	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Talk",
+		Before: &ActivityTerms{Coins: 5, Approver: "SOMETHING_NEW"}, After: ActivityTerms{Coins: 5, Approver: "HOUSE_OR_PEOPLE_OPS"}})
+	assertContains(t, r.HTML, ">SOMETHING_NEW"+arrow+"House organizer or People Operations<")
+}
+
+// The activity's name and every other value are escaped, in the body and in the title; the subject is plain text.
+func TestRenderCatalogChangedEscapes(t *testing.T) {
+	name := `Fire & "Safety" <b>lead</b> 'now'`
+	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogCreated, ActivityName: name, CategoryName: "<i>Culture</i>",
+		SubcategoryName: "A & B", ChangedBy: `<script>alert("x")</script>`, After: ActivityTerms{Coins: 5, Approver: "LEAD"}})
+	if r.Subject != "Rewards activity created: "+name {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	escaped := "Fire &amp; &#34;Safety&#34; &lt;b&gt;lead&lt;/b&gt; &#39;now&#39;"
+	assertContains(t, r.HTML, "<strong>"+escaped+"</strong>", "<title>Rewards activity created: "+escaped+"</title>",
+		"&lt;i&gt;Culture&lt;/i&gt;", "A &amp; B", "&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt; created")
+	assertOmits(t, r.HTML, "<b>lead</b>", `"Safety"`, "<i>Culture", "<script>")
+}
+
+// An edit with nobody named and no time still reads as a sentence; a payload with no terms before reads as a create,
+// the only way it can be shown.
+func TestRenderCatalogChangedFillsMissingParts(t *testing.T) {
+	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Talk", After: ActivityTerms{Coins: 5, Approver: "LEAD"}})
+	assertContains(t, r.HTML, "A Catalog Manager created the Rewards activity <strong>Talk</strong>.", coinsRow, limitRow, approverRow)
+	assertOmits(t, r.HTML, ">Category</td>", ">Sub-category</td>", " on ")
+}
+
+// Two sets of terms are equal when the coins, the yearly limit (none, or the same number) and the approver are.
+func TestActivityTermsEqual(t *testing.T) {
+	base := ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "LEAD"}
+	for name, tc := range map[string]struct {
+		other ActivityTerms
+		equal bool
+	}{
+		"the same":         {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "LEAD"}, true},
+		"other coins":      {ActivityTerms{Coins: 6, MaxPerYear: limitOf(1), Approver: "LEAD"}, false},
+		"another limit":    {ActivityTerms{Coins: 5, MaxPerYear: limitOf(2), Approver: "LEAD"}, false},
+		"no limit":         {ActivityTerms{Coins: 5, Approver: "LEAD"}, false},
+		"another approver": {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"}, false},
+	} {
+		if got := base.Equal(tc.other); got != tc.equal {
+			t.Errorf("%s: Equal = %v, want %v", name, got, tc.equal)
+		}
+		if got := tc.other.Equal(base); got != tc.equal {
+			t.Errorf("%s, the other way round: Equal = %v, want %v", name, got, tc.equal)
+		}
+	}
+	if none := (ActivityTerms{Coins: 5, Approver: "LEAD"}); !none.Equal(none) {
+		t.Error("two sets of terms with no limit are not equal")
+	}
+}
+
 // TestEveryEmail checks what every template shares: the layout, the Rewards link, the contact line, no wallet
 // balance, no unfilled placeholder.
 func TestEveryEmail(t *testing.T) {
@@ -350,8 +535,13 @@ func TestEmailTemplatesEscape(t *testing.T) {
 		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, Wallet: ShortWallet("0xZoë<b>é")})
 	failed, _ := json.Marshal(PaymentsFailedDigest{Items: []FailedPayment{{ClaimNo: `RW-1"><script>`, Coins: 5,
 		FailureCode: `Café Zoë <script>alert("x")</script>`, FailedSince: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)}}})
+	limit := 3
+	changed, _ := json.Marshal(CatalogChangedEmail{Action: CatalogChanged, ActivityName: `Café "large" <img src=x onerror=alert(1)>`,
+		CategoryName: `Zoë <script>alert("x")</script>`, SubcategoryName: "Maison <b>Zoë</b>", ChangedBy: "Zoë <i>",
+		Before: &ActivityTerms{Coins: 5, Approver: `RW-1"><script>`}, After: ActivityTerms{Coins: 6, MaxPerYear: &limit, Approver: "LEAD"},
+		ChangedAt: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)})
 	for name, p := range map[string][]byte{TemplateClaimWaiting: waiting, TemplateClaimRejected: rejected,
-		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed} {
+		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed, TemplateCatalogChanged: changed} {
 		t.Run(name, func(t *testing.T) {
 			r, err := Render(name, p, testCommon)
 			if err != nil {
@@ -385,8 +575,9 @@ func TestRenderDoesNotExpandPlaceholdersInValues(t *testing.T) {
 }
 
 func TestRenderSubjectHasNoLineBreaks(t *testing.T) {
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid} {
-		payload, _ := json.Marshal(map[string]string{"claimNo": "RW-0012\r\nBcc: someone@example.com"})
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplateCatalogChanged} {
+		payload, _ := json.Marshal(map[string]string{"claimNo": "RW-0012\r\nBcc: someone@example.com",
+			"activityName": "Talk\r\nBcc: someone@example.com"})
 		r, err := Render(name, payload, testCommon)
 		if err != nil {
 			t.Fatal(err)
@@ -411,11 +602,14 @@ func TestRenderBadPayload(t *testing.T) {
 			t.Errorf("%s: bad JSON: want error", tc.name)
 		}
 		wrongType := `{"claimNo": 12}`
-		if tc.name == TemplatePaymentsFailed {
+		switch tc.name {
+		case TemplatePaymentsFailed:
 			wrongType = `{"items": [{"claimNo": 12}]}`
+		case TemplateCatalogChanged:
+			wrongType = `{"activityName": 12}`
 		}
 		if _, err := Render(tc.name, []byte(wrongType), testCommon); err == nil {
-			t.Errorf("%s: a number for claimNo: want error", tc.name)
+			t.Errorf("%s: a number for a text field: want error", tc.name)
 		}
 	}
 }

@@ -35,6 +35,7 @@ const (
 	TemplateClaimRejected  = "claim_rejected"
 	TemplateClaimPaid      = "claim_paid"
 	TemplatePaymentsFailed = "payments_failed"
+	TemplateCatalogChanged = "catalog_changed"
 )
 
 // Common is what every email needs besides its payload.
@@ -84,6 +85,48 @@ type FailedPayment struct {
 // been failing for over a day.
 type PaymentsFailedDigest struct {
 	Items []FailedPayment `json:"items"`
+}
+
+// The actions a catalog_changed email reports (CatalogChangedEmail.Action).
+const (
+	CatalogCreated = "created"
+	CatalogChanged = "changed"
+)
+
+// ActivityTerms are the three fields of an activity that decide what a claim pays and who approves it, the ones a
+// catalog_changed email reports. MaxPerYear is the yearly limit, nil for none; Approver is the activity's kind as the
+// catalog stores it (catalog.Approver*), which the email puts in words.
+type ActivityTerms struct {
+	Coins      int    `json:"coins"`
+	MaxPerYear *int   `json:"maxPerYear"`
+	Approver   string `json:"approver"`
+}
+
+// Equal reports whether t and u have the same coins, yearly limit and approver. The repository queues a
+// catalog_changed email for an edit only when they differ, and the email shows the ones that do.
+func (t ActivityTerms) Equal(u ActivityTerms) bool {
+	return t.Coins == u.Coins && sameLimit(t.MaxPerYear, u.MaxPerYear) && t.Approver == u.Approver
+}
+
+// sameLimit reports whether two yearly limits are the same: both none, or both the same number.
+func sameLimit(a, b *int) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+
+// CatalogChangedEmail is the payload of catalog_changed, sent to People Operations when a Catalog Manager creates an
+// activity or changes its coins, yearly limit or approver: a security review asked for a check by someone other than
+// the Catalog Managers, the only ones who can read the catalog history, on a change that moves money or decides who
+// approves. Action is CatalogCreated or CatalogChanged. Before is the terms before an edit, nil for a create; After
+// is the terms the write left. The names are the activity's after the write, and its category's and sub-category's.
+// ChangedBy is who made the write, their name or, when the token gave none, their email; ChangedAt is the time of the
+// write's audit row. It carries nothing of a claim or of evidence.
+type CatalogChangedEmail struct {
+	Action          string         `json:"action"`
+	ActivityName    string         `json:"activityName"`
+	CategoryName    string         `json:"categoryName"`
+	SubcategoryName string         `json:"subcategoryName"`
+	Before          *ActivityTerms `json:"before,omitempty"`
+	After           ActivityTerms  `json:"after"`
+	ChangedBy       string         `json:"changedBy"`
+	ChangedAt       time.Time      `json:"changedAt"`
 }
 
 // PaymentsPath is where People Operations works the payments in One WSO2 (plan's call 15).
@@ -136,6 +179,12 @@ func Render(template string, payload []byte, common Common) (Rendered, error) {
 			return Rendered{}, err
 		}
 		return RenderPaymentsFailedEmail(d, common), nil
+	case TemplateCatalogChanged:
+		var d CatalogChangedEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderCatalogChangedEmail(d, common), nil
 	default:
 		return Rendered{}, fmt.Errorf("notifications: unknown template %q", template)
 	}
@@ -238,8 +287,98 @@ func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
 	})
 }
 
+// RenderCatalogChangedEmail tells People Operations that an activity was created, with its coins, yearly limit and
+// approver, or that one or more of those changed, each as before and after (a field that did not change is left
+// out). It has no button: the catalog's page and its history need the Catalog Manager permission, so a link would
+// only lead People Operations to a refusal. The last line says where the change is recorded instead.
+func RenderCatalogChangedEmail(d CatalogChangedEmail, c Common) Rendered {
+	action, heading := "changed", "Activity changed"
+	if d.created() {
+		action, heading = "created", "Activity created"
+	}
+	at := ""
+	if !d.ChangedAt.IsZero() {
+		at = " on " + utcText(d.ChangedAt)
+	}
+	return fill(TemplateCatalogChanged, c, page{
+		subject: "Rewards activity " + action + ": " + d.ActivityName,
+		heading: heading,
+		text: []string{
+			"<!-- [CHANGED_BY] -->", cmp.Or(d.ChangedBy, "A Catalog Manager"),
+			"<!-- [ACTION] -->", action,
+			"<!-- [ACTIVITY] -->", d.ActivityName,
+			"<!-- [CHANGED_AT] -->", at,
+		},
+		html: []string{"<!-- [DETAILS] -->", detailsTable(termRows(d))},
+	})
+}
+
+// created reports whether the email is about a new activity. An edit's payload always has its terms before; one
+// without them can only be shown as a create, with each value.
+func (d CatalogChangedEmail) created() bool { return d.Action == CatalogCreated || d.Before == nil }
+
+// termRows are the rows of a catalog_changed email: where the activity sits, then its terms. A create (no Before)
+// shows each term's value; an edit shows "before → after" for each term that changed and leaves out the others.
+func termRows(d CatalogChangedEmail) [][2]string {
+	rows := [][2]string{{"Category", d.CategoryName}, {"Sub-category", d.SubcategoryName}}
+	a := d.After
+	if d.created() {
+		return append(rows,
+			[2]string{"Coins", coinsText(a.Coins)},
+			[2]string{"Yearly limit", yearlyLimitText(a.MaxPerYear)},
+			[2]string{"Approver", approverText(a.Approver)})
+	}
+	b := *d.Before
+	if b.Coins != a.Coins {
+		rows = append(rows, [2]string{"Coins", coinsText(b.Coins) + " → " + coinsText(a.Coins)})
+	}
+	if !sameLimit(b.MaxPerYear, a.MaxPerYear) {
+		rows = append(rows, [2]string{"Yearly limit", yearlyLimitText(b.MaxPerYear) + " → " + yearlyLimitText(a.MaxPerYear)})
+	}
+	if b.Approver != a.Approver {
+		rows = append(rows, [2]string{"Approver", approverText(b.Approver) + " → " + approverText(a.Approver)})
+	}
+	return rows
+}
+
+// yearlyLimitText is a yearly limit in the catalog's words (the webapp's limitLabel without the limit wording): "No
+// yearly limit", "Once a year", "Up to twice a year", "Up to 5 times a year".
+func yearlyLimitText(n *int) string {
+	switch {
+	case n == nil:
+		return "No yearly limit"
+	case *n == 1:
+		return "Once a year"
+	case *n == 2:
+		return "Up to twice a year"
+	default:
+		return "Up to " + strconv.Itoa(*n) + " times a year"
+	}
+}
+
+// approverText is an activity's approver kind in words, as the catalog manager's form names it. AUTOMATIC is never
+// written through the catalog, so it should not reach here; it and a kind this list does not know are shown as
+// stored, so a change to the approver is never left blank.
+func approverText(kind string) string {
+	switch kind {
+	case "LEAD":
+		return "Lead"
+	case "PEOPLE_OPS":
+		return "People Operations"
+	case "HOUSE_OR_PEOPLE_OPS":
+		return "House organizer or People Operations"
+	case "ORGANIZER":
+		return "Organizer"
+	case "ORGANIZER_OR_PEOPLE_OPS":
+		return "Organizer or People Operations"
+	default:
+		return kind
+	}
+}
+
 // page is one email's values. text values are plain and escaped by fill; html
-// values are markup already built from escaped values.
+// values are markup already built from escaped values. An email with no link has
+// no button.
 type page struct {
 	subject, heading, link, linkLabel string
 	text, html                        []string
@@ -250,8 +389,7 @@ func fill(name string, c Common, p page) Rendered {
 	pairs := []string{
 		"<!-- [SUBJECT] -->", escapeHTML(subject),
 		"<!-- [HEADING] -->", escapeHTML(p.heading),
-		"<!-- [LINK_URL] -->", escapeHTML(p.link),
-		"<!-- [LINK_LABEL] -->", escapeHTML(p.linkLabel),
+		"<!-- [BUTTON] -->", button(p.link, p.linkLabel),
 		"<!-- [HOME_URL] -->", escapeHTML(c.link("/rewards")),
 		"<!-- [CONTACT_LINE] -->", contactLine(c.ContactEmail),
 		"<!-- [YEAR] -->", strconv.Itoa(time.Now().UTC().Year()),
@@ -271,6 +409,17 @@ const (
 	// boxStyle is the shaded box the details table and the reason share.
 	boxStyle = `margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;`
 )
+
+// button is the orange button under an email's content that opens link, or nothing when there is no link.
+func button(link, label string) string {
+	if link == "" {
+		return ""
+	}
+	return `<table border="0" cellpadding="0" cellspacing="0" style="margin:28px 0 0;"><tr>` +
+		`<td align="center" bgcolor="#ff7300" style="background-color:#ff7300; border-radius:4px;">` +
+		`<a href="` + escapeHTML(link) + `" style="display:inline-block; padding:12px 24px; color:#ffffff; font-family:Arial, Helvetica, sans-serif; font-size:15px; font-weight:bold; text-decoration:none;">` +
+		escapeHTML(label) + `</a></td></tr></table>`
+}
 
 // contactLine is the "Something wrong?" line under the button, or nothing when no address is given. It mirrors the
 // contact paragraph of the Swag Store's layout, so both apps' emails end alike. Production names one address
@@ -352,10 +501,7 @@ func failedTable(items []FailedPayment) string {
 	b.WriteString(`<tr style="` + mutedStyle + `"><td style="` + cell + `">Claim</td><td style="` + cell + `">Coins</td>` +
 		`<td style="` + cell + `">Reason</td><td style="` + cell + `">Failing since</td></tr>`)
 	for _, it := range items[:min(len(items), maxDigestRows)] {
-		since := ""
-		if !it.FailedSince.IsZero() {
-			since = it.FailedSince.UTC().Format("2 Jan 2006 15:04") + " UTC"
-		}
+		since := utcText(it.FailedSince)
 		fmt.Fprintf(&b, `<tr><td style="%[1]s font-weight:bold;">%[2]s</td><td style="%[1]s">%[3]s</td><td style="%[1]s">%[4]s</td><td style="%[1]s">%[5]s</td></tr>`,
 			cell, escapeHTML(it.ClaimNo), escapeHTML(coinsText(it.Coins)),
 			escapeHTML(strings.ReplaceAll(it.FailureCode, "_", " ")), escapeHTML(since))
@@ -376,6 +522,14 @@ func reasonBox(reason string) string {
 	return `<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">` +
 		`<tr><td style="padding:12px 14px;"><span style="` + mutedStyle + `">Reason</span><br />` +
 		strings.ReplaceAll(escapeHTML(text), "\n", "<br />") + `</td></tr></table>`
+}
+
+// utcText is a time as the emails write it, in UTC: "4 Mar 2027 21:30 UTC". The zero time is "".
+func utcText(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2 Jan 2006 15:04") + " UTC"
 }
 
 // coinsText formats an amount as "<n> coins" ("1 coin" for one).
@@ -400,7 +554,7 @@ var templates = loadTemplates()
 func loadTemplates() map[string]string {
 	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
 	out := make(map[string]string)
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateCatalogChanged} {
 		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
 	}
 	return out
