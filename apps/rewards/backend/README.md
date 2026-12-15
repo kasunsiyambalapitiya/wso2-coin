@@ -494,13 +494,13 @@ published through the gateway.
 **Treasury setup (once per environment, outside this code).** Rewards has its own OAuth client and master wallet in
 transaction-service, set up as the Swag Store's treasury is: a wallet created in the WSO2 Wallet app, a
 `client_master_wallet` row in transaction-service that maps Rewards' client id to that wallet, and the wallet's address
-pinned here as `REWARDS_TREASURY_WALLET_ADDRESS`. Someone must fund the wallet before the first approval (who and with
-how much is an open item outside this code: the M2 design spec, section 13); `GET /admin/treasury` shows its balance and
+pinned here as `REWARDS_TREASURY_WALLET_ADDRESS`. Someone must fund the wallet before the first approval (who funds it,
+and with how much, is decided outside this code); `GET /admin/treasury` shows its balance and
 `REWARDS_TREASURY_LOW_BALANCE` sets when the page warns that it is low. Payout also needs transaction-service with transfer
 references (wso2-coin #56) merged and deployed. Without it the transfer is refused: the older service rejects the unknown
 `reference` field with a 400, which is `rejected` (no coins move, and it is never retried by itself), so payments approved
 before #56 is deployed stay `FAILED` with `rejected` until People Operations retries each one by hand after it is. See
-"Deployment and open items".
+"Deployment checklist".
 
 A payment is one attempt at a time: the transfer (`POST /wallets/master/transfer`) carries the reference
 `rewards:claim:` and the claim's id (one per claim, 50 characters), which transaction-service records, so a repeat of the
@@ -910,7 +910,7 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
   old blobs of uploads the restore lost (up to 500 an hour, claims' files included if their claims were lost
   too). Blob soft delete is the safety net. See "Evidence storage" below.
 
-## Deployment and open items
+## Deployment checklist
 
 Where this checklist says `make migrate` or `make seed`, DevOps run the scripts of "Database scripts for DevOps" instead
 (`make` is for local work). The service's database user needs DML on the Rewards tables, as the bullets below list; a
@@ -921,10 +921,10 @@ first deploy, and again for each environment:
 
 - **Build variable `GOOGLE_BUILDABLE=./cmd/server`.** Without it the buildpack builds `.`, which has no Go files.
 - **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
-- **transaction-service audience.** It reads `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and
-  checks it only when set. Not set in any environment (confirmed 2026-12-04), so nothing to do. If it is ever set to
-  another app's client id, Rewards' `GET /wallets/me` gets 401, which surfaces as 503 `coins_unavailable`, and nobody
-  can claim.
+- **transaction-service audience (each environment, and whenever transaction-service's settings change).** It reads
+  `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and checks it only when set. Confirm it is unset, or
+  that it accepts Rewards' assertion: set to another app's client id, Rewards' `GET /wallets/me` gets 401, which
+  surfaces as 503 `coins_unavailable`, and nobody can claim.
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
@@ -948,16 +948,15 @@ first deploy, and again for each environment:
   under a shared lock (`FOR SHARE`, which MySQL allows with `SELECT` and one of `UPDATE`, `DELETE` or `LOCK TABLES`; the
   user has the first two there) and tell a deleted activity (409 `activity_inactive`, as when a catalog delete races a
   first claim for the same activity) from any other foreign key failure: without it MySQL leaves the constraint name out
-  of the error, the send cannot recognise the foreign key and the answer is a 500. The grants of each environment have
-  not been checked: confirm them (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants
+  of the error, the send cannot recognise the foreign key and the answer is a 500. Confirm the grants of each environment
+  (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants
   are under Email and the payments' (`rw_payments`) under Payout.
-  A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database, as the environments
-  have) covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
+  A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database)
+  covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
   under Email and Payout needs making then; the lists say what each table must at least have. `make seed` is for a new, empty
   database only; on one that has, or had, a catalog it does nothing. The category lock needs no privilege (see Catalog
   management: 10 second wait, 503 `catalog_busy`).
-- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; the Swag Store confirmed this
-  for its own upload endpoint, so confirm it for this one.
+- **Request body size.** The gateway must pass a 5 MiB body for `POST /evidence`; confirm it in each environment.
 - **HR entity URL.** `HR_ENTITY_BASE_URL` is the GraphQL endpoint, so it ends in `/graphql`.
 - **HR entity fields (checked against the HR entity source, 2026-12-07).** `employee(email: String!)` returns an
   `Employee` or null, and `workEmail`, `firstName`, `lastName`, `employeeStatus`, `managerEmail`, `houseId` (an
