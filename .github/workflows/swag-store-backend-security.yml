@@ -1,15 +1,22 @@
 # Security scans for the Swag Store backend: gosec (static analysis) and
 # govulncheck (known vulnerabilities in the Go modules and the standard library).
-# A merged pull request is a push to main, so the scans run on every merge that
-# touches the backend. They can also be started by hand from the Actions tab.
+# They run on every pull request and every merge that touches the backend, so they
+# can be required before merge. A weekly run catches advisories published against
+# code that hasn't changed. They can also be started by hand from the Actions tab.
 name: Swag Store backend security
 
 on:
+  pull_request:
+    paths:
+      - apps/swag-store/backend/**
+      - .github/workflows/swag-store-backend-security.yml
   push:
     branches: [main]
     paths:
       - apps/swag-store/backend/**
       - .github/workflows/swag-store-backend-security.yml
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC, on the default branch
   workflow_dispatch:
 
 permissions:
