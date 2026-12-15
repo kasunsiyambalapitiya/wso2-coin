@@ -1,6 +1,6 @@
 # Swag Store backend — conventions
 
-Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, x/oauth2 client credentials, MySQL 8.4 with sqlc.
+Go 1.27.5, Gin, slog, golang-jwt v5 + keyfunc v3, x/oauth2 client credentials, MySQL 8.4 with sqlc.
 Style follows `cs-tools/apps/csm-portal/backend`, except the router (Gin, user decision B15) and the
 store having its own database and in-process jobs. Spec: `wso2-coin/apps/swag-store/docs/backend-spec.md`.
 
