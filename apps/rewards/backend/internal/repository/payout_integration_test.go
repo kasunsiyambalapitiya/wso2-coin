@@ -116,9 +116,10 @@ func (l *ledger) hold() (release func()) {
 // openTreasury is a guard that confirms the treasury, and knows the pin.
 type openTreasury struct{}
 
-func (openTreasury) Allow(context.Context) bool  { return true }
-func (openTreasury) State() payout.TreasuryState { return payout.TreasuryOK }
-func (openTreasury) IsPin(addr string) bool      { return strings.EqualFold(addr, ledgerPin) }
+func (openTreasury) Allow(context.Context) bool     { return true }
+func (openTreasury) State() payout.TreasuryState    { return payout.TreasuryOK }
+func (openTreasury) IsPin(addr string) bool         { return strings.EqualFold(addr, ledgerPin) }
+func (openTreasury) SourceMismatch(context.Context) {}
 
 // payoutRig is the payment fixture with a payout service over the store, on the fixture's clock.
 type payoutRig struct {
@@ -158,6 +159,9 @@ func (g *switchTreasury) State() payout.TreasuryState {
 	return g.state
 }
 func (g *switchTreasury) IsPin(addr string) bool { return strings.EqualFold(addr, ledgerPin) }
+func (g *switchTreasury) SourceMismatch(context.Context) {
+	g.set(payout.TreasuryMismatch)
+}
 
 // approve approves a new claim as the approvals service does, with the claim's payout reference. Nothing is paid: the
 // payment is PENDING and due at once, for the job.

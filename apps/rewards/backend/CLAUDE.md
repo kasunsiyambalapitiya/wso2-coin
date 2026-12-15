@@ -178,6 +178,8 @@ user assertion in the request context so slog and the clients never import Gin.
   while `payout.TreasuryGuard` confirms transaction-service reports `REWARDS_TREASURY_WALLET_ADDRESS` as Rewards' own
   wallet (the config refuses to start without it), and a transfer found under the reference counts as paid only when
   it is from that wallet, to the claim's wallet and for the claim's coins; anything else is `reference_conflict`.
+  A transfer under the reference from another wallet also calls `Guard.SourceMismatch`, which sets the guard to
+  `mismatch` at once (security review TM-8), so the rest of the run is held instead of paid from that wallet.
   A guard that does not confirm the treasury (`mismatch`, `error`, `unknown`) **holds** the payment, it does not fail
   an attempt: `Pay` calls `hold`, which writes `Store.MarkHeld` (`MarkPaymentHeld`): FAILED with `treasury_mismatch` or
   `treasury_unavailable`, `attempts` unchanged, `next_attempt_at` a fixed `payout.HoldRetryAfter` (1 minute) away (never

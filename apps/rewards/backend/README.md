@@ -513,8 +513,11 @@ reference first and answers it as a replay. A transfer found, or answered, under
 answered under the reference that was sent, is from the treasury, to the claim's wallet and for the claim's coins; any
 other transfer under that reference is `reference_conflict` (never paid, never retried by itself). A `reference_conflict`
 can also hide a payment that was made: if transaction-service's mapping of Rewards' client to its master wallet changes
-between two treasury checks (up to 10 minutes), a transfer can leave from the new wallet, and the payment is recorded as
-`reference_conflict` although the employee was paid. Before paying one outside Rewards, look its reference up in
+between two treasury checks, a transfer can leave from the new wallet, and the payment is recorded as
+`reference_conflict` although the employee was paid. That first transfer from another wallet also pauses every payment
+at once, as a mismatched check does (`treasury_mismatch`, an ERROR with no address), so no second one leaves from it;
+the pause lifts when a check finds the pin again (the next regular one, 10 minutes later, or a re-check by hand).
+Before paying one outside Rewards, look its reference up in
 transaction-service (`GET /transactions/{reference}`). An attempt that does not pay leaves the payment `FAILED` with a code, never what transaction-service said:
 `insufficient_funds`, `wallet_not_found`, `not_registered`, `reference_conflict`, `service_unavailable` or `rejected`.
 `wallet_not_found`, `reference_conflict` and `rejected` wait for a person; the rest are tried again after 1 minute,

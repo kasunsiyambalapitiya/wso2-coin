@@ -159,11 +159,13 @@ type Coins interface {
 	Transaction(ctx context.Context, reference string) (*coins.Transaction, error)
 }
 
-// Guard is the treasury check (TreasuryGuard).
+// Guard is the treasury check (TreasuryGuard). SourceMismatch pauses payments at once, when a transfer is seen to
+// come from a wallet other than the pin.
 type Guard interface {
 	Allow(ctx context.Context) bool
 	State() TreasuryState
 	IsPin(addr string) bool
+	SourceMismatch(ctx context.Context)
 }
 
 // Service pays claims.
@@ -233,7 +235,13 @@ type found struct{ reference, from, to, amount string }
 // settle records the transfer transaction-service holds under p's reference: paid when it is this payment (under the
 // reference that was sent, from the treasury, to the claim's wallet, for the claim's coins), a reference conflict when
 // it is not. A service that answers under another reference, or under none, did not record this payment's transfer.
+// A transfer under this reference from a wallet other than the pin also pauses every payment at once
+// (Guard.SourceMismatch): transaction-service now pays Rewards' transfers from another wallet, and the next payment
+// would go out from it too.
 func (s *Service) settle(ctx context.Context, p repository.Payment, t found, result string) (*repository.Payment, error) {
+	if t.reference == p.Reference && t.from != "" && !s.guard.IsPin(t.from) {
+		s.guard.SourceMismatch(ctx)
+	}
 	if t.reference != p.Reference || !s.guard.IsPin(t.from) || !strings.EqualFold(t.to, p.ToAddress) || !coins.AmountEquals(t.amount, p.Amount) {
 		slog.ErrorContext(ctx, "payout_reference_conflict", "claimNo", p.ClaimNo,
 			"detail", "the reference holds a transfer that is not this payment; it is not paid again")

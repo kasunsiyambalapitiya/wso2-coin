@@ -166,14 +166,19 @@ func (c *fakeCoins) Transaction(_ context.Context, ref string) (*coins.Transacti
 }
 
 type fakeGuard struct {
-	allow   bool
-	state   TreasuryState
-	allowed int
+	allow      bool
+	state      TreasuryState
+	allowed    int
+	mismatches int // SourceMismatch calls
 }
 
 func (g *fakeGuard) Allow(context.Context) bool { g.allowed++; return g.allow }
 func (g *fakeGuard) State() TreasuryState       { return g.state }
 func (g *fakeGuard) IsPin(addr string) bool     { return strings.EqualFold(addr, testPin) }
+func (g *fakeGuard) SourceMismatch(context.Context) {
+	g.mismatches++
+	g.allow, g.state = false, TreasuryMismatch
+}
 
 type rig struct {
 	svc   *Service
@@ -513,7 +518,29 @@ func TestPayReferenceHoldsAnotherTransfer(t *testing.T) {
 			if len(r.store.paid) != 0 {
 				t.Fatalf("a reply that is not this payment was settled as paid: %v", r.store.paid)
 			}
+			// Only a transfer from another wallet pauses every payment (TM-8).
+			if want := map[bool]int{true: 1, false: 0}[name == "another payer"]; r.guard.mismatches != want {
+				t.Fatalf("SourceMismatch called %d times, want %d", r.guard.mismatches, want)
+			}
 		})
+	}
+}
+
+// TM-8: once a transfer is seen to come from another wallet, the next payment of the same run is held, not sent from
+// that wallet too.
+func TestPayFromAnotherWalletHoldsTheNext(t *testing.T) {
+	other := "0xFFFF000000000000000000000000000000000002"
+	r := newRig(t, payment(0))
+	r.coins.transfer = func(req coins.TransferRequest) (*coins.Transfer, error) {
+		return &coins.Transfer{Reference: req.Reference, FromAddress: other, ToAddress: req.ToAddress, Amount: "10.000000000"}, nil
+	}
+	first, err := r.svc.Pay(context.Background(), payment(0))
+	if err != nil || first.FailureCode != CodeReferenceConflict || r.guard.mismatches != 1 {
+		t.Fatalf("first: %+v, %v, %d mismatches; want a reference conflict that pauses payments", first, err, r.guard.mismatches)
+	}
+	second, err := r.svc.Pay(context.Background(), payment(0))
+	if err != nil || second.FailureCode != CodeTreasuryMismatch || len(r.coins.transfers) != 1 {
+		t.Fatalf("second: %+v, %v, %d transfers; want it held for the treasury, nothing sent", second, err, len(r.coins.transfers))
 	}
 }
 

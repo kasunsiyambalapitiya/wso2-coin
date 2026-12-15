@@ -210,3 +210,39 @@ func TestTreasuryGuardLogs(t *testing.T) {
 		}
 	}
 }
+
+// TM-8: a transfer seen to come from another wallet pauses payments at once, not at the next check up to ten minutes
+// later. The pause lasts until a check finds the pin again: the regular one ten minutes on, or a re-check by hand.
+// The log names no address.
+func TestTreasuryGuardSourceMismatch(t *testing.T) {
+	logs := captureLogs(t)
+	f := &fakeTreasury{addr: "0xTreasury"}
+	now := time.Unix(1000, 0)
+	g := NewTreasuryGuard("0xtreasury", f)
+	g.now = func() time.Time { return now }
+	if !g.Allow(context.Background()) || f.calls != 1 {
+		t.Fatalf("first check: calls=%d", f.calls)
+	}
+
+	now = now.Add(time.Minute)
+	g.SourceMismatch(context.Background())
+	if g.State() != TreasuryMismatch || g.Allow(context.Background()) || f.calls != 1 {
+		t.Fatalf("after a wrong source: state %s, calls %d; want paused at once, with no check", g.State(), f.calls)
+	}
+	now = now.Add(9 * time.Minute)
+	if g.Allow(context.Background()) || f.calls != 1 {
+		t.Fatalf("9 minutes on: allowed, or checked (%d calls); want still paused", f.calls)
+	}
+	now = now.Add(time.Minute)
+	if !g.Allow(context.Background()) || f.calls != 2 {
+		t.Fatalf("10 minutes on: calls %d, state %s; want a check that finds the pin and lifts the pause", f.calls, g.State())
+	}
+	g.SourceMismatch(context.Background())
+	if g.Refresh(context.Background()) != TreasuryOK || !g.Allow(context.Background()) {
+		t.Fatal("a re-check by hand that finds the pin does not lift the pause")
+	}
+	out := logs.String()
+	if strings.Count(out, "msg=treasury_mismatch") != 2 || !strings.Contains(out, "level=ERROR") || strings.Contains(strings.ToLower(out), "0xtreasury") {
+		t.Fatalf("logs = %s, want two treasury_mismatch errors without the address", out)
+	}
+}
