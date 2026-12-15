@@ -92,7 +92,7 @@ func TestEvidencePut(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	const fileName = `Q1 "receipt".pdf`
-	if err := c.Put(context.Background(), testPath, pdfBytes, "application/pdf", fileName); err != nil {
+	if err := c.Put(context.Background(), testPath, pdfBytes, fileName); err != nil {
 		t.Fatal(err)
 	}
 	got := reqs()
@@ -110,10 +110,10 @@ func TestEvidencePut(t *testing.T) {
 		t.Fatal("body changed on the way")
 	}
 
-	if err := c.Put(context.Background(), clash, pdfBytes, "application/pdf", fileName); err == nil || !strings.Contains(err.Error(), "409 BlobAlreadyExists") {
+	if err := c.Put(context.Background(), clash, pdfBytes, fileName); err == nil || !strings.Contains(err.Error(), "409 BlobAlreadyExists") {
 		t.Fatalf("a name clash = %v, want it reported with its code", err)
 	}
-	err := c.Put(context.Background(), broken, pdfBytes, "application/pdf", fileName)
+	err := c.Put(context.Background(), broken, pdfBytes, fileName)
 	if err == nil || !strings.Contains(err.Error(), "500 InternalError") {
 		t.Fatalf("500 = %v", err)
 	}
@@ -134,7 +134,7 @@ func TestEvidencePut(t *testing.T) {
 func TestEvidencePutDownloadName(t *testing.T) {
 	srv, reqs := fakeBlob(t, nil)
 	c := newSharedKeyClient(t, srv.URL+"/devstoreaccount1", testContainer)
-	if err := c.Put(context.Background(), testPath, pdfBytes, "application/pdf", "claim.hta"); err != nil {
+	if err := c.Put(context.Background(), testPath, pdfBytes, "claim.hta"); err != nil {
 		t.Fatal(err)
 	}
 	got := reqs()
@@ -142,6 +142,32 @@ func TestEvidencePutDownloadName(t *testing.T) {
 		t.Fatalf("requests = %d", len(got))
 	}
 	assertEq(t, got[0].header.Get("x-ms-blob-content-disposition"), `attachment; filename="claim.hta.pdf"`)
+}
+
+// The path's extension is the one source of the blob's content type and the download name's extension: each
+// accepted type is stored as its own, and a path with no accepted extension is refused before any request.
+func TestEvidencePutTypeFromPath(t *testing.T) {
+	srv, reqs := fakeBlob(t, nil)
+	c := newSharedKeyClient(t, srv.URL+"/devstoreaccount1", testContainer)
+	for ext, ct := range contentTypes {
+		p := strings.TrimSuffix(testPath, ".pdf") + "." + ext
+		if err := c.Put(context.Background(), p, pdfBytes, "receipt"); err != nil {
+			t.Fatal(err)
+		}
+		got := reqs()
+		r := got[len(got)-1]
+		assertEq(t, r.header.Get("x-ms-blob-content-type"), ct)
+		assertEq(t, r.header.Get("x-ms-blob-content-disposition"), `attachment; filename="receipt.`+ext+`"`)
+	}
+	before := len(reqs())
+	for _, p := range []string{"claims/2027/03/a.hta", "claims/2027/03/a", "claims/2027/03/a.PDF"} {
+		if err := c.Put(context.Background(), p, pdfBytes, "receipt"); err == nil {
+			t.Errorf("Put(%q) = nil, want it refused: no accepted extension", p)
+		}
+	}
+	if n := len(reqs()); n != before {
+		t.Fatalf("%d requests for refused paths, want none", n-before)
+	}
 }
 
 func TestEvidenceDelete(t *testing.T) {

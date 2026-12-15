@@ -33,16 +33,19 @@ const MaxUnattached = 10
 // maxNameRunes is the longest file name kept, in characters.
 const maxNameRunes = 120
 
+// contentTypes are the types evidence may be (PDF, JPEG and PNG), by the blob extension each is stored under. It
+// is the only list: SniffType accepts exactly these, and the blob's content type, the read link's and the download
+// name's extension all come from it, so a type added here is added everywhere at once.
+var contentTypes = map[string]string{"pdf": "application/pdf", "jpg": "image/jpeg", "png": "image/png"}
+
 // SniffType decides what a file is from its first bytes alone: the part's own content type and file name are
-// not trusted. It accepts PDF, JPEG and PNG and returns the blob extension and the content type to store.
+// not trusted. It accepts the types in contentTypes and returns the blob extension and the content type to store.
 func SniffType(b []byte) (ext, contentType string, ok bool) {
-	switch ct := http.DetectContentType(b); ct {
-	case "application/pdf":
-		return "pdf", ct, true
-	case "image/jpeg":
-		return "jpg", ct, true
-	case "image/png":
-		return "png", ct, true
+	ct := http.DetectContentType(b)
+	for ext, t := range contentTypes {
+		if t == ct {
+			return ext, ct, true
+		}
 	}
 	return "", "", false
 }
@@ -70,9 +73,6 @@ func CleanFileName(name string) string {
 	return name
 }
 
-// contentTypes are the types SniffType accepts, by the blob extension it gives them.
-var contentTypes = map[string]string{"pdf": "application/pdf", "jpg": "image/jpeg", "png": "image/png"}
-
 // extOf is the blob extension of an evidence path ("pdf", "jpg" or "png"), and "" for any other path.
 func extOf(p string) string {
 	ext := strings.TrimPrefix(path.Ext(p), ".")
@@ -96,7 +96,7 @@ func DownloadName(fileName, ext string) string {
 
 // hasExt reports whether name ends with a dot and ext, in any case. ext is ASCII, and so the tail it is compared
 // with must be: a look-alike letter (U+212A, the Kelvin sign, folds to k) is longer than one byte and never
-// matches.
+// matches. No accepted extension has a k today; the test case for it guards a type added later.
 func hasExt(name, ext string) bool {
 	suffix := "." + ext
 	return len(name) >= len(suffix) && strings.EqualFold(name[len(name)-len(suffix):], suffix)

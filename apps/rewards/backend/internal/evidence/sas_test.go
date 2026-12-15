@@ -137,7 +137,7 @@ func TestDisabledClient(t *testing.T) {
 	if d.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
 		t.Fatal("disabled client signed a URL")
 	}
-	if err := d.Put(context.Background(), testPath, []byte{1}, "application/pdf", "a.pdf"); !errors.Is(err, ErrNotConfigured) {
+	if err := d.Put(context.Background(), testPath, []byte{1}, "a.pdf"); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("put = %v", err)
 	}
 	assertEq(t, d.Health(), HealthNotConfigured)

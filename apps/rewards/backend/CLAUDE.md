@@ -70,7 +70,9 @@ user assertion in the request context so slog and the clients never import Gin.
   name. A file name is text only: never in a blob path or a log line, and in a URL only inside the signed `rscd`. Read URLs are signed per request,
   15 minutes, `sp=r`, `sr=b`, `rscd=attachment` saved under `evidence.DownloadName` (the name with the sniffed type's
   extension appended unless it already ends with it: a PDF named `claim.hta` downloads as `claim.hta.pdf`; the type
-  comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition.
+  comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition
+  and content type, both from the path's extension. `contentTypes` in `evidence/file.go` is the one list of accepted
+  types: `SniffType` reads it, so a new type is added there and nowhere else.
   The claim's `fileName` stays the name as given. Read URLs are signed only by `GET /claims/{claimNo}` and the withdrawal response
   (deliberate: it returns the whole claim), and by the approver detail and decision answers when
   `approvals.MayOpenEvidence` allows it (someone who may decide the claim, while it waits or for 30 days after its

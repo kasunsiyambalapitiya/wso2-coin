@@ -149,16 +149,16 @@ type fakeBlobs struct {
 }
 
 type fakePut struct {
-	path, contentType, fileName string
-	body                        []byte
+	path, fileName string
+	body           []byte
 }
 
-func (f *fakeBlobs) Put(ctx context.Context, path string, body []byte, contentType, fileName string) error {
+func (f *fakeBlobs) Put(ctx context.Context, path string, body []byte, fileName string) error {
 	f.putCtxErr = ctx.Err()
 	if f.putErr != nil {
 		return f.putErr
 	}
-	f.puts = append(f.puts, fakePut{path, contentType, fileName, body})
+	f.puts = append(f.puts, fakePut{path, fileName, body})
 	return nil
 }
 
@@ -223,7 +223,7 @@ func TestEvidenceUploadStoresTheFile(t *testing.T) {
 		t.Fatalf("the response says more than {id, fileName, sizeBytes, contentType}: %s", rec.Body)
 	}
 	wantPath := "claims/" + installID + "/2027/03/" + got.ID + ".pdf"
-	if len(blobs.puts) != 1 || blobs.puts[0].path != wantPath || blobs.puts[0].contentType != "application/pdf" ||
+	if len(blobs.puts) != 1 || blobs.puts[0].path != wantPath ||
 		blobs.puts[0].fileName != "Q1 receipt.pdf" || !bytes.Equal(blobs.puts[0].body, pdfBytes) {
 		t.Fatalf("blob put = %+v", blobs.puts)
 	}
@@ -266,7 +266,8 @@ func TestEvidenceUploadSniffsType(t *testing.T) {
 			t.Errorf("%s = %d %s", want, rec.Code, rec.Body)
 			continue
 		}
-		if p := blobs.puts[len(blobs.puts)-1]; !strings.HasSuffix(p.path, "."+want) || p.contentType != tc.ct {
+		// The blob's content type comes from the path's extension (evidence.Client.Put).
+		if p := blobs.puts[len(blobs.puts)-1]; !strings.HasSuffix(p.path, "."+want) {
 			t.Errorf("%s stored as %+v", want, p)
 		}
 	}
