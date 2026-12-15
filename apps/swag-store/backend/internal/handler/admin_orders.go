@@ -38,6 +38,7 @@ const csvExportLimit = 5000
 // AdminOrderStore is Fulfilment Ops' persistence.
 type AdminOrderStore interface {
 	SearchOrders(ctx context.Context, f repository.OrderFilter) ([]repository.Order, int, error)
+	RecordOrdersExport(ctx context.Context, a repository.Actor, e repository.OrdersExport) error
 	OrderDetail(ctx context.Context, orderNo, email string) (*repository.OrderDetail, error)
 	TransitionOrder(ctx context.Context, orderNo string, to orders.Status, a repository.Actor, note string) (*repository.Order, error)
 	AddOrderNote(ctx context.Context, orderNo string, a repository.Actor, note string) error
@@ -155,7 +156,10 @@ func adminOrder(o repository.Order) adminOrderJSON {
 }
 
 // Search filters the board. With Accept: text/csv it returns the same rows as
-// CSV, up to 5,000.
+// CSV, up to 5,000. The CSV holds every listed shopper's e-mail and name, so
+// each export is audited (swag_admin_actions) before it is sent: after the
+// search, to count the rows, and an export that can't be recorded is not sent
+// (500).
 func (h *AdminOrdersHandler) Search(c *gin.Context) {
 	var b searchBody
 	if !readJSON(c, &b) {
@@ -176,6 +180,10 @@ func (h *AdminOrdersHandler) Search(c *gin.Context) {
 		return
 	}
 	if wantCSV {
+		if err := h.store.RecordOrdersExport(c.Request.Context(), actorOf(c), ordersExport(f, len(list), total)); err != nil {
+			writeInternal(c, "admin orders: audit failed", err)
+			return
+		}
 		writeOrdersCSV(c, list)
 		return
 	}
@@ -184,6 +192,20 @@ func (h *AdminOrdersHandler) Search(c *gin.Context) {
 		items = append(items, adminOrder(o))
 	}
 	writeJSON(c, http.StatusOK, gin.H{"items": items, "total": total})
+}
+
+// ordersExport is the audit detail of a CSV export over f: its filters, the search query only as used or not (it may
+// be an e-mail), the window in UTC, and how many of the total matched orders the CSV holds.
+func ordersExport(f repository.OrderFilter, rows, total int) repository.OrdersExport {
+	e := repository.OrdersExport{Status: f.Status, OfficeID: f.OfficeID, SearchQuery: f.SearchQuery != "", Rows: rows,
+		Total: total}
+	if f.From != nil {
+		e.From = utc(*f.From)
+	}
+	if f.To != nil {
+		e.To = utc(*f.To)
+	}
+	return e
 }
 
 // csvCell stops a spreadsheet from running a cell as a formula.

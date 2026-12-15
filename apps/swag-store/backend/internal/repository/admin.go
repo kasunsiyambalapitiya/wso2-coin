@@ -93,6 +93,35 @@ func (s *Store) SearchOrders(ctx context.Context, f OrderFilter) ([]Order, int, 
 	return out, total, rows.Err()
 }
 
+// An orders CSV export (POST /admin/orders/search with Accept: text/csv) is recorded as action OrdersExportAction,
+// entity type OrdersExportEntityType (the orders board, not one order) and entity id "csv".
+const (
+	OrdersExportAction     = "orders_exported"
+	OrdersExportEntityType = "orders"
+)
+
+// OrdersExport is what the admin action row of an orders CSV export records: the filters it used and how many orders
+// it held. Filters not used are left out. The search query is recorded only as used or not, since it may be an
+// e-mail: the row holds no shopper's e-mail or name, so AuditEvents lists it to both admin roles.
+type OrdersExport struct {
+	Status      string     `json:"status,omitempty"`
+	OfficeID    string     `json:"pickupOfficeId,omitempty"`
+	SearchQuery bool       `json:"searchQuery,omitempty"`
+	From        *time.Time `json:"from,omitempty"`
+	To          *time.Time `json:"to,omitempty"`
+	// Rows is how many orders the CSV held; Total is how many matched, more than Rows when the export was capped.
+	Rows  int `json:"rows"`
+	Total int `json:"total"`
+}
+
+// RecordOrdersExport writes the admin action row of one orders CSV export. The handler writes it after the search, to
+// count the rows, and before it sends the CSV, and sends nothing when it fails, so no export goes out unrecorded.
+func (s *Store) RecordOrdersExport(ctx context.Context, a Actor, e OrdersExport) error {
+	return s.inTx(ctx, func(q *store.Queries) error {
+		return audit(ctx, q, a, OrdersExportAction, OrdersExportEntityType, "csv", e)
+	})
+}
+
 // Dashboard holds the admin counts. Catalog counts are filled only for a
 // Catalog Manager and order counts only for Fulfilment Ops.
 type Dashboard struct {

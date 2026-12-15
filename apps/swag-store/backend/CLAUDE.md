@@ -26,7 +26,10 @@ request context so slog and the clients never import Gin.
   (`ReserveStock`, `CommitStock`, `ReleaseStock`, `AddStockOnHand`), each with a `swag_inventory_movements` row.
 - **Admin writes** run in `inTx` together with an `audit(...)` row. Report runs, which read personal data, write
   theirs (`RecordReportRun`) before the read, and send nothing if it fails. Their rows (entity type
-  `ReportEntityType`) hold the e-mail looked up, so `AuditEvents` lists them only for Fulfilment Ops.
+  `ReportEntityType`) hold the e-mail looked up, so `AuditEvents` lists them only for Fulfilment Ops. The orders CSV
+  export writes its row (`RecordOrdersExport`, `orders_exported`) after the search, for the row count, and before the
+  CSV, and sends nothing if it fails. Its detail holds the filters and counts, never a shopper's e-mail (the search
+  query only as `searchQuery: true`), so both roles see it.
 - **CORS** exposes only the headers in `corsExposeHeaders`. A response header the webapp must read (as
   `X-Report-Truncated`) goes there too, and in the gateway's CORS settings.
 - **Emails** are queued with `enqueue` in the same transaction as the change, with a dedupe key. The outbox

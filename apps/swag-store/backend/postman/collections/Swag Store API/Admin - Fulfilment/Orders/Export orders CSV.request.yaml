@@ -1,5 +1,5 @@
 $kind: http-request
-description: Same filters, CSV rows (up to 5,000; pagination is ignored). Cells that start with = + - @ are escaped.
+description: Same filters, CSV rows (up to 5,000; pagination is ignored). Cells that start with = + - @ are escaped. Every export is recorded in the admin actions (orders_exported) before the CSV is sent; when that fails the answer is 500 and no CSV is sent.
 method: POST
 url: '{{baseUrl}}/admin/orders/search'
 headers:

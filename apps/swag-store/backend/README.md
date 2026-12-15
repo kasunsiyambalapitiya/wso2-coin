@@ -286,6 +286,12 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
   Reception), hours, lead time (0 to 60 days), sort, and open/closed. `cmd/seed` adds its Colombo office without an HR
   id (it can't know HR's ids); picking Colombo Office links it. The shopper's default office is the last order's while
   it is open, else the office picked from their HR office (from the cached employee record, so HR is asked only then).
+  A CSV export of `/admin/orders/search` (up to 5,000 orders, with each shopper's e-mail and name) writes a
+  `swag_admin_actions` row after the search and before the CSV is sent: action `orders_exported`, entity type
+  `orders`, entity id `csv`. The detail holds the filters used (`status`, `pickupOfficeId`, `from` and `to` in UTC,
+  and `searchQuery: true` when a search query was given, never its text, which may be an e-mail), `rows` (orders in
+  the CSV) and `total` (orders that matched). If that row can't be written, the answer is 500 and no CSV is sent. The
+  row holds no shopper's e-mail, so `/admin/audit-events` shows it to both admin roles.
   The reports: `/admin/reports/product-sales` and `/admin/reports/top-spenders` (a time window),
   `/admin/reports/user-purchases` (one person, by e-mail). Failed orders stay out of them, including
   `payment_mismatch` ones whose coins may have moved, until they are resolved.

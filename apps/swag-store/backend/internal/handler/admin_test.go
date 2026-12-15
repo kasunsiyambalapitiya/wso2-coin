@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -631,12 +632,29 @@ func TestCategoryDeleteInUse(t *testing.T) {
 
 type fakeAdminOrders struct {
 	list       []repository.Order
+	total      int // what SearchOrders reports as matched; len(list) when 0
 	transition orders.Status
 	err        error
+	// calls lists the search and export audit calls in order: "search", then "audit".
+	calls    []string
+	filter   repository.OrderFilter
+	actor    repository.Actor
+	export   repository.OrdersExport
+	auditErr error
 }
 
-func (f *fakeAdminOrders) SearchOrders(context.Context, repository.OrderFilter) ([]repository.Order, int, error) {
-	return f.list, len(f.list), nil
+func (f *fakeAdminOrders) SearchOrders(_ context.Context, filter repository.OrderFilter) ([]repository.Order, int, error) {
+	f.calls = append(f.calls, "search")
+	f.filter = filter
+	if f.total == 0 {
+		return f.list, len(f.list), nil
+	}
+	return f.list, f.total, nil
+}
+func (f *fakeAdminOrders) RecordOrdersExport(_ context.Context, a repository.Actor, e repository.OrdersExport) error {
+	f.calls = append(f.calls, "audit")
+	f.actor, f.export = a, e
+	return f.auditErr
 }
 func (f *fakeAdminOrders) OrderDetail(_ context.Context, no, email string) (*repository.OrderDetail, error) {
 	if email != "" {
@@ -690,6 +708,72 @@ func TestOrderSearchCSVEscapesFormulas(t *testing.T) {
 	rec = do(r, http.MethodPost, "/admin/orders/search", `{"filters":{},"pagination":{"limit":10}}`)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"userEmail":"you@wso2.com"`) {
 		t.Fatalf("json search = %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A CSV export is an admin action, recorded by the caller after the search and before it is sent, with the filters
+// and the counts but no shopper's e-mail or name: the search query only as used. A JSON search is not recorded.
+func TestOrderSearchCSVExportIsAudited(t *testing.T) {
+	f := &fakeAdminOrders{total: 7000, list: []repository.Order{
+		{OrderNo: "SS-10001", Status: orders.Confirmed, UserEmail: "you@example.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)},
+		{OrderNo: "SS-10002", Status: orders.Confirmed, UserEmail: "you@example.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)},
+	}}
+	r := testRouter(opsAdmin, http.MethodPost, "/admin/orders/search", NewAdminOrdersHandler(f).Search)
+	body := `{"filters":{"status":"CONFIRMED","pickupOfficeId":"` + strings.ToUpper(pid) + `","searchQuery":" you@example.com ",` +
+		`"from":"2026-11-01T05:30:00+05:30","to":"2026-11-30"},"pagination":{"limit":10,"offset":40}}`
+	rec := do(r, http.MethodPost, "/admin/orders/search", body, "Accept", "text/csv")
+	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") || !strings.Contains(rec.Body.String(), "SS-10002") {
+		t.Fatalf("csv = %d %v %s", rec.Code, rec.Header(), rec.Body)
+	}
+	if len(f.calls) != 2 || f.calls[0] != "search" || f.calls[1] != "audit" {
+		t.Fatalf("calls = %v; want the search, then the audit row", f.calls)
+	}
+	if f.filter.Limit != csvExportLimit || f.filter.Offset != 0 {
+		t.Fatalf("export filter = %+v; want the CSV cap and no offset", f.filter)
+	}
+	if f.actor.Email != opsAdmin.Email || f.actor.UserID != opsAdmin.UserID {
+		t.Fatalf("audit actor = %+v", f.actor)
+	}
+	detail, err := json.Marshal(f.export)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"status":"CONFIRMED","pickupOfficeId":"` + pid + `","searchQuery":true,"from":"2026-11-01T00:00:00Z",` +
+		`"to":"2026-12-01T00:00:00Z","rows":2,"total":7000}`
+	if string(detail) != want {
+		t.Fatalf("audit detail = %s; want %s", detail, want)
+	}
+
+	f.calls, f.list, f.total = nil, nil, 0
+	rec = do(r, http.MethodPost, "/admin/orders/search", `{"filters":{}}`, "Accept", "text/csv")
+	if detail, _ := json.Marshal(f.export); rec.Code != 200 || len(f.calls) != 2 || string(detail) != `{"rows":0,"total":0}` {
+		t.Fatalf("empty export = %d, calls %v, detail %s; want it recorded with no filters", rec.Code, f.calls, detail)
+	}
+
+	f.calls = nil
+	if rec := do(r, http.MethodPost, "/admin/orders/search", `{"filters":{}}`); rec.Code != 200 || len(f.calls) != 1 || f.calls[0] != "search" {
+		t.Fatalf("json search = %d, calls %v; want no audit row", rec.Code, f.calls)
+	}
+}
+
+// The CSV holds shoppers' e-mails and names, so an export that can't be recorded is not sent: 500, with nothing of the
+// rows or the store's error.
+func TestOrderSearchCSVFailsClosedWhenTheAuditRowFails(t *testing.T) {
+	f := &fakeAdminOrders{auditErr: errors.New("db down: secret detail"), list: []repository.Order{
+		{OrderNo: "SS-10001", Status: orders.Confirmed, UserEmail: "you@example.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)}}}
+	r := testRouter(opsAdmin, http.MethodPost, "/admin/orders/search", NewAdminOrdersHandler(f).Search)
+	rec := do(r, http.MethodPost, "/admin/orders/search", `{"filters":{"status":"CONFIRMED"}}`, "Accept", "text/csv")
+	if rec.Code != http.StatusInternalServerError || strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") ||
+		rec.Header().Get("Content-Disposition") != "" {
+		t.Fatalf("= %d %v; want 500 and no CSV", rec.Code, rec.Header())
+	}
+	for _, leak := range []string{"secret", "SS-10001", "you@example.com"} {
+		if strings.Contains(rec.Body.String(), leak) {
+			t.Fatalf("body = %s; holds %q", rec.Body, leak)
+		}
+	}
+	if len(f.calls) != 2 || f.calls[1] != "audit" {
+		t.Fatalf("calls = %v; want the search and the audit attempt", f.calls)
 	}
 }
 
