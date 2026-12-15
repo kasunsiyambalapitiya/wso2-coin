@@ -556,8 +556,8 @@ func upstreamURLs(c *Config) map[string]string {
 //   - local: neither email rule. A local run talks to the fakes (cmd/fakes), which send nothing.
 //   - every environment but production: when REWARDS_PRODUCTION_HOSTS is set, an upstream on a listed host stops
 //     startup (upstreamURLs, the hosts compared without the port, case-insensitively and exactly; the error names
-//     the variable, never the URL). Unset, startup warns (warnNoProductionHosts). Production ignores the setting,
-//     and a malformed value there does not stop it.
+//     the variable, never the URL), and so does a database on one. Unset, startup warns (warnNoProductionHosts).
+//     Production ignores the setting, and a malformed value there does not stop it.
 //
 // The debug list is read as set: a blank value is unset, as addressList reads it, and a value addressList refused
 // is still set, so it is reported once, by addressList, and not also as missing. An unknown environment applies no
@@ -588,9 +588,22 @@ func (e *envReader) environmentRules(c *Config) {
 			continue // unset, or secureURL has reported it
 		}
 		if slices.Contains(c.ProductionHosts, strings.ToLower(u.Hostname())) {
-			e.errs = append(e.errs, fmt.Errorf("REWARDS_ENVIRONMENT=%s, but %s points at a production host (one listed in REWARDS_PRODUCTION_HOSTS)", c.Environment, name))
+			e.errs = append(e.errs, productionHostHit(c.Environment, name))
 		}
 	}
+	// The database is checked the same way, by the host databaseDSN parsed (DB_HOST, or DATABASE_URL's address; none
+	// for a Unix socket), and named by its variable, never by the DSN, which holds the password: a component that is
+	// not production on the production database is the worst case the marker exists for. It is not in upstreamURLs,
+	// so the decode-only loopback rule leaves it out: a local run may use a Stage database (warnDecodeOnly).
+	if c.DB.Host != "" && slices.Contains(c.ProductionHosts, strings.ToLower(c.DB.Host)) {
+		e.errs = append(e.errs, productionHostHit(c.Environment, c.DB.Setting))
+	}
+}
+
+// productionHostHit is the error for a setting that points at a host of REWARDS_PRODUCTION_HOSTS. It names the
+// variable and never its value: a URL or a DSN can carry more than the host.
+func productionHostHit(environment, name string) error {
+	return fmt.Errorf("REWARDS_ENVIRONMENT=%s, but %s points at a production host (one listed in REWARDS_PRODUCTION_HOSTS)", environment, name)
 }
 
 // hostNameRe is a host name as REWARDS_PRODUCTION_HOSTS takes it, lower-cased: dot-separated labels of letters,
@@ -652,9 +665,11 @@ func warnMissingRecipients(cfg *Config) {
 
 // dbSettings is what the startup log says about the database: its host and name, whether that is this machine, the TLS
 // mode ("off", "on", or "custom-ca" with DB_CA_CERT), and whether DB_TLS=false cleared a tls= that DATABASE_URL
-// asked for. None of it is secret.
+// asked for. Setting is the variable the host came from, DATABASE_URL or DB_HOST, which the production-host check
+// names (environmentRules). None of it is secret.
 type dbSettings struct {
 	Host          string
+	Setting       string
 	Name          string
 	Loopback      bool
 	TLS           string
@@ -665,7 +680,9 @@ type dbSettings struct {
 // DB_* variables, and forces the session settings the service relies on.
 func databaseDSN(e *envReader) (string, dbSettings) {
 	var mc *mysql.Config
+	setting := "DB_HOST"
 	if raw := e.str("DATABASE_URL"); raw != "" {
+		setting = "DATABASE_URL"
 		parsed, err := mysql.ParseDSN(raw)
 		if err != nil {
 			e.errs = append(e.errs, fmt.Errorf("DATABASE_URL is not a valid go-sql-driver DSN: %w", err))
@@ -688,7 +705,7 @@ func databaseDSN(e *envReader) (string, dbSettings) {
 	mc.Params["time_zone"] = "'+00:00'"
 	mc.Params["transaction_isolation"] = "'READ-COMMITTED'"
 	mc.Params["sql_mode"] = sqlMode
-	db := dbSettings{Host: dbHost(mc), Name: mc.DBName, TLS: "off"}
+	db := dbSettings{Host: dbHost(mc), Setting: setting, Name: mc.DBName, TLS: "off"}
 	db.Loopback = mc.Net == "unix" || httpsec.IsLoopbackHost(db.Host)
 	if e.boolOn("DB_TLS") {
 		if pem := e.str("DB_CA_CERT"); pem != "" {

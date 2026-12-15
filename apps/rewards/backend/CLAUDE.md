@@ -292,9 +292,9 @@ user assertion in the request context so slog and the clients never import Gin.
   `security_settings` INFO line (no secret, no person's address, no whole wallet address: add a new setting that
   decides access or where data goes to it) and the decode-only warnings. `REWARDS_ENVIRONMENT` is required
   (`local`, `dev`, `stage`, `production`) and `environmentRules` applies what it enforces: the debug list required with
-  email in dev and stage and refused in production, and outside production no upstream on a host of
+  email in dev and stage and refused in production, and outside production no upstream and no database on a host of
   `REWARDS_PRODUCTION_HOSTS`. A new upstream goes in `upstreamURLs`, which that check and the decode-only loopback rule
-  both read.
+  both read; the database is checked apart (`dbSettings.Host`), and only by the production-host check.
 
 ## How to add an endpoint
 

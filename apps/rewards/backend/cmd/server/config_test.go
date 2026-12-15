@@ -1075,7 +1075,7 @@ func productionHostsEnv(environment string) map[string]string {
 	}
 	env["HR_ENTITY_TOKEN_URL"] = "https://hr-idp.example/token"
 	env["EVIDENCE_ACCOUNT_URL"] = "https://evidence.example.com"
-	env["REWARDS_PRODUCTION_HOSTS"] = "ts.prod.example, hr.prod.example,idp.prod.example, hr-idp.prod.example, email.prod.example, evidence.prod.example"
+	env["REWARDS_PRODUCTION_HOSTS"] = "ts.prod.example, hr.prod.example,idp.prod.example, hr-idp.prod.example, email.prod.example, evidence.prod.example, db.prod.example, fd00::5"
 	return env
 }
 
@@ -1134,6 +1134,84 @@ func TestConfigProductionHostHit(t *testing.T) {
 		if _, err := loadConfig(envFunc(env)); err != nil {
 			t.Errorf("%s: %v, want no hit", near, err)
 		}
+	}
+}
+
+// The database joins the production-host check outside production, by the host of DB_HOST or of DATABASE_URL's
+// address: the same comparison (host only, case-insensitive, exact), an error naming the variable and never the DSN
+// or its password. A Unix socket has no host and is no hit. Production ignores the list for the database too.
+func TestConfigProductionHostDatabase(t *testing.T) {
+	type dbCase struct {
+		name    string
+		set     map[string]string // DATABASE_URL set means DB_HOST is removed
+		hitName string            // "" = loads
+	}
+	cases := []dbCase{
+		{"DB_HOST on a production host", map[string]string{"DB_HOST": "db.prod.example"}, "DB_HOST"},
+		{"DB_HOST in capitals", map[string]string{"DB_HOST": "DB.Prod.Example"}, "DB_HOST"},
+		{"DB_HOST with its own port", map[string]string{"DB_HOST": "db.prod.example", "DB_PORT": "3307"}, "DB_HOST"},
+		{"DB_HOST an IPv6 address", map[string]string{"DB_HOST": "[fd00::5]"}, "DB_HOST"},
+		{"DATABASE_URL on a production host", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(db.prod.example:3306)/hris_rewards"}, "DATABASE_URL"},
+		{"DATABASE_URL in capitals, no port", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(DB.PROD.EXAMPLE)/hris_rewards"}, "DATABASE_URL"},
+		{"DB_HOST a subdomain", map[string]string{"DB_HOST": "replica.db.prod.example"}, ""},
+		{"DB_HOST a longer name", map[string]string{"DB_HOST": "db.prod.example.other"}, ""},
+		{"DATABASE_URL elsewhere", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(db.stage.example:3306)/hris_rewards"}, ""},
+		{"DATABASE_URL a Unix socket", map[string]string{"DATABASE_URL": "app:s3cret-pw@unix(/var/run/mysqld/mysqld.sock)/hris_rewards"}, ""},
+	}
+	apply := func(env map[string]string, tc dbCase) {
+		if _, ok := tc.set["DATABASE_URL"]; ok {
+			delete(env, "DB_HOST")
+		}
+		for k, v := range tc.set {
+			env[k] = v
+		}
+	}
+	for _, environment := range []string{"local", "dev", "stage"} {
+		for _, tc := range cases {
+			env := productionHostsEnv(environment)
+			apply(env, tc)
+			_, err := loadConfig(envFunc(env))
+			if tc.hitName == "" {
+				if err != nil {
+					t.Errorf("%s, %s: %v, want no hit", environment, tc.name, err)
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.hitName+" points at a production host") || !strings.Contains(err.Error(), "REWARDS_PRODUCTION_HOSTS") {
+				t.Errorf("%s, %s: err = %v, want %s named as a production host", environment, tc.name, err, tc.hitName)
+				continue
+			}
+			for _, leak := range []string{"prod.example", "PROD.EXAMPLE", "fd00", "s3cret", "app:", "@tcp", "hris_rewards"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("%s, %s: the error prints %q: %v", environment, tc.name, leak, err)
+				}
+			}
+			if strings.Count(err.Error(), "REWARDS_PRODUCTION_HOSTS") != 1 {
+				t.Errorf("%s, %s: want one hit, got %v", environment, tc.name, err)
+			}
+		}
+	}
+
+	// Production ignores the list for the database as for the upstreams: its own database loads, by either setting.
+	for _, tc := range cases {
+		env := productionHostsEnv("production")
+		apply(env, tc)
+		if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.ProductionHosts != nil {
+			t.Errorf("production, %s: %v, %v; want it to load, the list ignored", tc.name, cfg, err)
+		}
+	}
+
+	// The database is not an upstream: the decode-only loopback rule still allows a remote one (a local run on Stage
+	// data), and only the production-host check refuses a production one.
+	env := decodeOnlyEnv()
+	env["DB_HOST"] = "db.stage.example"
+	env["REWARDS_PRODUCTION_HOSTS"] = "db.prod.example"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("decode-only with a remote database not on the list: %v, want it to load", err)
+	}
+	env["DB_HOST"] = "db.prod.example"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "DB_HOST points at a production host") || strings.Contains(err.Error(), "AUTH_TOKEN_VALIDATOR_ENABLED") {
+		t.Errorf("decode-only on the production database: err = %v, want only the production-host hit", err)
 	}
 }
 

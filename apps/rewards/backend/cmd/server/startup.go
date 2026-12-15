@@ -36,14 +36,14 @@ func warnDecodeOnly(cfg *Config) {
 }
 
 // warnNoProductionHosts says at startup, outside production, that REWARDS_PRODUCTION_HOSTS is unset: nothing then
-// checks that the upstreams are not production's, so a component given a production URL by mistake calls it (and
-// can pay real coins or email real employees). Production ignores the setting, and a list turns the check on, so
+// checks that the upstreams and the database are not production's, so a component given a production URL or database
+// by mistake uses it (and can pay real coins, email real employees or change production's data). Production ignores the setting, and a list turns the check on, so
 // both say nothing. It does not stop startup.
 func warnNoProductionHosts(cfg *Config) {
 	if cfg.Environment == envProduction || len(cfg.ProductionHosts) > 0 {
 		return
 	}
-	slog.Warn("REWARDS_PRODUCTION_HOSTS is not set: the upstreams cannot be checked against production's hosts", "environment", cfg.Environment)
+	slog.Warn("REWARDS_PRODUCTION_HOSTS is not set: the upstreams and the database cannot be checked against production's hosts", "environment", cfg.Environment)
 }
 
 // logSecuritySettings writes one INFO line, security_settings, with the settings that decide who may call the

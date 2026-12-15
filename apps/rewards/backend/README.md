@@ -55,7 +55,7 @@ curl http://localhost:8080/health/dependencies
 `TRANSACTION_SERVICE_BASE_URL=http://127.0.0.1:8081`, `HR_ENTITY_BASE_URL=http://127.0.0.1:8081/graphql`,
 `OAUTH2_TOKEN_URL=http://127.0.0.1:8081/token` (any client id and secret are accepted),
 `AUTH_TOKEN_VALIDATOR_ENABLED=false`, `REWARDS_ENVIRONMENT=local` (no email rule; see "Configuration reference"), `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass) and `REWARDS_TREASURY_WALLET_ADDRESS`, the fakes' treasury wallet (see "The local fakes").
-With `REWARDS_PRODUCTION_HOSTS` unset, startup logs one WARN that the upstreams cannot be checked against production's; locally that is expected.
+With `REWARDS_PRODUCTION_HOSTS` unset, startup logs one WARN that the upstreams and the database cannot be checked against production's; locally that is expected.
 Without the fakes running, `/users/me` reports `hrAvailable: false`, `/wallets` answers 503, and `GET /employees` and an approval answer 503 `hr_unavailable` (an approval reads the employee's HR status first, so without HR nothing is stored).
 A local database migrated before `rw_install` was added to `0001` has no install id, so the server refuses to start
 ("rw_install has no row") and `make migrate` does not run `0001` again: drop and recreate the database, then
@@ -204,7 +204,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | Var | Required | Default | Description |
 |---|---|---|---|
 | `REWARDS_ENVIRONMENT` | Yes | none | The deployment this is: `local`, `dev`, `stage` or `production`, in lower case. Anything else stops startup, naming the values allowed. It decides what startup enforces (see "What each environment enforces" below) and is the first field of `security_settings` |
-| `REWARDS_PRODUCTION_HOSTS` | No (warns) | none | Outside production: production's upstream host names, comma separated, with no scheme, port or path (an IP address is allowed, IPv6 without brackets), for example `transactions.prod.example,hr.prod.example`. Startup stops when the host of `TRANSACTION_SERVICE_BASE_URL`, `HR_ENTITY_BASE_URL`, `OAUTH2_TOKEN_URL`, `HR_ENTITY_TOKEN_URL`, `EMAIL_BASE_URL` or `EVIDENCE_ACCOUNT_URL` is one of them (case-insensitive, exact: a subdomain is not a match), naming the variable but not the URL. A malformed item, or a value with no host in it (`,`), stops startup. Unset outside production: one startup WARN that the upstreams cannot be checked. Ignored in production. `security_settings` logs whether the check is on and how many hosts it has, not the hosts |
+| `REWARDS_PRODUCTION_HOSTS` | No (warns) | none | Outside production: the host names of production's upstreams and database, comma separated, with no scheme, port or path (an IP address is allowed, IPv6 without brackets), for example `transactions.prod.example,hr.prod.example,db.prod.example`. Startup stops when the host of `TRANSACTION_SERVICE_BASE_URL`, `HR_ENTITY_BASE_URL`, `OAUTH2_TOKEN_URL`, `HR_ENTITY_TOKEN_URL`, `EMAIL_BASE_URL`, `EVIDENCE_ACCOUNT_URL` or the database (`DB_HOST`, or the address in `DATABASE_URL`; a Unix socket has none) is one of them (case-insensitive, exact: a subdomain is not a match), naming the variable but not the URL or the DSN. `AUTH_JWKS_ENDPOINT` and `REWARDS_WEB_URL` are not checked: production and Stage may share the identity provider's host. A malformed item, or a value with no host in it (`,`), stops startup. Unset outside production: one startup WARN that the upstreams and the database cannot be checked. Ignored in production. `security_settings` logs whether the check is on and how many hosts it has, not the hosts. The database stays out of the `AUTH_TOKEN_VALIDATOR_ENABLED=false` loopback rule: a local run may use a Stage database |
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` | No | `60s` | HTTP server read timeout |
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
@@ -955,8 +955,9 @@ first deploy, and again for each environment:
 - **Environment marker (each environment).** Set `REWARDS_ENVIRONMENT` to the environment's name (`dev`, `stage` or
   `production`); the service refuses to start without it. Outside production, set `REWARDS_PRODUCTION_HOSTS` to the
   host names of production's upstreams (transaction-service, HR Entity, the token endpoints, the email service and
-  the evidence storage account), so a production URL given to this environment stops startup; check that the
-  `security_settings` line shows `productionHostCheck=true` and the expected `productionHostCount`.
+  the evidence storage account) and of production's database, so a production URL or database given to this
+  environment stops startup; check that the `security_settings` line shows `productionHostCheck=true` and the
+  expected `productionHostCount`.
 - **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
 - **transaction-service audience (each environment, and whenever transaction-service's settings change).** It reads
   `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and checks it only when set. Confirm it is unset, or
