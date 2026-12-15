@@ -337,10 +337,15 @@ func loadConfig(lookup func(string) (string, bool)) (*Config, error) {
 			"EMAIL_BASE_URL":               c.Email.BaseURL,
 			"OAUTH2_TOKEN_URL":             c.OAuth2TokenURL,
 			"HR_ENTITY_TOKEN_URL":          c.HR.TokenURL,
+			"ASSETS_ACCOUNT_URL":           c.Assets.AccountURL,
 		} {
 			if u != "" && !httpsec.IsLoopbackURL(u) {
 				e.errs = append(e.errs, fmt.Errorf("AUTH_TOKEN_VALIDATOR_ENABLED=false is allowed only when every upstream is loopback; %s is not", name))
 			}
+		}
+		// Without an account key, photo storage signs in to Entra ID, which is never loopback.
+		if c.Assets.AccountURL != "" && c.Assets.AccountKey == "" {
+			e.errs = append(e.errs, errors.New("AUTH_TOKEN_VALIDATOR_ENABLED=false is allowed only when every upstream is loopback; photo storage without ASSETS_ACCOUNT_KEY signs in to Entra ID"))
 		}
 	}
 	if len(e.errs) > 0 {
