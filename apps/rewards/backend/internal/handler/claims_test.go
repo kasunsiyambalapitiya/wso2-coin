@@ -104,7 +104,7 @@ type fakeSigner struct {
 	calls []string
 }
 
-func (f *fakeSigner) ReadURL(path, fileName string, ttl time.Duration) *string {
+func (f *fakeSigner) ReadURL(_ context.Context, path, fileName string, ttl time.Duration) *string {
 	f.calls = append(f.calls, fmt.Sprintf("%s|%s|%s", path, fileName, ttl))
 	if f.off {
 		return nil

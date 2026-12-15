@@ -19,9 +19,12 @@ package evidence
 import (
 	"context"
 	"log/slog"
+	pathpkg "path"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
+	"github.com/google/uuid"
 )
 
 const (
@@ -48,12 +51,18 @@ const (
 // bytes were found to be as the response's content type (rsct). Both come from the path's extension, which is
 // the sniffed type, so a file stored before the download name was fixed is covered too. It is nil when evidence
 // storage is off, no key is held that lasts that long, ttl is not positive, or path is not an evidence path.
-func (c *Client) ReadURL(path, fileName string, ttl time.Duration) *string {
+//
+// Each URL it signs is logged once, evidence_url_signed, through ctx, so the line carries the request's
+// correlationID and userID: the file's id, when the URL expires, and, with a delegation key, the URL's own id
+// (scid), which Azure's storage logs record on every read made with it. Who was given a link to which file can be
+// traced to its downloads that way (security review TM-19). A shared-key SAS (the local emulator) cannot carry
+// a scid, so its line has none. The line holds no name and no URL.
+func (c *Client) ReadURL(ctx context.Context, path, fileName string, ttl time.Duration) *string {
 	if c.disabled || ttl <= 0 {
 		return nil
 	}
 	if !ValidPath(path) {
-		slog.Warn("evidence_bad_path") // the path itself is not logged: it is not one of ours
+		slog.WarnContext(ctx, "evidence_bad_path") // the path itself is not logged: it is not one of ours
 		return nil
 	}
 	now := c.clock().UTC().Truncate(time.Second)
@@ -64,7 +73,7 @@ func (c *Client) ReadURL(path, fileName string, ttl time.Duration) *string {
 	if sign == nil || (!until.IsZero() && until.Before(expiry)) {
 		return nil
 	}
-	q, err := sign(sas.BlobSignatureValues{
+	values := sas.BlobSignatureValues{
 		Protocol:           c.protocol,
 		StartTime:          now.Add(-sasLead),
 		ExpiryTime:         expiry,
@@ -73,11 +82,20 @@ func (c *Client) ReadURL(path, fileName string, ttl time.Duration) *string {
 		BlobName:           path,
 		ContentDisposition: contentDisposition(DownloadName(fileName, extOf(path))),
 		ContentType:        contentTypes[extOf(path)],
-	})
+	}
+	if c.fetchKey != nil { // a user delegation SAS; a shared-key one has no scid
+		values.CorrelationID = uuid.NewString()
+	}
+	q, err := sign(values)
 	if err != nil {
-		slog.Error("evidence_sign_failed", "err", err)
+		slog.ErrorContext(ctx, "evidence_sign_failed", "err", err)
 		return nil
 	}
+	attrs := []any{"evidenceId", strings.TrimSuffix(pathpkg.Base(path), pathpkg.Ext(path)), "expiresAt", expiry}
+	if values.CorrelationID != "" {
+		attrs = append(attrs, "scid", values.CorrelationID)
+	}
+	slog.InfoContext(ctx, "evidence_url_signed", attrs...)
 	u := c.accountURL + "/" + c.container + "/" + path + "?" + q.Encode()
 	return &u
 }

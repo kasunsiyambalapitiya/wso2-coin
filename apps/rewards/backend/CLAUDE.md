@@ -72,7 +72,10 @@ user assertion in the request context so slog and the clients never import Gin.
   extension appended unless it already ends with it: a PDF named `claim.hta` downloads as `claim.hta.pdf`; the type
   comes from the path, so stored files are covered) and `rsct` the sniffed type; `Put` stores the same disposition
   and content type, both from the path's extension. `contentTypes` in `evidence/file.go` is the one list of accepted
-  types: `SniffType` reads it, so a new type is added there and nowhere else.
+  types: `SniffType` reads it, so a new type is added there and nowhere else. `ReadURL` takes the request's
+  context and logs each URL it signs (`evidence_url_signed`: the evidence id, the expiry and, with a delegation key,
+  the URL's `scid`, which Azure's storage logs record on each read; security review TM-19), so a download in the
+  storage log traces back to the request (correlationID, userID) that was given the link.
   The claim's `fileName` stays the name as given. Read URLs are signed only by `GET /claims/{claimNo}` and the withdrawal response
   (deliberate: it returns the whole claim), and by the approver detail and decision answers when
   `approvals.MayOpenEvidence` allows it (someone who may decide the claim, while it waits or for 30 days after its

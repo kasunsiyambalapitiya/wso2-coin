@@ -243,7 +243,7 @@ func TestNewRefusesBadSettings(t *testing.T) {
 		}
 		// No key has been fetched yet, so nothing can be signed.
 		assertEq(t, c.Health(), HealthKeyMissing)
-		if c.ReadURL(testPath, "a.pdf", ReadTTL) != nil {
+		if c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL) != nil {
 			t.Errorf("%s: signed without a key", name)
 		}
 	}

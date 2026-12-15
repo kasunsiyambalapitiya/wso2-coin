@@ -402,7 +402,11 @@ the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has 
 `GET /claims/{claimNo}` is the whole `Claim`, each file with a 15-minute read URL (`null` when evidence storage is off
 or has no signing key). A read URL downloads the file, as the type its bytes are: it is saved under its name with that
 type's extension appended unless the name already ends with it (`claim.hta` holding a PDF is saved as `claim.hta.pdf`),
-and served with that content type; read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`. A claim number
+and served with that content type; read URLs come from `GET /claims/{claimNo}` and the withdrawal response; `POST /claims` and lists answer `url: null`.
+Each URL signed is one `evidence_url_signed` INFO line with the request's `correlationID` and `userID`, the evidence id
+and the expiry; in Azure (a user-delegation key) the URL also carries its own id, `scid`, which the line holds and the
+storage account's read logs record, so a download can be traced to the request that was given the link (no file name
+or URL is logged). A claim number
 that is not `RW-` and four or more digits is 400; someone else's claim is 404. Both answer `Cache-Control: no-store`.
 Every `Claim`, a list item included, carries `payment`: `null` unless the claim is `APPROVED`, then `{status, paidAt}` with
 `status` `PENDING` (the coins are on the way) or `PAID` (`paidAt` is when they arrived). A payment that failed is

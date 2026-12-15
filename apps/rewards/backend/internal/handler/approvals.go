@@ -238,17 +238,17 @@ func (h *ApprovalsHandler) Get(c *gin.Context) {
 	case err != nil:
 		writeInternal(c, "approvals: read a claim failed", err)
 	default:
-		writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
+		writeJSON(c, http.StatusOK, h.approvalClaim(c.Request.Context(), claim, u, v))
 	}
 }
 
 // approvalClaim is claim as its approver u (the viewer v) sees it: the claimant's Claim with "you" on the caller's
 // own history lines and its read URLs, which are null unless approvals.MayOpenEvidence lets v open the files now
 // (security review TM-20), who sent it, its version and whether v can decide it now.
-func (h *ApprovalsHandler) approvalClaim(claim *repository.Claim, u *reqctx.User, v approvals.Viewer) approvalClaimJSON {
+func (h *ApprovalsHandler) approvalClaim(ctx context.Context, claim *repository.Claim, u *reqctx.User, v approvals.Viewer) approvalClaimJSON {
 	sign := noReadURL
 	if approvals.MayOpenEvidence(v, claim, h.now()) {
-		sign = h.readURL
+		sign = h.readURL(ctx)
 	}
 	return approvalClaimJSON{
 		claimJSON: claimToJSON(claim, u.Email, sign),
@@ -296,7 +296,7 @@ func (h *ApprovalsHandler) Reject(c *gin.Context) {
 		return
 	}
 	slog.InfoContext(ctx, "claim_rejected", "claimNo", claim.ClaimNo, "activityId", claim.ActivityID)
-	writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
+	writeJSON(c, http.StatusOK, h.approvalClaim(c.Request.Context(), claim, u, v))
 }
 
 // approveJSON is the POST /approvals/claims/{claimNo}/approval body: the claim's version as the approver opened it.
@@ -336,7 +336,7 @@ func (h *ApprovalsHandler) Approve(c *gin.Context) {
 		writeDecisionError(c, err)
 		return
 	}
-	writeJSON(c, http.StatusOK, h.approvalClaim(claim, u, v))
+	writeJSON(c, http.StatusOK, h.approvalClaim(c.Request.Context(), claim, u, v))
 }
 
 // writeDecisionError answers a refused decision (a rejection or an approval) with its status, errorCode
@@ -381,9 +381,10 @@ func alreadyDecidedMessage(d repository.ErrAlreadyDecided) string {
 	return ErrMsgAlreadyRejected
 }
 
-// readURL is the 15-minute read URL of an evidence file (nil when evidence storage is off).
-func (h *ApprovalsHandler) readURL(path, fileName string) *string {
-	return h.urls.ReadURL(path, fileName, evidenceReadTTL)
+// readURL signs 15-minute read URLs of evidence files for the request in ctx, which the log line of each names (nil
+// when evidence storage is off).
+func (h *ApprovalsHandler) readURL(ctx context.Context) func(path, fileName string) *string {
+	return func(path, fileName string) *string { return h.urls.ReadURL(ctx, path, fileName, evidenceReadTTL) }
 }
 
 // noReadURL signs nothing: the files of a claim the caller may not open are listed with a null URL.
