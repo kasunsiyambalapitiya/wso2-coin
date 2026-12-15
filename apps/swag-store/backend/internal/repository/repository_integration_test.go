@@ -330,6 +330,33 @@ func TestAuditEventsWithoutReportsLeaveOutReportRuns(t *testing.T) {
 	}
 }
 
+// An orders CSV export is an admin action with its filters and counts. It holds no shopper's e-mail, so it is not a
+// report run: the audit log lists it to both admin roles.
+func TestOrdersExportIsAudited(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	from, to := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := f.s.RecordOrdersExport(ctx, admin, repository.OrdersExport{Status: "CONFIRMED", OfficeID: f.officeID,
+		SearchQuery: true, From: &from, To: &to, Rows: 3, Total: 3}); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := f.s.AuditEvents(ctx, 1, 0, false)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("audit = %+v, %v", events, err)
+	}
+	e := events[0]
+	if e.Action != "orders_exported" || e.EntityType != repository.OrdersExportEntityType ||
+		e.EntityID != "csv" || e.ActorEmail != admin.Email {
+		t.Fatalf("export row = %+v", e)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(e.Detail, &detail); err != nil || detail["status"] != "CONFIRMED" ||
+		detail["pickupOfficeId"] != f.officeID || detail["searchQuery"] != true || detail["from"] != "2026-11-01T00:00:00Z" ||
+		detail["to"] != "2026-12-01T00:00:00Z" || detail["rows"] != float64(3) || detail["total"] != float64(3) || len(detail) != 7 {
+		t.Fatalf("export detail = %s, %v", e.Detail, err)
+	}
+}
+
 // TopSpenders ranks equal coins by more orders first, then by email, and names each person by their latest order.
 func TestTopSpendersBreaksTiesAndTakesTheLatestName(t *testing.T) {
 	f := newFixture(t, 20)

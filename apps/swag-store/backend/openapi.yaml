@@ -1035,6 +1035,8 @@ paths:
   /admin/orders/search:
     post:
       summary: "Filter orders. With Accept: text/csv, the same rows as CSV (up to 5,000)"
+      description: >-
+        With Accept: text/csv, pagination is ignored and each export is recorded in the admin actions (orders_exported, entity type orders, entity id csv) after the search and before the CSV is sent. The row's detail holds the filters used (status, pickupOfficeId, from and to in UTC, and searchQuery true when a search query was given, never its text), rows (orders in the CSV) and total (orders that matched); it holds no shopper's e-mail, so /admin/audit-events lists it to both admin roles. When the row can't be written the answer is 500 and no CSV is sent.
       requestBody:
         required: true
         content:
@@ -1056,6 +1058,8 @@ paths:
         "401":
           "$ref": "#/components/responses/Error"
         "403":
+          "$ref": "#/components/responses/Error"
+        "500":
           "$ref": "#/components/responses/Error"
   /admin/reports/product-sales:
     post:

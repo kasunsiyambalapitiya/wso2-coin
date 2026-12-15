@@ -24,4 +24,5 @@ Walk this against the diff before every commit and PR. Call out anything that ma
 - [ ] A payment is confirmed only after the reply check.
 - [ ] No email shows a balance or wallet address.
 - [ ] A new admin write has its `swag_admin_actions` row in the same transaction.
+- [ ] A new download of personal data writes its `swag_admin_actions` row before it is sent, and sends nothing if that fails.
 - [ ] A new email is queued in the same transaction as its change, with a dedupe key.
