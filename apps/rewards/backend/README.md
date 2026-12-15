@@ -43,7 +43,7 @@ Requires Go 1.27.4 (the toolchain downloads it), MySQL 8.4 and `openssl` (for th
 ```bash
 cp .env.example .env
 docker run -d --name rewards-mysql -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=hris_rewards \
-  -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 3306:3306 mysql:8.4   # the user and password .env.example uses
+  -e MYSQL_USER=rewards -e MYSQL_PASSWORD=change-me -p 127.0.0.1:3306:3306 mysql:8.4   # the user and password .env.example uses; this machine only
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make migrate
 DATABASE_URL='root:pw@tcp(127.0.0.1:3306)/hris_rewards' make seed   # fills a catalog that never had an item; one with a category or an audit row is left as it is
 make fakes            # in another terminal: fakes on 127.0.0.1:8081
@@ -96,7 +96,10 @@ curl -H "x-jwt-assertion: $JWT" http://localhost:8080/wallets
 curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
 ```
 
-Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream is loopback. To act as another
+Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream and the evidence storage are loopback, and
+the server then listens on `127.0.0.1` only, so a hand-made token works only on your machine. The database may be
+elsewhere, for a run that debugs against Stage data: startup then warns that any token made on this machine can read
+and change that database's data. To act as another
 employee, change `email`; the fakes' special names are listed under "API surface".
 
 ### Postman
@@ -206,7 +209,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
-| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream is loopback |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream and the evidence storage are loopback; the server then listens on `127.0.0.1` only. A remote database is allowed, with a warning |
 | `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Comma list; other domains get 403 `not_wso2` |
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
@@ -253,7 +256,8 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REWARDS_WEB_URL` | With `EMAIL_BASE_URL` | none | One WSO2's address, the base of the links in emails (`https`; loopback `http` is allowed). A link is this value plus a path, so it takes no query or fragment. A value that is not a secure URL, or that carries a query or a fragment, stops startup |
 
 Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is allowed). With
-`AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` included, must be loopback. Startup never calls
+`AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` and `EVIDENCE_ACCOUNT_URL` included, must be
+loopback, and the server listens on `127.0.0.1` only. Startup never calls
 Azure or the email service: an outage or a missing role cannot stop the service from starting.
 
 ## Authentication

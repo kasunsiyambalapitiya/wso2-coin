@@ -29,6 +29,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/middleware"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
 
@@ -676,6 +677,80 @@ func TestValidatorOffRejectsRemoteHRTokenURL(t *testing.T) {
 	_, err := loadConfig(envFunc(env))
 	if err == nil || !strings.Contains(err.Error(), "HR_ENTITY_TOKEN_URL") {
 		t.Fatalf("err = %v, want the remote HR token URL named", err)
+	}
+}
+
+// decodeOnlyEnv is baseEnv with the validator off and every upstream on this machine.
+func decodeOnlyEnv() map[string]string {
+	env := baseEnv()
+	env["AUTH_TOKEN_VALIDATOR_ENABLED"] = "false"
+	env["TRANSACTION_SERVICE_BASE_URL"] = "http://localhost:8081"
+	env["HR_ENTITY_BASE_URL"] = "http://127.0.0.1:8081/graphql"
+	env["OAUTH2_TOKEN_URL"] = "http://localhost:8081/token"
+	return env
+}
+
+// TM-6: with tokens decoded unchecked the server listens on 127.0.0.1 only, and the evidence storage joins the
+// upstreams that must be loopback. The database may be elsewhere (debugging against Stage data); the config says
+// whether it is this machine, for the startup warning. With the validator on it listens everywhere.
+func TestDecodeOnlyListensOnLoopback(t *testing.T) {
+	cfg, err := loadConfig(envFunc(baseEnv()))
+	if err != nil || cfg.ListenHost != "" {
+		t.Fatalf("validator on: ListenHost %q, %v; want every interface", cfg.ListenHost, err)
+	}
+	env := decodeOnlyEnv() // DB_HOST is db.example: a remote database is allowed
+	cfg, err = loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatalf("decode-only with a remote database: %v", err)
+	}
+	if cfg.ListenHost != "127.0.0.1" || cfg.DB.Host != "db.example" || cfg.DB.Loopback {
+		t.Fatalf("decode-only: ListenHost %q, DB %+v; want 127.0.0.1 and a remote db.example", cfg.ListenHost, cfg.DB)
+	}
+	env["EVIDENCE_ACCOUNT_URL"] = "https://acc.blob.core.windows.net"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EVIDENCE_ACCOUNT_URL") {
+		t.Fatalf("decode-only with remote evidence storage: err = %v, want EVIDENCE_ACCOUNT_URL named", err)
+	}
+	env["EVIDENCE_ACCOUNT_URL"] = "http://127.0.0.1:10000/devstoreaccount1"
+	env["EVIDENCE_ACCOUNT_KEY"] = "a2V5"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Fatalf("decode-only with the local emulator: %v", err)
+	}
+	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+		env := decodeOnlyEnv()
+		env["DB_HOST"] = host
+		if cfg, err := loadConfig(envFunc(env)); err != nil || !cfg.DB.Loopback || cfg.DB.Host != host {
+			t.Errorf("DB_HOST %s: DB %+v, %v; want it on this machine", host, cfg.DB, err)
+		}
+	}
+}
+
+// warnDecodeOnly: nothing with the validator on; with it off, one warning that names the loopback listener, and
+// one more naming the database host when the database is not on this machine.
+func TestWarnDecodeOnly(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	lines := func() []string {
+		out := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		buf.Reset()
+		if len(out) == 1 && out[0] == "" {
+			return nil
+		}
+		return out
+	}
+
+	warnDecodeOnly(&Config{Auth: middleware.AuthConfig{ValidatorEnabled: true}, DB: dbSettings{Host: "db.example"}})
+	if got := lines(); got != nil {
+		t.Fatalf("validator on: %q, want nothing", got)
+	}
+	warnDecodeOnly(&Config{DB: dbSettings{Host: "127.0.0.1", Loopback: true}})
+	if got := lines(); len(got) != 1 || !strings.Contains(got[0], "level=WARN") || !strings.Contains(got[0], "127.0.0.1 only") {
+		t.Fatalf("decode-only, local database: %q, want one WARN naming the loopback listener", got)
+	}
+	warnDecodeOnly(&Config{DB: dbSettings{Host: "db.example"}})
+	if got := lines(); len(got) != 2 || !strings.Contains(got[1], "dbHost=db.example") {
+		t.Fatalf("decode-only, remote database: %q, want a second WARN naming the host", got)
 	}
 }
 
