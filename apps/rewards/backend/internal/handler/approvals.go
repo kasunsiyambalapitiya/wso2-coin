@@ -26,6 +26,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/approvals"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
@@ -35,7 +36,8 @@ import (
 
 // Messages and codes of the approver side. The caller's own claim is 403 own_claim; a claim the caller may not see
 // is the ordinary 404, as an unknown one is. The "already decided" messages name who decided when the token gave a
-// name; they are formats for that name.
+// name; they are formats for that name. An approval of a claim whose employee HR no longer lists as Active or Marked
+// leaver rejects it instead (409 claimant_left), and one whose employee HR cannot read is 503 hr_unavailable.
 const (
 	ErrMsgOwnClaim              = "You can't decide your own claim."
 	ErrMsgAlreadyApprovedBy     = "This claim was already approved by %s."
@@ -44,6 +46,8 @@ const (
 	ErrMsgAlreadyRejected       = "This claim was already rejected."
 	ErrMsgClaimWithdrawn        = "The employee withdrew this claim."
 	ErrMsgDecisionStateConflict = "This claim changed since you opened it. Reload it and try again."
+	ErrMsgClaimantLeft          = "This employee has left WSO2, so the claim was rejected and no coins will be paid."
+	ErrMsgApprovalHRUnavailable = "The employee's HR record can't be read right now, so the claim can't be approved. Please try again later."
 	errMsgBadActivityFilter     = "activityId must be an activity id."
 	errMsgBadCategoryFilter     = "categoryId must be a category id."
 	errMsgBadVersion            = "version is required and must be 1 or more."
@@ -51,6 +55,7 @@ const (
 	CodeOwnClaim       = "own_claim"
 	CodeAlreadyDecided = "already_decided"
 	CodeClaimWithdrawn = "claim_withdrawn"
+	CodeClaimantLeft   = "claimant_left"
 )
 
 // ApprovalService is the approver detail and the decisions on a claim (approvals.Service). Detail returns
@@ -60,7 +65,8 @@ const (
 // repository.ErrNotFound for an unknown claim or one the viewer may not decide, and the store's refusals
 // repository.ErrAlreadyDecided, repository.ErrClaimWithdrawn and repository.ErrStateConflict. Approve approves
 // one the same way, without a reason: it returns the claim as it is afterwards, with its payment, PENDING (the retry
-// job pays it after the answer), and the same refusals.
+// job pays it after the answer), and the same refusals, and two of its own from the claimant's HR status, read fresh:
+// approvals.ErrClaimantLeft when it rejected the claim instead, and approvals.ErrHRUnavailable when HR failed.
 type ApprovalService interface {
 	Detail(ctx context.Context, v approvals.Viewer, claimNo string) (*repository.Claim, error)
 	Reject(ctx context.Context, v approvals.Viewer, d repository.Decider, claimNo string, version int, rawReason string) (*repository.Claim, error)
@@ -316,8 +322,10 @@ func (b approveJSON) validate() error {
 // its decision and its payment, which is PENDING: the retry job pays it within a minute, so the request does not
 // wait for transaction-service and the answer is 200 whatever the payout later does). A malformed number, a body
 // without a version of 1 or more and an unknown field (a reason has no place here) are 400 before the service is
-// asked; every other refusal is writeDecisionError's. The decider is the caller, named as the token names them. The
-// service logs the approval, by claim number and activity.
+// asked; every other refusal is writeDecisionError's, among them the claim the service rejected instead because HR no
+// longer lists its employee as Active or Marked leaver (409 claimant_left, the message the approver is shown) and HR
+// down (503 hr_unavailable). The decider is the caller, named as the token names them. The service logs the decision,
+// by claim number and activity.
 func (h *ApprovalsHandler) Approve(c *gin.Context) {
 	claimNo := c.Param("claimNo")
 	if !claims.ParseClaimNo(claimNo) {
@@ -343,7 +351,9 @@ func (h *ApprovalsHandler) Approve(c *gin.Context) {
 // and fixed message: a reason the rule refused is 400 with the rule's own code and message; the caller's own
 // claim is 403 own_claim; a claim they may not decide and an unknown one are the same 404; a claim somebody
 // decided first is 409 already_decided (naming them when the token gave a name), one the employee withdrew 409
-// claim_withdrawn, and one that changed under the approver 409 state_conflict. Anything else is the fixed 500.
+// claim_withdrawn, and one that changed under the approver 409 state_conflict. An approval the service turned into a
+// rejection because the employee has left is 409 claimant_left, and one it could not check because HR failed is 503
+// hr_unavailable (the cause logged through apierror.LogSafe). Anything else is the fixed 500.
 func writeDecisionError(c *gin.Context, err error) {
 	var (
 		rule    *approvals.Error
@@ -354,6 +364,11 @@ func writeDecisionError(c *gin.Context, err error) {
 		writeErrorCode(c, http.StatusBadRequest, rule.Message, rule.Code)
 	case errors.Is(err, approvals.ErrOwnClaim):
 		writeErrorCode(c, http.StatusForbidden, ErrMsgOwnClaim, CodeOwnClaim)
+	case errors.Is(err, approvals.ErrHRUnavailable):
+		slog.ErrorContext(c.Request.Context(), "approvals: HR failed while approving a claim", "err", apierror.LogSafe(err))
+		writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgApprovalHRUnavailable, CodeHRUnavailable)
+	case errors.Is(err, approvals.ErrClaimantLeft):
+		writeErrorCode(c, http.StatusConflict, ErrMsgClaimantLeft, CodeClaimantLeft)
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(c, http.StatusNotFound, ErrMsgNotFound)
 	case errors.As(err, &decided):

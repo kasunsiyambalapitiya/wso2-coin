@@ -28,6 +28,7 @@ import (
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
 )
@@ -78,6 +79,21 @@ func (f *fakeStore) ApproveClaim(_ context.Context, claimID string, version int,
 	return f.approved, f.approveErr
 }
 
+// fakeEmployees answers Refresh with emp, or err, and records the addresses asked.
+type fakeEmployees struct {
+	emp   *hr.Employee
+	err   error
+	asked []string
+}
+
+func (f *fakeEmployees) Refresh(_ context.Context, email string) (*hr.Employee, error) {
+	f.asked = append(f.asked, email)
+	return f.emp, f.err
+}
+
+// activeHR is HR that lists every claimant as Active.
+func activeHR() *fakeEmployees { return &fakeEmployees{emp: &hr.Employee{EmployeeStatus: "Active"}} }
+
 func waitingClaim(kind catalog.Approver, approverEmail string, house *int) *repository.Claim {
 	return &repository.Claim{
 		ClaimNo: "RW-0012", UserEmail: claimant, Status: claims.StatusWaiting,
@@ -112,7 +128,7 @@ func TestDetailRules(t *testing.T) {
 		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
 	} {
 		st := &fakeStore{claim: tc.claim}
-		got, err := NewService(st).Detail(context.Background(), tc.v, "RW-0012")
+		got, err := NewService(st, activeHR()).Detail(context.Background(), tc.v, "RW-0012")
 		if tc.err == nil {
 			if err != nil || got != tc.claim {
 				t.Errorf("%s: Detail = %+v, %v; want the claim", tc.name, got, err)
@@ -130,11 +146,11 @@ func TestDetailRules(t *testing.T) {
 // back for the handler to log, with no claim.
 func TestDetailStoreErrors(t *testing.T) {
 	v := Viewer{Email: "po@example.com", PeopleOps: true}
-	if c, err := NewService(&fakeStore{err: repository.ErrNotFound}).Detail(context.Background(), v, "RW-0999"); !errors.Is(err, repository.ErrNotFound) || c != nil {
+	if c, err := NewService(&fakeStore{err: repository.ErrNotFound}, activeHR()).Detail(context.Background(), v, "RW-0999"); !errors.Is(err, repository.ErrNotFound) || c != nil {
 		t.Errorf("unknown claim: %+v, %v; want ErrNotFound", c, err)
 	}
 	boom := errors.New("connection refused")
-	if c, err := NewService(&fakeStore{err: boom}).Detail(context.Background(), v, "RW-0012"); !errors.Is(err, boom) || c != nil {
+	if c, err := NewService(&fakeStore{err: boom}, activeHR()).Detail(context.Background(), v, "RW-0012"); !errors.Is(err, boom) || c != nil {
 		t.Errorf("store failure: %+v, %v; want %v", c, err, boom)
 	}
 }
@@ -153,7 +169,7 @@ func TestRejectRules(t *testing.T) {
 		{"too long", strings.Repeat("ශ", MaxReasonLength+1), CodeReasonTooLong},
 	} {
 		st := &fakeStore{claim: waitingClaim(catalog.ApproverLead, "lead@example.com", nil)}
-		c, err := NewService(st).Reject(context.Background(), v, nimal, "RW-0012", 1, tc.reason)
+		c, err := NewService(st, activeHR()).Reject(context.Background(), v, nimal, "RW-0012", 1, tc.reason)
 		var rule *Error
 		if !errors.As(err, &rule) || rule.Code != tc.code || c != nil {
 			t.Errorf("%s: Reject = %+v, %v; want a *Error %s", tc.name, c, err, tc.code)
@@ -172,10 +188,13 @@ func TestRejectHandsOverToTheStore(t *testing.T) {
 	claim.ID = "0192f3c4-0000-7000-8000-000000000001"
 	done := &repository.Claim{ClaimNo: "RW-0012", Status: claims.StatusRejected}
 
-	st := &fakeStore{claim: claim, rejected: done}
-	got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 7, "  Not job-related. \n")
+	st, emps := &fakeStore{claim: claim, rejected: done}, activeHR()
+	got, err := NewService(st, emps).Reject(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 7, "  Not job-related. \n")
 	if err != nil || got != done {
 		t.Fatalf("Reject = %+v, %v; want the store's claim", got, err)
+	}
+	if len(emps.asked) != 0 {
+		t.Errorf("a rejection asked HR about %v; only an approval checks the claimant", emps.asked)
 	}
 	want := []rejectCall{{claim.ID, 7, nimal, "Not job-related."}}
 	if !reflect.DeepEqual(st.rejects, want) || !reflect.DeepEqual(st.asked, []string{"RW-0012"}) {
@@ -187,7 +206,7 @@ func TestRejectHandsOverToTheStore(t *testing.T) {
 		repository.ErrStateConflict, repository.ErrNotFound, errors.New("connection refused"),
 	} {
 		st := &fakeStore{claim: claim, rejectErr: refusal}
-		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1, "No."); !errors.Is(err, refusal) || got != nil {
+		if got, err := NewService(st, activeHR()).Reject(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1, "No."); !errors.Is(err, refusal) || got != nil {
 			t.Errorf("a store refusal %v: Reject = %+v, %v", refusal, got, err)
 		}
 	}
@@ -220,7 +239,7 @@ func TestRejectOwnClaim(t *testing.T) {
 		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
 	} {
 		st := &fakeStore{claim: tc.claim, rejected: &repository.Claim{}}
-		got, err := NewService(st).Reject(context.Background(), tc.v, nimal, "RW-0012", 1, "Not job-related.")
+		got, err := NewService(st, activeHR()).Reject(context.Background(), tc.v, nimal, "RW-0012", 1, "Not job-related.")
 		if tc.err == nil {
 			if err != nil || got == nil || len(st.rejects) != 1 {
 				t.Errorf("%s: Reject = %+v, %v with %d rejections; want one", tc.name, got, err, len(st.rejects))
@@ -236,7 +255,7 @@ func TestRejectOwnClaim(t *testing.T) {
 	boom := errors.New("connection refused")
 	for _, e := range []error{repository.ErrNotFound, boom} {
 		st := &fakeStore{err: e}
-		if got, err := NewService(st).Reject(context.Background(), Viewer{Email: "po@example.com", PeopleOps: true}, nimal, "RW-0999", 1, "No."); !errors.Is(err, e) || got != nil || len(st.rejects) != 0 {
+		if got, err := NewService(st, activeHR()).Reject(context.Background(), Viewer{Email: "po@example.com", PeopleOps: true}, nimal, "RW-0999", 1, "No."); !errors.Is(err, e) || got != nil || len(st.rejects) != 0 {
 			t.Errorf("reading the claim failed with %v: Reject = %+v, %v, %d rejections", e, got, err, len(st.rejects))
 		}
 	}
@@ -268,19 +287,22 @@ func approvedFixture() *repository.Claim {
 
 // An approval by someone who may decide the claim hands the store the claim's id, the version the approver saw, the
 // decider and the claim's payout reference, once, and returns the claim as the store left it: APPROVED, with the
-// payment the store wrote, PENDING and not paid. The service has no payer (NewService takes the store alone): the
-// retry job pays the payment, so the request answers at once and no payout error can reach it. One line records the
-// approval, by claim number and activity: no name, address or wallet.
+// payment the store wrote, PENDING and not paid, once HR, asked about the claimant, lists them as Active. The service has
+// no payer (NewService takes the store and HR): the retry job pays the payment, so the request answers at once and no
+// payout error can reach it. One line records the approval, by claim number and activity: no name, address or wallet.
 func TestApproveStoresThePaymentAndPaysNothing(t *testing.T) {
 	logs := captureLogs(t)
 	claim := waitingClaim(catalog.ApproverLead, "lead@example.com", nil)
 	claim.ID = "0192f3c4-0000-7000-8000-000000000001"
 	approved := approvedFixture()
-	st := &fakeStore{claim: claim, approved: approved}
+	st, emps := &fakeStore{claim: claim, approved: approved}, activeHR()
 
-	got, err := NewService(st).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1)
+	got, err := NewService(st, emps).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1)
 	if err != nil || got != approved {
 		t.Fatalf("Approve = %+v, %v; want the store's claim", got, err)
+	}
+	if !reflect.DeepEqual(emps.asked, []string{claimant}) || len(st.rejects) != 0 {
+		t.Errorf("HR was asked about %v and the store rejected %+v; want the claimant asked once and no rejection", emps.asked, st.rejects)
 	}
 	wantCalls := []approveCall{{claim.ID, 1, nimal, "rewards:claim:" + claim.ID}}
 	if !reflect.DeepEqual(st.approves, wantCalls) || !reflect.DeepEqual(st.asked, []string{"RW-0012"}) {
@@ -296,8 +318,8 @@ func TestApproveStoresThePaymentAndPaysNothing(t *testing.T) {
 }
 
 // Who may approve is who may reject (decidable): the caller's own claim is ErrOwnClaim, whatever their roles;
-// a claim they may not decide, one they may only view, and an unknown number are ErrNotFound; the store is not
-// asked to do anything. The store's own refusals (a decision somebody else made, a withdrawal, a stale version, a
+// a claim they may not decide, one they may only view, and an unknown number are ErrNotFound; neither HR nor the
+// store is asked to do anything. The store's own refusals (a decision somebody else made, a withdrawal, a stale version, a
 // failure) come back as they are.
 func TestApproveRules(t *testing.T) {
 	grouped := []int{3}
@@ -322,25 +344,25 @@ func TestApproveRules(t *testing.T) {
 		{"another house's organizer", Viewer{Email: "h4@example.com", Houses: []int{4}, GroupedHouses: []int{3, 4}}, waitingClaim(catalog.ApproverHouseOrPeopleOps, "", intp(3)), repository.ErrNotFound},
 		{"no address", Viewer{}, waitingClaim(catalog.ApproverLead, "lead@example.com", nil), repository.ErrNotFound},
 	} {
-		st := &fakeStore{claim: tc.claim, approved: approvedFixture()}
-		got, err := NewService(st).Approve(context.Background(), tc.v, nimal, "RW-0012", 1)
+		st, emps := &fakeStore{claim: tc.claim, approved: approvedFixture()}, activeHR()
+		got, err := NewService(st, emps).Approve(context.Background(), tc.v, nimal, "RW-0012", 1)
 		if tc.err == nil {
-			if err != nil || got == nil || len(st.approves) != 1 {
-				t.Errorf("%s: Approve = %+v, %v with %d approvals; want one", tc.name, got, err, len(st.approves))
+			if err != nil || got == nil || len(st.approves) != 1 || len(emps.asked) != 1 {
+				t.Errorf("%s: Approve = %+v, %v with %d approvals and %d HR reads; want one of each", tc.name, got, err, len(st.approves), len(emps.asked))
 			}
 			continue
 		}
-		if !errors.Is(err, tc.err) || got != nil || len(st.approves) != 0 {
-			t.Errorf("%s: Approve = %+v, %v with %d approvals; want %v and none", tc.name, got, err, len(st.approves), tc.err)
+		if !errors.Is(err, tc.err) || got != nil || len(st.approves) != 0 || len(st.rejects) != 0 || len(emps.asked) != 0 {
+			t.Errorf("%s: Approve = %+v, %v with %d approvals, %d rejections and %d HR reads; want %v and none", tc.name, got, err, len(st.approves), len(st.rejects), len(emps.asked), tc.err)
 		}
 	}
 
 	// An unknown number and a failure of the read come back as they are.
 	boom := errors.New("connection refused")
 	for _, e := range []error{repository.ErrNotFound, boom} {
-		st := &fakeStore{err: e}
-		if got, err := NewService(st).Approve(context.Background(), Viewer{Email: "po@example.com", PeopleOps: true}, nimal, "RW-0999", 1); !errors.Is(err, e) || got != nil || len(st.approves) != 0 {
-			t.Errorf("reading the claim failed with %v: Approve = %+v, %v, %d approvals", e, got, err, len(st.approves))
+		st, emps := &fakeStore{err: e}, activeHR()
+		if got, err := NewService(st, emps).Approve(context.Background(), Viewer{Email: "po@example.com", PeopleOps: true}, nimal, "RW-0999", 1); !errors.Is(err, e) || got != nil || len(st.approves) != 0 || len(emps.asked) != 0 {
+			t.Errorf("reading the claim failed with %v: Approve = %+v, %v, %d approvals, %d HR reads", e, got, err, len(st.approves), len(emps.asked))
 		}
 	}
 
@@ -351,8 +373,106 @@ func TestApproveRules(t *testing.T) {
 		repository.ErrClaimWithdrawn, repository.ErrStateConflict, repository.ErrNotFound, boom,
 	} {
 		st := &fakeStore{claim: claim, approveErr: refusal}
-		if got, err := NewService(st).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 9); !errors.Is(err, refusal) || got != nil || len(st.approves) != 1 || st.approves[0].version != 9 {
+		if got, err := NewService(st, activeHR()).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 9); !errors.Is(err, refusal) || got != nil || len(st.approves) != 1 || st.approves[0].version != 9 {
 			t.Errorf("a store refusal %v: Approve = %+v, %v", refusal, got, err)
 		}
+	}
+}
+
+// The claimant's HR status, read fresh at the approval, decides it: Active and Marked leaver (in any case, with blanks
+// around it) are approved as usual; any other status, and no HR record at all, rejects the claim instead, as the
+// approver and with ReasonClaimantLeft, at the version the approver saw, writes no payment and returns
+// ErrClaimantLeft. The rejection's log line names the claim and the activity, never the status or an address.
+func TestApproveChecksTheClaimantNow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		emp     *hr.Employee
+		approve bool
+	}{
+		{"active", &hr.Employee{EmployeeStatus: "Active"}, true},
+		{"active, lower case", &hr.Employee{EmployeeStatus: "active"}, true},
+		{"marked leaver", &hr.Employee{EmployeeStatus: "Marked leaver"}, true},
+		{"marked leaver, blanks and capitals", &hr.Employee{EmployeeStatus: "  MARKED Leaver "}, true},
+		{"left", &hr.Employee{EmployeeStatus: "Left"}, false},
+		{"resigned", &hr.Employee{EmployeeStatus: "Resigned"}, false},
+		{"no status", &hr.Employee{}, false},
+		{"no HR record", nil, false},
+	} {
+		logs := captureLogs(t)
+		claim := waitingClaim(catalog.ApproverLead, "lead@example.com", nil)
+		claim.ID, claim.ActivityID = "0192f3c4-0000-7000-8000-000000000001", "external-certification"
+		st := &fakeStore{claim: claim, approved: approvedFixture(), rejected: &repository.Claim{ClaimNo: "RW-0012", Status: claims.StatusRejected}}
+		emps := &fakeEmployees{emp: tc.emp}
+
+		got, err := NewService(st, emps).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 3)
+		if !reflect.DeepEqual(emps.asked, []string{claimant}) {
+			t.Errorf("%s: HR was asked about %v, want the claimant once", tc.name, emps.asked)
+		}
+		if tc.approve {
+			if err != nil || got == nil || len(st.approves) != 1 || len(st.rejects) != 0 {
+				t.Errorf("%s: Approve = %+v, %v with %d approvals and %d rejections; want the approval", tc.name, got, err, len(st.approves), len(st.rejects))
+			}
+			continue
+		}
+		if !errors.Is(err, ErrClaimantLeft) || got != nil || len(st.approves) != 0 {
+			t.Errorf("%s: Approve = %+v, %v with %d approvals; want ErrClaimantLeft and no approval", tc.name, got, err, len(st.approves))
+		}
+		want := []rejectCall{{claim.ID, 3, nimal, ReasonClaimantLeft}}
+		if !reflect.DeepEqual(st.rejects, want) {
+			t.Errorf("%s: the store rejected %+v, want %+v", tc.name, st.rejects, want)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "claim_rejected_claimant_left") || !strings.Contains(out, "RW-0012") || !strings.Contains(out, "external-certification") ||
+			strings.Contains(out, "claim_approved") || strings.Contains(out, "example.com") || strings.Contains(out, "Nimal") {
+			t.Errorf("%s: log = %s", tc.name, out)
+		}
+		if tc.emp != nil && tc.emp.EmployeeStatus != "" && strings.Contains(out, tc.emp.EmployeeStatus) {
+			t.Errorf("%s: the HR status is in the log: %s", tc.name, out)
+		}
+	}
+}
+
+// HR that cannot be read fails the approval closed: ErrHRUnavailable, wrapping the cause, and the store neither
+// approves nor rejects the claim.
+func TestApproveHRDown(t *testing.T) {
+	logs := captureLogs(t)
+	down := errors.New("hr: connection refused")
+	st := &fakeStore{claim: waitingClaim(catalog.ApproverLead, "lead@example.com", nil), approved: approvedFixture(), rejected: &repository.Claim{}}
+	got, err := NewService(st, &fakeEmployees{err: down}).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1)
+	if !errors.Is(err, ErrHRUnavailable) || !errors.Is(err, down) || errors.Is(err, ErrClaimantLeft) || got != nil {
+		t.Fatalf("Approve = %+v, %v; want ErrHRUnavailable wrapping the cause", got, err)
+	}
+	if len(st.approves) != 0 || len(st.rejects) != 0 {
+		t.Errorf("HR was down, yet the store approved %+v and rejected %+v", st.approves, st.rejects)
+	}
+	if out := logs.String(); strings.Contains(out, "claim_approved") || strings.Contains(out, "claim_rejected") {
+		t.Errorf("a decision was logged: %s", out)
+	}
+}
+
+// A claimant who has left, whose claim the store will not reject (somebody decided it first, the employee withdrew
+// it, it changed, it is gone, the database failed), gets the store's refusal as it is: not ErrClaimantLeft, no
+// approval, and no rejection logged.
+func TestApproveClaimantLeftRejectionRefused(t *testing.T) {
+	for _, refusal := range []error{
+		repository.ErrAlreadyDecided{Outcome: "APPROVED", ByName: "Kamal Silva"}, repository.ErrAlreadyDecided{Outcome: "REJECTED"},
+		repository.ErrClaimWithdrawn, repository.ErrStateConflict, repository.ErrNotFound, errors.New("connection refused"),
+	} {
+		logs := captureLogs(t)
+		st := &fakeStore{claim: waitingClaim(catalog.ApproverLead, "lead@example.com", nil), approved: approvedFixture(), rejectErr: refusal}
+		got, err := NewService(st, &fakeEmployees{emp: &hr.Employee{EmployeeStatus: "Left"}}).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 1)
+		if !errors.Is(err, refusal) || errors.Is(err, ErrClaimantLeft) || got != nil || len(st.approves) != 0 || len(st.rejects) != 1 {
+			t.Errorf("a store refusal %v: Approve = %+v, %v with %d approvals and %d rejections", refusal, got, err, len(st.approves), len(st.rejects))
+		}
+		if out := logs.String(); strings.Contains(out, "claim_rejected_claimant_left") {
+			t.Errorf("a store refusal %v: the rejection was logged: %s", refusal, out)
+		}
+	}
+}
+
+// The reason a claimant who left is rejected with is one CheckReason accepts as it stands, as an approver's is.
+func TestReasonClaimantLeftIsAValidReason(t *testing.T) {
+	if got, err := CheckReason(ReasonClaimantLeft); err != nil || got != ReasonClaimantLeft {
+		t.Fatalf("CheckReason(ReasonClaimantLeft) = %q, %v", got, err)
 	}
 }

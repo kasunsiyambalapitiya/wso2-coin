@@ -227,6 +227,60 @@ func TestCacheKeepsNoSuchEmployee(t *testing.T) {
 	}
 }
 
+// Refresh asks HR even while the cache holds a valid answer, and keeps the new one (under the lower-cased email),
+// so a Lookup after it sees what HR says now and asks HR nothing.
+func TestCacheRefreshBypassesAValidEntry(t *testing.T) {
+	f := &countingFetcher{emp: &Employee{EmployeeStatus: "Active"}}
+	cache := NewCache(f, time.Hour)
+	if e, err := cache.Lookup(context.Background(), "you@example.com"); err != nil || e.EmployeeStatus != "Active" {
+		t.Fatalf("lookup = %+v, %v", e, err)
+	}
+	f.emp = &Employee{EmployeeStatus: "Left"}
+	if e, _ := cache.Lookup(context.Background(), "you@example.com"); e.EmployeeStatus != "Active" || f.calls != 1 {
+		t.Fatalf("the cached answer was not used: %+v, %d calls", e, f.calls)
+	}
+
+	e, err := cache.Refresh(context.Background(), " You@Example.com ")
+	if err != nil || e == nil || e.EmployeeStatus != "Left" {
+		t.Fatalf("refresh = %+v, %v; want HR's answer now", e, err)
+	}
+	if f.calls != 2 {
+		t.Fatalf("refresh made %d calls in all, want 2", f.calls)
+	}
+	if e, err := cache.Lookup(context.Background(), "you@example.com"); err != nil || e.EmployeeStatus != "Left" || f.calls != 2 {
+		t.Fatalf("the refreshed answer was not kept: %+v, %v, %d calls", e, err, f.calls)
+	}
+}
+
+// A Refresh whose fetch fails returns the error and keeps nothing: with no entry there is still none, so the next
+// Lookup asks HR, and a valid entry the cache held stays as it was.
+func TestCacheRefreshDoesNotKeepErrors(t *testing.T) {
+	down := errors.New("down")
+	f := &countingFetcher{err: down}
+	cache := NewCache(f, time.Hour)
+	if e, err := cache.Refresh(context.Background(), "you@example.com"); !errors.Is(err, down) || e != nil {
+		t.Fatalf("refresh = %+v, %v; want the fetch error", e, err)
+	}
+	cache.mu.Lock()
+	n := len(cache.entries)
+	cache.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a failed refresh left %d entries", n)
+	}
+	f.err, f.emp = nil, &Employee{EmployeeStatus: "Active"}
+	if e, err := cache.Lookup(context.Background(), "you@example.com"); err != nil || e.EmployeeStatus != "Active" || f.calls != 2 {
+		t.Fatalf("lookup after a failed refresh = %+v, %v, %d calls; want a new fetch", e, err, f.calls)
+	}
+
+	f.err = down
+	if _, err := cache.Refresh(context.Background(), "you@example.com"); !errors.Is(err, down) {
+		t.Fatalf("refresh = %v; want the fetch error", err)
+	}
+	if e, err := cache.Lookup(context.Background(), "you@example.com"); err != nil || e.EmployeeStatus != "Active" || f.calls != 3 {
+		t.Fatalf("a failed refresh changed the valid entry: %+v, %v, %d calls", e, err, f.calls)
+	}
+}
+
 // ctxFetcher holds GetEmployee until release is closed and records the context it ran under.
 type ctxFetcher struct {
 	started chan struct{}
