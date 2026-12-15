@@ -1,6 +1,6 @@
 # Rewards backend — conventions
 
-Go 1.27.4, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infrastructure packages
+Go 1.27.5, Gin, slog, golang-jwt v5 + keyfunc v3, MySQL 8.4 with sqlc. The infrastructure packages
 (`middleware`, `reqctx`, `apierror`, `httpsec`, `migrate`, `testdb`, `dbconn`) are copies of the Swag Store
 backend's (`apps/swag-store/backend`); they live in another module's `internal/`, so they are copied,
 not imported. Fix a bug in both places. The `coins` and `hr` clients are trimmed copies too (Rewards uses
