@@ -92,6 +92,7 @@ case "$DB_TLS" in
     for ca in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
       [ -f "$ca" ] && break
     done
+    [ -f "$ca" ] || die "DB_TLS=true but no CA bundle was found; install the ca-certificates package"
     TLS_ARGS=(--ssl-mode=VERIFY_IDENTITY --ssl-ca="$ca")
     ;;
   preferred)   TLS_ARGS=(--ssl-mode=PREFERRED) ;;

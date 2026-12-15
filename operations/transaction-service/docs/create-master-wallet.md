@@ -98,6 +98,14 @@ When the script reports one of these errors, it has written nothing.
 | `Table '…' doesn't exist` | Check `DB_NAME`. If it is right, apply `resources/schema.sql` first |
 | `Can't connect to MySQL server` | Check `DB_HOST`, `DB_PORT` and network access |
 | `certificate verify failed` | Check `DB_TLS` against the value transaction-service uses |
+| `DB_TLS=true but no CA bundle was found` | Install the `ca-certificates` package, then run it again |
 
 For any other error, or if the connection drops while it runs, check `client_master_wallet` for
 the client ID before you retry.
+
+## For maintainers
+
+`user_wallet` belongs to the WSO2 Wallet app and is defined in
+`apps/wso2-wallet/backend/resources/schema.sql`, not in this service's `resources/schema.sql`.
+The script writes its `wallet_address`, `user_email`, `default_wallet` and `total_balance`
+columns, so a change to those columns there needs the same change here.
