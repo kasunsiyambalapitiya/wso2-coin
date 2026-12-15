@@ -45,6 +45,19 @@ go run ./cmd/server
 | `DB_NAME` | yes | — | Database name |
 | `ENCRYPTION_KEY` | yes | — | AES-256 key, 32 bytes base64 (`openssl rand -base64 32`); must match the wallet backend / migration |
 
+## Create a master wallet
+
+`scripts/create_master_wallet.sh` registers an API client: it creates an empty wallet and the
+client's `client_master_wallet` row. Fill in `DB_*`, `ENCRYPTION_KEY` and `MASTER_WALLET_*` in
+`.env`, then run:
+
+```bash
+./scripts/create_master_wallet.sh
+```
+
+[docs/create-master-wallet.md](docs/create-master-wallet.md) is the step-by-step guide. It also
+covers running the script on its own, without this repository.
+
 ## Endpoints
 
 | Method | Path | Description | Client `sub` |
