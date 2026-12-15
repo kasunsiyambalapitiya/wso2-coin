@@ -350,6 +350,49 @@ func TestRefusedCatalogWriteQueuesNoNotice(t *testing.T) {
 	}
 }
 
+// A write that fails after its notice was queued leaves no notice: the email is rolled back with the edit. The
+// scratch database's claims table is renamed away for the edit, so UpdateActivity fails at IsActivityClaimed, the step
+// after queueCatalogNotice; the coins, the audit row and the notice are all gone, and the same edit goes through once
+// the table is back.
+func TestCatalogNoticeRolledBackWhenALaterStepFails(t *testing.T) {
+	ctx := context.Background()
+	db, s := openNotices(t)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	f := fireMarshal()
+	f.Coins = 50
+	exec("RENAME TABLE rw_claims TO rw_claims_away")
+	if _, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f); err == nil {
+		t.Fatal("the edit went through with the claims table gone")
+	}
+	exec("RENAME TABLE rw_claims_away TO rw_claims")
+	if rows := notices(t, db); len(rows) != 0 {
+		t.Fatalf("a failed edit left %d notices: %+v", len(rows), rows)
+	}
+	var coins, audits int
+	if err := db.QueryRowContext(ctx, "SELECT coins FROM rw_activities WHERE id = 'fire-marshal'").Scan(&coins); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM rw_catalog_audit WHERE entity_type = 'ACTIVITY' AND entity_id = 'fire-marshal'").Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if coins != 5 || audits != 0 {
+		t.Fatalf("after the failed edit: %d coins and %d audit rows, want 5 and 0", coins, audits)
+	}
+	if _, _, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f); err != nil {
+		t.Fatalf("the same edit with the table back: %v", err)
+	}
+	if rows := notices(t, db); len(rows) != 1 || rows[0].Dedupe != "catalog_changed:fire-marshal:1" {
+		t.Fatalf("rows = %+v, want the one notice of the edit that went through", rows)
+	}
+}
+
 // A move, a retire, a restore and a delete of an activity, and every write to a category or a sub-category, queue
 // nothing: none changes what a claim pays or who approves it.
 func TestOtherCatalogWritesQueueNoNotice(t *testing.T) {

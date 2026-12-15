@@ -141,7 +141,7 @@ func TestRenderClaimWaiting(t *testing.T) {
 	if r.Subject != "Rewards claim RW-0012 is waiting for your decision" {
 		t.Errorf("subject = %q", r.Subject)
 	}
-	assertContains(t, r.HTML, `href="`+approverLink+`"`, "Sam Perera", "RW-0012", "External certification",
+	assertContains(t, r.HTML, `href="`+approverLink+`"`, ">Review the claim</a>", "Sam Perera", "RW-0012", "External certification",
 		"150 coins", "2 Nov 2026", "you are the employee&#39;s lead")
 	assertOmits(t, r.HTML, "private-note-text", "evidence.example", "private-file.pdf")
 	if strings.Contains(strings.ToLower(r.HTML), "note") {
@@ -229,7 +229,7 @@ func TestRenderClaimRejected(t *testing.T) {
 	if r.Subject != "Your Rewards claim RW-0012 was rejected" {
 		t.Errorf("subject = %q", r.Subject)
 	}
-	assertContains(t, r.HTML, `href="`+employeeLink+`"`, "Hi Sam,", "RW-0012", "External certification", "150 coins",
+	assertContains(t, r.HTML, `href="`+employeeLink+`"`, ">View your claim</a>", "Hi Sam,", "RW-0012", "External certification", "150 coins",
 		"was rejected by Kim Lee.", "No coins were paid", "The certificate is not in your name.")
 	assertOmits(t, r.HTML, "private-note-text", "0xab", "8F3A")
 	assertOnlyURLs(t, r.HTML, employeeLink)
@@ -259,7 +259,7 @@ func TestRenderClaimPaid(t *testing.T) {
 	if r.Subject != "Your Rewards claim RW-0012 was paid" {
 		t.Errorf("subject = %q", r.Subject)
 	}
-	assertContains(t, r.HTML, `href="`+employeeLink+`"`, "Hi Sam,", "RW-0012", "External certification",
+	assertContains(t, r.HTML, `href="`+employeeLink+`"`, ">View your claim</a>", "Hi Sam,", "RW-0012", "External certification",
 		"10 coins", "to your wallet &#8230;8F3A")
 	assertOmits(t, r.HTML, "0xab", "5f3a8f3a", "private-note-text", "private-reason-text", "rejected")
 	assertOnlyURLs(t, r.HTML, employeeLink)
@@ -279,7 +279,7 @@ func TestRenderPaymentsFailed(t *testing.T) {
 	if r.Subject != "2 Rewards payments have been failing for over a day" {
 		t.Errorf("subject = %q", r.Subject)
 	}
-	assertContains(t, r.HTML, `href="`+paymentsLink+`"`, "2 Rewards payments have been failing for over a day.",
+	assertContains(t, r.HTML, `href="`+paymentsLink+`"`, ">Open the payments page</a>", "2 Rewards payments have been failing for over a day.",
 		"RW-0012", "150 coins", "insufficient funds", "4 Mar 2027 21:30 UTC",
 		"RW-0007", "1 coin<", "wallet not found", "1 Mar 2027 03:05 UTC")
 	if strings.Index(r.HTML, "RW-0012") > strings.Index(r.HTML, "RW-0007") {
