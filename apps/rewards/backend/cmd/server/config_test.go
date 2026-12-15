@@ -553,7 +553,19 @@ func TestConfigDebugRecipientsAreChecked(t *testing.T) {
 			}
 		}
 	}
+	// TM-12: a value with no address in it would turn the redirect off silently, so it stops startup too.
+	for _, empty := range []string{",", " , ,", ",,"} {
+		env := emailEnv()
+		env["EMAIL_DEBUG_RECIPIENTS"] = empty
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EMAIL_DEBUG_RECIPIENTS is set but holds no address") {
+			t.Errorf("%q: err = %v, want it refused as holding no address", empty, err)
+		}
+	}
 	env := emailEnv()
+	env["EMAIL_DEBUG_RECIPIENTS"] = "   " // blank is unset: no redirect
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.EmailDebug != nil {
+		t.Errorf("blank: %v, %v; want no redirect and no error", cfg.EmailDebug, err)
+	}
 	env["EMAIL_DEBUG_RECIPIENTS"] = " Dev@EXAMPLE.com , ,qa@example.com,"
 	if cfg, err := loadConfig(envFunc(env)); err != nil || !reflect.DeepEqual(cfg.EmailDebug, []string{"dev@example.com", "qa@example.com"}) {
 		t.Errorf("good addresses: %+v, %v", cfg, err)

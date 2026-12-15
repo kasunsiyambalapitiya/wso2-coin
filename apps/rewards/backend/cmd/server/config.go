@@ -344,9 +344,15 @@ func badAddress(name string) error {
 
 // addressList checks a comma-separated list of email addresses (EMAIL_DEBUG_RECIPIENTS) and returns them
 // lower-cased, empty items dropped. Each goes through the same rule as the other recipient settings, so a debug
-// address the mail service would refuse stops startup instead of losing every email in a debug run. The error
-// names the variable and the item's position, never the address.
+// address the mail service would refuse stops startup instead of losing every email in a debug run. A value that is
+// set but holds no address at all (",", " , ") also stops startup: it would turn the redirect off silently, and
+// every email would go to its real recipients (security review TM-12). The error names the variable and the item's
+// position, never the address.
 func (e *envReader) addressList(name, value string) []string {
+	if strings.TrimSpace(value) != "" && len(splitComma(value)) == 0 {
+		e.errs = append(e.errs, fmt.Errorf("%s is set but holds no address; unset it to send to the real recipients", name))
+		return nil
+	}
 	var out []string
 	for i, item := range splitComma(value) {
 		addr, ok := mailAddress(item)
