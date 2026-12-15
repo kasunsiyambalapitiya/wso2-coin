@@ -721,3 +721,37 @@ func TestDeleteUnsentEmails(t *testing.T) {
 		t.Fatalf("third batch: %d, %v; want 0", n, err)
 	}
 }
+
+// A due row queued more than 30 days ago is stale: the claim never takes it, so it is never sent, and it stays
+// PENDING with no attempt counted until the retention deletes it (security review TM-11). A row a little younger
+// than that is claimed as usual.
+func TestClaimSkipsStaleEmails(t *testing.T) {
+	db, s := openOutbox(t)
+	ctx := context.Background()
+	queueDue(t, db, s, 3, "s")
+	ids := scalarIDs(t, db)
+	maxAge := time.Now().UTC().Add(-repository.OutboxMaxAge)
+	for i, created := range []time.Time{maxAge.Add(-time.Hour), maxAge.Add(time.Hour), time.Now().UTC()} {
+		if _, err := db.Exec(`UPDATE rw_email_outbox SET created_at = ? WHERE id = ?`, created, ids[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ClaimDueEmails(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int64{ids[1], ids[2]}; !slices.Equal(emailIDs(got), want) {
+		t.Fatalf("claimed %v, want %v: the row older than %v is stale", emailIDs(got), want, repository.OutboxMaxAge)
+	}
+	var attempts int
+	var status string
+	if err := db.QueryRow(`SELECT attempts, status FROM rw_email_outbox WHERE id = ?`, ids[0]).Scan(&attempts, &status); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 || status != "PENDING" {
+		t.Fatalf("stale row: attempts %d, status %s; want 0 and PENDING, untouched", attempts, status)
+	}
+	if again, err := s.ClaimDueEmails(ctx); err != nil || len(again) != 0 {
+		t.Fatalf("second claim = %v, %v; want nothing: the stale row is never taken", emailIDs(again), err)
+	}
+}

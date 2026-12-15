@@ -393,6 +393,12 @@ func TestOutboxRetentionOnMySQL(t *testing.T) {
 		time.Now().UTC().Add(-29*day), time.Now().UTC().Add(time.Hour), recentPending); err != nil { // recent, not due yet
 		t.Fatal(err)
 	}
+	// Due, but queued 31 days ago: stale, so the sender never takes it (security review TM-11).
+	stalePending := queue("stale-pending")
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET created_at = ?, next_attempt_at = '2000-01-01 00:00:00' WHERE id = ?`,
+		time.Now().UTC().Add(-31*day), stalePending); err != nil {
+		t.Fatal(err)
+	}
 	due := queue("due")
 	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00' WHERE id = ?`, due); err != nil { // due whatever the clocks say
 		t.Fatal(err)
@@ -416,29 +422,33 @@ func TestOutboxRetentionOnMySQL(t *testing.T) {
 	}
 	captureLogs(t)
 
-	// The sender job sends the due email and deletes nothing, however old a settled row is.
+	// The sender job sends the due email, not the stale one, and deletes nothing, however old a settled row is.
 	sender := &sentTo{}
 	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(sender.to) != 1 || sender.to[0] != "due@example.com" {
-		t.Fatalf("sent to %v, want only the due email", sender.to)
+		t.Fatalf("sent to %v, want only the due email (never the stale one)", sender.to)
 	}
 	var status string
 	if err := db.QueryRow(`SELECT status FROM rw_email_outbox WHERE id = ?`, due).Scan(&status); err != nil || status != "SENT" {
 		t.Fatalf("the due email is %q, %v; want SENT", status, err)
 	}
-	if want := []int64{oldSent, oldFailed, recentSent, recentFailed, oldPending, recentPending, due}; !slices.Equal(left(), want) {
+	if err := db.QueryRow(`SELECT status FROM rw_email_outbox WHERE id = ?`, stalePending).Scan(&status); err != nil || status != "PENDING" {
+		t.Fatalf("the stale email is %q, %v; want PENDING, untouched", status, err)
+	}
+	if want := []int64{oldSent, oldFailed, recentSent, recentFailed, oldPending, recentPending, stalePending, due}; !slices.Equal(left(), want) {
 		t.Fatalf("after the sender job: rows %v, want all of %v: it deletes nothing", left(), want)
 	}
 
-	// The retention job, through the runner under its own lock, deletes the two old settled rows and the old unsent one.
+	// The retention job, through the runner under its own lock, deletes the two old settled rows and the two old
+	// unsent ones.
 	job := Job{Name: "email_outbox_retention", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
 		return "", OutboxRetention(s, time.Now)(ctx)
 	}}
 	NewRunner(s).tick(ctx, job)
 	if want := []int64{recentSent, recentFailed, recentPending, due}; !slices.Equal(left(), want) {
-		t.Fatalf("rows left %v, want %v: the two old settled rows and the old unsent one are gone", left(), want)
+		t.Fatalf("rows left %v, want %v: the two old settled rows and the two old unsent ones are gone", left(), want)
 	}
 	if st, err := s.GetJobState(ctx, "email_outbox_retention"); err != nil || st.Status != "ok" || st.LastRunAt == nil {
 		t.Fatalf("job state = %+v, %v; want ok with a run time", st, err)

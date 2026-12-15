@@ -68,10 +68,11 @@ func TestOutboxRetentionDeletesRowsAfter30Days(t *testing.T) {
 	if err := OutboxRetention(store, func() time.Time { return now })(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	want := now.Add(-30 * 24 * time.Hour)
+	// Unsent rows go one lease (5 minutes) later than settled ones: past any lease a claim took before they went stale.
+	want, wantUnsent := now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour-5*time.Minute)
 	if !slices.Equal(store.calls, []string{"settled", "unsent"}) || !slices.Equal(store.limit, []int{500, 500}) ||
-		!store.before[0].Equal(want) || !store.before[1].Equal(want) {
-		t.Fatalf("deleted %v before %v, limits %v; want settled then unsent, both before %v, limit 500", store.calls, store.before, store.limit, want)
+		!store.before[0].Equal(want) || !store.before[1].Equal(wantUnsent) {
+		t.Fatalf("deleted %v before %v, limits %v; want settled before %v then unsent before %v, limit 500", store.calls, store.before, store.limit, want, wantUnsent)
 	}
 	got := lines()
 	if pruned := msgs(got, "outbox_pruned"); len(pruned) != 1 || pruned[0]["deleted"] != float64(7) || pruned[0]["level"] != "INFO" || len(pruned[0]) != 4 {

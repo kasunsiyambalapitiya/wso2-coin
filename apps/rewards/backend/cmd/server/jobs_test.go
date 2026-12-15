@@ -218,8 +218,8 @@ func TestBackgroundJobs(t *testing.T) {
 	if want := time.Now().Add(-30 * 24 * time.Hour); stub.prunes != 1 || stub.pruneLimit != 500 || stub.pruneBefore.Sub(want).Abs() > 5*time.Second {
 		t.Fatalf("pruned %d times before %v, limit %d; want once, before about %v, limit 500", stub.prunes, stub.pruneBefore, stub.pruneLimit, want)
 	}
-	if stub.expires != 1 || stub.expireLimit != 500 || !stub.expireBefore.Equal(stub.pruneBefore) {
-		t.Fatalf("expired unsent rows %d times before %v, limit %d; want once, before %v, limit 500", stub.expires, stub.expireBefore, stub.expireLimit, stub.pruneBefore)
+	if want := stub.pruneBefore.Add(-repository.OutboxLease); stub.expires != 1 || stub.expireLimit != 500 || !stub.expireBefore.Equal(want) {
+		t.Fatalf("expired unsent rows %d times before %v, limit %d; want once, before %v (a lease before the settled cutoff), limit 500", stub.expires, stub.expireBefore, stub.expireLimit, want)
 	}
 	if stub.claimed != 0 {
 		t.Fatalf("the retention claimed %d batches of emails, want none", stub.claimed)

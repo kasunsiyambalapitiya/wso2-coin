@@ -97,7 +97,8 @@ type jobDeps struct {
 //   - email_outbox, every 15 seconds, sends the queued emails; it exists only when there is a sender, that is, when
 //     email is configured. While it is not, nothing is queued either, so nothing waits for it.
 //   - email_outbox_retention, hourly with its first run firstCleanup after the start, deletes the rows older than 30
-//     days, SENT and FAILED ones and then PENDING ones (an email not sent in 30 days is dropped unsent). It exists
+//     days, SENT and FAILED ones and then PENDING ones (an email not sent in 30 days is dropped unsent; the sender
+//     stops taking it at 30 days, repository.OutboxMaxAge). It exists
 //     whenever jobs are on, with or without email: rows queued before email was turned off still hold an address and
 //     a name, and the 30 days are a promise about them. It takes its own lock.
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence

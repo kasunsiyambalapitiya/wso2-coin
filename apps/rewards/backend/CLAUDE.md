@@ -233,11 +233,13 @@ user assertion in the request context so slog and the clients never import Gin.
   `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after the job chose it: the job keeps the
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
-  `email_outbox` (`jobs.Outbox`) sends what the outbox holds. `email_outbox_retention` (`jobs.OutboxRetention`)
+  `email_outbox` (`jobs.Outbox`) sends what the outbox holds, except a row queued more than 30 days ago
+  (`repository.OutboxMaxAge`): `ClaimDueEmails` never takes it, so a stale email is never sent, however long jobs or
+  email were off. `email_outbox_retention` (`jobs.OutboxRetention`)
   deletes every row created more than 30 days ago: SENT and FAILED ones (`DeleteSettledEmails`, 500 a run; they hold
-  an address and a name, and the claim's history is the record) and then PENDING ones (`DeleteUnsentEmails`, 500 a run:
-  an email that has not gone out in 30 days is stale and dropped unsent, security review TM-11); the hourly scan needs
-  no index. Their logs carry the outbox id and the template,
+  an address and a name, and the claim's history is the record) and then PENDING ones (`DeleteUnsentEmails`, 500 a run,
+  one `OutboxLease` later so no lease is live: an email that has not gone out in 30 days is stale and dropped unsent,
+  security review TM-11); the hourly scan needs no index. Their logs carry the outbox id and the template,
   or a count (`outbox_sent`, `outbox_send_retry`, `outbox_failed`, `outbox_lease_nearly_over`, `outbox_run_cancelled`,
   `outbox_skipped`, `outbox_pruned`, and the `outbox_expired` WARN for dropped unsent rows), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
   subject or a body.

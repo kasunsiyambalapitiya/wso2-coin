@@ -246,7 +246,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
 | `EVIDENCE_ACCOUNT_KEY` | No | none | Local emulator only; refused with any non-loopback account URL. Required with an `http` account URL |
-| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again, unless they are 30 days old by then: the retention job deletes every row 30 days after it was queued, sent or not. Startup logs that once. It uses the shared OAuth2 app |
+| `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again, unless they are 30 days old by then: the sender never sends an email queued more than 30 days ago, and the retention job deletes every row 30 days after it was queued, sent or not. Startup logs that once. It uses the shared OAuth2 app |
 | `EMAIL_SCOPES` | No | none | Scopes asked for the email service; a comma list |
 | `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email. One plain ASCII address (the rule of the recipient settings: no list, bracket, quote or colon characters); anything else stops startup, naming the variable but not the address. It is sent as written |
 | `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
@@ -728,7 +728,8 @@ row is never changed again. A `claim_waiting` email says the claim waits for a d
 job checks that the claim still does: a row whose claim was withdrawn, rejected or decided in the meantime (an outage
 can last hours) is settled `FAILED` with the reason `skipped: the claim is no longer waiting`, and is not sent.
 The `email_outbox_retention` job deletes the rows created more than 30 days ago (they hold an address and a name),
-`PENDING` ones included, whether email is on or not: an email that has not gone out in 30 days is dropped unsent. No log line holds an address, a subject or a body; the jobs log the
+`PENDING` ones included, whether email is on or not: an email that has not gone out in 30 days is dropped unsent, and
+the sender never sends one that old, even before the retention gets to it. No log line holds an address, a subject or a body; the jobs log the
 outbox id and the template, or a count.
 
 **After a long email outage.** The backoff covers about 15 hours, so an outage longer than that leaves its emails
@@ -813,7 +814,9 @@ transaction-service clients fetch their token the same way, inside their own tim
 Each run deletes up to 500 `SENT` and `FAILED` rows created more than 30 days ago, oldest first, because a row holds
 an address and a name and nothing reads it once the email is settled (the claim's history is the record), and then up
 to 500 `PENDING` rows created more than 30 days ago: an email that has waited that long (queued before email was
-turned off, or while every replica had jobs off) is stale, so it is dropped unsent. It is a job of its own, with its own
+turned off, or while every replica had jobs off) is stale, so it is dropped unsent. The sender already stops taking a
+row once it is 30 days old, so a stale backlog never goes out; unsent rows are deleted 5 minutes (one send lease) after
+that, so none is deleted while a send holds it. It is a job of its own, with its own
 lock, so the 30 days hold whether email is on, off or down. 500 an hour is 12,000 a day, far more than Rewards queues.
 It scans the table once an hour and needs no index for that. Its log lines carry `deleted`, a count, and are written
 only when something was deleted: `outbox_pruned` (INFO) for settled rows and `outbox_expired` (WARN: someone never got
