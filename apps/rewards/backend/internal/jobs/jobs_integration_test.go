@@ -38,6 +38,10 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
 
+// maxWaiting is the waiting cap the claims of these tests are sent under: REWARDS_MAX_WAITING_CLAIMS' default, which no
+// test here comes near.
+const maxWaiting = 20
+
 // memBlobs is a container in memory: path to the time it last changed.
 type memBlobs struct {
 	mu    sync.Mutex
@@ -134,7 +138,7 @@ func TestEvidenceCleanupKeepsToItsOwnDatabase(t *testing.T) {
 			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-			Note: "Did it.", WalletAddress: "0xAbC1",
+			Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, []string{claimed.ID}, nil, 24*time.Hour); err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +217,7 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 		UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-		Note: "Did it.", WalletAddress: "0xAbC1",
+		Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 	}, []string{taken.ID}, []string{"https://example.com/x"}, 24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +320,7 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-			Note: "Did it.", WalletAddress: "0xAbC1",
+			Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, []string{uploadID}, []string{"https://example.com/x"}, 72*time.Hour); err != nil {
 			t.Errorf("the other replica's send: %v", err)
 		}
@@ -542,7 +546,7 @@ func failedClaim(t *testing.T, s *repository.Store, db *sql.DB, code string, sin
 		UserEmail: "sam@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-		Note: "Did it.", WalletAddress: "0xAbC1",
+		Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 	}, nil, nil, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -688,7 +692,7 @@ func TestOutboxJobSkipsTheWaitingEmailOfAWithdrawnClaimOnMySQL(t *testing.T) {
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
-			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
 			t.Fatal(err)
@@ -744,7 +748,7 @@ func TestOutboxJobSkipsTheWaitingEmailOfAnApprovedClaimOnMySQL(t *testing.T) {
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
-			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
 			t.Fatal(err)

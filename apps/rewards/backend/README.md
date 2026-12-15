@@ -243,6 +243,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REWARDS_TREASURY_WALLET_ADDRESS` | Yes | none | The address of the wallet Rewards pays from: its master wallet in transaction-service. A payment goes out only while transaction-service reports this very wallet as Rewards' own (a case-insensitive match, checked at the first payment and every 10 minutes, 30 seconds after a failed check); otherwise it waits and `GET /admin/treasury` shows `pinState` `mismatch` (as does `/health/dependencies`, on the container). Requires transaction-service with transfer references (wso2-coin #56). Startup does not call it. Unset stops startup |
 | `REWARDS_TREASURY_LOW_BALANCE` | No | `1000` | A whole number of coins, 0 or more. The treasury balance under which People Operations is warned that it is low; `0` turns the warning off. A negative or non-numeric value stops startup |
 | `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
+| `REWARDS_MAX_WAITING_CLAIMS` | No | `20` | How many claims one person may have waiting for a decision at once. Every waiting claim emails the approver it names, so the cap keeps one person from filling an inbox. A send by someone who already has this many `WAITING` claims is 409 `waiting_limit_reached` and stores and emails nothing; a withdrawal, a rejection or an approval frees a place. The count is the database's, so it holds across replicas. A whole number of at least 1; anything else (`0` included: there is no "off") stops startup |
 | `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
 | `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
@@ -267,8 +268,8 @@ what you expect shows at once: the listener, the token validator, issuer, audien
 domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
 client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
 last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
-how many debug recipients get every email (0 = none, real recipients), and the claim window. It
-holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
+how many debug recipients get every email (0 = none, real recipients), the claim window and the cap on waiting
+claims (`maxWaitingClaims`). It holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
 in `DATABASE_URL` is a WARN.
 
 ## Authentication
@@ -335,7 +336,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /employees` | Organizer search over active employees (`?q=`, at least 3 characters) | 60 a minute |
 | `POST /evidence` | Uploads one file (`multipart/form-data`, part `file`): 201 `{id, fileName, sizeBytes, contentType}` | 20 a minute |
 | `DELETE /evidence/{id}` | Removes an own upload no claim has taken: 204; 404 if it is not the caller's, was sent or is unknown; 503 `evidence_not_configured` or `evidence_unavailable` if the file cannot be deleted (the row is put back, so it can be retried); 500 on a database error | 20 a minute |
-| `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId` | 10 a minute |
+| `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId`; 409 `waiting_limit_reached` when the caller already has `REWARDS_MAX_WAITING_CLAIMS` claims waiting | 10 a minute |
 | `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | |
 | `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | |
 | `POST /claims/{claimNo}/withdrawal` | Withdraws a waiting claim; answers the whole `Claim` | 10 a minute, shared with `POST /claims` |
@@ -397,7 +398,12 @@ activity, the House for a House activity; HR down is 503 `hr_unavailable`; a Lea
 lead, a lead who is the employee, a lead HR has no record of, or a lead who has left is 409 `no_lead`), the organizer
 directory (and HR again for the organizer: one HR no longer lists as `Active` or `Marked leaver` is 400
 `organizer_not_found`), the caller's own wallets, and stores the claim in one transaction with its yearly-limit
-slot, links, uploads, `SUBMITTED` event and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
+slot, links, uploads, `SUBMITTED` event and hackathon name. A caller who already has `REWARDS_MAX_WAITING_CLAIMS` (20
+by default) claims `WAITING` is refused there with 409 `waiting_limit_reached` ("You have 20 claims waiting for a
+decision. Withdraw one or wait for a decision, then send this claim.", the number being the setting), and nothing is
+stored or emailed. One person's sends take a database lock of their own (a MySQL user lock named by a hash of the
+email, never the address) for the transaction, so parallel sends are counted one after the other and cannot pass
+the cap together; a repeat of a request already stored is still its replay (200). `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
 year (the current UTC year by default).
 `GET /claims?status=&limit=&offset=` lists the caller's claims, newest first, as `{items, total, counts}`: an item is
 the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says

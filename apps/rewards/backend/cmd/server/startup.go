@@ -38,8 +38,9 @@ func warnDecodeOnly(cfg *Config) {
 // logSecuritySettings writes one INFO line, security_settings, with the settings that decide who may call the
 // service and where its data goes, so a value that differs between environments (a debug redirect that is off, a
 // database reached without TLS, another environment's wallet) shows in the log (security review TM-7, TM-12). It
-// holds no secret, no person's address and no wallet address: hosts, ids, group names, counts, and the last four
-// characters of the treasury wallet. It also warns when DB_TLS=false cleared a tls= that DATABASE_URL asked for.
+// holds no secret, no person's address and no wallet address: hosts, ids, group names, counts (the abuse limits
+// among them, such as how many waiting claims one person may have), and the last four characters of the treasury
+// wallet. It also warns when DB_TLS=false cleared a tls= that DATABASE_URL asked for.
 func logSecuritySettings(cfg *Config) {
 	listen := cfg.ListenHost
 	if listen == "" {
@@ -72,6 +73,7 @@ func logSecuritySettings(cfg *Config) {
 		"evidenceContainer", cfg.Evidence.Container,
 		"webHost", hostOf(cfg.WebURL),
 		"claimWindowDays", cfg.ClaimWindowDays,
+		"maxWaitingClaims", cfg.MaxWaitingClaims,
 	}
 	if cfg.HR.ClientID != cfg.TransactionService.ClientID {
 		attrs = append(attrs, "hrClientId", cfg.HR.ClientID)

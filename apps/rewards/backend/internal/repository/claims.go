@@ -18,7 +18,9 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -58,6 +60,17 @@ type ErrEventClaimed struct{ ClaimNo string }
 
 func (e ErrEventClaimed) Error() string {
 	return fmt.Sprintf("You already claimed this hackathon in %s.", e.ClaimNo)
+}
+
+// ErrWaitingLimitReached refuses a send when the claimant already has Max claims WAITING (NewClaim.MaxWaiting,
+// REWARDS_MAX_WAITING_CLAIMS; 409 waiting_limit_reached). Every waiting claim emails the approver it names, so the cap
+// is what keeps one person from filling an approver's inbox (security review). Max is the cap, which the handler's
+// message names; it is a value rather than a plain sentinel for that reason, as ErrEventClaimed carries its claim. Like
+// the other refusals of the send transaction it leaves nothing behind.
+type ErrWaitingLimitReached struct{ Max int }
+
+func (e ErrWaitingLimitReached) Error() string {
+	return fmt.Sprintf("the claimant already has %d waiting claims", e.Max)
 }
 
 // The index names a duplicate-entry error is told apart by (the MySQL message ends "for key 'table.index'").
@@ -102,7 +115,7 @@ type Event struct {
 // and hackathon group at send time; they decide the quota and the name-key steps. EventName and EventKey are
 // set exactly when EventGroup is. Emails are trimmed and lower-cased; the dates are civil dates as midnight UTC.
 // NotifyTo is the address the approver is emailed at ("" for none: nothing is queued, and the send is unaffected);
-// it is not stored on the claim.
+// it is not stored on the claim. MaxWaiting is the waiting cap the send is counted against; it is not stored either.
 type NewClaim struct {
 	UserEmail       string
 	UserID          string
@@ -135,6 +148,12 @@ type NewClaim struct {
 	OrganizerEmail string // "" when none was named
 
 	NotifyTo string
+
+	// MaxWaiting is how many WAITING claims the claimant may have once this one is stored (REWARDS_MAX_WAITING_CLAIMS),
+	// at least 1: a claimant who already has MaxWaiting is refused with ErrWaitingLimitReached. The count is keyed on
+	// UserEmail, the identity the yearly limit is counted by. There is no "no cap" value: below 1 InsertClaim refuses
+	// the claim as a programming error, so a caller that forgets to set it fails loudly instead of lifting the cap.
+	MaxWaiting int
 }
 
 // Claim is a stored claim: the fields of the API's Claim (backend-spec §6.3) and the internal ones a handler
@@ -193,7 +212,8 @@ type Claim struct {
 //     the event-name errors of claims.CheckEventName, ErrEventClaimed in step 7);
 //  2. lock the uploads named in evidenceIDs; each must be the caller's, unattached and younger than orphanTTL,
 //     else ErrEvidenceNotUsable;
-//  3. with a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
+//  3. refuse with ErrWaitingLimitReached when the claimant already has n.MaxWaiting claims WAITING (checkWaiting); with
+//     a yearly limit, take a slot in rw_claim_quota for the year of the date completed, else ErrLimitReached;
 //  4. insert the claim (WAITING) and set its number from its seq; a clash on uq_claims_request is
 //     ErrDuplicateRequest;
 //  5. queue the claim_waiting email to NotifyTo (enqueue: nothing while email is off, and an empty or unusable
@@ -210,14 +230,22 @@ type Claim struct {
 // constraint; any other foreign key violation is an ordinary error. Any refusal rolls everything back, the queued
 // email included, so the uploads stay usable for a corrected send and nobody is emailed about a claim that does not
 // exist. The claim is read back in the same transaction, with its links, files and history.
+//
+// The transaction runs under the claimant's lock (withClaimantLock), so one person's sends are serial: the waiting
+// count of step 3 has no row to lock, as the yearly limit has its quota row, and the lock is what keeps two parallel
+// sends from both counting MaxWaiting-1. ErrClaimantBusy when another send of the same person held it for the whole
+// wait.
 func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links []string, orphanTTL time.Duration) (*Claim, error) {
 	if (n.EventGroup == "") != (n.EventKey == "") {
 		return nil, errors.New("repository: a claim has an event key exactly when its activity has an event group")
 	}
+	if n.MaxWaiting < 1 {
+		return nil, errors.New("repository: a claim needs a waiting cap of at least 1")
+	}
 	year := int16(n.DateCompleted.Year()) // #nosec G115 -- the date checks keep it between the launch and today
 	var out *Claim
 	var skipped string // the problem with the approver's address, when the email was skipped
-	err := s.inTx(ctx, func(q *store.Queries) error {
+	send := func(q *store.Queries) error {
 		skipped = "" // a deadlock retry starts again
 		now := s.now().UTC()
 		n := n // a deadlock retry starts from the claim as it was handed in, not as the last try adjusted it
@@ -226,6 +254,9 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 			return err
 		}
 		if err := lockUploads(ctx, q, n.UserEmail, evidenceIDs, now.Add(-orphanTTL)); err != nil {
+			return err
+		}
+		if err := checkWaiting(ctx, q, n.UserEmail, n.MaxWaiting); err != nil {
 			return err
 		}
 		if n.MaxPerYear != nil {
@@ -272,7 +303,8 @@ func (s *Store) InsertClaim(ctx context.Context, n NewClaim, evidenceIDs, links 
 		}
 		out, err = readClaim(ctx, q, id)
 		return err
-	})
+	}
+	err := s.withClaimantLock(ctx, n.UserEmail, func(conn *sql.Conn) error { return s.inTxOn(ctx, conn, send) })
 	if activityGone(err) {
 		// The activity was deleted after lockActivity found it: not possible while its shared lock is held, so this
 		// is the last guard. The foreign key fires in the quota upsert for a limited activity and in the claim insert
@@ -447,6 +479,61 @@ func takeSlot(ctx context.Context, q *store.Queries, email, activityID string, y
 		return ErrLimitReached
 	}
 	return nil
+}
+
+// checkWaiting refuses the send with ErrWaitingLimitReached when email already has max claims WAITING; a claimant
+// with max-1 waiting sends one more. It is keyed on the email the yearly limit is counted by, and counts WAITING claims
+// only: a decided or withdrawn claim no longer emails anyone. The count is a plain read, which is enough because it
+// runs under the claimant's lock (withClaimantLock): every send of this person that could add a waiting claim holds
+// that lock until its transaction is over, so the read, a fresh snapshot under READ COMMITTED, sees each of them
+// committed or rolled back. A withdrawal or a decision can only lower the count, so it takes no lock.
+func checkWaiting(ctx context.Context, q *store.Queries, email string, max int) error {
+	waiting, err := q.CountWaitingClaims(ctx, email)
+	if err != nil {
+		return err
+	}
+	if waiting >= int64(max) {
+		return ErrWaitingLimitReached{Max: max}
+	}
+	return nil
+}
+
+// claimantLockPrefix starts the suffix of a claimant's lock (userLock): claimant: and the first 24 hex characters of
+// SHA-256 of the claimant's email, 33 characters of the 39 a suffix may have. The address is hashed so that it is not
+// in the lock's name, which MySQL lists in performance_schema; two addresses that shared a lock would only make their
+// sends wait for each other.
+const claimantLockPrefix = "claimant:"
+
+// claimantWait is how many seconds a send waits for its claimant's lock (Store.claimantWait starts as this). A send
+// holds it for one short transaction, so a wait this long means something is stuck; it is well inside the server's
+// 60 s write timeout.
+const claimantWait = 10
+
+// ErrClaimantBusy: another send of the same claimant held the claimant's lock for the whole wait (claimantWait seconds).
+// Nothing was written. It is not one of the send's refusals: the handler answers it as an internal error.
+var ErrClaimantBusy = errors.New("another send of the same claimant holds the claimant lock")
+
+// claimantLockSuffix is the suffix of email's lock name.
+func claimantLockSuffix(email string) string {
+	sum := sha256.Sum256([]byte(email))
+	return claimantLockPrefix + hex.EncodeToString(sum[:])[:24]
+}
+
+// withClaimantLock runs fn on a connection that holds email's claimant lock, and lets the lock go when fn returns, so
+// the sends of one person are serial (the waiting cap, checkWaiting). The catalog's category lock is the other user
+// lock; a send never waits for it while it holds this one, nor the reverse, so the two cannot wait for each other.
+func (s *Store) withClaimantLock(ctx context.Context, email string, fn func(conn *sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	release, err := userLock(ctx, conn, claimantLockSuffix(email), s.claimantWait, ErrClaimantBusy)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return fn(conn)
 }
 
 // claimEventKey inserts the claim's hackathon name key. When the name is taken it reads the holder's number

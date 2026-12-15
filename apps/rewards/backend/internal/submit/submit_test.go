@@ -204,7 +204,7 @@ func newWorld() *world {
 	}
 	w.svc = New(Deps{
 		Activities: w.activities, Employees: w.employees, Directory: w.directory, Wallets: w.wallets, Claims: w.claims,
-		OrphanTTL: 24 * time.Hour,
+		OrphanTTL: 24 * time.Hour, MaxWaiting: 20,
 	}, launch, 0, func() time.Time { return now })
 	return w
 }
@@ -644,6 +644,7 @@ func TestSubmitBuildsTheClaim(t *testing.T) {
 		SubcategoryName: "Certifications", Coins: 10,
 		Approver:      catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com", Name: "Nimal Perera"},
 		DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Passed the exam.", WalletAddress: myWallet,
+		MaxWaiting: 20, // Deps.MaxWaiting, REWARDS_MAX_WAITING_CLAIMS: the store counts the send against it
 	}
 	if !reflect.DeepEqual(call.claim, want) {
 		t.Fatalf("claim =\n%+v\nwant\n%+v", call.claim, want)
@@ -698,7 +699,7 @@ func TestSubmitReplay(t *testing.T) {
 
 	// An activity retired or changed after the winner's send committed is the same: the winner's claim exists (a change
 	// of the hackathon switch makes an event-name rule refuse the repeat).
-	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached,
+	for _, lost := range []error{repository.ErrDuplicateRequest, repository.ErrLimitReached, repository.ErrWaitingLimitReached{Max: 20},
 		repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
 		repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
 		w := newWorld()
@@ -710,8 +711,8 @@ func TestSubmitReplay(t *testing.T) {
 	}
 
 	// The same refusals for a request nobody else sent are the refusal itself.
-	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrEvidenceNotUsable, repository.ErrEventClaimed{ClaimNo: "RW-0009"},
-		repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
+	for _, refusal := range []error{repository.ErrLimitReached, repository.ErrWaitingLimitReached{Max: 20}, repository.ErrEvidenceNotUsable,
+		repository.ErrEventClaimed{ClaimNo: "RW-0009"}, repository.ErrActivityInactive, &claims.Error{Code: claims.CodeEventNameRequired, Message: "Enter the hackathon's name."}} {
 		w := newWorld()
 		w.claims.insertErr = refusal
 		_, _, err := w.svc.Submit(context.Background(), you, request("fire-marshal"))
@@ -747,11 +748,16 @@ func TestSubmitLogs(t *testing.T) {
 	w = newWorld()
 	w.claims.insertErr = repository.ErrLimitReached
 	_, _, _ = w.svc.Submit(context.Background(), you, request("fire-marshal"))
+	w = newWorld()
+	w.claims.insertErr = repository.ErrWaitingLimitReached{Max: 20}
+	_, _, _ = w.svc.Submit(context.Background(), you, request("green-office-lead"))
 
 	out := buf.String()
 	for _, want := range []string{"msg=claim_submitted claimNo=RW-0012 activityId=external-certification coins=10",
 		"msg=claim_replayed claimNo=RW-0012 activityId=external-certification coins=10",
-		"msg=limit_reached activityId=fire-marshal"} {
+		"msg=limit_reached activityId=fire-marshal",
+		// The waiting cap is logged like the yearly limit: INFO, the activity only (no person, no count).
+		"level=INFO msg=waiting_limit_reached activityId=green-office-lead\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}

@@ -132,7 +132,7 @@ func run() error {
 	guard := handler.NewAccessGuard(cfg.Access)
 	sender := submit.New(submit.Deps{
 		Activities: repo, Employees: employees, Directory: directory, Wallets: coinsClient, Claims: repo,
-		Recipients: newRecipients(cfg, guard), OrphanTTL: cfg.Evidence.OrphanTTL,
+		Recipients: newRecipients(cfg, guard), OrphanTTL: cfg.Evidence.OrphanTTL, MaxWaiting: cfg.MaxWaitingClaims,
 	}, cfg.LaunchDate, cfg.ClaimWindowDays, time.Now)
 	a := &app{
 		health: handler.NewHealthHandler([]handler.Probe{

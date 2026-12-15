@@ -103,6 +103,10 @@ type Config struct {
 	LaunchDate time.Time
 	// ClaimWindowDays is how many days back a claim may name; 0 means no limit.
 	ClaimWindowDays int
+	// MaxWaitingClaims is how many claims one person may have WAITING at once (REWARDS_MAX_WAITING_CLAIMS, at least
+	// 1): a send past it is refused with 409 waiting_limit_reached. Every waiting claim emails the approver it names,
+	// so without a cap one person could fill an approver's inbox (security review).
+	MaxWaitingClaims int
 
 	Evidence EvidenceConfig
 
@@ -433,6 +437,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 
 	c.LaunchDate = e.date("REWARDS_LAUNCH_DATE")
 	c.ClaimWindowDays = e.count("REWARDS_CLAIM_WINDOW_DAYS", 0, 0)
+	c.MaxWaitingClaims = e.count("REWARDS_MAX_WAITING_CLAIMS", 20, 1)
 
 	c.Evidence = EvidenceConfig{
 		AccountURL:     e.str("EVIDENCE_ACCOUNT_URL"),

@@ -130,7 +130,15 @@ user assertion in the request context so slog and the clients never import Gin.
   `NewClaim.EventNameAsSent`, the name the request carried (`event_name_required` for a group switched on with no name,
   `event_name_not_allowed` for a group switched off with one, `ErrEventClaimed` for a name that is held). A name, coins,
   hint or approver change is not applied (the claim keeps its snapshot). `submit.afterRefusal` replays a claim this
-  request already stored before it reports any of these. The yearly limit added to an activity, or the hackathon switch
+  request already stored before it reports any of these. The waiting cap (`REWARDS_MAX_WAITING_CLAIMS`,
+  `NewClaim.MaxWaiting`, at least 1: below 1 `InsertClaim` refuses the claim, there is no "off") is `checkWaiting`, a
+  plain count of the claimant's WAITING claims before `takeSlot`, `ErrWaitingLimitReached` (409 `waiting_limit_reached`).
+  The count holds only because `InsertClaim` runs under the claimant's MySQL user lock (`withClaimantLock`:
+  `rewards:<16 hex of SHA2(DATABASE())>:claimant:<24 hex of SHA-256 of the email>`, no address in the name; 10 s, then
+  `ErrClaimantBusy`, a 500), so one person's sends are serial: the cap has no row to lock as the yearly limit has, a count
+  without the lock lets two parallel sends both pass, and a locking count after the insert deadlocks under parallel
+  sends. Never write a claim outside that lock. `afterRefusal` replays for `ErrWaitingLimitReached` too, since a parallel
+  copy of the request counts the claim it stored. The yearly limit added to an activity, or the hackathon switch
   turned on, counts claims from that day on: claims already sent that year are not counted (decided: not backfilled, not
   refused). The foreign-key answer is told by the
   foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
