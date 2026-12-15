@@ -715,11 +715,11 @@ func TestOrderSearchCSVEscapesFormulas(t *testing.T) {
 // and the counts but no shopper's e-mail or name: the search query only as used. A JSON search is not recorded.
 func TestOrderSearchCSVExportIsAudited(t *testing.T) {
 	f := &fakeAdminOrders{total: 7000, list: []repository.Order{
-		{OrderNo: "SS-10001", Status: orders.Confirmed, UserEmail: "you@wso2.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)},
-		{OrderNo: "SS-10002", Status: orders.Confirmed, UserEmail: "you@wso2.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)},
+		{OrderNo: "SS-10001", Status: orders.Confirmed, UserEmail: "you@example.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)},
+		{OrderNo: "SS-10002", Status: orders.Confirmed, UserEmail: "you@example.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)},
 	}}
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/orders/search", NewAdminOrdersHandler(f).Search)
-	body := `{"filters":{"status":"CONFIRMED","pickupOfficeId":"` + strings.ToUpper(pid) + `","searchQuery":" you@wso2.com ",` +
+	body := `{"filters":{"status":"CONFIRMED","pickupOfficeId":"` + strings.ToUpper(pid) + `","searchQuery":" you@example.com ",` +
 		`"from":"2026-11-01T05:30:00+05:30","to":"2026-11-30"},"pagination":{"limit":10,"offset":40}}`
 	rec := do(r, http.MethodPost, "/admin/orders/search", body, "Accept", "text/csv")
 	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") || !strings.Contains(rec.Body.String(), "SS-10002") {
@@ -760,14 +760,14 @@ func TestOrderSearchCSVExportIsAudited(t *testing.T) {
 // rows or the store's error.
 func TestOrderSearchCSVFailsClosedWhenTheAuditRowFails(t *testing.T) {
 	f := &fakeAdminOrders{auditErr: errors.New("db down: secret detail"), list: []repository.Order{
-		{OrderNo: "SS-10001", Status: orders.Confirmed, UserEmail: "you@wso2.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)}}}
+		{OrderNo: "SS-10001", Status: orders.Confirmed, UserEmail: "you@example.com", UserName: "You", PlacedAt: time.Unix(1_800_000_000, 0)}}}
 	r := testRouter(opsAdmin, http.MethodPost, "/admin/orders/search", NewAdminOrdersHandler(f).Search)
 	rec := do(r, http.MethodPost, "/admin/orders/search", `{"filters":{"status":"CONFIRMED"}}`, "Accept", "text/csv")
 	if rec.Code != http.StatusInternalServerError || strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") ||
 		rec.Header().Get("Content-Disposition") != "" {
 		t.Fatalf("= %d %v; want 500 and no CSV", rec.Code, rec.Header())
 	}
-	for _, leak := range []string{"secret", "SS-10001", "you@wso2.com"} {
+	for _, leak := range []string{"secret", "SS-10001", "you@example.com"} {
 		if strings.Contains(rec.Body.String(), leak) {
 			t.Fatalf("body = %s; holds %q", rec.Body, leak)
 		}
