@@ -784,8 +784,9 @@ func TestApproveSucceeds(t *testing.T) {
 }
 
 // Every refusal of an approval, with the status, errorCode and message of a rejection's: the same function maps
-// both, and two that only an approval has: the claim the service rejected instead because its employee has left (409
-// claimant_left, the message the approver is shown) and HR down (503 hr_unavailable). The messages are the handler's
+// both, and three that only an approval has: the claim the service rejected instead because its employee has left
+// (409 claimant_left, the message the approver is shown), the approval refused because HR has no record of the
+// employee (409 claimant_not_found) and HR down (503 hr_unavailable). The messages are the handler's
 // fixed ones; the answer never carries an address, and the log holds the error number of a database failure and the
 // status of HR's, no address and no claim_approved line (the service logs that, once the approval is stored).
 func TestApproveMapping(t *testing.T) {
@@ -811,6 +812,7 @@ func TestApproveMapping(t *testing.T) {
 		"state conflict":     {repository.ErrStateConflict, 409, "state_conflict", "This claim changed since you opened it. Reload it and try again."},
 		"claimant left":      {approvals.ErrClaimantLeft, 409, "claimant_left", "This employee has left WSO2, so the claim was rejected and no coins will be paid."},
 		"left, wrapped":      {fmt.Errorf("approve: %w", approvals.ErrClaimantLeft), 409, "claimant_left", "This employee has left WSO2, so the claim was rejected and no coins will be paid."},
+		"no HR record":       {approvals.ErrClaimantNotFound, 409, "claimant_not_found", "HR has no record of this employee, so the claim can't be approved now. It is still waiting; check with People Operations."},
 		"HR down":            {hrDown, 503, "hr_unavailable", "The employee's HR record can't be read right now, so the claim can't be approved. Please try again later."},
 		"database":           {fmt.Errorf("insert: %w", dup), 500, "", ErrMsgInternal},
 	} {

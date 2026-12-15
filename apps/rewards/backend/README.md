@@ -344,7 +344,7 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
 | `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs (only while it waits or for 30 days after its decision, never for a withdrawn claim, and only for a caller who may decide it); 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
-| `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict`; 409 `claimant_left` (HR no longer lists the employee as `Active` or `Marked leaver`, so the claim was rejected instead); 503 `hr_unavailable` | 60 a minute (`admin`) |
+| `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict`; 409 `claimant_left` (HR no longer lists the employee as `Active` or `Marked leaver`, so the claim was rejected instead); 409 `claimant_not_found` (HR has no record of the employee; nothing written, the claim stays waiting); 503 `hr_unavailable` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
 | `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
 | `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption, icon?}` (`icon` left out or `null`: none): 201 `AdminCategory`; 400 `name_required`, `name_too_long`, `caption_too_long` or `icon_invalid` | 60 a minute (`admin`) |
@@ -458,7 +458,10 @@ with `decision` and `canDecide: false`. The decision is final.
 reason; an unknown field is 400) and is rate limited in the same `admin` bucket. Before it writes anything it reads the
 employee's HR status from HR, never from the `HR_CACHE_TTL` cache (`hr.Cache.Refresh`, which keeps the answer for later
 reads; security review TM-15), because the coins go to the employee's wallet. HR down is 503 `hr_unavailable` and nothing
-is stored: an approval fails closed. A status other than `Active` or `Marked leaver`, or no HR record, rejects the claim
+is stored: an approval fails closed. No HR record is 409 `claimant_not_found` ("HR has no record of this employee, so the
+claim can't be approved now. It is still waiting; check with People Operations.") and nothing is stored either, because no
+record is not proof that the employee left (an email or alias change, a gap in HR); the service logs
+`claim_approval_refused_no_hr_record`. A status other than `Active` or `Marked leaver` rejects the claim
 instead, as the caller, with the reason "The employee has left WSO2, so this claim can't be paid." (the same `RejectClaim`
 as a rejection: the slot and the hackathon name are given back and the `claim_rejected` email is queued), writes no
 payment and answers 409 `claimant_left` ("This employee has left WSO2, so the claim was rejected and no coins will be

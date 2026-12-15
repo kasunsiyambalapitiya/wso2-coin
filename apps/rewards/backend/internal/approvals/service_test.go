@@ -380,8 +380,8 @@ func TestApproveRules(t *testing.T) {
 }
 
 // The claimant's HR status, read fresh at the approval, decides it: Active and Marked leaver (in any case, with blanks
-// around it) are approved as usual; any other status, and no HR record at all, rejects the claim instead, as the
-// approver and with ReasonClaimantLeft, at the version the approver saw, writes no payment and returns
+// around it) are approved as usual; any other status rejects the claim instead, as the approver and with
+// ReasonClaimantLeft, at the version the approver saw, writes no payment and returns
 // ErrClaimantLeft. The rejection's log line names the claim and the activity, never the status or an address.
 func TestApproveChecksTheClaimantNow(t *testing.T) {
 	for _, tc := range []struct {
@@ -396,7 +396,6 @@ func TestApproveChecksTheClaimantNow(t *testing.T) {
 		{"left", &hr.Employee{EmployeeStatus: "Left"}, false},
 		{"resigned", &hr.Employee{EmployeeStatus: "Resigned"}, false},
 		{"no status", &hr.Employee{}, false},
-		{"no HR record", nil, false},
 	} {
 		logs := captureLogs(t)
 		claim := waitingClaim(catalog.ApproverLead, "lead@example.com", nil)
@@ -429,6 +428,32 @@ func TestApproveChecksTheClaimantNow(t *testing.T) {
 		if tc.emp != nil && tc.emp.EmployeeStatus != "" && strings.Contains(out, tc.emp.EmployeeStatus) {
 			t.Errorf("%s: the HR status is in the log: %s", tc.name, out)
 		}
+	}
+}
+
+// No HR record is not proof that the claimant left (an email or alias change, a gap in HR), so it never rejects the
+// claim: Approve returns ErrClaimantNotFound, the store neither approves nor rejects, and the claim stays waiting.
+// The log line names the claim and the activity, never an address.
+func TestApproveNoHRRecordLeavesTheClaimWaiting(t *testing.T) {
+	logs := captureLogs(t)
+	claim := waitingClaim(catalog.ApproverLead, "lead@example.com", nil)
+	claim.ActivityID = "external-certification"
+	st := &fakeStore{claim: claim, approved: approvedFixture(), rejected: &repository.Claim{}}
+	emps := &fakeEmployees{}
+	got, err := NewService(st, emps).Approve(context.Background(), Viewer{Email: "lead@example.com"}, nimal, "RW-0012", 3)
+	if !errors.Is(err, ErrClaimantNotFound) || errors.Is(err, ErrClaimantLeft) || got != nil {
+		t.Fatalf("Approve = %+v, %v; want ErrClaimantNotFound", got, err)
+	}
+	if !reflect.DeepEqual(emps.asked, []string{claimant}) {
+		t.Errorf("HR was asked about %v, want the claimant once", emps.asked)
+	}
+	if len(st.approves) != 0 || len(st.rejects) != 0 {
+		t.Errorf("no HR record, yet the store approved %+v and rejected %+v", st.approves, st.rejects)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "claim_approval_refused_no_hr_record") || !strings.Contains(out, "RW-0012") || !strings.Contains(out, "external-certification") ||
+		strings.Contains(out, "claim_approved") || strings.Contains(out, "claim_rejected") || strings.Contains(out, "example.com") {
+		t.Errorf("log = %s", out)
 	}
 }
 
