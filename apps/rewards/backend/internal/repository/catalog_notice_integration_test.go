@@ -33,7 +33,7 @@ import (
 )
 
 // People Operations is emailed (catalog_changed) when a Catalog Manager creates an activity or changes its coins, its
-// yearly limit or its approver: a security review asked for a check on those writes by someone who is not a Catalog
+// yearly limit, its hackathon switch or its approver: a security review asked for a check on those writes by someone who is not a Catalog
 // Manager. The email is queued in the write's own transaction, like the claim emails, so it exists exactly when the
 // write committed.
 
@@ -159,8 +159,8 @@ func TestActivityEditOfCoinsQueuesOneNotice(t *testing.T) {
 	}
 }
 
-// An edit that leaves the coins, the yearly limit and the approver as they are queues nothing, whatever else it
-// changes (the name, the hint, the limit wording, the hackathon switch): each is a real change, audited and at a new
+// An edit that leaves the coins, the yearly limit, the hackathon switch and the approver as they are queues nothing,
+// whatever else it changes (the name, the hint, the limit wording): each is a real change, audited and at a new
 // version. A save that changes nothing at all queues nothing either.
 func TestActivityEditWithoutTermsQueuesNothing(t *testing.T) {
 	ctx := context.Background()
@@ -170,7 +170,6 @@ func TestActivityEditWithoutTermsQueuesNothing(t *testing.T) {
 		func(f *catalog.ActivityFields) { f.Name = "Fire Marshal (the whole year)" },
 		func(f *catalog.ActivityFields) { f.Hint = "Ask your floor lead" },
 		func(f *catalog.ActivityFields) { f.LimitText = "Once a year" },
-		func(f *catalog.ActivityFields) { f.Hackathon = true },
 	}
 	f := fireMarshal()
 	for i, edit := range edits {
@@ -192,8 +191,49 @@ func TestActivityEditWithoutTermsQueuesNothing(t *testing.T) {
 	}
 }
 
-// A new activity always queues one catalog_changed email: it sets coins, a yearly limit and an approver for the first
-// time. The payload has no terms before, and names the actor by email when the token gave no name (the email as the
+// Switching only the hackathon switch queues exactly one catalog_changed email: it puts the activity under the
+// once-per-hackathon rule, so it changes what can be claimed as a yearly limit does. Switching it back queues a second
+// one, and an edit of the name alone after that still queues none.
+func TestActivityHackathonSwitchQueuesOneNotice(t *testing.T) {
+	ctx := context.Background()
+	db, s := openNotices(t)
+
+	f := fireMarshal()
+	f.Hackathon = true
+	if a, changed, err := s.UpdateActivity(ctx, ada, "fire-marshal", 0, f); err != nil || !changed || a.Version != 1 || !a.Fields.Hackathon {
+		t.Fatalf("hackathon on = %+v, changed %v, %v; want version 1, hackathon on", a, changed, err)
+	}
+	rows := notices(t, db)
+	if len(rows) != 1 || rows[0].To != peopleOpsList || rows[0].Dedupe != "catalog_changed:fire-marshal:1" {
+		t.Fatalf("rows = %+v, want one notice to %s keyed catalog_changed:fire-marshal:1", rows, peopleOpsList)
+	}
+	got := noticeOf(t, rows[0])
+	wantBefore := &notifications.ActivityTerms{Coins: 5, MaxPerYear: perYear(1), Approver: "PEOPLE_OPS"}
+	wantAfter := notifications.ActivityTerms{Coins: 5, MaxPerYear: perYear(1), Hackathon: true, Approver: "PEOPLE_OPS"}
+	if got.Action != notifications.CatalogChanged || !reflect.DeepEqual(got.Before, wantBefore) || !reflect.DeepEqual(got.After, wantAfter) {
+		t.Fatalf("payload = %s %+v -> %+v, want changed %+v -> %+v", got.Action, got.Before, got.After, wantBefore, wantAfter)
+	}
+	r, err := notifications.Render(rows[0].Template, []byte(rows[0].Payload), notifications.Common{WebURL: "https://one.example"})
+	if err != nil || !strings.Contains(r.HTML, ">No &#8594; Yes<") || strings.Contains(r.HTML, ">Coins</td>") {
+		t.Errorf("rendered %v: want the hackathon row No -> Yes and no coins row", err)
+	}
+
+	f.Hackathon = false
+	if _, changed, err := s.UpdateActivity(ctx, ada, "fire-marshal", 1, f); err != nil || !changed {
+		t.Fatalf("hackathon off = changed %v, %v", changed, err)
+	}
+	f.Name = "Fire Marshal (the whole year)"
+	if _, changed, err := s.UpdateActivity(ctx, ada, "fire-marshal", 2, f); err != nil || !changed {
+		t.Fatalf("rename = changed %v, %v", changed, err)
+	}
+	rows = notices(t, db)
+	if len(rows) != 2 || rows[1].Dedupe != "catalog_changed:fire-marshal:2" || noticeOf(t, rows[1]).After.Hackathon {
+		t.Fatalf("rows = %+v, want a second notice (hackathon off) keyed catalog_changed:fire-marshal:2 and none for the rename", rows)
+	}
+}
+
+// A new activity always queues one catalog_changed email: it sets coins, a yearly limit, the hackathon switch and an
+// approver for the first time. The payload has no terms before, and names the actor by email when the token gave no name (the email as the
 // audit stores it, trimmed and lower-cased).
 func TestActivityCreateQueuesOneNotice(t *testing.T) {
 	ctx := context.Background()

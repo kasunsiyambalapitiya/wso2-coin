@@ -115,9 +115,9 @@ type Config struct {
 	WebURL string
 	// PeopleOpsEmail is People Operations' mailing list: it gets the claims routed to People Operations, the daily
 	// digest of failing payments and the catalog-change notices (a new activity, or an edit of an activity's coins,
-	// yearly limit or approver: an independent check on the Catalog Managers, from a security review), and is the
-	// reply-to and the contact line of every email. HouseApproverEmails has one address per House. Both are
-	// lower-cased; "" and a missing House mean no address.
+	// yearly limit, hackathon switch or approver: an independent check on the Catalog Managers, from a security
+	// review), and is the reply-to and the contact line of every email. HouseApproverEmails has one address per
+	// House. Both are lower-cased; "" and a missing House mean no address.
 	PeopleOpsEmail      string
 	HouseApproverEmails map[int]string
 }

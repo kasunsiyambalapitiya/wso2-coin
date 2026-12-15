@@ -93,26 +93,29 @@ const (
 	CatalogChanged = "changed"
 )
 
-// ActivityTerms are the three fields of an activity that decide what a claim pays and who approves it, the ones a
-// catalog_changed email reports. MaxPerYear is the yearly limit, nil for none; Approver is the activity's kind as the
-// catalog stores it (catalog.Approver*), which the email puts in words.
+// ActivityTerms are the fields of an activity that decide what a claim pays, how often it can be claimed and who
+// approves it, the ones a catalog_changed email reports. MaxPerYear is the yearly limit, nil for none. Hackathon is the
+// hackathon switch: it puts the activity in the hackathon group, where a claim counts once per hackathon name, so
+// switching it changes what can be claimed as a limit does. Approver is the activity's kind as the catalog stores it
+// (catalog.Approver*), which the email puts in words.
 type ActivityTerms struct {
 	Coins      int    `json:"coins"`
 	MaxPerYear *int   `json:"maxPerYear"`
+	Hackathon  bool   `json:"hackathon"`
 	Approver   string `json:"approver"`
 }
 
-// Equal reports whether t and u have the same coins, yearly limit and approver. The repository queues a
-// catalog_changed email for an edit only when they differ, and the email shows the ones that do.
+// Equal reports whether t and u have the same coins, yearly limit, hackathon switch and approver. The repository
+// queues a catalog_changed email for an edit only when they differ, and the email shows the ones that do.
 func (t ActivityTerms) Equal(u ActivityTerms) bool {
-	return t.Coins == u.Coins && sameLimit(t.MaxPerYear, u.MaxPerYear) && t.Approver == u.Approver
+	return t.Coins == u.Coins && sameLimit(t.MaxPerYear, u.MaxPerYear) && t.Hackathon == u.Hackathon && t.Approver == u.Approver
 }
 
 // sameLimit reports whether two yearly limits are the same: both none, or both the same number.
 func sameLimit(a, b *int) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
 
 // CatalogChangedEmail is the payload of catalog_changed, sent to People Operations when a Catalog Manager creates an
-// activity or changes its coins, yearly limit or approver: a security review asked for a check by someone other than
+// activity or changes its coins, yearly limit, hackathon switch or approver: a security review asked for a check by someone other than
 // the Catalog Managers, the only ones who can read the catalog history, on a change that moves money or decides who
 // approves. Action is CatalogCreated or CatalogChanged. Before is the terms before an edit, nil for a create; After
 // is the terms the write left. The names are the activity's after the write, and its category's and sub-category's.
@@ -287,8 +290,8 @@ func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
 	})
 }
 
-// RenderCatalogChangedEmail tells People Operations that an activity was created, with its coins, yearly limit and
-// approver, or that one or more of those changed, each as before and after (a field that did not change is left
+// RenderCatalogChangedEmail tells People Operations that an activity was created, with its coins, yearly limit,
+// hackathon switch and approver, or that one or more of those changed, each as before and after (a field that did not change is left
 // out). It has no button: the catalog's page and its history need the Catalog Manager permission, so a link would
 // only lead People Operations to a refusal. The last line says where the change is recorded instead.
 func RenderCatalogChangedEmail(d CatalogChangedEmail, c Common) Rendered {
@@ -326,6 +329,7 @@ func termRows(d CatalogChangedEmail) [][2]string {
 		return append(rows,
 			[2]string{"Coins", coinsText(a.Coins)},
 			[2]string{"Yearly limit", yearlyLimitText(a.MaxPerYear)},
+			[2]string{"Hackathon", yesNo(a.Hackathon)},
 			[2]string{"Approver", approverText(a.Approver)})
 	}
 	b := *d.Before
@@ -334,6 +338,9 @@ func termRows(d CatalogChangedEmail) [][2]string {
 	}
 	if !sameLimit(b.MaxPerYear, a.MaxPerYear) {
 		rows = append(rows, [2]string{"Yearly limit", yearlyLimitText(b.MaxPerYear) + " → " + yearlyLimitText(a.MaxPerYear)})
+	}
+	if b.Hackathon != a.Hackathon {
+		rows = append(rows, [2]string{"Hackathon", yesNo(b.Hackathon) + " → " + yesNo(a.Hackathon)})
 	}
 	if b.Approver != a.Approver {
 		rows = append(rows, [2]string{"Approver", approverText(b.Approver) + " → " + approverText(a.Approver)})
@@ -354,6 +361,15 @@ func yearlyLimitText(n *int) string {
 	default:
 		return "Up to " + strconv.Itoa(*n) + " times a year"
 	}
+}
+
+// yesNo is the hackathon switch in words: "Yes" when the activity is in the hackathon group (a claim counts once per
+// hackathon name), "No" when it is not.
+func yesNo(on bool) string {
+	if on {
+		return "Yes"
+	}
+	return "No"
 }
 
 // approverText is an activity's approver kind in words, as the catalog manager's form names it. AUTOMATIC is never

@@ -252,8 +252,8 @@ user assertion in the request context so slog and the clients never import Gin.
   subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`, a new activity in `CreateActivity` and an
-  edit of an activity's coins, yearly limit or approver in `UpdateActivity`, the `catalog_changed` notice to People
-  Operations, `queueCatalogNotice`: no other catalog write sends one), so the email exists exactly when the
+  edit of an activity's coins, yearly limit, hackathon switch or approver in `UpdateActivity`, the `catalog_changed`
+  notice to People Operations, `queueCatalogNotice`: no other catalog write sends one), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
   only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
   turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`; `catalog_changed:<activity id>:<version>`, one per write) is required, so a replayed step never queues twice. A

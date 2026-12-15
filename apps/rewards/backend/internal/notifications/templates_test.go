@@ -322,15 +322,16 @@ func limitOf(n int) *int { return &n }
 
 // The label cells of the catalog notice's rows, as detailsTable writes them.
 const (
-	coinsRow    = ">Coins</td>"
-	limitRow    = ">Yearly limit</td>"
-	approverRow = ">Approver</td>"
+	coinsRow     = ">Coins</td>"
+	limitRow     = ">Yearly limit</td>"
+	hackathonRow = ">Hackathon</td>"
+	approverRow  = ">Approver</td>"
 )
 
 // arrow is " → " as the email writes it: every non-ASCII rune is a character reference.
 const arrow = " &#8594; "
 
-// A new activity is reported with where it sits, its three terms, who made it and when, and no button: People
+// A new activity is reported with where it sits, its four terms, who made it and when, and no button: People
 // Operations cannot open the catalog's page or its history, so the email says where the change is recorded instead.
 // It holds no claim or evidence data, even when the payload does.
 func TestRenderCatalogCreated(t *testing.T) {
@@ -342,7 +343,7 @@ func TestRenderCatalogCreated(t *testing.T) {
 	}
 	assertContains(t, r.HTML, "Activity created", "Ada Admin created the Rewards activity <strong>Fire drill lead</strong> on 1 May 2027 10:00 UTC.",
 		">Category</td>", "Culture", ">Sub-category</td>", "Safety", coinsRow, ">5 coins<", limitRow, ">Once a year<",
-		approverRow, ">People Operations<", "The change is recorded in the catalog history.")
+		hackathonRow, ">No<", approverRow, ">People Operations<", "The change is recorded in the catalog history.")
 	assertOmits(t, r.HTML, arrow, "changed the Rewards activity", "PEOPLE_OPS", "display:inline-block", "/admin")
 	assertOnlyURLs(t, r.HTML, "")
 
@@ -351,8 +352,8 @@ func TestRenderCatalogCreated(t *testing.T) {
 	assertOnlyURLs(t, r.HTML, "")
 }
 
-// An edit shows "before → after" for each of the three terms that changed, one, two or all three, and leaves out the
-// ones that did not.
+// An edit shows "before → after" for each of the four terms that changed, one, two or all of them, and leaves out the
+// ones that did not. The hackathon switch reads Yes or No.
 func TestRenderCatalogChangedShowsWhatChanged(t *testing.T) {
 	before := ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"}
 	for name, tc := range map[string]struct {
@@ -360,14 +361,20 @@ func TestRenderCatalogChangedShowsWhatChanged(t *testing.T) {
 		want, omit []string
 	}{
 		"coins": {ActivityTerms{Coins: 50, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"},
-			[]string{coinsRow, ">5 coins" + arrow + "50 coins<"}, []string{limitRow, approverRow}},
+			[]string{coinsRow, ">5 coins" + arrow + "50 coins<"}, []string{limitRow, hackathonRow, approverRow}},
 		"coins and limit": {ActivityTerms{Coins: 1, MaxPerYear: limitOf(4), Approver: "PEOPLE_OPS"},
-			[]string{coinsRow, ">5 coins" + arrow + "1 coin<", limitRow, ">Once a year" + arrow + "Up to 4 times a year<"}, []string{approverRow}},
-		"all three": {ActivityTerms{Coins: 6, MaxPerYear: limitOf(2), Approver: "LEAD"},
+			[]string{coinsRow, ">5 coins" + arrow + "1 coin<", limitRow, ">Once a year" + arrow + "Up to 4 times a year<"},
+			[]string{hackathonRow, approverRow}},
+		"coins, limit and approver": {ActivityTerms{Coins: 6, MaxPerYear: limitOf(2), Approver: "LEAD"},
 			[]string{coinsRow, ">5 coins" + arrow + "6 coins<", limitRow, ">Once a year" + arrow + "Up to twice a year<",
-				approverRow, ">People Operations" + arrow + "Lead<"}, nil},
+				approverRow, ">People Operations" + arrow + "Lead<"}, []string{hackathonRow}},
+		"all four": {ActivityTerms{Coins: 6, MaxPerYear: limitOf(2), Hackathon: true, Approver: "LEAD"},
+			[]string{coinsRow, ">5 coins" + arrow + "6 coins<", limitRow, ">Once a year" + arrow + "Up to twice a year<",
+				hackathonRow, ">No" + arrow + "Yes<", approverRow, ">People Operations" + arrow + "Lead<"}, nil},
 		"approver": {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "ORGANIZER"},
-			[]string{approverRow, ">People Operations" + arrow + "Organizer<"}, []string{coinsRow, limitRow}},
+			[]string{approverRow, ">People Operations" + arrow + "Organizer<"}, []string{coinsRow, limitRow, hackathonRow}},
+		"hackathon": {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Hackathon: true, Approver: "PEOPLE_OPS"},
+			[]string{hackathonRow, ">No" + arrow + "Yes<"}, []string{coinsRow, limitRow, approverRow}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := before
@@ -384,6 +391,20 @@ func TestRenderCatalogChangedShowsWhatChanged(t *testing.T) {
 			assertOmits(t, r.HTML, "display:inline-block")
 		})
 	}
+}
+
+// The hackathon switch reads Yes or No: Yes on a create of a hackathon activity, and "Yes → No" when an edit
+// switches it off, with no other row.
+func TestRenderCatalogChangedHackathon(t *testing.T) {
+	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogCreated, ActivityName: "Hackathon winner",
+		After: ActivityTerms{Coins: 100, Hackathon: true, Approver: "ORGANIZER"}})
+	assertContains(t, r.HTML, hackathonRow, ">Yes<", coinsRow, limitRow, approverRow)
+
+	r = catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Hackathon winner",
+		Before: &ActivityTerms{Coins: 100, Hackathon: true, Approver: "ORGANIZER"},
+		After:  ActivityTerms{Coins: 100, Approver: "ORGANIZER"}})
+	assertContains(t, r.HTML, hackathonRow, ">Yes"+arrow+"No<")
+	assertOmits(t, r.HTML, coinsRow, limitRow, approverRow)
 }
 
 // No yearly limit reads as the catalog words it, "No yearly limit", in a create and on either side of an edit.
@@ -453,11 +474,13 @@ func TestRenderCatalogChangedEscapes(t *testing.T) {
 // the only way it can be shown.
 func TestRenderCatalogChangedFillsMissingParts(t *testing.T) {
 	r := catalogEmail(t, CatalogChangedEmail{Action: CatalogChanged, ActivityName: "Talk", After: ActivityTerms{Coins: 5, Approver: "LEAD"}})
-	assertContains(t, r.HTML, "A Catalog Manager created the Rewards activity <strong>Talk</strong>.", coinsRow, limitRow, approverRow)
+	assertContains(t, r.HTML, "A Catalog Manager created the Rewards activity <strong>Talk</strong>.", coinsRow, limitRow,
+		hackathonRow, approverRow)
 	assertOmits(t, r.HTML, ">Category</td>", ">Sub-category</td>", " on ")
 }
 
-// Two sets of terms are equal when the coins, the yearly limit (none, or the same number) and the approver are.
+// Two sets of terms are equal when the coins, the yearly limit (none, or the same number), the hackathon switch and the
+// approver are.
 func TestActivityTermsEqual(t *testing.T) {
 	base := ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "LEAD"}
 	for name, tc := range map[string]struct {
@@ -469,6 +492,7 @@ func TestActivityTermsEqual(t *testing.T) {
 		"another limit":    {ActivityTerms{Coins: 5, MaxPerYear: limitOf(2), Approver: "LEAD"}, false},
 		"no limit":         {ActivityTerms{Coins: 5, Approver: "LEAD"}, false},
 		"another approver": {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Approver: "PEOPLE_OPS"}, false},
+		"hackathon on":     {ActivityTerms{Coins: 5, MaxPerYear: limitOf(1), Hackathon: true, Approver: "LEAD"}, false},
 	} {
 		if got := base.Equal(tc.other); got != tc.equal {
 			t.Errorf("%s: Equal = %v, want %v", name, got, tc.equal)

@@ -435,7 +435,7 @@ func (s *Store) UpdateSubcategory(ctx context.Context, a Actor, id string, versi
 // CreateActivity adds an activity at the end of its sub-category. ErrNotFound for an unknown sub-category,
 // ErrParentRetired for a retired one. The approver is never AUTOMATIC (a *catalog.FieldError). It queues the
 // catalog_changed email to People Operations in the same transaction (queueCatalogNotice): a new activity sets coins, a
-// yearly limit and an approver for the first time.
+// yearly limit, the hackathon switch and an approver for the first time.
 func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID string, f catalog.ActivityFields) (*AdminActivity, error) {
 	f, err := catalog.CheckActivity(f)
 	if err != nil {
@@ -494,9 +494,10 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 // and sent back unchanged has the approver AUTOMATIC, which the rules refuse for any other activity (400
 // approver_not_allowed), and the documented answer is 409 automatic_activity. The claims already sent keep the
 // coins, name and limit they were sent with (M11). As for UpdateCategory, fields it already has change nothing. An
-// edit that changes the coins, the yearly limit or the approver queues the catalog_changed email to People Operations
-// in the same transaction (queueCatalogNotice); an edit of the name, hint, limit wording or hackathon switch alone,
-// and one that changes nothing, queues none.
+// edit that changes the coins, the yearly limit, the hackathon switch (which puts the activity under the
+// once-per-hackathon rule) or the approver queues the catalog_changed email to People Operations in the same
+// transaction (queueCatalogNotice); an edit of the name, hint or limit wording alone, and one that changes nothing,
+// queues none.
 func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version int, f catalog.ActivityFields) (item *AdminActivity, changed bool, err error) {
 	// The flag never changes for a row, so it is read without a lock here; the transaction below checks it again
 	// under the row lock. An unknown id (or a failed read, which the transaction meets again) falls through: the field
@@ -559,9 +560,10 @@ func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version 
 	return item, changed, nil
 }
 
-// termsOf is the coins, yearly limit and approver of an activity snapshot, the terms a catalog_changed email reports.
+// termsOf is the coins, yearly limit, hackathon switch and approver of an activity snapshot, the terms a
+// catalog_changed email reports.
 func termsOf(a activitySnapshot) notifications.ActivityTerms {
-	return notifications.ActivityTerms{Coins: int(a.Coins), MaxPerYear: a.MaxPerYear, Approver: a.Approver}
+	return notifications.ActivityTerms{Coins: int(a.Coins), MaxPerYear: a.MaxPerYear, Hackathon: a.Hackathon, Approver: a.Approver}
 }
 
 // queueCatalogNotice queues the catalog_changed email to People Operations (SetPeopleOpsEmail) about the activity id,
