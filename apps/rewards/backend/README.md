@@ -222,7 +222,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `DB_USER` | With `DB_*` | none | MySQL user (DML only in Choreo) |
 | `DB_PASSWORD` | With `DB_*` | none | MySQL password (a Choreo secret) |
 | `DB_NAME` | With `DB_*` | none | Database name |
-| `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database |
+| `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database. `false` also clears a `tls=` in `DATABASE_URL`, and startup warns then |
 | `DB_CA_CERT` | No | none | PEM of a private CA for the MySQL server; `\n` is allowed in a one-line value |
 | `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle is half. The job locks use a small pool of their own |
 | `OAUTH2_CLIENT_ID` | Yes | none | Rewards' own client-credentials app |
@@ -259,6 +259,14 @@ Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is 
 `AUTH_TOKEN_VALIDATOR_ENABLED=false` every upstream, `EMAIL_BASE_URL` and `EVIDENCE_ACCOUNT_URL` included, must be
 loopback, and the server listens on `127.0.0.1` only. Startup never calls
 Azure or the email service: an outage or a missing role cannot stop the service from starting.
+
+Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
+what you expect shows at once: the listener, the token validator, issuer, audiences and JWKS host, the allowed
+domains and the approver group names, the database host and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
+client id and the upstream hosts, the last four characters of the treasury wallet, whether jobs, email and evidence
+storage are on, how many debug recipients get every email (0 = none, real recipients), and the claim window. It
+holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
+in `DATABASE_URL` is a WARN.
 
 ## Authentication
 

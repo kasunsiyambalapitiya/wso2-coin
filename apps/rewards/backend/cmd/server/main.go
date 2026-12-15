@@ -67,6 +67,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	logSecuritySettings(cfg)
 	warnDecodeOnly(cfg)
 	warnMissingRecipients(cfg)
 

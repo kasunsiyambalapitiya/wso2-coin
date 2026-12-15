@@ -16,7 +16,10 @@
 
 package main
 
-import "log/slog"
+import (
+	"log/slog"
+	"net/url"
+)
 
 // warnDecodeOnly says at startup that tokens are decoded without a signature check, and, when the database is not
 // on this machine, that a hand-made token can then act on that database's data: the server listens on 127.0.0.1
@@ -30,4 +33,64 @@ func warnDecodeOnly(cfg *Config) {
 	if !cfg.DB.Loopback {
 		slog.Warn("AUTH_TOKEN_VALIDATOR_ENABLED=false with a database that is not on this machine: any token made on this machine can read and change its data", "dbHost", cfg.DB.Host)
 	}
+}
+
+// logSecuritySettings writes one INFO line, security_settings, with the settings that decide who may call the
+// service and where its data goes, so a value that differs between environments (a debug redirect that is off, a
+// database reached without TLS, another environment's wallet) shows in the log (security review TM-7, TM-12). It
+// holds no secret, no person's address and no wallet address: hosts, ids, group names, counts, and the last four
+// characters of the treasury wallet. It also warns when DB_TLS=false cleared a tls= that DATABASE_URL asked for.
+func logSecuritySettings(cfg *Config) {
+	listen := cfg.ListenHost
+	if listen == "" {
+		listen = "all"
+	}
+	attrs := []any{
+		"listenHost", listen,
+		"tokenValidator", cfg.Auth.ValidatorEnabled,
+		"issuer", cfg.Auth.Issuer,
+		"audiences", cfg.Auth.Audiences,
+		"jwksHost", hostOf(cfg.JWKSEndpoint),
+		"allowedDomains", cfg.Access.AllowedDomains,
+		"peopleOpsGroups", cfg.Access.PeopleOpsGroups,
+		"catalogManagerGroups", cfg.Access.CatalogManagerGroups,
+		"houseGroups", cfg.Access.HouseGroups,
+		"dbHost", cfg.DB.Host,
+		"dbTLS", cfg.DB.TLS,
+		"oauth2ClientId", cfg.TransactionService.ClientID,
+		"transactionServiceHost", hostOf(cfg.TransactionService.BaseURL),
+		"hrHost", hostOf(cfg.HR.BaseURL),
+		"treasuryWalletEnding", lastFour(cfg.TreasuryWallet),
+		"jobs", cfg.JobsEnabled,
+		"email", cfg.Email.BaseURL != "",
+		"emailHost", hostOf(cfg.Email.BaseURL),
+		"emailRedirectRecipients", len(cfg.EmailDebug),
+		"evidence", cfg.Evidence.AccountURL != "",
+		"evidenceHost", hostOf(cfg.Evidence.AccountURL),
+		"claimWindowDays", cfg.ClaimWindowDays,
+	}
+	if cfg.HR.ClientID != cfg.TransactionService.ClientID {
+		attrs = append(attrs, "hrClientId", cfg.HR.ClientID)
+	}
+	slog.Info("security_settings", attrs...)
+	if cfg.DB.TLSOverridden {
+		slog.Warn("DB_TLS=false overrides the tls= setting in DATABASE_URL: the database connection is not encrypted", "dbHost", cfg.DB.Host)
+	}
+}
+
+// hostOf is the host (and port) of a URL, and "" for an empty or unparsable one.
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// lastFour is the last four characters of s, enough to tell two wallets apart in a log without naming either.
+func lastFour(s string) string {
+	if len(s) <= 4 {
+		return ""
+	}
+	return s[len(s)-4:]
 }

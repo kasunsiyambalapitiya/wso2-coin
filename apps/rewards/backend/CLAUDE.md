@@ -283,7 +283,9 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Requests.** Decode with `readJSON` (1 MiB cap, unknown fields refused). Validate UUID params with
   `uuidParam`.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every
-  bad variable at once. Nothing at startup calls an upstream.
+  bad variable at once. Nothing at startup calls an upstream. `cmd/server/startup.go` logs the one
+  `security_settings` INFO line (no secret, no person's address, no whole wallet address: add a new setting that
+  decides access or where data goes to it) and the decode-only warnings.
 
 ## How to add an endpoint
 
