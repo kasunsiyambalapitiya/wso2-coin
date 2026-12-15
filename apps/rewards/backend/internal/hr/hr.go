@@ -228,7 +228,21 @@ func (c *Cache) Lookup(ctx context.Context, email string) (*Employee, error) {
 		return e.emp, nil
 	}
 	c.mu.Unlock()
+	return c.shared(ctx, key)
+}
 
+// Refresh asks HR for email now, whatever the cache holds, and keeps the answer, so later Lookups see it; (nil, nil)
+// when HR has none. It is for a decision that must not rest on an answer up to the ttl old (an approval, which pays
+// the claimant). It takes the path of a Lookup that misses: it joins a fetch for email already running (which asked HR
+// at most the fetch timeout ago) rather than start a second one. An error is returned and not kept: what the cache
+// held for email stays as it was. A caller whose ctx ends returns at once with ctx's error, as from Lookup.
+func (c *Cache) Refresh(ctx context.Context, email string) (*Employee, error) {
+	return c.shared(ctx, strings.ToLower(strings.TrimSpace(email)))
+}
+
+// shared waits for the one fetch of key (fetchAndStore) that every caller who needs HR's answer joins, or for ctx
+// to end.
+func (c *Cache) shared(ctx context.Context, key string) (*Employee, error) {
 	ch := c.sf.DoChan(key, func() (any, error) { return c.fetchAndStore(ctx, key) })
 	select {
 	case r := <-ch:

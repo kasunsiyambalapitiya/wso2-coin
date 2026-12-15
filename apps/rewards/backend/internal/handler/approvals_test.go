@@ -30,6 +30,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/apierror"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/approvals"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/claims"
@@ -783,12 +784,15 @@ func TestApproveSucceeds(t *testing.T) {
 }
 
 // Every refusal of an approval, with the status, errorCode and message of a rejection's: the same function maps
-// both. The messages are the handler's fixed ones; the answer never carries an address, and the log holds the
-// error number of a database failure, no address and no claim_approved line (the service logs that, once the
-// approval is stored).
+// both, and three that only an approval has: the claim the service rejected instead because its employee has left
+// (409 claimant_left, the message the approver is shown), the approval refused because HR has no record of the
+// employee (409 claimant_not_found) and HR down (503 hr_unavailable). The messages are the handler's
+// fixed ones; the answer never carries an address, and the log holds the error number of a database failure and the
+// status of HR's, no address and no claim_approved line (the service logs that, once the approval is stored).
 func TestApproveMapping(t *testing.T) {
 	logs := captureLogs(t)
 	dup := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'lead@example.com' for key 'rw_payments.uq_payments_reference'"}
+	hrDown := fmt.Errorf("%w: %w", approvals.ErrHRUnavailable, &apierror.Error{StatusCode: 502, Body: "no employee lead@example.com"})
 	for name, tc := range map[string]struct {
 		err    error
 		status int
@@ -806,6 +810,10 @@ func TestApproveMapping(t *testing.T) {
 		"decided, wrapped":   {fmt.Errorf("approve: %w", repository.ErrAlreadyDecided{Outcome: "APPROVED", ByName: "Nimal Perera"}), 409, "already_decided", "This claim was already approved by Nimal Perera."},
 		"withdrawn":          {repository.ErrClaimWithdrawn, 409, "claim_withdrawn", "The employee withdrew this claim."},
 		"state conflict":     {repository.ErrStateConflict, 409, "state_conflict", "This claim changed since you opened it. Reload it and try again."},
+		"claimant left":      {approvals.ErrClaimantLeft, 409, "claimant_left", "This employee has left WSO2, so the claim was rejected and no coins will be paid."},
+		"left, wrapped":      {fmt.Errorf("approve: %w", approvals.ErrClaimantLeft), 409, "claimant_left", "This employee has left WSO2, so the claim was rejected and no coins will be paid."},
+		"no HR record":       {approvals.ErrClaimantNotFound, 409, "claimant_not_found", "HR has no record of this employee, so the claim can't be approved now. It is still waiting; check with People Operations."},
+		"HR down":            {hrDown, 503, "hr_unavailable", "The employee's HR record can't be read right now, so the claim can't be approved. Please try again later."},
 		"database":           {fmt.Errorf("insert: %w", dup), 500, "", ErrMsgInternal},
 	} {
 		svc := &fakeApprovalService{approveErr: tc.err}
@@ -819,6 +827,9 @@ func TestApproveMapping(t *testing.T) {
 	}
 	if out := logs.String(); strings.Contains(out, "lead@example.com") || !strings.Contains(out, "mysql error 1062") || strings.Contains(out, "claim_approved") {
 		t.Errorf("the log should hold the error number, no address and no claim_approved line: %s", out)
+	}
+	if out := logs.String(); !strings.Contains(out, "approvals: HR failed while approving a claim") || !strings.Contains(out, "upstream returned 502") {
+		t.Errorf("the HR failure should be logged by its status, never its body: %s", out)
 	}
 }
 

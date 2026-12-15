@@ -18,10 +18,32 @@ package approvals
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/hr"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/payout"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/repository"
+)
+
+// ReasonClaimantLeft is the reason of a claim that an approver approved and Approve rejected, because HR no longer
+// lists the claimant as Active or Marked leaver. The claimant reads it on the claim and in the rejection email.
+const ReasonClaimantLeft = "The employee has left WSO2, so this claim can't be paid."
+
+// The refusals of Approve that come from HR. ErrHRUnavailable wraps its cause, which is logged through
+// apierror.LogSafe and never returned.
+var (
+	// ErrClaimantLeft: the claimant's HR status, read fresh, is not Active or Marked leaver, so Approve rejected the
+	// claim instead (with ReasonClaimantLeft) and wrote no payment (409 claimant_left).
+	ErrClaimantLeft = errors.New("approvals: the claimant has left, so the claim was rejected")
+	// ErrClaimantNotFound: HR, read fresh, has no record of the claimant, so Approve wrote nothing and the claim stays
+	// waiting (409 claimant_not_found). No record is not proof that they left (an email or alias change, a gap in HR),
+	// so it never rejects the claim; the approver can try again or ask People Operations.
+	ErrClaimantNotFound = errors.New("approvals: HR has no record of the claimant")
+	// ErrHRUnavailable: the claimant's HR record could not be read, so nothing was written (503 hr_unavailable; an
+	// approval fails closed).
+	ErrHRUnavailable = errors.New("approvals: HR unavailable")
 )
 
 // Store is what the service reads and writes (repository.Store).
@@ -39,14 +61,22 @@ type Store interface {
 	ApproveClaim(ctx context.Context, claimID string, version int, d repository.Decider, reference string) (*repository.Claim, error)
 }
 
+// Employees reads an HR record now, never from the cache (hr.Cache.Refresh); (nil, nil) when HR has none.
+type Employees interface {
+	Refresh(ctx context.Context, email string) (*hr.Employee, error)
+}
+
 // Service is the approver side: it applies the rules of this package to a stored claim and a viewer. It pays nothing:
 // an approval writes the payment, and the retry job pays it (payout.Service.RunDue).
 type Service struct {
-	store Store
+	store     Store
+	employees Employees
 }
 
-// NewService builds the service over store.
-func NewService(store Store) *Service { return &Service{store: store} }
+// NewService builds the service over store, with employees for the claimant's HR status that an approval checks.
+func NewService(store Store, employees Employees) *Service {
+	return &Service{store: store, employees: employees}
+}
 
 // Detail returns the claim claimNo for the viewer's approver detail. The viewer's own claim is ErrOwnClaim,
 // whatever roles they hold (M8); a claim they may not view is repository.ErrNotFound, as an unknown number is,
@@ -99,18 +129,42 @@ func (s *Service) Reject(ctx context.Context, v Viewer, d repository.Decider, cl
 }
 
 // Approve approves the waiting claim claimNo for the viewer, who saw it at version. The claim must be one the viewer may
-// decide (decidable: ErrOwnClaim, repository.ErrNotFound), and the store approves it and writes its payment
-// (ApproveClaim, under payout.Reference), so the version, a decision somebody else made and a withdrawal are the
-// store's refusals, passed on as they are, with nothing written.
+// decide (decidable: ErrOwnClaim, repository.ErrNotFound). Then the claimant's HR status is read fresh from HR
+// (Employees.Refresh, never a cached answer: security review TM-15), because the payment goes to their wallet:
+//   - HR fails: ErrHRUnavailable, wrapping the cause, and nothing is written (the approval fails closed).
+//   - The status allows claiming (hr.CanClaim: Active or Marked leaver): the store approves the claim and writes its
+//     payment (ApproveClaim, under payout.Reference).
+//   - HR has no record of them: ErrClaimantNotFound, and nothing is written, so the claim stays waiting.
+//   - Any other status: the claim is rejected instead, as the viewer and with ReasonClaimantLeft (RejectClaim), and
+//     Approve returns ErrClaimantLeft, so no payment is written and the approver is told why.
+//
+// The version, a decision somebody else made and a withdrawal are the store's refusals, of the approval or of the
+// rejection, passed on as they are, with nothing written.
 //
 // Nothing is paid in the request: the payment is written PENDING, due at once, and the retry job pays it within the
 // minute (M4: the approval stands whatever the payout does, and a slow transaction-service no longer holds the
 // approver's request). The claim is returned as the store left it, with that PENDING payment. One line records the
-// approval, by claim number and activity.
+// decision, by claim number and activity: claim_approved, claim_rejected_claimant_left, or
+// claim_approval_refused_no_hr_record (never the HR status).
 func (s *Service) Approve(ctx context.Context, v Viewer, d repository.Decider, claimNo string, version int) (*repository.Claim, error) {
 	c, err := s.decidable(ctx, v, claimNo)
 	if err != nil {
 		return nil, err
+	}
+	emp, err := s.employees.Refresh(ctx, c.UserEmail)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHRUnavailable, err)
+	}
+	if emp == nil {
+		slog.InfoContext(ctx, "claim_approval_refused_no_hr_record", "claimNo", c.ClaimNo, "activityId", c.ActivityID)
+		return nil, ErrClaimantNotFound
+	}
+	if !hr.CanClaim(emp) {
+		if _, err := s.store.RejectClaim(ctx, c.ID, version, d, ReasonClaimantLeft); err != nil {
+			return nil, err
+		}
+		slog.InfoContext(ctx, "claim_rejected_claimant_left", "claimNo", c.ClaimNo, "activityId", c.ActivityID)
+		return nil, ErrClaimantLeft
 	}
 	approved, err := s.store.ApproveClaim(ctx, c.ID, version, d, payout.Reference(c.ID))
 	if err != nil {
