@@ -303,11 +303,14 @@ user assertion in the request context so slog and the clients never import Gin.
 ## How to add an endpoint
 
 1. Add the handler method (and its interface methods) in `internal/handler/<resource>.go`.
-2. Add a row to `routeTable` in `cmd/server/routes.go` with its `Perm*` and a rate limit if the spec gives one.
-   Use the same Gin param name as neighbouring paths (Gin panics on `:id` vs `:slug` in one segment).
-3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`, and to `expectedLimits` if the route has a
-   rate limit (`TestRouteRateLimitsMatchSpec` fails on a limit that is not written there).
-4. Document the operation in `openapi.yaml` with a `403` response.
+2. Add a row to `routeTable` in `cmd/server/routes.go` with its `Perm*` and its rate limit: a `GET` takes
+   `limitReads` (`REWARDS_READS_PER_MINUTE`, per user and per replica) unless the spec gives it a bucket of its own, as
+   the organizer search has; a write takes the bucket the spec gives. Use the same Gin param name as neighbouring paths
+   (Gin panics on `:id` vs `:slug` in one segment).
+3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`, and to `expectedLimits` (`TestRouteRateLimitsMatchSpec`
+   fails on a limit that is not written there, and `TestReadsShareOneBucket` on a `GET` outside the reads bucket).
+4. Document the operation in `openapi.yaml` with a `403` response, and a `429` for a limited route
+   (`TestOpenAPILimitedRoutesDocument429`).
 5. Add the request, with its `pm.test` assertions, to `postman/collections/Rewards API` (one `*.request.yaml` per
    request, folders in end-to-end order). Run it from this directory against a local stack (fakes, Azurite,
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`

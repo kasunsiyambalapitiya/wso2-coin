@@ -184,12 +184,13 @@ func run() error {
 
 	gin.SetMode(gin.ReleaseMode)
 	router := newRouter(routerDeps{
-		auth:        middleware.Auth(cfg.Auth, keyFunc),
-		guard:       guard,
-		limiter:     middleware.NewLimiter(),
-		corsOrigins: cfg.CORSAllowedOrigins,
-		app:         a,
-		localOnly:   !cfg.Auth.ValidatorEnabled,
+		auth:           middleware.Auth(cfg.Auth, keyFunc),
+		guard:          guard,
+		limiter:        middleware.NewLimiter(),
+		corsOrigins:    cfg.CORSAllowedOrigins,
+		app:            a,
+		readsPerMinute: cfg.ReadsPerMinute,
+		localOnly:      !cfg.Auth.ValidatorEnabled,
 	})
 
 	srv := &http.Server{

@@ -81,7 +81,7 @@ func TestReadmeListsEveryRoute(t *testing.T) {
 	}
 	surface, _, _ = strings.Cut(surface, "\n## ")
 	routes := []string{"GET /health", "GET /health/dependencies"}
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		routes = append(routes, r.Method+" "+gin2openapi(r.Path))
 	}
 	for _, route := range routes {

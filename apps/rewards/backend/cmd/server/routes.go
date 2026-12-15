@@ -60,7 +60,8 @@ type app struct {
 // Rate limits, one bucket per name and user (backend-spec §3). An upload costs storage and bandwidth, so uploads
 // and their deletes share a small bucket; the organizer search is called as the user types; sending a claim
 // calls HR and transaction-service; the decisions on claims and the admin writes share one bucket, as the Swag
-// Store's admin writes do.
+// Store's admin writes do. Every other read shares the reads bucket, whose size is a setting (routeTable). Each
+// bucket is kept in this replica's memory, so a user gets the limit once per replica.
 var (
 	limitClaims   = &rateLimit{"claims", 10}
 	limitEvidence = &rateLimit{"evidence", 20}
@@ -72,7 +73,12 @@ var (
 // skip auth. /health/dependencies is not in openapi.yaml, so the gateway does not
 // publish it (containerOnly in routes_test.go). Gin params use the same name as their neighbours in a segment.
 // Each feature adds its rows here, with its permission and rate limit.
-func routeTable(a *app) []routeDef {
+//
+// readsPerMinute is REWARDS_READS_PER_MINUTE, the size of the reads bucket that every GET shares but the organizer
+// search, which keeps its own (security review: GET /wallets calls transaction-service on every request, and the reads
+// had no limit). It must be at least 1, as the config makes it: the limiter divides a minute by it.
+func routeTable(a *app, readsPerMinute int) []routeDef {
+	limitReads := &rateLimit{"reads", readsPerMinute}
 	const (
 		get           = http.MethodGet
 		post          = http.MethodPost
@@ -86,27 +92,27 @@ func routeTable(a *app) []routeDef {
 		activity      = catalog.KindActivity
 	)
 	return []routeDef{
-		{get, "/users/me", permAuthn, nil, a.users.Me},
-		{get, "/users/me/limits", permAuthn, nil, a.claims.Limits},
-		{get, "/catalog", permAuthn, nil, a.catalog.Get},
-		{get, "/wallets", permAuthn, nil, a.wallets.List},
+		{get, "/users/me", permAuthn, limitReads, a.users.Me},
+		{get, "/users/me/limits", permAuthn, limitReads, a.claims.Limits},
+		{get, "/catalog", permAuthn, limitReads, a.catalog.Get},
+		{get, "/wallets", permAuthn, limitReads, a.wallets.List},
 		{get, "/employees", permAuthn, limitSearch, a.employees.Search},
 		{post, "/evidence", permAuthn, limitEvidence, a.evidence.Upload},
 		{del, "/evidence/:id", permAuthn, limitEvidence, a.evidence.Delete},
 		{post, "/claims", permAuthn, limitClaims, a.claims.Create},
-		{get, "/claims", permAuthn, nil, a.claims.List},
-		{get, "/claims/:claimNo", permAuthn, nil, a.claims.Get},
+		{get, "/claims", permAuthn, limitReads, a.claims.List},
+		{get, "/claims/:claimNo", permAuthn, limitReads, a.claims.Get},
 		{post, "/claims/:claimNo/withdrawal", permAuthn, limitClaims, a.claims.Withdraw},
-		{get, "/approvals/queue", permAuthn, nil, a.approvals.Queue},
-		{get, "/approvals/waiting", permPeopleOps, nil, a.approvals.Waiting},
-		{get, "/approvals/decided", permAuthn, nil, a.approvals.Decided},
-		{get, "/approvals/claims/:claimNo", permAuthn, nil, a.approvals.Get},
+		{get, "/approvals/queue", permAuthn, limitReads, a.approvals.Queue},
+		{get, "/approvals/waiting", permPeopleOps, limitReads, a.approvals.Waiting},
+		{get, "/approvals/decided", permAuthn, limitReads, a.approvals.Decided},
+		{get, "/approvals/claims/:claimNo", permAuthn, limitReads, a.approvals.Get},
 		{post, "/approvals/claims/:claimNo/rejection", permAuthn, limitAdmin, a.approvals.Reject},
 		{post, "/approvals/claims/:claimNo/approval", permAuthn, limitAdmin, a.approvals.Approve},
 
-		// Catalog management: the tree and its history are reads; every write shares the admin bucket.
-		{get, "/admin/catalog", permCatalog, nil, a.admin.Tree},
-		{get, "/admin/catalog/audit", permCatalog, nil, a.admin.Audit},
+		// Catalog management: the tree and its history are reads (the reads bucket); every write shares the admin bucket.
+		{get, "/admin/catalog", permCatalog, limitReads, a.admin.Tree},
+		{get, "/admin/catalog/audit", permCatalog, limitReads, a.admin.Audit},
 		{post, "/admin/categories", permCatalog, limitAdmin, a.admin.CreateCategory},
 		{put, "/admin/categories/:id", permCatalog, limitAdmin, a.admin.UpdateCategory},
 		{post, "/admin/categories/:id/move", permCatalog, limitAdmin, a.admin.Move(category)},
@@ -127,10 +133,10 @@ func routeTable(a *app) []routeDef {
 		{del, "/admin/activities/:id", permCatalog, limitAdmin, a.admin.Delete(activity)},
 
 		// Payments, for People Operations: the list, a retry by hand (an admin write, so the shared bucket) and the
-		// treasury's balance.
-		{get, "/admin/payments", permPeopleOps, nil, a.payments.List},
+		// treasury's balance (reads).
+		{get, "/admin/payments", permPeopleOps, limitReads, a.payments.List},
 		{post, "/admin/payments/:claimNo/retry", permPeopleOps, limitAdmin, a.payments.Retry},
-		{get, "/admin/treasury", permPeopleOps, nil, a.payments.Treasury},
+		{get, "/admin/treasury", permPeopleOps, limitReads, a.payments.Treasury},
 	}
 }
 
@@ -140,6 +146,8 @@ type routerDeps struct {
 	limiter     *middleware.Limiter
 	corsOrigins []string
 	app         *app
+	// readsPerMinute is REWARDS_READS_PER_MINUTE, the reads bucket's size (routeTable), at least 1.
+	readsPerMinute int
 	// localOnly refuses a request whose Host is not this machine (middleware.LocalHostOnly): set when tokens are
 	// decoded without a signature check.
 	localOnly bool
@@ -170,7 +178,7 @@ func newRouter(d routerDeps) *gin.Engine {
 	r.NoMethod(handler.NoMethod)
 	r.GET("/health", d.app.health.Live)
 	r.GET("/health/dependencies", d.app.health.Dependencies)
-	mount(r, d.guard, d.limiter, routeTable(d.app))
+	mount(r, d.guard, d.limiter, routeTable(d.app, d.readsPerMinute))
 	return r
 }
 

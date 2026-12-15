@@ -237,6 +237,7 @@ func TestConfigAbuseLimits(t *testing.T) {
 		got  func(*Config) int
 	}{
 		{"REWARDS_MAX_WAITING_CLAIMS", 20, func(c *Config) int { return c.MaxWaitingClaims }},
+		{"REWARDS_READS_PER_MINUTE", 120, func(c *Config) int { return c.ReadsPerMinute }},
 	} {
 		cfg, err := loadConfig(envFunc(baseEnv()))
 		if err != nil || tc.got(cfg) != tc.def {

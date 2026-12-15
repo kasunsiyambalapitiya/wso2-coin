@@ -144,7 +144,7 @@ postman collection lint "postman/collections/Rewards API"
 
 Sending and withdrawing a claim share a limit of 10 a minute per user and one run uses 10; the catalog writes and the
 decisions share the admin limit of 60 a minute, which the Catalog management folder (33) and the Approvals and Payments
-folders (a few more) stay under: wait a minute between runs.
+folders (a few more) stay under, and the reads share 120 a minute, well above the run's: wait a minute between runs.
 Without Azurite the two uploads answer 503 `evidence_not_configured` and the claim requests that follow fail.
 When a route changes, update `openapi.yaml` and the matching request file.
 `.postman/` is git-ignored: linking the folder to a Postman workspace writes your own workspace id there.
@@ -244,6 +244,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REWARDS_TREASURY_LOW_BALANCE` | No | `1000` | A whole number of coins, 0 or more. The treasury balance under which People Operations is warned that it is low; `0` turns the warning off. A negative or non-numeric value stops startup |
 | `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
 | `REWARDS_MAX_WAITING_CLAIMS` | No | `20` | How many claims one person may have waiting for a decision at once. Every waiting claim emails the approver it names, so the cap keeps one person from filling an inbox. A send by someone who already has this many `WAITING` claims is 409 `waiting_limit_reached` and stores and emails nothing; a withdrawal, a rejection or an approval frees a place. The count is the database's, so it holds across replicas. A whole number of at least 1; anything else (`0` included: there is no "off") stops startup |
+| `REWARDS_READS_PER_MINUTE` | No | `120` | How many reads one user may make a minute: the `reads` rate limit that every `GET` shares but `GET /employees` (which keeps its own 60), over which the answer is 429 `rate_limited`. `GET /wallets` calls transaction-service on every request, so the reads are limited too. Like every rate limit it is kept in each replica's memory, so with several replicas a user gets it once per replica. A whole number of at least 1; anything else stops startup |
 | `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
 | `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
@@ -269,7 +270,7 @@ domains and the approver group names, the database host, name and TLS mode (`off
 client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
 last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
 how many debug recipients get every email (0 = none, real recipients), the claim window and the cap on waiting
-claims (`maxWaitingClaims`). It holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
+claims (`maxWaitingClaims`) and the reads limit (`readsPerMinute`). It holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
 in `DATABASE_URL` is a WARN.
 
 ## Authentication
@@ -323,31 +324,34 @@ documents; `TestEveryRegisteredRouteIsInOpenAPI` keeps it complete and keeps tha
 Operations and Catalog Manager tokens against the row's `Perm`, and `TestReadmeListsEveryRoute` keeps this table
 complete. There is no `/api` prefix and no version segment. Every
 route but the two health checks needs a valid WSO2 token (`x-jwt-assertion`); a row in the third column is a
-per-user rate limit, over which the answer is 429 `rate_limited`.
+per-user rate limit, over which the answer is 429 `rate_limited`. Routes that name the same bucket share it. Every
+`GET` but the organizer search shares the `reads` bucket, `REWARDS_READS_PER_MINUTE` a minute (120 by default; the table
+gives the defaults). The limits are kept in memory per replica: with several replicas a user gets each limit once per
+replica, and a restart starts them again.
 
 | Route | What it does | Limit |
 |---|---|---|
 | `GET /health` | Liveness; skips auth | |
 | `GET /health/dependencies` | `database`, `transactionService`, `treasury` (`ok`, `mismatch`, `error` or `unknown`; anything but `ok` is a 503), `hrEntity`, `evidence`, `email`; skips auth. On the container only: it is not in `openapi.yaml`, so the gateway does not publish it (it answers without a token) | |
-| `GET /catalog` | The launch date, the claim window and the active activity tree | |
-| `GET /users/me` | The caller, their `canClaim`, lead name and House, and their roles; never fails because of HR | |
-| `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | |
-| `GET /wallets` | The caller's own wallets, default first | |
+| `GET /catalog` | The launch date, the claim window and the active activity tree | 120 a minute (`reads`) |
+| `GET /users/me` | The caller, their `canClaim`, lead name and House, and their roles; never fails because of HR | 120 a minute (`reads`) |
+| `GET /users/me/limits` | Every limited activity with the caller's count for a year (`?year=`) | 120 a minute (`reads`) |
+| `GET /wallets` | The caller's own wallets, default first | 120 a minute (`reads`) |
 | `GET /employees` | Organizer search over active employees (`?q=`, at least 3 characters) | 60 a minute |
 | `POST /evidence` | Uploads one file (`multipart/form-data`, part `file`): 201 `{id, fileName, sizeBytes, contentType}` | 20 a minute |
 | `DELETE /evidence/{id}` | Removes an own upload no claim has taken: 204; 404 if it is not the caller's, was sent or is unknown; 503 `evidence_not_configured` or `evidence_unavailable` if the file cannot be deleted (the row is put back, so it can be retried); 500 on a database error | 20 a minute |
 | `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId`; 409 `waiting_limit_reached` when the caller already has `REWARDS_MAX_WAITING_CLAIMS` claims waiting | 10 a minute |
-| `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | |
-| `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | |
+| `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | 120 a minute (`reads`) |
+| `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | 120 a minute (`reads`) |
 | `POST /claims/{claimNo}/withdrawal` | Withdraws a waiting claim; answers the whole `Claim` | 10 a minute, shared with `POST /claims` |
-| `GET /approvals/queue` | The waiting claims routed to the caller, oldest first (`?activityId=&categoryId=&limit=&offset=`), as `{items, total}` | |
-| `GET /approvals/waiting` | Every waiting claim but the caller's, oldest first, same filters; People Operations only (403 without the group) | |
-| `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | |
-| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs (only while it waits or for 30 days after its decision, never for a withdrawn claim, and only for a caller who may decide it); 403 `own_claim` for the caller's own, 404 for a claim they may not open | |
+| `GET /approvals/queue` | The waiting claims routed to the caller, oldest first (`?activityId=&categoryId=&limit=&offset=`), as `{items, total}` | 120 a minute (`reads`) |
+| `GET /approvals/waiting` | Every waiting claim but the caller's, oldest first, same filters; People Operations only (403 without the group) | 120 a minute (`reads`) |
+| `GET /approvals/decided` | The claims the caller approved or rejected, newest decision first (`?limit=&offset=`), as `{items, total}` | 120 a minute (`reads`) |
+| `GET /approvals/claims/{claimNo}` | One claim for its approver: the `Claim` with `employee`, `version`, `canDecide` and read URLs (only while it waits or for 30 days after its decision, never for a withdrawn claim, and only for a caller who may decide it); 403 `own_claim` for the caller's own, 404 for a claim they may not open | 120 a minute (`reads`) |
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict`; 409 `claimant_left` (HR no longer lists the employee as `Active` or `Marked leaver`, so the claim was rejected instead); 409 `claimant_not_found` (HR has no record of the employee; nothing written, the claim stays waiting); 503 `hr_unavailable` | 60 a minute (`admin`) |
-| `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | |
-| `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | |
+| `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | 120 a minute (`reads`) |
+| `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | 120 a minute (`reads`) |
 | `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption, icon?}` (`icon` left out or `null`: none): 201 `AdminCategory`; 400 `name_required`, `name_too_long`, `caption_too_long` or `icon_invalid` | 60 a minute (`admin`) |
 | `PUT /admin/categories/{id}` | Replaces a category's `{version, name, caption}`, and its `icon` when the body has one (left out: kept; `null`: cleared): 200 `AdminCategory`; 400 as for a create; 404; 409 `version_conflict` | 60 a minute (`admin`) |
 | `POST /admin/categories/{id}/move` | Swaps a category with its neighbour, `{direction: "up" \| "down"}`: 204; 404 | 60 a minute (`admin`) |
@@ -366,9 +370,9 @@ per-user rate limit, over which the answer is 429 `rate_limited`.
 | `POST /admin/activities/{id}/retirement` | Takes an activity off the claim form, `{version}`: 204; 404; 409 `version_conflict` or `automatic_activity` | 60 a minute (`admin`) |
 | `POST /admin/activities/{id}/restoration` | Puts a retired activity back, `{version}`: 204; 404; 409 `version_conflict`, `parent_retired` or `automatic_activity` | 60 a minute (`admin`) |
 | `DELETE /admin/activities/{id}` | Removes an activity no claim used, `?version=`: 204; 404; 409 `version_conflict`, `in_use` or `automatic_activity` | 60 a minute (`admin`) |
-| `GET /admin/payments` | The payments, for People Operations only (403 without the group): the open ones (`PENDING` and `FAILED`) oldest first, or `?status=PENDING`, `FAILED` or `PAID` (newest first), with `?limit=&offset=`, as `{items, total, counts}` (`counts` has the three statuses); 400 for another status | |
+| `GET /admin/payments` | The payments, for People Operations only (403 without the group): the open ones (`PENDING` and `FAILED`) oldest first, or `?status=PENDING`, `FAILED` or `PAID` (newest first), with `?limit=&offset=`, as `{items, total, counts}` (`counts` has the three statuses); 400 for another status | 120 a minute (`reads`) |
 | `POST /admin/payments/{claimNo}/retry` | Queues the claim's payment for the `payment_retry` job, People Operations only; answers at once with the `AdminPayment` as it now stands (200: its status and `failureCode` are what they were, its `nextAttemptAt` is about now; a repeat before the job runs is the same 200); 400 for a bad claim number; 404; 409 `already_paid` or `payment_in_progress` (the job is sending it: try again in a minute) | 60 a minute (`admin`) |
-| `GET /admin/treasury` | The treasury wallet, People Operations only: `{walletAddress, balance, lowBalanceThreshold, low, pinState}`; `balance` is null unless `pinState` is `ok`; 503 `coins_unavailable` | |
+| `GET /admin/treasury` | The treasury wallet, People Operations only: `{walletAddress, balance, lowBalanceThreshold, low, pinState}`; `balance` is null unless `pinState` is `ok`; 503 `coins_unavailable` | 120 a minute (`reads`) |
 
 ### Details
 

@@ -107,6 +107,11 @@ type Config struct {
 	// 1): a send past it is refused with 409 waiting_limit_reached. Every waiting claim emails the approver it names,
 	// so without a cap one person could fill an approver's inbox (security review).
 	MaxWaitingClaims int
+	// ReadsPerMinute is how many reads one user may make a minute on this replica (REWARDS_READS_PER_MINUTE, at least
+	// 1): the size of the reads bucket every GET shares but the organizer search (routeTable). Over it, 429
+	// rate_limited. GET /wallets calls transaction-service on every request, so the reads had to have a limit
+	// (security review).
+	ReadsPerMinute int
 
 	Evidence EvidenceConfig
 
@@ -438,6 +443,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 	c.LaunchDate = e.date("REWARDS_LAUNCH_DATE")
 	c.ClaimWindowDays = e.count("REWARDS_CLAIM_WINDOW_DAYS", 0, 0)
 	c.MaxWaitingClaims = e.count("REWARDS_MAX_WAITING_CLAIMS", 20, 1)
+	c.ReadsPerMinute = e.count("REWARDS_READS_PER_MINUTE", 120, 1)
 
 	c.Evidence = EvidenceConfig{
 		AccountURL:     e.str("EVIDENCE_ACCOUNT_URL"),
