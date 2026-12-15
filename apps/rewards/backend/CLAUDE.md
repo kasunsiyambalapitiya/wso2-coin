@@ -290,7 +290,11 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Config.** One flat, single-line env var per setting, read in `cmd/server/config.go`, which names every
   bad variable at once. Nothing at startup calls an upstream. `cmd/server/startup.go` logs the one
   `security_settings` INFO line (no secret, no person's address, no whole wallet address: add a new setting that
-  decides access or where data goes to it) and the decode-only warnings.
+  decides access or where data goes to it) and the decode-only warnings. `REWARDS_ENVIRONMENT` is required
+  (`local`, `dev`, `stage`, `production`) and `environmentRules` applies what it enforces: the debug list required with
+  email in dev and stage and refused in production, and outside production no upstream on a host of
+  `REWARDS_PRODUCTION_HOSTS`. A new upstream goes in `upstreamURLs`, which that check and the decode-only loopback rule
+  both read.
 
 ## How to add an endpoint
 
