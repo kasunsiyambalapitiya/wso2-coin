@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -520,11 +521,12 @@ func warnMissingRecipients(cfg *Config) {
 	}
 }
 
-// dbSettings is what the startup log says about the database: its host, whether that is this machine, the TLS
+// dbSettings is what the startup log says about the database: its host and name, whether that is this machine, the TLS
 // mode ("off", "on", or "custom-ca" with DB_CA_CERT), and whether DB_TLS=false cleared a tls= that DATABASE_URL
 // asked for. None of it is secret.
 type dbSettings struct {
 	Host          string
+	Name          string
 	Loopback      bool
 	TLS           string
 	TLSOverridden bool
@@ -544,7 +546,7 @@ func databaseDSN(e *envReader) (string, dbSettings) {
 	} else {
 		mc = mysql.NewConfig()
 		mc.Net = "tcp"
-		mc.Addr = net.JoinHostPort(e.must("DB_HOST"), e.port("DB_PORT", "3306")) // brackets an IPv6 address
+		mc.Addr = net.JoinHostPort(e.dbHostSetting(), e.port("DB_PORT", "3306")) // brackets an IPv6 address
 		mc.User = e.must("DB_USER")
 		mc.Passwd = e.must("DB_PASSWORD")
 		mc.DBName = e.must("DB_NAME")
@@ -557,8 +559,8 @@ func databaseDSN(e *envReader) (string, dbSettings) {
 	mc.Params["time_zone"] = "'+00:00'"
 	mc.Params["transaction_isolation"] = "'READ-COMMITTED'"
 	mc.Params["sql_mode"] = sqlMode
-	db := dbSettings{Host: dbHost(mc), TLS: "off"}
-	db.Loopback = mc.Net == "unix" || isLoopbackHost(db.Host)
+	db := dbSettings{Host: dbHost(mc), Name: mc.DBName, TLS: "off"}
+	db.Loopback = mc.Net == "unix" || httpsec.IsLoopbackHost(db.Host)
 	if e.boolOn("DB_TLS") {
 		if pem := e.str("DB_CA_CERT"); pem != "" {
 			name, err := dbconn.TrustCA(pem)
@@ -578,6 +580,19 @@ func databaseDSN(e *envReader) (string, dbSettings) {
 	return mc.FormatDSN(), db
 }
 
+// dbHostSetting is DB_HOST without one pair of surrounding brackets, so ::1 and [::1] are the same host. A value that
+// still holds a colon and is not an IP address carries a port, which belongs in DB_PORT: it stops startup.
+func (e *envReader) dbHostSetting() string {
+	h := e.must("DB_HOST")
+	if len(h) > 1 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if _, err := netip.ParseAddr(h); err != nil && strings.Contains(h, ":") {
+		e.errs = append(e.errs, fmt.Errorf("DB_HOST must be a host name or IP address, without a port (set DB_PORT)"))
+	}
+	return h
+}
+
 // dbHost is the database's host name or address, without the port ("" for a Unix socket).
 func dbHost(mc *mysql.Config) string {
 	if mc.Net == "unix" {
@@ -587,15 +602,6 @@ func dbHost(mc *mysql.Config) string {
 		return host
 	}
 	return mc.Addr
-}
-
-// isLoopbackHost reports whether host is this machine: localhost or a loopback address.
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // loadDotEnv reads KEY=VALUE lines from path for local runs. A missing file

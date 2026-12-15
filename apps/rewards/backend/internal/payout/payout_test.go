@@ -502,6 +502,10 @@ func TestPayReferenceHoldsAnotherTransfer(t *testing.T) {
 			if !strings.Contains(r.logs.String(), "level=ERROR") || strings.Contains(r.logs.String(), other) {
 				t.Fatalf("want an error log without the address:\n%s", r.logs)
 			}
+			// A lookup can find a transfer made before the pin was changed on purpose: it pauses nothing (TM-8).
+			if r.guard.mismatches != 0 {
+				t.Fatalf("a lookup paused payments (%d SourceMismatch calls)", r.guard.mismatches)
+			}
 		})
 		t.Run("transfer, "+name, func(t *testing.T) {
 			r := newRig(t, payment(0))
@@ -518,9 +522,9 @@ func TestPayReferenceHoldsAnotherTransfer(t *testing.T) {
 			if len(r.store.paid) != 0 {
 				t.Fatalf("a reply that is not this payment was settled as paid: %v", r.store.paid)
 			}
-			// Only a transfer from another wallet pauses every payment (TM-8).
-			if want := map[bool]int{true: 1, false: 0}[name == "another payer"]; r.guard.mismatches != want {
-				t.Fatalf("SourceMismatch called %d times, want %d", r.guard.mismatches, want)
+			// A replay can show a transfer made before the pin was changed on purpose: it pauses nothing (TM-8).
+			if r.guard.mismatches != 0 {
+				t.Fatalf("a replay paused payments (%d SourceMismatch calls)", r.guard.mismatches)
 			}
 		})
 	}

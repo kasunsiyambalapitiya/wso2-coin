@@ -52,8 +52,8 @@ func TestEvidenceClientFromConfig(t *testing.T) {
 
 	// Entra identities need a key from Azure first (Start fetches it), so nothing is signed yet.
 	for name, ev := range map[string]EvidenceConfig{
-		"managed identity": {AccountURL: "https://acc.blob.core.windows.net", Container: "rewards-evidence"},
-		"app registration": {AccountURL: "https://acc.blob.core.windows.net", Container: "rewards-evidence", TenantID: "t", ClientID: "c", ClientSecret: "s"},
+		"managed identity": {AccountURL: "https://evidence.example.com", Container: "rewards-evidence"},
+		"app registration": {AccountURL: "https://evidence.example.com", Container: "rewards-evidence", TenantID: "t", ClientID: "c", ClientSecret: "s"},
 	} {
 		c, err := newEvidenceClient(ev, time.Second)
 		if err != nil || c.Health() != evidence.HealthKeyMissing {

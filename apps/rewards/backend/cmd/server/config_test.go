@@ -718,7 +718,7 @@ func TestDecodeOnlyListensOnLoopback(t *testing.T) {
 	if cfg.ListenHost != "127.0.0.1" || cfg.DB.Host != "db.example" || cfg.DB.Loopback {
 		t.Fatalf("decode-only: ListenHost %q, DB %+v; want 127.0.0.1 and a remote db.example", cfg.ListenHost, cfg.DB)
 	}
-	env["EVIDENCE_ACCOUNT_URL"] = "https://acc.blob.core.windows.net"
+	env["EVIDENCE_ACCOUNT_URL"] = "https://evidence.example.com"
 	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "EVIDENCE_ACCOUNT_URL") {
 		t.Fatalf("decode-only with remote evidence storage: err = %v, want EVIDENCE_ACCOUNT_URL named", err)
 	}
@@ -727,11 +727,30 @@ func TestDecodeOnlyListensOnLoopback(t *testing.T) {
 	if _, err := loadConfig(envFunc(env)); err != nil {
 		t.Fatalf("decode-only with the local emulator: %v", err)
 	}
-	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+	// An IPv6 address works bracketed or not, and the DSN brackets it once.
+	for host, want := range map[string]struct{ host, addr string }{
+		"127.0.0.1": {"127.0.0.1", "127.0.0.1:3306"},
+		"localhost": {"localhost", "localhost:3306"},
+		"::1":       {"::1", "[::1]:3306"},
+		"[::1]":     {"::1", "[::1]:3306"},
+	} {
 		env := decodeOnlyEnv()
 		env["DB_HOST"] = host
-		if cfg, err := loadConfig(envFunc(env)); err != nil || !cfg.DB.Loopback || cfg.DB.Host != host {
-			t.Errorf("DB_HOST %s: DB %+v, %v; want it on this machine", host, cfg.DB, err)
+		cfg, err := loadConfig(envFunc(env))
+		if err != nil || !cfg.DB.Loopback || cfg.DB.Host != want.host {
+			t.Errorf("DB_HOST %s: DB %+v, %v; want %s, on this machine", host, cfg.DB, err, want.host)
+			continue
+		}
+		if mc, err := mysql.ParseDSN(cfg.DatabaseDSN); err != nil || mc.Addr != want.addr {
+			t.Errorf("DB_HOST %s: DSN address %v, %v; want %s", host, mc, err, want.addr)
+		}
+	}
+	// A port in DB_HOST stops startup: it goes in DB_PORT.
+	for _, host := range []string{"db.example:3306", "127.0.0.1:3306", "[::1]:3306"} {
+		env := baseEnv()
+		env["DB_HOST"] = host
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "DB_HOST must be a host name or IP address, without a port") {
+			t.Errorf("DB_HOST %s: err = %v, want it refused", host, err)
 		}
 	}
 }
@@ -844,11 +863,11 @@ func TestLoadDotEnvStripsOneMatchingPairOfOuterQuotes(t *testing.T) {
 }
 
 func TestEvidenceConfigChecks(t *testing.T) {
-	const azure = "https://acc.blob.core.windows.net"
+	const azure = "https://evidence.example.com"
 	bad := map[string]map[string]string{
 		"EVIDENCE_ACCOUNT_URL query":       {"EVIDENCE_ACCOUNT_URL": azure + "?x=1"},
 		"EVIDENCE_ACCOUNT_URL path":        {"EVIDENCE_ACCOUNT_URL": azure + "/acc"},
-		"EVIDENCE_ACCOUNT_URL http":        {"EVIDENCE_ACCOUNT_URL": "http://acc.blob.core.windows.net"},
+		"EVIDENCE_ACCOUNT_URL http":        {"EVIDENCE_ACCOUNT_URL": "http://evidence.example.com"},
 		"EVIDENCE_CONTAINER":               {"EVIDENCE_ACCOUNT_URL": azure, "EVIDENCE_CONTAINER": "Rewards--Evidence"},
 		"EVIDENCE_CONTAINER short":         {"EVIDENCE_ACCOUNT_URL": azure, "EVIDENCE_CONTAINER": "ab"},
 		"EVIDENCE_ACCOUNT_KEY":             {"EVIDENCE_ACCOUNT_URL": azure, "EVIDENCE_ACCOUNT_KEY": "a2V5"},

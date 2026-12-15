@@ -54,7 +54,7 @@ func RequireSecureURL(raw string) error {
 	case "https":
 		return nil
 	case "http":
-		if isLoopbackHost(u.Hostname()) {
+		if IsLoopbackHost(u.Hostname()) {
 			return nil
 		}
 		return fmt.Errorf("URL %q must use https (http is allowed for loopback only)", raw)
@@ -69,10 +69,12 @@ func IsLoopbackURL(raw string) bool {
 	if err != nil || u.Hostname() == "" {
 		return false
 	}
-	return isLoopbackHost(u.Hostname())
+	return IsLoopbackHost(u.Hostname())
 }
 
-func isLoopbackHost(host string) bool {
+// IsLoopbackHost reports whether host (a name or an address, without a port or brackets) is this machine:
+// localhost or a loopback address.
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}

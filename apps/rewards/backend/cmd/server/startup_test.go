@@ -56,7 +56,7 @@ func TestLogSecuritySettings(t *testing.T) {
 	env["REWARDS_HOUSE_APPROVER_GROUPS"] = "3:phoenix-organizers"
 	env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com"
 	env["EMAIL_DEBUG_RECIPIENTS"] = "dev@example.com, qa@example.com"
-	env["EVIDENCE_ACCOUNT_URL"] = "https://acc.blob.core.windows.net"
+	env["EVIDENCE_ACCOUNT_URL"] = "https://evidence.example.com"
 	env["AZURE_TENANT_ID"], env["AZURE_CLIENT_ID"], env["AZURE_CLIENT_SECRET"] = "t", "c", "azure-secret"
 	cfg, err := loadConfig(envFunc(env))
 	if err != nil {
@@ -71,17 +71,21 @@ func TestLogSecuritySettings(t *testing.T) {
 	l := got[0]
 	for key, want := range map[string]any{
 		"listenHost": "all", "tokenValidator": true, "issuer": "https://idp.example", "jwksHost": "idp.example",
-		"dbHost": "db.example", "dbTLS": "on", "oauth2ClientId": "cid", "transactionServiceHost": "ts.example",
-		"hrHost": "hr.example", "treasuryWalletEnding": "0001", "jobs": true, "email": true,
-		"emailRedirectRecipients": float64(2), "evidence": true, "evidenceHost": "acc.blob.core.windows.net",
+		"dbHost": "db.example", "dbName": "hris_rewards", "dbTLS": "on", "oauth2ClientId": "cid",
+		"oauth2TokenHost": "idp.example", "transactionServiceHost": "ts.example", "webHost": "one.example",
+		"evidenceContainer": "rewards-evidence",
+		"hrHost":            "hr.example", "treasuryWalletEnding": "0001", "jobs": true, "email": true,
+		"emailRedirectRecipients": float64(2), "evidence": true, "evidenceHost": "evidence.example.com",
 		"claimWindowDays": float64(0),
 	} {
 		if l[key] != want {
 			t.Errorf("%s = %v, want %v", key, l[key], want)
 		}
 	}
-	if _, ok := l["hrClientId"]; ok {
-		t.Errorf("hrClientId logged although HR uses the shared client id")
+	for _, key := range []string{"hrClientId", "hrTokenHost"} {
+		if _, ok := l[key]; ok {
+			t.Errorf("%s logged although HR uses the shared client", key)
+		}
 	}
 	raw, _ := json.Marshal(l)
 	for _, secret := range []string{"secret", "pw", "@example.com", cfg.TreasuryWallet} {

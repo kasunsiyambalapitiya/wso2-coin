@@ -128,10 +128,10 @@ func TestEvidenceReadSAS(t *testing.T) {
 }
 
 func TestEvidenceReadSASHTTPSOnlyOffLoopback(t *testing.T) {
-	c := newSharedKeyClient(t, "https://acc.blob.core.windows.net", "rewards-evidence")
+	c := newSharedKeyClient(t, "https://evidence.example.com", "rewards-evidence")
 	c.now = at("2027-03-10T10:00:00Z")
 	u := *c.ReadURL(context.Background(), testPath, "a.pdf", ReadTTL)
-	if !strings.HasPrefix(u, "https://acc.blob.core.windows.net/rewards-evidence/"+testPath+"?") {
+	if !strings.HasPrefix(u, "https://evidence.example.com/rewards-evidence/"+testPath+"?") {
 		t.Fatalf("url = %s", u)
 	}
 	assertEq(t, parsedQuery(t, u).Get("spr"), "https")
@@ -150,10 +150,10 @@ func TestDisabledClient(t *testing.T) {
 }
 
 func TestDelegationKeyRenewal(t *testing.T) {
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
 	var calls []struct{ start, expiry time.Time }
 	fail := false
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS,
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS,
 		fetchKey: func(_ context.Context, start, expiry time.Time) (signFunc, error) {
 			calls = append(calls, struct{ start, expiry time.Time }{start, expiry})
 			if fail {
@@ -204,10 +204,10 @@ func TestDelegationKeyRenewal(t *testing.T) {
 }
 
 func TestKeyRetryBackoff(t *testing.T) {
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
 	fails := 0
 	deadlines := 0
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS, timeout: time.Second,
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS, timeout: time.Second,
 		fetchKey: func(ctx context.Context, _, _ time.Time) (signFunc, error) {
 			if _, ok := ctx.Deadline(); ok {
 				deadlines++
@@ -245,8 +245,8 @@ func TestKeyRetryBackoff(t *testing.T) {
 
 // Health says whether a URL can be signed right now, so it follows the key's end by the read lifetime.
 func TestHealthMatchesSigning(t *testing.T) {
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS,
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS,
 		fetchKey: func(context.Context, time.Time, time.Time) (signFunc, error) { return signer, nil }}
 	c.now = at("2027-03-10T10:00:00Z")
 	c.refreshKey(context.Background()) // key until 2027-03-16T23:25
@@ -297,8 +297,8 @@ func TestReadURLLogsEachSignedURL(t *testing.T) {
 		t.Fatalf("shared key: log %v, url %s; want one evidence_url_signed line with the id and expiry, no scid", got, u)
 	}
 
-	signer := newSharedKeyClient(t, "https://acc.blob.core.windows.net", testContainer).sign
-	c := &Client{accountURL: "https://acc.blob.core.windows.net", container: testContainer, protocol: sas.ProtocolHTTPS,
+	signer := newSharedKeyClient(t, "https://evidence.example.com", testContainer).sign
+	c := &Client{accountURL: "https://evidence.example.com", container: testContainer, protocol: sas.ProtocolHTTPS,
 		fetchKey: func(context.Context, time.Time, time.Time) (signFunc, error) { return signer, nil }}
 	c.now = at("2027-03-10T10:00:00Z")
 	c.refreshKey(context.Background())
@@ -310,7 +310,7 @@ func TestReadURLLogsEachSignedURL(t *testing.T) {
 		t.Fatalf("delegation key: scids %q, %q, log %v; want a new scid per URL, the same one in its log line", first, second, got)
 	}
 	raw := buf.String() + fmt.Sprint(got)
-	for _, leak := range []string{"receipt", "sig=", "acc.blob", testPath} {
+	for _, leak := range []string{"receipt", "sig=", "evidence.example", testPath} {
 		if strings.Contains(raw, leak) {
 			t.Fatalf("the log holds %q: %v", leak, got)
 		}

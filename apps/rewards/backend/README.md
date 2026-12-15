@@ -97,7 +97,9 @@ curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
 ```
 
 Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream and the evidence storage are loopback, and
-the server then listens on `127.0.0.1` only, so a hand-made token works only on your machine. The database may be
+the server then listens on `127.0.0.1` only and answers 403 to a request whose `Host` is not `localhost`, `127.0.0.1`
+or `[::1]` (a web page that rebinds its own name to 127.0.0.1 cannot reach it), so a hand-made token works only from
+your machine. The database may be
 elsewhere, for a run that debugs against Stage data: startup then warns that any token made on this machine can read
 and change that database's data. To act as another
 employee, change `email`; the fakes' special names are listed under "API surface".
@@ -217,7 +219,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
-| `DB_HOST` | With `DB_*` | none | MySQL host |
+| `DB_HOST` | With `DB_*` | none | MySQL host name or IP address (an IPv6 address bracketed or not); a port goes in `DB_PORT`, and one in `DB_HOST` stops startup |
 | `DB_PORT` | No | `3306` | MySQL port |
 | `DB_USER` | With `DB_*` | none | MySQL user (DML only in Choreo) |
 | `DB_PASSWORD` | With `DB_*` | none | MySQL password (a Choreo secret) |
@@ -262,9 +264,10 @@ Azure or the email service: an outage or a missing role cannot stop the service 
 
 Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
 what you expect shows at once: the listener, the token validator, issuer, audiences and JWKS host, the allowed
-domains and the approver group names, the database host and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
-client id and the upstream hosts, the last four characters of the treasury wallet, whether jobs, email and evidence
-storage are on, how many debug recipients get every email (0 = none, real recipients), and the claim window. It
+domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
+client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
+last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
+how many debug recipients get every email (0 = none, real recipients), and the claim window. It
 holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
 in `DATABASE_URL` is a WARN.
 
@@ -520,7 +523,9 @@ can also hide a payment that was made: if transaction-service's mapping of Rewar
 between two treasury checks, a transfer can leave from the new wallet, and the payment is recorded as
 `reference_conflict` although the employee was paid. That first transfer from another wallet also pauses every payment
 at once, as a mismatched check does (`treasury_mismatch`, an ERROR with no address), so no second one leaves from it;
-the pause lifts when a check finds the pin again (the next regular one, 10 minutes later, or a re-check by hand).
+the pause lifts when a check finds the pin again (the next regular one, 10 minutes later, or a re-check by hand). Only
+a transfer the attempt made counts: a lookup or a replay that finds an older transfer from another wallet (one made
+before the pin was changed on purpose) is `reference_conflict` without the pause.
 Before paying one outside Rewards, look its reference up in
 transaction-service (`GET /transactions/{reference}`). An attempt that does not pay leaves the payment `FAILED` with a code, never what transaction-service said:
 `insufficient_funds`, `wallet_not_found`, `not_registered`, `reference_conflict`, `service_unavailable` or `rejected`.

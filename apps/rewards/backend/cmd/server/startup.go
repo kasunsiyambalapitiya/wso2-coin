@@ -56,8 +56,10 @@ func logSecuritySettings(cfg *Config) {
 		"catalogManagerGroups", cfg.Access.CatalogManagerGroups,
 		"houseGroups", cfg.Access.HouseGroups,
 		"dbHost", cfg.DB.Host,
+		"dbName", cfg.DB.Name,
 		"dbTLS", cfg.DB.TLS,
 		"oauth2ClientId", cfg.TransactionService.ClientID,
+		"oauth2TokenHost", hostOf(cfg.OAuth2TokenURL),
 		"transactionServiceHost", hostOf(cfg.TransactionService.BaseURL),
 		"hrHost", hostOf(cfg.HR.BaseURL),
 		"treasuryWalletEnding", lastFour(cfg.TreasuryWallet),
@@ -67,10 +69,15 @@ func logSecuritySettings(cfg *Config) {
 		"emailRedirectRecipients", len(cfg.EmailDebug),
 		"evidence", cfg.Evidence.AccountURL != "",
 		"evidenceHost", hostOf(cfg.Evidence.AccountURL),
+		"evidenceContainer", cfg.Evidence.Container,
+		"webHost", hostOf(cfg.WebURL),
 		"claimWindowDays", cfg.ClaimWindowDays,
 	}
 	if cfg.HR.ClientID != cfg.TransactionService.ClientID {
 		attrs = append(attrs, "hrClientId", cfg.HR.ClientID)
+	}
+	if cfg.HR.TokenURL != cfg.OAuth2TokenURL {
+		attrs = append(attrs, "hrTokenHost", hostOf(cfg.HR.TokenURL))
 	}
 	slog.Info("security_settings", attrs...)
 	if cfg.DB.TLSOverridden {

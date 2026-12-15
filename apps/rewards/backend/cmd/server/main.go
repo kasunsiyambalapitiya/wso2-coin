@@ -189,6 +189,7 @@ func run() error {
 		limiter:     middleware.NewLimiter(),
 		corsOrigins: cfg.CORSAllowedOrigins,
 		app:         a,
+		localOnly:   !cfg.Auth.ValidatorEnabled,
 	})
 
 	srv := &http.Server{
