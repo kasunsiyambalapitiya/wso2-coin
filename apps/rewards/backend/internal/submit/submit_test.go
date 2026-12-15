@@ -146,7 +146,7 @@ const (
 var (
 	now    = time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC)
 	launch = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	you    = &reqctx.User{Email: "you@wso2.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
+	you    = &reqctx.User{Email: "you@example.com", UserID: "u-1", FirstName: "Sam", LastName: "Fernando"}
 )
 
 func perYear(n int) *int { return &n }
@@ -191,13 +191,13 @@ func newWorld() *world {
 			"old-tenure":             retiredTenure,
 		}},
 		employees: &fakeEmployees{byEmail: map[string]*hr.Employee{
-			"you@wso2.com": {WorkEmail: "you@wso2.com", FirstName: "Sam", LastName: "Fernando", EmployeeStatus: "Active",
-				ManagerEmail: " Lead@WSO2.com ", HouseID: &houseID, House: "Phoenix"},
-			"lead@wso2.com":  {WorkEmail: "lead@wso2.com", FirstName: " Nimal", LastName: "Perera ", EmployeeStatus: "Active"},
-			"amaya@wso2.com": {WorkEmail: "amaya@wso2.com", FirstName: "Amaya", LastName: "Silva", EmployeeStatus: "Active"},
+			"you@example.com": {WorkEmail: "you@example.com", FirstName: "Sam", LastName: "Fernando", EmployeeStatus: "Active",
+				ManagerEmail: " Lead@Example.com ", HouseID: &houseID, House: "Phoenix"},
+			"lead@example.com":  {WorkEmail: "lead@example.com", FirstName: " Nimal", LastName: "Perera ", EmployeeStatus: "Active"},
+			"amaya@example.com": {WorkEmail: "amaya@example.com", FirstName: "Amaya", LastName: "Silva", EmployeeStatus: "Active"},
 		}},
 		directory: &fakeDirectory{people: map[string]*hr.Person{
-			"amaya@wso2.com": {Email: "amaya@wso2.com", FirstName: "Amaya", LastName: "Silva"},
+			"amaya@example.com": {Email: "amaya@example.com", FirstName: "Amaya", LastName: "Silva"},
 		}},
 		wallets: &fakeWallets{wallets: []coins.Wallet{{Address: myWallet, BalanceText: "12.5", Default: true}, {Address: "0xdef2"}}},
 		claims:  &fakeClaims{},
@@ -256,7 +256,7 @@ func TestSubmitOrder(t *testing.T) {
 		"no evidence":          {func(r *Request) { r.Links = nil }, claims.CodeEvidenceRequired},
 		"http link":            {func(r *Request) { r.Links = []string{"http://example.com"} }, claims.CodeInvalidLink},
 		"four files":           {func(r *Request) { r.EvidenceIDs = []string{uploadA, uploadB, uploadA[:35] + "3", uploadA[:35] + "4"} }, claims.CodeTooManyFiles},
-		"organizer not taken":  {func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") }, claims.CodeOrganizerNotAllowed},
+		"organizer not taken":  {func(r *Request) { r.OrganizerEmail = strPtr("amaya@example.com") }, claims.CodeOrganizerNotAllowed},
 		"event name not taken": {func(r *Request) { r.EventName = strPtr("WSO2 Hackathon") }, claims.CodeEventNameNotAllowed},
 		"malformed request id": {func(r *Request) { r.ClientRequestID = "not-a-uuid" }, ""},
 		"malformed upload id":  {func(r *Request) { r.EvidenceIDs = []string{"../etc"} }, ""},
@@ -284,7 +284,7 @@ func TestSubmitOrder(t *testing.T) {
 
 	// HR is read before transaction-service: a claimant HR refuses never reaches the wallets.
 	w := newWorld()
-	w.employees.byEmail["you@wso2.com"].EmployeeStatus = "Resigned"
+	w.employees.byEmail["you@example.com"].EmployeeStatus = "Resigned"
 	if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); !errors.Is(err, ErrNotActive) {
 		t.Fatalf("err = %v, want ErrNotActive", err)
 	}
@@ -297,18 +297,18 @@ func TestSubmitOrder(t *testing.T) {
 // directory and the organizer's own lookup all answer 503 hr_unavailable, and nothing is stored or asked of
 // transaction-service.
 func TestSubmitHRDownFailsClosed(t *testing.T) {
-	down := fmt.Errorf("hr: employee: %w", apierror.New(http.StatusBadGateway, []byte(`{"error":"no you@wso2.com"}`)))
+	down := fmt.Errorf("hr: employee: %w", apierror.New(http.StatusBadGateway, []byte(`{"error":"no you@example.com"}`)))
 	for name, tc := range map[string]struct {
 		activity string
 		breakIt  func(*world)
 		mutate   func(*Request)
 	}{
-		"employee lookup": {"green-office-lead", func(w *world) { w.employees.errFor = map[string]error{"you@wso2.com": down} }, nil},
-		"lead lookup":     {"external-certification", func(w *world) { w.employees.errFor = map[string]error{"lead@wso2.com": down} }, nil},
+		"employee lookup": {"green-office-lead", func(w *world) { w.employees.errFor = map[string]error{"you@example.com": down} }, nil},
+		"lead lookup":     {"external-certification", func(w *world) { w.employees.errFor = map[string]error{"lead@example.com": down} }, nil},
 		"directory": {"volunteer", func(w *world) { w.directory.err = fmt.Errorf("%w: %w", hr.ErrUnavailable, down) },
-			func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") }},
-		"organizer lookup": {"volunteer", func(w *world) { w.employees.errFor = map[string]error{"amaya@wso2.com": down} },
-			func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") }},
+			func(r *Request) { r.OrganizerEmail = strPtr("amaya@example.com") }},
+		"organizer lookup": {"volunteer", func(w *world) { w.employees.errFor = map[string]error{"amaya@example.com": down} },
+			func(r *Request) { r.OrganizerEmail = strPtr("amaya@example.com") }},
 	} {
 		w := newWorld()
 		tc.breakIt(w)
@@ -337,12 +337,12 @@ func TestSubmitHRGaps(t *testing.T) {
 		mutate func(*world)
 		asked  int // HR lookups made: the claimant, and the lead when there is a managerEmail of someone else
 	}{
-		"no managerEmail":      {func(w *world) { w.employees.byEmail["you@wso2.com"].ManagerEmail = "" }, 1},
-		"blank managerEmail":   {func(w *world) { w.employees.byEmail["you@wso2.com"].ManagerEmail = "  " }, 1},
-		"lead unknown to HR":   {func(w *world) { delete(w.employees.byEmail, "lead@wso2.com") }, 2},
-		"lead has left":        {func(w *world) { w.employees.byEmail["lead@wso2.com"].EmployeeStatus = "Left" }, 2},
-		"lead has no status":   {func(w *world) { w.employees.byEmail["lead@wso2.com"].EmployeeStatus = "" }, 2},
-		"lead is the claimant": {func(w *world) { w.employees.byEmail["you@wso2.com"].ManagerEmail = " YOU@wso2.com " }, 1},
+		"no managerEmail":      {func(w *world) { w.employees.byEmail["you@example.com"].ManagerEmail = "" }, 1},
+		"blank managerEmail":   {func(w *world) { w.employees.byEmail["you@example.com"].ManagerEmail = "  " }, 1},
+		"lead unknown to HR":   {func(w *world) { delete(w.employees.byEmail, "lead@example.com") }, 2},
+		"lead has left":        {func(w *world) { w.employees.byEmail["lead@example.com"].EmployeeStatus = "Left" }, 2},
+		"lead has no status":   {func(w *world) { w.employees.byEmail["lead@example.com"].EmployeeStatus = "" }, 2},
+		"lead is the claimant": {func(w *world) { w.employees.byEmail["you@example.com"].ManagerEmail = " YOU@example.com " }, 1},
 	} {
 		t.Run("LEAD activity, "+name, func(t *testing.T) {
 			w := newWorld()
@@ -363,19 +363,19 @@ func TestSubmitHRGaps(t *testing.T) {
 	}
 	t.Run("a lead who is a marked leaver still approves", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["lead@wso2.com"].EmployeeStatus = "Marked leaver"
+		w.employees.byEmail["lead@example.com"].EmployeeStatus = "Marked leaver"
 		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); err != nil {
 			t.Fatal(err)
 		}
-		want := catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com", Name: "Nimal Perera"}
+		want := catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@example.com", Name: "Nimal Perera"}
 		if got := w.onlyInsert(t).claim.Approver; !reflect.DeepEqual(got, want) {
 			t.Fatalf("approver = %+v, want %+v", got, want)
 		}
 	})
 	t.Run("no lead, but not an active employee", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["you@wso2.com"].ManagerEmail = ""
-		w.employees.byEmail["you@wso2.com"].EmployeeStatus = "Resigned"
+		w.employees.byEmail["you@example.com"].ManagerEmail = ""
+		w.employees.byEmail["you@example.com"].EmployeeStatus = "Resigned"
 		if _, _, err := w.svc.Submit(context.Background(), you, request("external-certification")); !errors.Is(err, ErrNotActive) {
 			t.Fatalf("err = %v, want ErrNotActive before ErrNoLead", err)
 		}
@@ -392,12 +392,12 @@ func TestSubmitHRGaps(t *testing.T) {
 		"HOUSE_OR_PEOPLE_OPS, no House":       {"house-role", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}, nil},
 		"ORGANIZER, left blank":               {"volunteer", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}, nil},
 		"ORGANIZER_OR_PEOPLE_OPS, left blank": {"csr-lead", nil, catalog.Resolved{Kind: catalog.ApproverPeopleOps}, nil},
-		"ORGANIZER, named": {"volunteer", func(r *Request) { r.OrganizerEmail = strPtr("amaya@wso2.com") },
-			catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "amaya@wso2.com", Name: "Amaya Silva"}, []string{"amaya@wso2.com"}},
+		"ORGANIZER, named": {"volunteer", func(r *Request) { r.OrganizerEmail = strPtr("amaya@example.com") },
+			catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "amaya@example.com", Name: "Amaya Silva"}, []string{"amaya@example.com"}},
 	} {
 		t.Run("no lead, "+name+" activity still sends", func(t *testing.T) {
 			w := newWorld()
-			emp := w.employees.byEmail["you@wso2.com"]
+			emp := w.employees.byEmail["you@example.com"]
 			emp.ManagerEmail, emp.HouseID, emp.House = "", nil, ""
 			req := request(tc.activity)
 			if tc.mutate != nil {
@@ -409,14 +409,14 @@ func TestSubmitHRGaps(t *testing.T) {
 			if got := w.onlyInsert(t).claim.Approver; !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("approver = %+v, want %+v", got, tc.want)
 			}
-			if want := append([]string{"you@wso2.com"}, tc.asked...); !reflect.DeepEqual(w.employees.asked, want) {
+			if want := append([]string{"you@example.com"}, tc.asked...); !reflect.DeepEqual(w.employees.asked, want) {
 				t.Fatalf("HR asked %v, want %v: never the lead", w.employees.asked, want)
 			}
 		})
 	}
 	t.Run("houseId null on a HOUSE activity", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["you@wso2.com"].HouseID = nil
+		w.employees.byEmail["you@example.com"].HouseID = nil
 		if _, _, err := w.svc.Submit(context.Background(), you, request("house-role")); err != nil {
 			t.Fatal(err)
 		}
@@ -426,7 +426,7 @@ func TestSubmitHRGaps(t *testing.T) {
 	})
 	t.Run("houseId without a house name", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["you@wso2.com"].House = ""
+		w.employees.byEmail["you@example.com"].House = ""
 		if _, _, err := w.svc.Submit(context.Background(), you, request("house-role")); err != nil {
 			t.Fatal(err)
 		}
@@ -438,7 +438,7 @@ func TestSubmitHRGaps(t *testing.T) {
 	for name, status := range map[string]string{"resigned": "Resigned", "unknown status": "Sabbatical", "no status": ""} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld()
-			w.employees.byEmail["you@wso2.com"].EmployeeStatus = status
+			w.employees.byEmail["you@example.com"].EmployeeStatus = status
 			if _, _, err := w.svc.Submit(context.Background(), you, request("green-office-lead")); !errors.Is(err, ErrNotActive) {
 				t.Fatalf("err = %v, want ErrNotActive", err)
 			}
@@ -446,14 +446,14 @@ func TestSubmitHRGaps(t *testing.T) {
 	}
 	t.Run("no HR record", func(t *testing.T) {
 		w := newWorld()
-		delete(w.employees.byEmail, "you@wso2.com")
+		delete(w.employees.byEmail, "you@example.com")
 		if _, _, err := w.svc.Submit(context.Background(), you, request("green-office-lead")); !errors.Is(err, ErrNotActive) {
 			t.Fatalf("err = %v, want ErrNotActive", err)
 		}
 	})
 	t.Run("marked leaver may claim", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["you@wso2.com"].EmployeeStatus = "Marked leaver"
+		w.employees.byEmail["you@example.com"].EmployeeStatus = "Marked leaver"
 		if _, _, err := w.svc.Submit(context.Background(), you, request("green-office-lead")); err != nil {
 			t.Fatal(err)
 		}
@@ -533,32 +533,32 @@ func TestSubmitOrganizer(t *testing.T) {
 	t.Run("found", func(t *testing.T) {
 		w := newWorld()
 		req := request("volunteer")
-		req.OrganizerEmail = strPtr("  Amaya@WSO2.com ")
+		req.OrganizerEmail = strPtr("  Amaya@Example.com ")
 		if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
 			t.Fatal(err)
 		}
 		got := w.onlyInsert(t).claim
-		want := catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "amaya@wso2.com", Name: "Amaya Silva"}
-		if !reflect.DeepEqual(got.Approver, want) || got.OrganizerEmail != "amaya@wso2.com" {
+		want := catalog.Resolved{Kind: catalog.ApproverOrganizer, Email: "amaya@example.com", Name: "Amaya Silva"}
+		if !reflect.DeepEqual(got.Approver, want) || got.OrganizerEmail != "amaya@example.com" {
 			t.Fatalf("approver = %+v, organizer %q", got.Approver, got.OrganizerEmail)
 		}
-		if !reflect.DeepEqual(w.directory.asked, []string{"amaya@wso2.com"}) {
+		if !reflect.DeepEqual(w.directory.asked, []string{"amaya@example.com"}) {
 			t.Fatalf("directory asked %v", w.directory.asked)
 		}
-		if !reflect.DeepEqual(w.employees.asked, []string{"you@wso2.com", "amaya@wso2.com"}) {
+		if !reflect.DeepEqual(w.employees.asked, []string{"you@example.com", "amaya@example.com"}) {
 			t.Fatalf("HR asked %v, want the claimant, then the organizer", w.employees.asked)
 		}
 	})
 	// The directory is a copy up to HR_DIRECTORY_TTL old, so HR confirms the organizer it found.
 	for name, mutate := range map[string]func(*world){
-		"left since the directory load": func(w *world) { w.employees.byEmail["amaya@wso2.com"].EmployeeStatus = "Left" },
-		"HR has no record":              func(w *world) { delete(w.employees.byEmail, "amaya@wso2.com") },
+		"left since the directory load": func(w *world) { w.employees.byEmail["amaya@example.com"].EmployeeStatus = "Left" },
+		"HR has no record":              func(w *world) { delete(w.employees.byEmail, "amaya@example.com") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld()
 			mutate(w)
 			req := request("volunteer")
-			req.OrganizerEmail = strPtr("amaya@wso2.com")
+			req.OrganizerEmail = strPtr("amaya@example.com")
 			if _, _, err := w.svc.Submit(context.Background(), you, req); code(err) != CodeOrganizerNotFound {
 				t.Fatalf("err = %v, want %s", err, CodeOrganizerNotFound)
 			}
@@ -569,20 +569,20 @@ func TestSubmitOrganizer(t *testing.T) {
 	}
 	t.Run("a marked leaver may still organize", func(t *testing.T) {
 		w := newWorld()
-		w.employees.byEmail["amaya@wso2.com"].EmployeeStatus = "Marked leaver"
+		w.employees.byEmail["amaya@example.com"].EmployeeStatus = "Marked leaver"
 		req := request("volunteer")
-		req.OrganizerEmail = strPtr("amaya@wso2.com")
+		req.OrganizerEmail = strPtr("amaya@example.com")
 		if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
 			t.Fatal(err)
 		}
-		if got := w.onlyInsert(t).claim.Approver; got.Kind != catalog.ApproverOrganizer || got.Email != "amaya@wso2.com" {
+		if got := w.onlyInsert(t).claim.Approver; got.Kind != catalog.ApproverOrganizer || got.Email != "amaya@example.com" {
 			t.Fatalf("approver = %+v, want the organizer", got)
 		}
 	})
 	t.Run("not found", func(t *testing.T) {
 		w := newWorld()
 		req := request("csr-lead")
-		req.OrganizerEmail = strPtr("gone@wso2.com")
+		req.OrganizerEmail = strPtr("gone@example.com")
 		if _, _, err := w.svc.Submit(context.Background(), you, req); code(err) != CodeOrganizerNotFound {
 			t.Fatalf("err = %v, want %s", err, CodeOrganizerNotFound)
 		}
@@ -593,7 +593,7 @@ func TestSubmitOrganizer(t *testing.T) {
 	t.Run("self", func(t *testing.T) {
 		w := newWorld()
 		req := request("volunteer")
-		req.OrganizerEmail = strPtr(" YOU@wso2.com")
+		req.OrganizerEmail = strPtr(" YOU@example.com")
 		if _, _, err := w.svc.Submit(context.Background(), you, req); code(err) != claims.CodeOrganizerIsSelf {
 			t.Fatalf("err = %v, want %s", err, claims.CodeOrganizerIsSelf)
 		}
@@ -639,10 +639,10 @@ func TestSubmitBuildsTheClaim(t *testing.T) {
 	}
 	call := w.onlyInsert(t)
 	want := repository.NewClaim{
-		UserEmail: "you@wso2.com", UserID: "u-1", UserName: "Sam Fernando", ClientRequestID: reqID,
+		UserEmail: "you@example.com", UserID: "u-1", UserName: "Sam Fernando", ClientRequestID: reqID,
 		ActivityID: "external-certification", ActivityName: "Activity external-certification", CategoryName: "Learning",
 		SubcategoryName: "Certifications", Coins: 10,
-		Approver:      catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@wso2.com", Name: "Nimal Perera"},
+		Approver:      catalog.Resolved{Kind: catalog.ApproverLead, Email: "lead@example.com", Name: "Nimal Perera"},
 		DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Passed the exam.", WalletAddress: myWallet,
 		MaxWaiting: 20, // Deps.MaxWaiting, REWARDS_MAX_WAITING_CLAIMS: the store counts the send against it
 	}
@@ -685,7 +685,7 @@ func TestSubmitReplay(t *testing.T) {
 	first := &repository.Claim{ID: "claim-0", ClaimNo: "RW-0009", ActivityID: "fire-marshal", Coins: 5}
 
 	w := newWorld()
-	w.claims.byRequest = map[string]*repository.Claim{"you@wso2.com " + reqID: first}
+	w.claims.byRequest = map[string]*repository.Claim{"you@example.com " + reqID: first}
 	req := request("fire-marshal")
 	req.ClientRequestID = strings.ToUpper(reqID)
 	req.DateCompleted = "not even a date" // nothing past the replay check runs
@@ -741,7 +741,7 @@ func TestSubmitLogs(t *testing.T) {
 	if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
 		t.Fatal(err)
 	}
-	w.claims.byRequest = map[string]*repository.Claim{"you@wso2.com " + reqID: {ClaimNo: "RW-0012", ActivityID: "external-certification", Coins: 10}}
+	w.claims.byRequest = map[string]*repository.Claim{"you@example.com " + reqID: {ClaimNo: "RW-0012", ActivityID: "external-certification", Coins: 10}}
 	if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
 		t.Fatal(err)
 	}
@@ -762,7 +762,7 @@ func TestSubmitLogs(t *testing.T) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}
 	}
-	for _, secret := range []string{"wso2.com", "Passed the exam", "credly", "Nimal", "Sam", myWallet} {
+	for _, secret := range []string{"example.com", "Passed the exam", "credly", "Nimal", "Sam", myWallet} {
 		if strings.Contains(out, secret) {
 			t.Errorf("log holds %q:\n%s", secret, out)
 		}
@@ -794,15 +794,15 @@ func TestSubmitNotifyTo(t *testing.T) {
 		mutate     func(*Request)
 		want       string
 	}{
-		"lead": {"external-certification", recipients, nil, "lead@wso2.com"}, // the world's lead (newWorld)
-		"named organizer": {"volunteer", recipients, func(r *Request) { r.OrganizerEmail = strPtr("Amaya@wso2.com") },
-			"amaya@wso2.com"}, // an employee of the world (newWorld), by the lower-cased address
+		"lead": {"external-certification", recipients, nil, "lead@example.com"}, // the world's lead (newWorld)
+		"named organizer": {"volunteer", recipients, func(r *Request) { r.OrganizerEmail = strPtr("Amaya@example.com") },
+			"amaya@example.com"}, // an employee of the world (newWorld), by the lower-cased address
 		"people ops":                  {"green-office-lead", recipients, nil, "people-ops@example.com"},
 		"organizer left blank":        {"volunteer", recipients, nil, "people-ops@example.com"},
 		"House with a group":          {"house-role", recipients, nil, "house-3@example.com"},
 		"House with no group":         {"house-role", approvals.Recipients{PeopleOps: "people-ops@example.com"}, nil, "people-ops@example.com"},
 		"people ops with no address":  {"green-office-lead", approvals.Recipients{}, nil, ""},
-		"lead, no People Ops address": {"external-certification", approvals.Recipients{}, nil, "lead@wso2.com"},
+		"lead, no People Ops address": {"external-certification", approvals.Recipients{}, nil, "lead@example.com"},
 	} {
 		w := newWorld()
 		w.svc.deps.Recipients = tc.recipients

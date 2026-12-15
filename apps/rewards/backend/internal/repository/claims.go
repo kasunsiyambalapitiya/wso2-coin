@@ -506,7 +506,9 @@ const claimantLockPrefix = "claimant:"
 
 // claimantWait is how many seconds a send waits for its claimant's lock (Store.claimantWait starts as this). A send
 // holds it for one short transaction, so a wait this long means something is stuck; it is well inside the server's
-// 60 s write timeout.
+// 60 s write timeout. A waiting send holds a pool connection for the wait (withClaimantLock takes the connection
+// first), so one person's parallel sends can hold as many connections as the claims bucket lets through at once;
+// DB_MAX_OPEN_CONNS needs headroom above that burst (README).
 const claimantWait = 10
 
 // ErrClaimantBusy: another send of the same claimant held the claimant's lock for the whole wait (claimantWait seconds).

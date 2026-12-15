@@ -226,7 +226,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `DB_NAME` | With `DB_*` | none | Database name |
 | `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database. `false` also clears a `tls=` in `DATABASE_URL`, and startup warns then |
 | `DB_CA_CERT` | No | none | PEM of a private CA for the MySQL server; `\n` is allowed in a one-line value |
-| `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle is half. The job locks use a small pool of their own |
+| `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle is half. The job locks use a small pool of their own. A claim send holds a connection while it waits for its sender's lock (up to 10 s), so one person's burst of parallel sends (the `claims` bucket allows 10) can hold that many connections at once; give the pool headroom above that burst |
 | `OAUTH2_CLIENT_ID` | Yes | none | Rewards' own client-credentials app |
 | `OAUTH2_CLIENT_SECRET` | Yes | none | Its secret (a Choreo secret) |
 | `OAUTH2_TOKEN_URL` | Yes | none | Its token endpoint (`https`) |

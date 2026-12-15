@@ -126,7 +126,7 @@ func TestEvidenceCleanupKeepsToItsOwnDatabase(t *testing.T) {
 		e := env{db: db, s: s, install: installID(t, s)}
 		mk := func() repository.Upload {
 			id := uuid.NewString()
-			u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(e.install, id, "pdf", now),
+			u := repository.Upload{ID: id, OwnerEmail: "you@example.com", BlobPath: evidence.BlobPath(e.install, id, "pdf", now),
 				FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
 			if err := s.CreateUpload(ctx, u); err != nil {
 				t.Fatal(err)
@@ -135,7 +135,7 @@ func TestEvidenceCleanupKeepsToItsOwnDatabase(t *testing.T) {
 		}
 		orphan, claimed := mk(), mk()
 		if _, err := s.InsertClaim(ctx, repository.NewClaim{
-			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			UserEmail: "you@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
 			Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
@@ -198,7 +198,7 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
 	mk := func(n int, age time.Duration) repository.Upload {
 		id := uuid.NewString()
-		u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
+		u := repository.Upload{ID: id, OwnerEmail: "you@example.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
 			FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: int64(100 + n)}
 		if err := s.CreateUpload(ctx, u); err != nil {
 			t.Fatal(err)
@@ -214,7 +214,7 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 	young := mk(4, time.Hour)
 	taken := mk(5, time.Hour)
 	if _, err := s.InsertClaim(ctx, repository.NewClaim{
-		UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+		UserEmail: "you@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
 		Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
@@ -305,7 +305,7 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	now := time.Now().UTC()
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
 	id := uuid.NewString()
-	u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
+	u := repository.Upload{ID: id, OwnerEmail: "you@example.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
 		FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
 	if err := s.CreateUpload(ctx, u); err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 
 	store := attachingStore{Store: s, attach: func(uploadID string) {
 		if _, err := s.InsertClaim(ctx, repository.NewClaim{
-			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			UserEmail: "you@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
 			Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
