@@ -181,7 +181,7 @@ func TestValidatorOffChecksPhotoStorage(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct{ url, key, want string }{
-		"remote account":         {"https://swagstore.blob.core.windows.net", "", "ASSETS_ACCOUNT_URL"},
+		"remote account":         {"https://assets.example.com", "", "ASSETS_ACCOUNT_URL"},
 		"loopback without a key": {"https://127.0.0.1:10000", "", "Entra ID"},
 	} {
 		env := local()
