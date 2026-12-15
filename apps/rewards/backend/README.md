@@ -216,7 +216,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
-| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
+| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides, the daily digest of payments that keep failing and the catalog-change notices (`catalog_changed`: each new activity, and each edit of an activity's coins, yearly limit or approver), and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest and the catalog-change notices included) and no contact is shown |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host name or IP address (an IPv6 address bracketed or not); a port goes in `DB_PORT`, and one in `DB_HOST` stops startup |
@@ -716,9 +716,21 @@ leaves its claims in the queues and decidable.
 `action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
 a retired item, a `PUT` of the values the item has) log none.
 
+**People Operations is told.** Only Catalog Managers can read the history, so a manager could raise an activity's
+coins and a friend's claim would be paid within a minute with nobody else seeing it. A security review asked for an
+independent check, and the application owner chose an email to People Operations: a new activity, and an edit that
+changes an activity's coins, yearly limit or approver, queue one `catalog_changed` email to `REWARDS_PEOPLE_OPS_EMAIL`
+(see Emails) in the write's own transaction, so it exists exactly when the write committed and a refused write (a
+version conflict, a retired parent) leaves none. An edit of the name, hint, limit wording or hackathon switch alone, a
+`PUT` that changes nothing, a move, a retire, a restore, a delete and every write to a category or a sub-category send
+none. The email names the activity, its category and sub-category, each of the three terms (its value for a create, before
+and after for each one an edit changed), who made the write and when; it has no button, since the catalog's pages need
+the Catalog Manager permission, and says the change is in the catalog history. It is not a review step: the write
+stands whatever People Operations does, and nobody gets new read access.
+
 ## Emails
 
-Rewards sends four emails through the infra email-service (`POST /send-email`). They are plain and short, carry no
+Rewards sends five emails through the infra email-service (`POST /send-email`). They are plain and short, carry no
 attachment, and carry no evidence content: no note, no link, no file. The only part of a wallet in one is the last four
 characters in `claim_paid`, and the outbox row of that email holds the same four characters, not the address. The links in
 them are `REWARDS_WEB_URL` plus a path.
@@ -729,13 +741,14 @@ them are `REWARDS_WEB_URL` plus a path.
 | `claim_rejected` | A claim is rejected | The employee who sent it | The claim, the decider's name and the reason; a link to the claim |
 | `claim_paid` | A payment is recorded as paid | The employee who sent the claim | The claim, its coins and the last four characters of the wallet they went to ("We paid 10 coins … to your wallet …8F3A"); a link to the claim |
 | `payments_failed` | Daily at 03:00 UTC, when payments have been failing for over a day (`payments_failed_digest`) | `REWARDS_PEOPLE_OPS_EMAIL` | Each such payment's claim number, coins, failure code and the time its failures began (the first 50, and a count of the rest), and a link to `/people-ops/rewards/payments`; no name, address or wallet |
+| `catalog_changed` | A Catalog Manager creates an activity, or changes an activity's coins, yearly limit or approver (see Catalog management) | `REWARDS_PEOPLE_OPS_EMAIL` | "created" or "changed", the activity with its category and sub-category, the coins, the yearly limit ("No yearly limit", "Once a year", …) and the approver in words (Lead, People Operations, House organizer or People Operations, Organizer, Organizer or People Operations): each value for a create, "before → after" for each one an edit changed; who made the change (their name, or their email when the token has none) and when, in UTC. No button: it says the change is in the catalog history. No claim or evidence |
 
 **Recipients.** A claim to a lead or a named organizer is emailed to that person. A People Operations claim goes to
 `REWARDS_PEOPLE_OPS_EMAIL`. A House claim goes to its House's address in `REWARDS_HOUSE_APPROVER_EMAILS` when the
-House has an approver group, and to the People Operations address otherwise. The rejection and the payment go to the employee, the digest to People Operations.
+House has an approver group, and to the People Operations address otherwise. The rejection and the payment go to the employee, the digest and the catalog-change notices to People Operations.
 Every email is sent from `EMAIL_FROM_ADDRESS`, with `REWARDS_PEOPLE_OPS_EMAIL` as its Reply-To and as the "Something
 wrong?" contact (left out when unset). Addresses are stored trimmed and lower-cased. An address that is missing or
-not one plain ASCII address of at most 320 characters is skipped: the claim or the rejection still goes through, and
+not one plain ASCII address of at most 320 characters is skipped: the claim, the rejection or the catalog write still goes through, and
 the log says so (`email_skipped`, naming the template and the problem, never the address). A mailing-list member
 who sends a People Operations or House claim that is routed to their own list gets its `claim_waiting` email,
 because the backend cannot list a group's members to leave them out; they still cannot see or decide their own
@@ -752,8 +765,9 @@ together once jobs are on again, so startup logs one `email_jobs_disabled` WARN 
 and jobs off.
 
 **Delivery.** An email is a row in `rw_email_outbox`, written in the transaction of the change that causes it (a new
-claim, a rejection, a payment recorded as paid), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
-key (`claim_waiting:<claim id>`, `claim_rejected:<claim id>`, `claim_paid:<claim id>`, `payments_failed:<UTC date>`) keeps a replayed step from queuing it twice. The payment's email is queued only by the
+claim, a rejection, a payment recorded as paid, an activity created or its terms changed), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
+key (`claim_waiting:<claim id>`, `claim_rejected:<claim id>`, `claim_paid:<claim id>`, `payments_failed:<UTC date>`,
+`catalog_changed:<activity id>:<version the write made>`) keeps a replayed step from queuing it twice. The payment's email is queued only by the
 call that changed the row to `PAID`, so a second settlement of one payment (two replicas finishing one transfer) queues none. The `email_outbox` job sends the rows
 (see Background jobs): a failed send is retried after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours, and the
 sixth failure is final (`FAILED`, with its reason: an HTTP status, a MySQL error number or the transport error text,

@@ -246,13 +246,18 @@ var emailTimeoutCap = 30 * time.Second
 // emailTimeout is the email client's timeout: UPSTREAM_TIMEOUT, but at most emailTimeoutCap.
 func emailTimeout(upstream time.Duration) time.Duration { return min(upstream, emailTimeoutCap) }
 
-// emailSwitch turns email queueing on (repository.Store).
-type emailSwitch interface{ EnableEmail() }
+// emailSwitch turns email queueing on and names the People Operations address the repository sends its own
+// emails to, the catalog_changed notices (repository.Store).
+type emailSwitch interface {
+	EnableEmail()
+	SetPeopleOpsEmail(addr string)
+}
 
-// newEmail sets up email from the settings. With EMAIL_BASE_URL it turns queueing on in the repository and returns
-// the sender (the debug redirect around the email-service client when EMAIL_DEBUG_RECIPIENTS is set) and a health
-// probe that asks the service. Without it nothing is queued and there is no sender, so the outbox job is not built:
-// the probe says not_configured and startup logs that once. It calls nothing.
+// newEmail sets up email from the settings. With EMAIL_BASE_URL it gives the repository People Operations' address
+// (REWARDS_PEOPLE_OPS_EMAIL, "" when unset), turns queueing on, and returns the sender (the debug redirect around the
+// email-service client when EMAIL_DEBUG_RECIPIENTS is set) and a health probe that asks the service. Without it
+// nothing is queued and there is no sender, so the outbox job is not built: the probe says not_configured and startup
+// logs that once. It calls nothing.
 func newEmail(cfg *Config, queue emailSwitch) (notifications.Sender, handler.Probe) {
 	if cfg.Email.BaseURL == "" {
 		slog.Warn("email is not configured: no email is queued")
@@ -263,6 +268,7 @@ func newEmail(cfg *Config, queue emailSwitch) (notifications.Sender, handler.Pro
 		ClientSecret: cfg.Email.ClientSecret, Scopes: cfg.Email.Scopes, FromAddress: cfg.EmailFromAddress,
 		Timeout: emailTimeout(cfg.UpstreamTimeout),
 	})
+	queue.SetPeopleOpsEmail(cfg.PeopleOpsEmail)
 	queue.EnableEmail()
 	return notifications.WithDebugRedirect(client, cfg.EmailDebug), handler.ErrProbe("email", client.Health)
 }

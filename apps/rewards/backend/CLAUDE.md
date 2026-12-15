@@ -251,10 +251,12 @@ user assertion in the request context so slog and the clients never import Gin.
   `outbox_skipped`, `outbox_pruned`, and the `outbox_expired` WARN for dropped unsent rows), and `err` (a `LogSafe` reason) on a retry or a failure; never an address, a
   subject or a body.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
-  `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`), so the email exists exactly when the
+  `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`, a new activity in `CreateActivity` and an
+  edit of an activity's coins, yearly limit or approver in `UpdateActivity`, the `catalog_changed` notice to People
+  Operations, `queueCatalogNotice`: no other catalog write sends one), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
   only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
-  turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`) is required, so a replayed step never queues twice. A
+  turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`; `catalog_changed:<activity id>:<version>`, one per write) is required, so a replayed step never queues twice. A
   recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
   rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
   address) and never fails the change. A payload holds what the template needs and never evidence content: no
@@ -280,7 +282,10 @@ user assertion in the request context so slog and the clients never import Gin.
   who sends a People Operations or House claim that is routed to their own list gets its `claim_waiting` email: the
   backend cannot list a group's members, so it cannot leave them out. M8 still holds, since the queues and the
   decisions exclude a person's own claim. A new template is a file in `internal/notifications/templates`, a name in
-  `loadTemplates`, a payload type and a case in `notifications.Render`.
+  `loadTemplates`, a payload type, a case in `notifications.Render` and a row in the tests' `allTemplates`. The
+  repository's own recipient, People Operations' list for `catalog_changed`, is `Store.SetPeopleOpsEmail`, set by
+  `newEmail`; an email with no `page.link` has no button (`catalog_changed`: the catalog's pages need the Catalog
+  Manager permission).
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`
