@@ -97,7 +97,7 @@ curl -H "x-jwt-assertion: $JWT" http://localhost:8080/wallets
 curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
 ```
 
-Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream and the evidence storage are loopback, and
+Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` outside `REWARDS_ENVIRONMENT=local`, and unless every upstream and the evidence storage are loopback, and
 the server then listens on `127.0.0.1` only and answers 403 to a request whose `Host` is not `localhost`, `127.0.0.1`
 or `[::1]` (a web page that rebinds its own name to 127.0.0.1 cannot reach it), so a hand-made token works only from
 your machine. The database may be
@@ -214,7 +214,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
-| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream and the evidence storage are loopback; the server then listens on `127.0.0.1` only. A remote database is allowed, with a warning |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Allowed only with `REWARDS_ENVIRONMENT=local`: `dev`, `stage` and `production` refuse it at startup. Startup also refuses it unless every upstream and the evidence storage are loopback; the server then listens on `127.0.0.1` only. A remote database is allowed, with a warning |
 | `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Comma list; other domains get 403 `not_wso2` |
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
@@ -269,11 +269,11 @@ Azure or the email service: an outage or a missing role cannot stop the service 
 startup refuse a setting that is wrong for the environment it names (a Stage component given production values would
 otherwise pay real coins and email real employees). Each problem is named with the other config errors.
 
-| `REWARDS_ENVIRONMENT` | `EMAIL_DEBUG_RECIPIENTS` | `REWARDS_PRODUCTION_HOSTS` |
-|---|---|---|
-| `local` | No rule: a local run talks to the fakes (`make fakes`), which send nothing | Checked when set; unset warns |
-| `dev`, `stage` | Required when `EMAIL_BASE_URL` is set; the error says to set it or to unset `EMAIL_BASE_URL` | Checked when set; unset warns |
-| `production` | Refused: it would send every employee's email to the debug addresses | Ignored |
+| `REWARDS_ENVIRONMENT` | `AUTH_TOKEN_VALIDATOR_ENABLED=false` | `EMAIL_DEBUG_RECIPIENTS` | `REWARDS_PRODUCTION_HOSTS` |
+|---|---|---|---|
+| `local` | Allowed, with the loopback rule above | No rule: a local run talks to the fakes (`make fakes`), which send nothing | Checked when set; unset warns |
+| `dev`, `stage` | Refused: unchecked tokens are for local runs only | Required when `EMAIL_BASE_URL` is set; the error says to set it or to unset `EMAIL_BASE_URL` | Checked when set; unset warns |
+| `production` | Refused, as in `dev` and `stage` | Refused: it would send every employee's email to the debug addresses | Ignored |
 
 Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
 what you expect shows at once: the environment (`REWARDS_ENVIRONMENT`), whether the production-host check is on and

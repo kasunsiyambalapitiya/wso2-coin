@@ -1065,6 +1065,38 @@ func TestConfigEnvironmentEmailRules(t *testing.T) {
 	}
 }
 
+// Tokens decoded without a signature check are for local runs only: dev, stage and production refuse
+// AUTH_TOKEN_VALIDATOR_ENABLED=false with an error that names the environment and the fix, even with every upstream on
+// loopback (the loopback rule alone would let it start, listening where nothing reaches it). Local loads, the
+// validator on loads everywhere, and an unknown environment is reported once, by its own error.
+func TestConfigEnvironmentRefusesDecodeOnly(t *testing.T) {
+	const refused = "requires AUTH_TOKEN_VALIDATOR_ENABLED=true"
+	for _, environment := range []string{"dev", "stage", "production"} {
+		env := decodeOnlyEnv()
+		env["REWARDS_ENVIRONMENT"] = environment
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_ENVIRONMENT="+environment+" "+refused) {
+			t.Errorf("%s, decode-only: err = %v, want %q", environment, err, "REWARDS_ENVIRONMENT="+environment+" "+refused)
+		}
+
+		env = baseEnv()
+		env["REWARDS_ENVIRONMENT"] = environment
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("%s, validator on: %v, want it to load", environment, err)
+		}
+	}
+
+	if _, err := loadConfig(envFunc(decodeOnlyEnv())); err != nil {
+		t.Errorf("local, decode-only: %v, want it to load", err)
+	}
+
+	env := decodeOnlyEnv()
+	env["REWARDS_ENVIRONMENT"] = "qa"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_ENVIRONMENT must be one of") || strings.Contains(err.Error(), refused) {
+		t.Errorf("unknown environment, decode-only: err = %v, want only the environment error", err)
+	}
+}
+
 // productionHostsEnv is baseEnv in the given environment with every upstream set, the email service and the evidence
 // storage included, and REWARDS_PRODUCTION_HOSTS listing hosts none of them is on.
 func productionHostsEnv(environment string) map[string]string {

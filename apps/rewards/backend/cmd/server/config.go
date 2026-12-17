@@ -554,6 +554,9 @@ func upstreamURLs(c *Config) map[string]string {
 //   - production: EMAIL_DEBUG_RECIPIENTS is refused, set with or without email: it would send every real employee's
 //     email to the debug addresses instead.
 //   - local: neither email rule. A local run talks to the fakes (cmd/fakes), which send nothing.
+//   - every environment but local: AUTH_TOKEN_VALIDATOR_ENABLED=false is refused. Unchecked tokens are for a
+//     developer's machine; elsewhere the loopback rule alone would let the service start where nothing reaches it,
+//     an outage with no clear cause, and this names the actual mistake.
 //   - every environment but production: when REWARDS_PRODUCTION_HOSTS is set, an upstream on a listed host stops
 //     startup (upstreamURLs, the hosts compared without the port, case-insensitively and exactly; the error names
 //     the variable, never the URL), and so does a database on one. Unset, startup warns (warnNoProductionHosts).
@@ -563,6 +566,10 @@ func upstreamURLs(c *Config) map[string]string {
 // is still set, so it is reported once, by addressList, and not also as missing. An unknown environment applies no
 // rule: environment has reported it.
 func (e *envReader) environmentRules(c *Config) {
+	if c.Environment != "" && c.Environment != envLocal && !c.Auth.ValidatorEnabled {
+		e.errs = append(e.errs, fmt.Errorf("REWARDS_ENVIRONMENT=%s requires AUTH_TOKEN_VALIDATOR_ENABLED=true: "+
+			"decoding tokens without a signature check is for local runs only", c.Environment))
+	}
 	debugSet := e.str("EMAIL_DEBUG_RECIPIENTS") != ""
 	switch c.Environment {
 	case envLocal:
