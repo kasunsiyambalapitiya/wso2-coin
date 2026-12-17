@@ -1036,6 +1036,9 @@ func TestConfigEnvironmentEmailRules(t *testing.T) {
 			env = emailEnv()
 		}
 		env["REWARDS_ENVIRONMENT"] = tc.environment
+		if tc.environment == "production" {
+			env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com" // its own rule (TestConfigProductionNeedsPeopleOpsEmail)
+		}
 		if tc.debug != "" {
 			env["EMAIL_DEBUG_RECIPIENTS"] = tc.debug
 		}
@@ -1097,12 +1100,53 @@ func TestConfigEnvironmentRefusesDecodeOnly(t *testing.T) {
 	}
 }
 
+// Production with email on needs REWARDS_PEOPLE_OPS_EMAIL: without it no email reaches People Operations and emails
+// name no contact. Production without email, and every other environment, loads without it (startup warns). A set
+// but malformed address is reported once, by its own error. No error echoes an address.
+func TestConfigProductionNeedsPeopleOpsEmail(t *testing.T) {
+	const refused = "REWARDS_ENVIRONMENT=production sends email (EMAIL_BASE_URL is set) but REWARDS_PEOPLE_OPS_EMAIL is not"
+	env := emailEnv()
+	env["REWARDS_ENVIRONMENT"] = "production"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), refused) || strings.Contains(err.Error(), "@") {
+		t.Errorf("production, email, no People Operations address: err = %v, want %q", err, refused)
+	}
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "  "
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("production, email, blank People Operations address: err = %v, want %q", err, refused)
+	}
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "people ops"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_PEOPLE_OPS_EMAIL must be one plain ASCII email address") || strings.Contains(err.Error(), refused) {
+		t.Errorf("production, email, malformed People Operations address: err = %v, want only the address error", err)
+	}
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("production, email, People Operations address: %v, want it to load", err)
+	}
+
+	env = baseEnv()
+	env["REWARDS_ENVIRONMENT"] = "production"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("production, no email, no People Operations address: %v, want it to load", err)
+	}
+	for _, environment := range []string{"local", "dev", "stage"} {
+		env = emailEnv()
+		env["REWARDS_ENVIRONMENT"] = environment
+		env["EMAIL_DEBUG_RECIPIENTS"] = "qa@example.com"
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("%s, email, no People Operations address: %v, want it to load", environment, err)
+		}
+	}
+}
+
 // productionHostsEnv is baseEnv in the given environment with every upstream set, the email service and the evidence
-// storage included, and REWARDS_PRODUCTION_HOSTS listing hosts none of them is on.
+// storage included, and REWARDS_PRODUCTION_HOSTS listing hosts none of them is on. Production gets the People
+// Operations address its email needs, and the others the debug list.
 func productionHostsEnv(environment string) map[string]string {
 	env := emailEnv()
 	env["REWARDS_ENVIRONMENT"] = environment
-	if environment != "production" {
+	if environment == "production" {
+		env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com"
+	} else {
 		env["EMAIL_DEBUG_RECIPIENTS"] = "qa@example.com"
 	}
 	env["HR_ENTITY_TOKEN_URL"] = "https://hr-idp.example/token"

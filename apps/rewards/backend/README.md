@@ -219,7 +219,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
-| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
+| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown; startup warns, and with `REWARDS_ENVIRONMENT=production` and `EMAIL_BASE_URL` set it stops |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host name or IP address (an IPv6 address bracketed or not); a port goes in `DB_PORT`, and one in `DB_HOST` stops startup |
@@ -269,11 +269,11 @@ Azure or the email service: an outage or a missing role cannot stop the service 
 startup refuse a setting that is wrong for the environment it names (a Stage component given production values would
 otherwise pay real coins and email real employees). Each problem is named with the other config errors.
 
-| `REWARDS_ENVIRONMENT` | `AUTH_TOKEN_VALIDATOR_ENABLED=false` | `EMAIL_DEBUG_RECIPIENTS` | `REWARDS_PRODUCTION_HOSTS` |
-|---|---|---|---|
-| `local` | Allowed, with the loopback rule above | No rule: a local run talks to the fakes (`make fakes`), which send nothing | Checked when set; unset warns |
-| `dev`, `stage` | Refused: unchecked tokens are for local runs only | Required when `EMAIL_BASE_URL` is set; the error says to set it or to unset `EMAIL_BASE_URL` | Checked when set; unset warns |
-| `production` | Refused, as in `dev` and `stage` | Refused: it would send every employee's email to the debug addresses | Ignored |
+| `REWARDS_ENVIRONMENT` | `AUTH_TOKEN_VALIDATOR_ENABLED=false` | `EMAIL_DEBUG_RECIPIENTS` | `REWARDS_PEOPLE_OPS_EMAIL` | `REWARDS_PRODUCTION_HOSTS` |
+|---|---|---|---|---|
+| `local` | Allowed, with the loopback rule above | No rule: a local run talks to the fakes (`make fakes`), which send nothing | Optional; unset warns when email is on | Checked when set; unset warns |
+| `dev`, `stage` | Refused: unchecked tokens are for local runs only | Required when `EMAIL_BASE_URL` is set; the error says to set it or to unset `EMAIL_BASE_URL` | Optional; unset warns when email is on | Checked when set; unset warns |
+| `production` | Refused, as in `dev` and `stage` | Refused: it would send every employee's email to the debug addresses | Required when `EMAIL_BASE_URL` is set: without it no email reaches People Operations and emails name no contact | Ignored |
 
 Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
 what you expect shows at once: the environment (`REWARDS_ENVIRONMENT`), whether the production-host check is on and
@@ -957,7 +957,7 @@ first deploy, and again for each environment:
   host names of production's upstreams (transaction-service, HR Entity, the token endpoints, the email service and
   the evidence storage account) and of production's database, so a production URL or database given to this
   environment stops startup; check that the `security_settings` line shows `productionHostCheck=true` and the
-  expected `productionHostCount`.
+  expected `productionHostCount`. In production with email on, set `REWARDS_PEOPLE_OPS_EMAIL`, or startup stops.
 - **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
 - **transaction-service audience (each environment, and whenever transaction-service's settings change).** It reads
   `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and checks it only when set. Confirm it is unset, or

@@ -552,7 +552,9 @@ func upstreamURLs(c *Config) map[string]string {
 //   - dev and stage: with email configured (EMAIL_BASE_URL), EMAIL_DEBUG_RECIPIENTS is required. Without it a test
 //     system emails the real employees and mailing lists. The error says how to fix it either way.
 //   - production: EMAIL_DEBUG_RECIPIENTS is refused, set with or without email: it would send every real employee's
-//     email to the debug addresses instead.
+//     email to the debug addresses instead. With email configured, REWARDS_PEOPLE_OPS_EMAIL is required: without it
+//     no email reaches People Operations and emails name no contact (elsewhere startup only warns,
+//     warnMissingRecipients). A set but malformed address is reported once, by optionalAddress.
 //   - local: neither email rule. A local run talks to the fakes (cmd/fakes), which send nothing.
 //   - every environment but local: AUTH_TOKEN_VALIDATOR_ENABLED=false is refused. Unchecked tokens are for a
 //     developer's machine; elsewhere the loopback rule alone would let the service start where nothing reaches it,
@@ -582,6 +584,10 @@ func (e *envReader) environmentRules(c *Config) {
 		if debugSet {
 			e.errs = append(e.errs, errors.New("REWARDS_ENVIRONMENT=production refuses EMAIL_DEBUG_RECIPIENTS: "+
 				"it would send every employee's email to the debug addresses; unset it"))
+		}
+		if c.Email.BaseURL != "" && e.str("REWARDS_PEOPLE_OPS_EMAIL") == "" {
+			e.errs = append(e.errs, errors.New("REWARDS_ENVIRONMENT=production sends email (EMAIL_BASE_URL is set) but REWARDS_PEOPLE_OPS_EMAIL is not: "+
+				"set it to People Operations' mailing list, or no email reaches People Operations and emails name no contact"))
 		}
 		return
 	default:

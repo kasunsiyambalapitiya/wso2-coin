@@ -293,7 +293,7 @@ user assertion in the request context so slog and the clients never import Gin.
   decides access or where data goes to it) and the decode-only warnings. `REWARDS_ENVIRONMENT` is required
   (`local`, `dev`, `stage`, `production`) and `environmentRules` applies what it enforces: decode-only tokens
   (`AUTH_TOKEN_VALIDATOR_ENABLED=false`) refused outside local, the debug list required with
-  email in dev and stage and refused in production, and outside production no upstream and no database on a host of
+  email in dev and stage and refused in production, `REWARDS_PEOPLE_OPS_EMAIL` required with email in production, and outside production no upstream and no database on a host of
   `REWARDS_PRODUCTION_HOSTS`. A new upstream goes in `upstreamURLs`, which that check and the decode-only loopback rule
   both read; the database is checked apart (`dbSettings.Host`), and only by the production-host check.
 
