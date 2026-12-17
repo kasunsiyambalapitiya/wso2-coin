@@ -340,7 +340,7 @@ replica, and a restart starts them again.
 | `GET /employees` | Organizer search over active employees (`?q=`, at least 3 characters) | 60 a minute |
 | `POST /evidence` | Uploads one file (`multipart/form-data`, part `file`): 201 `{id, fileName, sizeBytes, contentType}` | 20 a minute |
 | `DELETE /evidence/{id}` | Removes an own upload no claim has taken: 204; 404 if it is not the caller's, was sent or is unknown; 503 `evidence_not_configured` or `evidence_unavailable` if the file cannot be deleted (the row is put back, so it can be retried); 500 on a database error | 20 a minute |
-| `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId`; 409 `waiting_limit_reached` when the caller already has `REWARDS_MAX_WAITING_CLAIMS` claims waiting | 10 a minute |
+| `POST /claims` | Sends a claim: 201 `Claim`, or 200 with the first claim for a repeated `clientRequestId`; 409 `waiting_limit_reached` when the caller already has `REWARDS_MAX_WAITING_CLAIMS` claims waiting; 503 `claim_busy` when another send of the caller's held their lock for 10 seconds (nothing stored; try again) | 10 a minute |
 | `GET /claims` | The caller's claims, newest first (`?status=&limit=&offset=`), as `{items, total, counts}` | 120 a minute (`reads`) |
 | `GET /claims/{claimNo}` | One claim with its evidence (each file with a 15-minute read URL) and history | 120 a minute (`reads`) |
 | `POST /claims/{claimNo}/withdrawal` | Withdraws a waiting claim; answers the whole `Claim` | 10 a minute, shared with `POST /claims` |
@@ -407,7 +407,9 @@ by default) claims `WAITING` is refused there with 409 `waiting_limit_reached` (
 decision. Withdraw one or wait for a decision, then send this claim.", the number being the setting), and nothing is
 stored or emailed. One person's sends take a database lock of their own (a MySQL user lock named by a hash of the
 email, never the address) for the transaction, so parallel sends are counted one after the other and cannot pass
-the cap together; a repeat of a request already stored is still its replay (200). `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
+the cap together; a repeat of a request already stored is still its replay (200). A send that cannot get the lock
+within 10 seconds is 503 `claim_busy` ("Another claim of yours is still being sent. Try again in a moment.") and
+stored nothing. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
 year (the current UTC year by default).
 `GET /claims?status=&limit=&offset=` lists the caller's claims, newest first, as `{items, total, counts}`: an item is
 the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says

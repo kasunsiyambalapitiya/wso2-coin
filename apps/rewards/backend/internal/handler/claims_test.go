@@ -181,6 +181,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		"inactive":         {repository.ErrActivityInactive, 409, "activity_inactive"},
 		"hr down":          {fmt.Errorf("%w: %w", submit.ErrHRUnavailable, errors.New("dial tcp: refused")), 503, "hr_unavailable"},
 		"coins down":       {fmt.Errorf("%w: %w", submit.ErrCoinsUnavailable, errors.New("timeout")), 503, "coins_unavailable"},
+		"claimant busy":    {fmt.Errorf("insert: %w", repository.ErrClaimantBusy), 503, "claim_busy"},
 		"database":         {fmt.Errorf("insert: %w", dup), 500, ""},
 	} {
 		h := NewClaimsHandler(&fakeSubmitter{err: tc.err}, &fakeStore{}, noURLs())
@@ -197,6 +198,11 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 	h := NewClaimsHandler(&fakeSubmitter{err: repository.ErrEventClaimed{ClaimNo: "RW-0009"}}, &fakeStore{}, noURLs())
 	if _, body := send(h, sendBody); !strings.Contains(body, `"message":"You already claimed this hackathon in RW-0009."`) {
 		t.Errorf("event_already_claimed body = %s", body)
+	}
+	// A send that could not get its sender's lock in time stored nothing, so its message says a retry is safe.
+	h = NewClaimsHandler(&fakeSubmitter{err: fmt.Errorf("insert: %w", repository.ErrClaimantBusy)}, &fakeStore{}, noURLs())
+	if _, body := send(h, sendBody); decodeString[errorBody](t, body).Message != "Another claim of yours is still being sent. Try again in a moment." {
+		t.Errorf("claim_busy body = %s", body)
 	}
 	// The waiting cap's refusal names the cap the store counted against (REWARDS_MAX_WAITING_CLAIMS), however the
 	// service wrapped it, and says what to do about it.

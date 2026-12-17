@@ -384,7 +384,7 @@ paths:
         "500":
           "$ref": "#/components/responses/Error"
         "503":
-          description: "HR or its directory failed (errorCode hr_unavailable; the claim is not sent), or transaction-service failed (errorCode coins_unavailable)"
+          description: "HR or its directory failed (errorCode hr_unavailable; the claim is not sent), transaction-service failed (errorCode coins_unavailable), or another send of the caller's held their lock for 10 seconds (errorCode claim_busy: \"Another claim of yours is still being sent. Try again in a moment.\"; nothing was stored, so a retry is safe)"
           content:
             application/json:
               schema:

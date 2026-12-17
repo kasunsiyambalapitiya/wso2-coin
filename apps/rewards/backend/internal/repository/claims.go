@@ -512,7 +512,8 @@ const claimantLockPrefix = "claimant:"
 const claimantWait = 10
 
 // ErrClaimantBusy: another send of the same claimant held the claimant's lock for the whole wait (claimantWait seconds).
-// Nothing was written. It is not one of the send's refusals: the handler answers it as an internal error.
+// Nothing was written, so a retry is safe: the handler answers it 503 claim_busy, as the catalog's lock is 503
+// catalog_busy.
 var ErrClaimantBusy = errors.New("another send of the same claimant holds the claimant lock")
 
 // claimantLockSuffix is the suffix of email's lock name.
