@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -50,6 +51,9 @@ type jobStub struct {
 	failing      []repository.Payment
 	failedAsked  []time.Time
 	queued       []queuedEmail
+	retainBefore time.Time
+	retainLimit  int
+	retained     []string // "claim id|days|cc" of each DeleteRetainedEvidence
 }
 
 type queuedEmail struct{ template, to, dedupe string }
@@ -89,6 +93,14 @@ func (f *jobStub) OrphanUploads(_ context.Context, cutoff time.Time, _ int) ([]r
 	return nil, errors.New("db down")
 }
 func (f *jobStub) DeleteUpload(context.Context, string) error { return nil }
+func (f *jobStub) ClaimsPastRetention(_ context.Context, before time.Time, limit int) ([]repository.RetentionClaim, error) {
+	f.retainBefore, f.retainLimit = before, limit
+	return []repository.RetentionClaim{{ID: "c-1", ClaimNo: "RW-0001"}}, nil
+}
+func (f *jobStub) DeleteRetainedEvidence(_ context.Context, claimID string, days int, cc string) ([]string, error) {
+	f.retained = append(f.retained, fmt.Sprintf("%s|%d|%s", claimID, days, cc))
+	return nil, nil
+}
 func (f *jobStub) KnownBlobPaths(context.Context, []string) (map[string]bool, error) {
 	return nil, nil
 }
@@ -170,12 +182,12 @@ func jobNames(list []jobs.Job) []string {
 
 // The job table (backend-spec §9): email_outbox every 15 seconds, only when there is a sender (email is set up);
 // email_outbox_retention hourly, whenever jobs are on (rows already queued are deleted after 30 days, sent or not,
-// even when email is later turned off, and a row holds an address and a name); evidence_cleanup hourly, only when evidence
-// storage is set up, and running with EVIDENCE_ORPHAN_TTL; and, whenever jobs are on, payment_retry every minute and
-// payments_failed_digest daily at 03:00 UTC.
+// even when email is later turned off, and a row holds an address and a name); evidence_cleanup and evidence_retention
+// hourly, only when evidence storage is set up, running with EVIDENCE_ORPHAN_TTL and REWARDS_EVIDENCE_RETENTION_DAYS;
+// and, whenever jobs are on, payment_retry every minute and payments_failed_digest daily at 03:00 UTC.
 func TestBackgroundJobs(t *testing.T) {
 	logs := captureLogs(t)
-	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour}, PeopleOpsEmail: "people-ops@example.com"}
+	cfg := &Config{Evidence: EvidenceConfig{OrphanTTL: 6 * time.Hour, RetentionDays: 45}, PeopleOpsEmail: "people-ops@example.com"}
 	stub := &jobStub{}
 	const install = "6ccd780c-baba-1026-9564-5b8c656024db"
 
@@ -256,8 +268,8 @@ func TestBackgroundJobs(t *testing.T) {
 	}
 
 	list = backgroundJobs(cfg, deps(emu, nil))
-	if got := jobNames(list); !slices.Equal(got, append([]string{"email_outbox_retention", "evidence_cleanup"}, payments...)) {
-		t.Fatalf("with storage and no sender: %v, want email_outbox_retention, evidence_cleanup and the payment jobs", got)
+	if got := jobNames(list); !slices.Equal(got, append([]string{"email_outbox_retention", "evidence_cleanup", "evidence_retention"}, payments...)) {
+		t.Fatalf("with storage and no sender: %v, want email_outbox_retention, evidence_cleanup, evidence_retention and the payment jobs", got)
 	}
 	cleanup := list[1]
 	if cleanup.Every != time.Hour || cleanup.Daily != nil {
@@ -275,10 +287,29 @@ func TestBackgroundJobs(t *testing.T) {
 	if d := stub.cutoff.Sub(want); d < -5*time.Second || d > 5*time.Second {
 		t.Fatalf("cleanup cutoff = %v, want about %v: EVIDENCE_ORPHAN_TTL plus the margin", stub.cutoff, want)
 	}
+	// evidence_retention runs hourly, its first run minutes after the start like the cleanup's. It asks for the claims
+	// approved more than REWARDS_EVIDENCE_RETENTION_DAYS ago, 50 a run, and has their files deleted with that number of
+	// days in the email and People Operations in CC.
+	evRetention := list[2]
+	if evRetention.Every != time.Hour || evRetention.Daily != nil {
+		t.Fatalf("evidence_retention = %+v, want every hour", evRetention)
+	}
+	if first := evRetention.FirstAfter; first <= 0 || first > 5*time.Minute {
+		t.Fatalf("evidence_retention first run %v after the start, want a few minutes", first)
+	}
+	if cursor, err := evRetention.Run(context.Background(), repository.JobState{}); err != nil || cursor != "" {
+		t.Fatalf("evidence_retention Run = %q, %v", cursor, err)
+	}
+	if want := time.Now().Add(-45 * 24 * time.Hour); stub.retainBefore.Sub(want).Abs() > 5*time.Second || stub.retainLimit != 50 {
+		t.Fatalf("evidence_retention asked for claims decided before %v, limit %d; want about %v, limit 50", stub.retainBefore, stub.retainLimit, want)
+	}
+	if !slices.Equal(stub.retained, []string{"c-1|45|people-ops@example.com"}) {
+		t.Fatalf("evidence_retention deleted %v, want c-1 with 45 days and People Operations in CC", stub.retained)
+	}
 
 	both := backgroundJobs(cfg, deps(emu, mail))
-	if got := jobNames(both); !slices.Equal(got, append([]string{"email_outbox", "email_outbox_retention", "evidence_cleanup"}, payments...)) {
-		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention, evidence_cleanup and the payment jobs", got)
+	if got := jobNames(both); !slices.Equal(got, append([]string{"email_outbox", "email_outbox_retention", "evidence_cleanup", "evidence_retention"}, payments...)) {
+		t.Fatalf("with both set up: %v, want email_outbox, email_outbox_retention, evidence_cleanup, evidence_retention and the payment jobs", got)
 	}
 
 	// payment_retry runs every 30 seconds, its first run 30 seconds after the start (an approval and a retry by hand

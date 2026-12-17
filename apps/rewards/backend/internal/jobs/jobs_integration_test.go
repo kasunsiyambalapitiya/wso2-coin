@@ -21,6 +21,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"sort"
@@ -782,4 +783,145 @@ func TestOutboxJobSkipsTheWaitingEmailOfAnApprovedClaimOnMySQL(t *testing.T) {
 	if st, _ := state(waiting); st != "SENT" {
 		t.Errorf("the waiting claim's row is %s, want SENT", st)
 	}
+}
+
+// someBlobsFail is the container, except that deleting one of the paths in fail answers an error, as a
+// container that is briefly unreachable does.
+type someBlobsFail struct {
+	*memBlobs
+	fail map[string]bool
+}
+
+func (f someBlobsFail) Delete(ctx context.Context, path string) error {
+	if f.fail[path] {
+		return errors.New("blob: 503")
+	}
+	return f.memBlobs.Delete(ctx, path)
+}
+
+// copiesTo records each email's subject, recipients and copies.
+type copiesTo struct {
+	mu   sync.Mutex
+	sent []string // "subject|to|cc"
+}
+
+func (m *copiesTo) SendEmail(_ context.Context, to, cc, _, _ []string, subject, _ string, _ []notifications.EmailAttachment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, subject+"|"+strings.Join(to, ",")+"|"+strings.Join(cc, ","))
+	return nil
+}
+
+// The evidence retention end to end: the files of the claim approved 31 days ago go (rows, blobs, and the blob whose
+// delete failed, which evidence_cleanup's sweep removes once its row is gone); the claim approved 10 days ago keeps
+// its file. The claimant gets the evidence_deleted email with People Operations in CC, once: a second run finds
+// nothing to do. The run with a failed blob delete is saved as failed; the next one as ok.
+func TestEvidenceRetentionOnMySQL(t *testing.T) {
+	db := testdb.Open(t)
+	s := repository.New(db)
+	s.UseLockPool(testdb.SecondPool(t, db))
+	s.EnableEmail()
+	ctx := context.Background()
+	if err := s.SyncCatalog(ctx, fireMarshal); err != nil {
+		t.Fatal(err)
+	}
+	install := installID(t, s)
+	now := time.Now().UTC()
+	blobs := &memBlobs{blobs: map[string]time.Time{}}
+	claimWith := func(email string, files int, approvedAgo time.Duration) (*repository.Claim, []string) {
+		t.Helper()
+		var ids, paths []string
+		for range files {
+			id := uuid.NewString()
+			u := repository.Upload{ID: id, OwnerEmail: email, BlobPath: evidence.BlobPath(install, id, "pdf", now),
+				FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
+			if err := s.CreateUpload(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+			blobs.put(u.BlobPath, now.Add(-approvedAgo-time.Hour))
+			ids, paths = append(ids, id), append(paths, u.BlobPath)
+		}
+		c, err := s.InsertClaim(ctx, repository.NewClaim{
+			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
+			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+		}, ids, []string{"https://example.com/x"}, 24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c, err = s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@example.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE rw_claims SET decided_at = ? WHERE id = ?`, now.Add(-approvedAgo), c.ID); err != nil {
+			t.Fatal(err)
+		}
+		return c, paths
+	}
+	old, oldPaths := claimWith("sam@example.com", 2, 31*24*time.Hour)
+	recent, recentPaths := claimWith("kim@example.com", 1, 10*24*time.Hour)
+	captureLogs(t)
+
+	retention := func(b BlobDeleter) Job {
+		return Job{Name: "evidence_retention", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+			return "", EvidenceRetention(s, b, 30, "people-ops@example.com", time.Now)(ctx)
+		}}
+	}
+	state := func(name string) string {
+		t.Helper()
+		st, err := s.GetJobState(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Status
+	}
+	NewRunner(s).tick(ctx, retention(someBlobsFail{memBlobs: blobs, fail: map[string]bool{oldPaths[1]: true}}))
+	if st := state("evidence_retention"); st != "failed" {
+		t.Fatalf("the run with a failed blob delete is %q, want failed", st)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM rw_evidence_files WHERE claim_id = ?`, old.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d file rows left on the old claim (%v), want none", n, err)
+	}
+	if want := []string{oldPaths[1], recentPaths[0]}; !slices.Equal(blobs.paths(), sorted(want)) {
+		t.Fatalf("blobs left = %v, want the one whose delete failed and the recent claim's", blobs.paths())
+	}
+
+	NewRunner(s).tick(ctx, Job{Name: "evidence_cleanup", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
+		return "", EvidenceCleanup(s, blobs, install, 24*time.Hour, time.Now)(ctx)
+	}})
+	if !slices.Equal(blobs.paths(), recentPaths) {
+		t.Fatalf("blobs left after the sweep = %v, want only the recent claim's %v", blobs.paths(), recentPaths)
+	}
+
+	NewRunner(s).tick(ctx, retention(blobs))
+	if st := state("evidence_retention"); st != "ok" {
+		t.Fatalf("the second run is %q, want ok", st)
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil { // due whatever the clocks say
+		t.Fatal(err)
+	}
+	sender := &copiesTo{}
+	if err := NewOutbox(s, sender, notifications.Common{WebURL: "https://one.example"}, "").Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var deleted []string
+	for _, e := range sender.sent {
+		if strings.HasPrefix(e, "The evidence files of your Rewards claim") {
+			deleted = append(deleted, e)
+		}
+	}
+	if want := []string{"The evidence files of your Rewards claim " + old.ClaimNo + " were deleted|sam@example.com|people-ops@example.com"}; !slices.Equal(deleted, want) {
+		t.Fatalf("evidence_deleted emails sent = %v, want %v (all sent: %v)", deleted, want, sender.sent)
+	}
+	read, err := s.ClaimDetail(ctx, "kim@example.com", recent.ClaimNo)
+	if err != nil || len(read.Evidence) != 1 || read.EvidenceDeletedAt != nil {
+		t.Fatalf("the recent claim: %+v, %v; want its file and no deletion", read, err)
+	}
+}
+
+func sorted(s []string) []string {
+	out := slices.Clone(s)
+	slices.Sort(out)
+	return out
 }
