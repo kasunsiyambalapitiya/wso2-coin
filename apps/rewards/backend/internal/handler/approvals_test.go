@@ -466,6 +466,26 @@ func TestApprovalDetail(t *testing.T) {
 	if got := decode[detail](t, rec); len(got.Evidence) != 1 || got.Evidence[0].URL != nil {
 		t.Errorf("evidence with storage off = %+v", got.Evidence)
 	}
+	if !strings.Contains(rec.Body.String(), `"evidenceDeletedAt":null`) {
+		t.Errorf("a claim that keeps its files: %s, want evidenceDeletedAt null", rec.Body)
+	}
+
+	// A claim whose files the retention deleted shows the approver the same as its claimant: no file, the time, and
+	// the EVIDENCE_DELETED line by nobody.
+	gone := decidedItem()
+	deletedAt := approvalsNow.Add(-time.Hour)
+	gone.Status, gone.DecisionReason = claims.StatusApproved, ""
+	gone.History[1].Type = repository.EventApproved
+	gone.Evidence, gone.EvidenceDeletedAt = nil, &deletedAt
+	gone.History = append(gone.History, repository.Event{Type: repository.EventEvidenceDeleted, At: deletedAt})
+	rec = approvalsHandler(&fakeApprovalService{claim: &gone}, &fakeQueues{}, &fakeSigner{}).getAs(leadUser, route, "/approvals/claims/RW-0012")
+	got := decode[detail](t, rec)
+	if len(got.Evidence) != 0 || !strings.Contains(rec.Body.String(), `"evidenceDeletedAt":"`+deletedAt.UTC().Format(time.RFC3339Nano)+`"`) {
+		t.Errorf("deleted at retention: %s", rec.Body)
+	}
+	if last := got.History[len(got.History)-1]; last.Type != "EVIDENCE_DELETED" || last.By != "" {
+		t.Errorf("deleted at retention: history %+v, want it to end with EVIDENCE_DELETED by nobody", got.History)
+	}
 }
 
 // A number that is not RW- and four digits or more is 400 before the service is asked. A claim the caller may

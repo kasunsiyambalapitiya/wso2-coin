@@ -51,6 +51,7 @@ scripts:
         pm.expect(claim.evidence).to.have.lengthOf(1);
         pm.expect(claim.evidence[0].id).to.equal(pm.collectionVariables.get('evidenceId'));
         pm.expect(claim.evidence[0].url).to.equal(null);
+        pm.expect(claim.evidenceDeletedAt).to.equal(null);
       });
       pm.test('History is one SUBMITTED event by you', () => {
         pm.expect(claim.history).to.have.lengthOf(1);

@@ -106,6 +106,17 @@ func (q *Queries) CreateEvidenceFile(ctx context.Context, arg CreateEvidenceFile
 	return err
 }
 
+const deleteClaimEvidence = `-- name: DeleteClaimEvidence :exec
+DELETE FROM rw_evidence_files WHERE claim_id = ?
+`
+
+// The retention's delete of a claim's file rows, before their blobs: a blob whose row is gone is the cleanup sweep's
+// to delete when the job's own delete fails.
+func (q *Queries) DeleteClaimEvidence(ctx context.Context, claimID sql.NullString) error {
+	_, err := q.db.ExecContext(ctx, deleteClaimEvidence, claimID)
+	return err
+}
+
 const deleteEvidenceFile = `-- name: DeleteEvidenceFile :exec
 DELETE FROM rw_evidence_files WHERE id = ?
 `
@@ -127,6 +138,18 @@ func (q *Queries) DeleteOrphanUpload(ctx context.Context, id string) (int64, err
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const getEvidenceDeletion = `-- name: GetEvidenceDeletion :one
+SELECT deleted_at FROM rw_claim_evidence_deletions WHERE claim_id = ?
+`
+
+// When the claim's files were deleted at the end of the retention; no row for a claim whose files were not.
+func (q *Queries) GetEvidenceDeletion(ctx context.Context, claimID string) (time.Time, error) {
+	row := q.db.QueryRowContext(ctx, getEvidenceDeletion, claimID)
+	var deleted_at time.Time
+	err := row.Scan(&deleted_at)
+	return deleted_at, err
 }
 
 const getUnattachedEvidenceForUpdate = `-- name: GetUnattachedEvidenceForUpdate :one
@@ -160,6 +183,22 @@ func (q *Queries) GetUnattachedEvidenceForUpdate(ctx context.Context, arg GetUna
 	return i, err
 }
 
+const insertEvidenceDeletion = `-- name: InsertEvidenceDeletion :exec
+INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES (?, ?) ON DUPLICATE KEY UPDATE claim_id = claim_id
+`
+
+type InsertEvidenceDeletionParams struct {
+	ClaimID   string
+	DeletedAt time.Time
+}
+
+// Records that the claim's files were deleted at the end of the retention. A claim that already has its row keeps its
+// first time.
+func (q *Queries) InsertEvidenceDeletion(ctx context.Context, arg InsertEvidenceDeletionParams) error {
+	_, err := q.db.ExecContext(ctx, insertEvidenceDeletion, arg.ClaimID, arg.DeletedAt)
+	return err
+}
+
 const listClaimEvidence = `-- name: ListClaimEvidence :many
 SELECT id, owner_email, claim_id, blob_path, file_name, content_type, size_bytes, created_at, attached_at
 FROM rw_evidence_files
@@ -188,6 +227,65 @@ func (q *Queries) ListClaimEvidence(ctx context.Context, claimID sql.NullString)
 			&i.CreatedAt,
 			&i.AttachedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listClaimsPastRetention = `-- name: ListClaimsPastRetention :many
+SELECT c.id, c.claim_no
+FROM rw_claims c
+WHERE c.status IN (/*SLICE:statuses*/?) AND c.decided_at < ?
+  AND EXISTS (SELECT 1 FROM rw_evidence_files f WHERE f.claim_id = c.id)
+ORDER BY c.decided_at, c.id
+LIMIT ?
+`
+
+type ListClaimsPastRetentionParams struct {
+	Statuses      []ClaimStatus
+	DecidedBefore sql.NullTime
+	Limit         int32
+}
+
+type ListClaimsPastRetentionRow struct {
+	ID      string
+	ClaimNo sql.NullString
+}
+
+// The evidence retention (migration 0006). The evidence_retention job's candidates: claims in one of the statuses (repository.retentionStatuses, the one place
+// that says which) decided before the cutoff that still have an uploaded file, the oldest decision first. Once its
+// files are gone a claim is never chosen again. The scan reads the claims of those statuses
+// (idx_claims_status_kind_created) and each one's files by idx_evidence_files_claim_created; it runs once an hour.
+func (q *Queries) ListClaimsPastRetention(ctx context.Context, arg ListClaimsPastRetentionParams) ([]ListClaimsPastRetentionRow, error) {
+	query := listClaimsPastRetention
+	var queryParams []interface{}
+	if len(arg.Statuses) > 0 {
+		for _, v := range arg.Statuses {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:statuses*/?", strings.Repeat(",?", len(arg.Statuses))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:statuses*/?", "NULL", 1)
+	}
+	queryParams = append(queryParams, arg.DecidedBefore)
+	queryParams = append(queryParams, arg.Limit)
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListClaimsPastRetentionRow
+	for rows.Next() {
+		var i ListClaimsPastRetentionRow
+		if err := rows.Scan(&i.ID, &i.ClaimNo); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -273,6 +371,40 @@ func (q *Queries) ListOrphanUploads(ctx context.Context, arg ListOrphanUploadsPa
 			&i.CreatedAt,
 			&i.AttachedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockClaimEvidence = `-- name: LockClaimEvidence :many
+SELECT id, blob_path FROM rw_evidence_files WHERE claim_id = ? ORDER BY created_at, id FOR UPDATE
+`
+
+type LockClaimEvidenceRow struct {
+	ID       string
+	BlobPath string
+}
+
+// A claim's files, locked, in upload order, for the retention's delete: a second run that reaches the same claim waits,
+// then finds none.
+func (q *Queries) LockClaimEvidence(ctx context.Context, claimID sql.NullString) ([]LockClaimEvidenceRow, error) {
+	rows, err := q.db.QueryContext(ctx, lockClaimEvidence, claimID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockClaimEvidenceRow
+	for rows.Next() {
+		var i LockClaimEvidenceRow
+		if err := rows.Scan(&i.ID, &i.BlobPath); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

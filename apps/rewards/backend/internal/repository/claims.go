@@ -81,15 +81,18 @@ func activityGone(err error) bool {
 	return c == fkClaimsActivity || c == fkQuotaActivity
 }
 
-// Event types of a claim's history (rw_claim_events.type).
+// Event types of a claim's history (rw_claim_events.type), and EVIDENCE_DELETED, which is not a row there: a claim
+// whose files the retention deleted gets it from rw_claim_evidence_deletions (evidenceDeletion).
 const (
-	EventSubmitted = "SUBMITTED"
-	EventWithdrawn = "WITHDRAWN"
-	EventApproved  = "APPROVED"
-	EventRejected  = "REJECTED"
+	EventSubmitted       = "SUBMITTED"
+	EventWithdrawn       = "WITHDRAWN"
+	EventApproved        = "APPROVED"
+	EventRejected        = "REJECTED"
+	EventEvidenceDeleted = "EVIDENCE_DELETED"
 )
 
-// Event is one line of a claim's history. ActorEmail is for deciding who "you" is; it is never returned.
+// Event is one line of a claim's history. ActorEmail is for deciding who "you" is; it is never returned. An
+// EVIDENCE_DELETED line has neither an email nor a name: no person made it.
 type Event struct {
 	Type       string
 	ActorEmail string
@@ -179,6 +182,10 @@ type Claim struct {
 	Links    []string
 	Evidence []Upload
 	History  []Event
+
+	// EvidenceDeletedAt is when the evidence_retention job deleted the claim's uploaded files (Evidence is empty then);
+	// nil for a claim whose files were not deleted. Set by withParts, so a list item has none.
+	EvidenceDeletedAt *time.Time
 
 	// Payment is the claim's payout, set only on an approved claim that has one (every approval writes it); nil for
 	// every other claim. Every read fills it in one place: withParts for one claim, attachPayments for a list.
@@ -556,7 +563,8 @@ func readClaim(ctx context.Context, q *store.Queries, id string) (*Claim, error)
 	return withParts(ctx, q, claimFromRow(row.Claim, row.UserName))
 }
 
-// withParts fills c with its links, files, history and payment, which are in their own tables.
+// withParts fills c with its links, files, history, the retention's deletion of its files and payment, which are in
+// their own tables.
 func withParts(ctx context.Context, q *store.Queries, c *Claim) (*Claim, error) {
 	var err error
 	if c.Links, err = q.ListClaimLinks(ctx, c.ID); err != nil {
@@ -575,6 +583,9 @@ func withParts(ctx context.Context, q *store.Queries, c *Claim) (*Claim, error) 
 	}
 	for _, e := range events {
 		c.History = append(c.History, Event{Type: string(e.Type), ActorEmail: e.ActorEmail, ActorName: e.ActorName.String, At: e.At})
+	}
+	if err := evidenceDeletion(ctx, q, c); err != nil {
+		return nil, err
 	}
 	if c.Payment, err = paymentOf(ctx, q, c); err != nil {
 		return nil, err

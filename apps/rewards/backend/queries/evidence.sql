@@ -78,3 +78,34 @@ SELECT COUNT(*) FROM rw_evidence_files WHERE id = ? AND claim_id IS NOT NULL;
 -- name: ListKnownBlobPaths :many
 -- Which of these blob paths have a row, attached or not.
 SELECT blob_path FROM rw_evidence_files WHERE blob_path IN (sqlc.slice('paths'));
+
+-- name: ListClaimsPastRetention :many
+-- The evidence retention (migration 0006). The evidence_retention job's candidates: claims in one of the statuses (repository.retentionStatuses, the one place
+-- that says which) decided before the cutoff that still have an uploaded file, the oldest decision first. Once its
+-- files are gone a claim is never chosen again. The scan reads the claims of those statuses
+-- (idx_claims_status_kind_created) and each one's files by idx_evidence_files_claim_created; it runs once an hour.
+SELECT c.id, c.claim_no
+FROM rw_claims c
+WHERE c.status IN (sqlc.slice('statuses')) AND c.decided_at < sqlc.arg(decided_before)
+  AND EXISTS (SELECT 1 FROM rw_evidence_files f WHERE f.claim_id = c.id)
+ORDER BY c.decided_at, c.id
+LIMIT ?;
+
+-- name: LockClaimEvidence :many
+-- A claim's files, locked, in upload order, for the retention's delete: a second run that reaches the same claim waits,
+-- then finds none.
+SELECT id, blob_path FROM rw_evidence_files WHERE claim_id = ? ORDER BY created_at, id FOR UPDATE;
+
+-- name: DeleteClaimEvidence :exec
+-- The retention's delete of a claim's file rows, before their blobs: a blob whose row is gone is the cleanup sweep's
+-- to delete when the job's own delete fails.
+DELETE FROM rw_evidence_files WHERE claim_id = ?;
+
+-- name: InsertEvidenceDeletion :exec
+-- Records that the claim's files were deleted at the end of the retention. A claim that already has its row keeps its
+-- first time.
+INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES (?, ?) ON DUPLICATE KEY UPDATE claim_id = claim_id;
+
+-- name: GetEvidenceDeletion :one
+-- When the claim's files were deleted at the end of the retention; no row for a claim whose files were not.
+SELECT deleted_at FROM rw_claim_evidence_deletions WHERE claim_id = ?;
