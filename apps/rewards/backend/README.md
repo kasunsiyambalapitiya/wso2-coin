@@ -207,7 +207,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
 | `UPSTREAM_TIMEOUT` | No | `25s` | Every upstream call, and each Blob call; the email client's timeout is this or 30 seconds, whichever is less (a send must end inside the last minute of the outbox lease) |
 | `CORS_ALLOWED_ORIGINS` | No | none | Comma list; local only (the gateway does CORS) |
-| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on), the evidence cleanup (`evidence_cleanup`, which runs only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. **`payment_retry` is the only thing that pays a payment**, so with jobs off on every replica no payment is made: approvals stay `PENDING` ("coins on the way"), a retry by hand only queues, and nothing is lost or paid twice; the payments are paid by the next run once any replica has jobs on again. With `EMAIL_BASE_URL` set, a replica with jobs off still queues emails, and when no replica has jobs on nothing sends them (they go out together once jobs are on). A replica with jobs off logs one `jobs_disabled` WARN at startup (the payouts), and with email on one `email_jobs_disabled` WARN too (the emails). Anything but a boolean stops startup |
+| `JOBS_ENABLED` | No | `true` | `false` (or `0`, `no`) turns the background jobs off on this replica: the email outbox (`email_outbox`, which runs only with `EMAIL_BASE_URL` set), its retention (`email_outbox_retention`, which runs whenever jobs are on), the evidence cleanup and retention (`evidence_cleanup` and `evidence_retention`, which run only with `EVIDENCE_ACCOUNT_URL` set), the payment retry (`payment_retry`) and the failed-payments digest (`payments_failed_digest`), both of which run whenever jobs are on. **`payment_retry` is the only thing that pays a payment**, so with jobs off on every replica no payment is made: approvals stay `PENDING` ("coins on the way"), a retry by hand only queues, and nothing is lost or paid twice; the payments are paid by the next run once any replica has jobs on again. With `EMAIL_BASE_URL` set, a replica with jobs off still queues emails, and when no replica has jobs on nothing sends them (they go out together once jobs are on). A replica with jobs off logs one `jobs_disabled` WARN at startup (the payouts), and with email on one `email_jobs_disabled` WARN too (the emails). Anything but a boolean stops startup |
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
@@ -216,7 +216,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
-| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
+| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, is copied (CC) on the `evidence_deleted` emails, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included), `evidence_deleted` goes to the employee without a copy, and no contact is shown |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host name or IP address (an IPv6 address bracketed or not); a port goes in `DB_PORT`, and one in `DB_HOST` stops startup |
@@ -243,7 +243,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `REWARDS_TREASURY_WALLET_ADDRESS` | Yes | none | The address of the wallet Rewards pays from: its master wallet in transaction-service. A payment goes out only while transaction-service reports this very wallet as Rewards' own (a case-insensitive match, checked at the first payment and every 10 minutes, 30 seconds after a failed check); otherwise it waits and `GET /admin/treasury` shows `pinState` `mismatch` (as does `/health/dependencies`, on the container). Requires transaction-service with transfer references (wso2-coin #56). Startup does not call it. Unset stops startup |
 | `REWARDS_TREASURY_LOW_BALANCE` | No | `1000` | A whole number of coins, 0 or more. The treasury balance under which People Operations is warned that it is low; `0` turns the warning off. A negative or non-numeric value stops startup |
 | `REWARDS_CLAIM_WINDOW_DAYS` | No | `0` | How many days back a claim may name. `0` = no limit. Negative stops startup |
-| `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup job is off |
+| `EVIDENCE_ACCOUNT_URL` | No | none | `https://<account>.blob.core.windows.net`, or a loopback `http` URL for Azurite (a path is allowed only there). Unset = uploads answer 503 `evidence_not_configured` and the cleanup and retention jobs are off |
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
 | `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
 | `EVIDENCE_ORPHAN_TTL` | No | `24h` | A send refuses an upload older than this, and the cleanup job deletes unattached uploads older than this plus one hour. Change it only with the job paused (see Background jobs) |
@@ -401,7 +401,7 @@ directory (and HR again for the organizer: one HR no longer lists as `Active` or
 slot, links, uploads, `SUBMITTED` event and hackathon name. `GET /users/me/limits?year=` lists every active limited activity with the caller's count for the
 year (the current UTC year by default).
 `GET /claims?status=&limit=&offset=` lists the caller's claims, newest first, as `{items, total, counts}`: an item is
-the `Claim` without `note`, `evidence`, `links` and `history`, and `counts` has all four states whatever `status` says
+the `Claim` without `note`, `evidence`, `links`, `history` and `evidenceDeletedAt`, and `counts` has all four states whatever `status` says
 (`status` takes `WAITING`, `APPROVED`, `REJECTED` or `WITHDRAWN`, in either case; anything else is 400).
 `GET /claims/{claimNo}` is the whole `Claim`, each file with a 15-minute read URL (`null` when evidence storage is off
 or has no signing key). A read URL downloads the file, as the type its bytes are: it is saved under its name with that
@@ -441,6 +441,9 @@ and the caller may decide it. Its files carry read URLs only while the claim wai
 (`approvals.EvidenceWindow`), never once it is withdrawn, and only for a caller who may decide it now: a decider who has
 lost the role still opens the claim, but its files are listed without a URL (`approvals.MayOpenEvidence`). The rejection
 and approval answers follow the same rule. The employee's own `GET /claims/{claimNo}` is not limited.
+Once an approved claim's files are deleted at the end of the retention (`REWARDS_EVIDENCE_RETENTION_DAYS`, see
+evidence_retention under Background jobs), both reads answer `evidence: []`, `evidenceDeletedAt` (the time; `null` for
+a claim that keeps its files) and an `EVIDENCE_DELETED` line, `by` empty, at the end of `history`; the links stay.
 
 `POST /approvals/claims/{claimNo}/rejection` takes `{version, reason}` (`version` of 1 or more, as `GET` returned it; an
 unknown field is 400) and is rate limited to 60 a minute in the `admin` bucket, which the catalog writes share. The
@@ -719,7 +722,7 @@ a retired item, a `PUT` of the values the item has) log none.
 
 ## Emails
 
-Rewards sends four emails through the infra email-service (`POST /send-email`). They are plain and short, carry no
+Rewards sends five emails through the infra email-service (`POST /send-email`). They are plain and short, carry no
 attachment, and carry no evidence content: no note, no link, no file. The only part of a wallet in one is the last four
 characters in `claim_paid`, and the outbox row of that email holds the same four characters, not the address. The links in
 them are `REWARDS_WEB_URL` plus a path.
@@ -730,10 +733,11 @@ them are `REWARDS_WEB_URL` plus a path.
 | `claim_rejected` | A claim is rejected | The employee who sent it | The claim, the decider's name and the reason; a link to the claim |
 | `claim_paid` | A payment is recorded as paid | The employee who sent the claim | The claim, its coins and the last four characters of the wallet they went to ("We paid 10 coins … to your wallet …8F3A"); a link to the claim |
 | `payments_failed` | Daily at 03:00 UTC, when payments have been failing for over a day (`payments_failed_digest`) | `REWARDS_PEOPLE_OPS_EMAIL` | Each such payment's claim number, coins, failure code and the time its failures began (the first 50, and a count of the rest), and a link to `/people-ops/rewards/payments`; no name, address or wallet |
+| `evidence_deleted` | The evidence files of an approved claim are deleted at the end of the retention (`evidence_retention`) | The employee who sent the claim, with `REWARDS_PEOPLE_OPS_EMAIL` in CC (no copy when it is unset) | "For privacy, the evidence files of your Rewards claim RW-0012 (activity) were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected." (the number is `REWARDS_EVIDENCE_RETENTION_DAYS`); a link to the claim; no file name |
 
 **Recipients.** A claim to a lead or a named organizer is emailed to that person. A People Operations claim goes to
 `REWARDS_PEOPLE_OPS_EMAIL`. A House claim goes to its House's address in `REWARDS_HOUSE_APPROVER_EMAILS` when the
-House has an approver group, and to the People Operations address otherwise. The rejection and the payment go to the employee, the digest to People Operations.
+House has an approver group, and to the People Operations address otherwise. The rejection, the payment and the evidence deletion go to the employee, the digest to People Operations. The evidence deletion is the one email with a copy: `REWARDS_PEOPLE_OPS_EMAIL` in CC.
 Every email is sent from `EMAIL_FROM_ADDRESS`, with `REWARDS_PEOPLE_OPS_EMAIL` as its Reply-To and as the "Something
 wrong?" contact (left out when unset). Addresses are stored trimmed and lower-cased. An address that is missing or
 not one plain ASCII address of at most 320 characters is skipped: the claim or the rejection still goes through, and
@@ -753,8 +757,11 @@ together once jobs are on again, so startup logs one `email_jobs_disabled` WARN 
 and jobs off.
 
 **Delivery.** An email is a row in `rw_email_outbox`, written in the transaction of the change that causes it (a new
-claim, a rejection, a payment recorded as paid), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
-key (`claim_waiting:<claim id>`, `claim_rejected:<claim id>`, `claim_paid:<claim id>`, `payments_failed:<UTC date>`) keeps a replayed step from queuing it twice. The payment's email is queued only by the
+claim, a rejection, a payment recorded as paid, an evidence deletion), so it exists exactly when the change was committed and a refused change leaves none; a dedupe
+key (`claim_waiting:<claim id>`, `claim_rejected:<claim id>`, `claim_paid:<claim id>`, `payments_failed:<UTC date>`, `evidence_deleted:<claim id>`) keeps a replayed step from queuing it twice.
+A copy (CC) is a row of `rw_email_outbox_cc` written with its email (stored trimmed and lower-cased; a copy that is
+blank, not a usable address or the recipient's own is left out, and the email still goes to its recipient), and it
+goes when its email's row is deleted (a foreign key with `ON DELETE CASCADE`). The payment's email is queued only by the
 call that changed the row to `PAID`, so a second settlement of one payment (two replicas finishing one transfer) queues none. The `email_outbox` job sends the rows
 (see Background jobs): a failed send is retried after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours, and the
 sixth failure is final (`FAILED`, with its reason: an HTTP status, a MySQL error number or the transport error text,
@@ -764,7 +771,7 @@ replica that stops between the send and the mark), and one is not lost without a
 row is never changed again. A `claim_waiting` email says the claim waits for a decision, so just before it is sent the
 job checks that the claim still does: a row whose claim was withdrawn, rejected or decided in the meantime (an outage
 can last hours) is settled `FAILED` with the reason `skipped: the claim is no longer waiting`, and is not sent.
-The `email_outbox_retention` job deletes the rows created more than 30 days ago (they hold an address and a name),
+The `email_outbox_retention` job deletes the rows created more than 30 days ago (they hold an address and a name; their copies go with them),
 `PENDING` ones included, whether email is on or not: an email that has not gone out in 30 days is dropped unsent, and
 the sender never sends one that old, even before the retention gets to it. No log line holds an address, a subject or a body; the jobs log the
 outbox id and the template, or a count.
@@ -804,10 +811,10 @@ seconds, and read them there.
 
 ## Background jobs
 
-Five jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
+Six jobs run in the server process. `email_outbox` runs every 15 seconds, where email is set up (`EMAIL_BASE_URL`
 is set, so there is a sender). `email_outbox_retention` runs hourly, whenever jobs are on, with or without email.
-`evidence_cleanup` runs hourly, where evidence storage is set up. `payment_retry` runs every 30 seconds and
-`payments_failed_digest` daily at 03:00 UTC, whenever jobs are on. The two hourly jobs make their first run two minutes
+`evidence_cleanup` and `evidence_retention` run hourly, where evidence storage is set up. `payment_retry` runs every 30 seconds and
+`payments_failed_digest` daily at 03:00 UTC, whenever jobs are on. The three hourly jobs make their first run two minutes
 after the replica starts (Stage redeploys more often than hourly, so an hourly first tick might never come; that run
 takes the job's lock too). So with `JOBS_ENABLED` on there is always at least the retention and the two payment jobs, and `JOBS_ENABLED=false`
 turns all of them off on a replica. That includes `payment_retry`, the only thing that pays a payment: while no replica runs the jobs, no
@@ -898,7 +905,7 @@ the TTL, so nothing older can still be attached) and does two things, at most 50
    blob. A blob that is already gone counts as deleted. A blob that cannot be deleted is left with no row, and
    step 2 deletes it, in this run or the next. A row a claim took in between keeps its blob (see below).
 2. **Blobs under this database's `claims/{installId}/` with no row** (a crash between the upload and its insert
-   leaves one, and so does a failed delete in step 1), older than the same cutoff and named like an upload. Any
+   leaves one, and so does a failed delete in step 1 or in `evidence_retention`), older than the same cutoff and named like an upload. Any
    other name, and anything under another install id, is never touched.
 
 Every upload's blob is `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`. The install id is this database's, made
@@ -928,6 +935,40 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
   old blobs of uploads the restore lost (up to 500 an hour, claims' files included if their claims were lost
   too). Blob soft delete is the safety net. See "Evidence storage" below.
 
+### evidence_retention
+
+An approved claim keeps its uploaded evidence files for `REWARDS_EVIDENCE_RETENTION_DAYS` (30 unless set) after its
+approval; then, for privacy, they are deleted. Each run takes the claims that are `APPROVED`, were decided
+(`decided_at`) more than that many days ago and still have an uploaded file, oldest decision first, at most 50 a run:
+each one queues an email, so the first run after the deploy (or after the setting is shortened) does not email
+hundreds of people at once, and the hourly runs that follow catch up. For each claim, one transaction locks and
+deletes its `rw_evidence_files` rows, records the time in `rw_claim_evidence_deletions` and queues the
+`evidence_deleted` email to the employee with `REWARDS_PEOPLE_OPS_EMAIL` in CC (dedupe key
+`evidence_deleted:<claim id>`; nothing is queued while email is off, and the files go all the same); then the job
+deletes the claim's blobs. The row goes before its blob, as in `evidence_cleanup`: a crash, or a blob that cannot be
+deleted, leaves a blob with no row, and `evidence_cleanup`'s sweep deletes it within the hour (it is far older than the
+orphan TTL). A second replica, or a second run, that reaches the same claim finds no file and does nothing, so the email
+goes once. The links, the claim, its payment and its coins are not touched. Rejected and withdrawn claims keep their
+files for now: the states are listed in one place (`retentionStatuses` in `internal/repository/retention.go`), so adding
+one later is a small change (a rejected claim also needs its own wording in the email; a withdrawn claim has no
+`decided_at`, so it needs its own time).
+
+The claim then reads, for the employee (`GET /claims/{claimNo}`) and the approvers (`GET /approvals/claims/{claimNo}`),
+with `evidence` empty, `evidenceDeletedAt` set and an `EVIDENCE_DELETED` line (`by` empty: no person made it) at the end
+of its history. The line is made from `rw_claim_evidence_deletions`; `rw_claim_events` is an M1 table and its event
+types are not changed.
+
+Blob soft delete (see "Evidence storage" under the Deployment checklist) keeps a deleted file recoverable for the soft
+delete retention, 7 days or more, so a file is gone for good that long after the email says so; keep the soft delete
+retention short enough for that promise. A shorter `REWARDS_EVIDENCE_RETENTION_DAYS` makes the next runs delete the
+files of every claim now past it, 50 an hour; a longer one stops deleting until claims reach it, and never brings back
+deleted files.
+
+The log carries claim numbers and counts only: `evidence_deleted` (INFO, a claim number and `files`) for each claim
+cleared, a WARN with the claim number for a claim that could not be cleared (the next run tries it again) and for blobs
+left to the sweep, and `evidence_retention` with `claims`, `claimsDeleted`, `claimsFailed`, `files`, `blobsDeleted` and
+`blobsFailed`. A run with a failure ends as failed (`job_run` with `status=failed`, and `rw_job_state.last_status`).
+
 ## Deployment checklist
 
 Where this checklist says `make migrate` or `make seed`, DevOps run the scripts of "Database scripts for DevOps" instead
@@ -946,11 +987,12 @@ first deploy, and again for each environment:
 - **`X-User-Assertion` pass-through.** Confirm the transaction-service gateway passes it and accepts Rewards'
   assertion, as for the Swag Store.
 - **Migrations.** M2 treats `0001` as applied: every change is a new numbered file, and no M2 migration alters an
-  M1 table (the category icon has a table of its own, `rw_category_icons`, made by `0005`). An applied migration is
+  M1 table (the category icon has a table of its own, `rw_category_icons`, made by `0005`; the evidence retention's
+  deletion time and an email's copies have theirs, `rw_claim_evidence_deletions` and `rw_email_outbox_cc`, made by `0006`). An applied migration is
   never edited: `rw_applied_migrations` records file names, not contents, so a
   changed file that was already applied would not run again and nothing would notice.
 - **Database grants (once per environment; confirm them in each).** `make migrate` runs before each deploy with
-  schema-owner rights (`0003` creates `rw_catalog_audit`, `0005` `rw_category_icons`), and the service refuses to start unless the newest migration
+  schema-owner rights (`0003` creates `rw_catalog_audit`, `0005` `rw_category_icons`, `0006` `rw_claim_evidence_deletions` and `rw_email_outbox_cc`), and the service refuses to start unless the newest migration
   is applied and `rw_install` holds the install id (`0001` makes it). The service's own database user has DML only:
   `SELECT` on `rw_install`; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the catalog tables `rw_categories`,
   `rw_subcategories` and `rw_activities` (it only read them before the catalog was managed here, because the seed ran
@@ -968,7 +1010,9 @@ first deploy, and again for each environment:
   first claim for the same activity) from any other foreign key failure: without it MySQL leaves the constraint name out
   of the error, the send cannot recognise the foreign key and the answer is a 500. Confirm the grants of each environment
   (`SHOW GRANTS`) before the first catalog write or send there. The email outbox's grants
-  are under Email and the payments' (`rw_payments`) under Payout.
+  are under Email, the payments' (`rw_payments`) under Payout, and the evidence retention's here: `SELECT`,
+  `INSERT` and `DELETE` on `rw_evidence_files` (the uploads already need them) and `SELECT` and `INSERT` on
+  `rw_claim_evidence_deletions` (`0006`; a claim detail reads it, the job writes it, nothing updates or deletes a row).
   A whole-database DML grant (`SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table of the database)
   covers every table, the ones a later migration creates included, so none of the per-table grants listed here and
   under Email and Payout needs making then; the lists say what each table must at least have. `make seed` is for a new, empty
@@ -984,16 +1028,20 @@ first deploy, and again for each environment:
   only a call to the real service proves the fields: after the first deploy, check that `/users/me` shows
   `hrAvailable: true` with a lead and a House for an employee who has both.
 - **Evidence storage (once per environment).** A private container `rewards-evidence`; the backend identity needs
-  Storage Blob Data Contributor on the container (it writes, lists and deletes blobs: the cleanup job does the
-  last two) and Storage Blob Delegator on the account (it signs the read URLs). Use one container per
+  Storage Blob Data Contributor on the container (it writes, lists and deletes blobs: the cleanup and retention jobs
+  do the last two) and Storage Blob Delegator on the account (it signs the read URLs). Use one container per
   environment. Each database writes and sweeps only under its own `claims/{installId}/`, so a container shared by
   mistake loses nothing, but a restored database keeps its install id and sweeps the blobs of uploads the restore
   lost. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
-  net: a deleted blob can then be undeleted. No lifecycle rule is needed: claims keep their evidence, and the job
+  net: a deleted blob can then be undeleted, for the soft delete retention; the `evidence_deleted` email tells the
+  employee their files were deleted, so keep that retention short (the default 7 days). No lifecycle rule is needed:
+  `evidence_retention` deletes an approved claim's files after `REWARDS_EVIDENCE_RETENTION_DAYS`, and `evidence_cleanup`
   removes what no claim took.
 - **Email (once per environment).** Run `make migrate` before the deploy: `0002` creates `rw_email_outbox`, and the
   service refuses to start until the newest migration is applied. The service's database user needs DML on
-  `rw_email_outbox`, `DELETE` included (`email_outbox_retention` deletes settled rows after 30 days), and `UPDATE` if ops will re-queue failed emails by hand. Set `EMAIL_BASE_URL`,
+  `rw_email_outbox`, `DELETE` included (`email_outbox_retention` deletes settled rows after 30 days), and `UPDATE` if ops will re-queue failed emails by hand,
+  and `SELECT` and `INSERT` on `rw_email_outbox_cc` (`0006`, an email's copies; they go with their email by the foreign
+  key's cascade, which needs no `DELETE` there). Set `EMAIL_BASE_URL`,
   `EMAIL_FROM_ADDRESS` (the email service accepts one pre-approved sender), `REWARDS_WEB_URL`,
   `REWARDS_PEOPLE_OPS_EMAIL` and `REWARDS_HOUSE_APPROVER_EMAILS`; the shared OAuth2 app must be allowed to call the
   email service (`EMAIL_SCOPES` if it needs one). Set `EMAIL_DEBUG_RECIPIENTS` in every environment but production.
