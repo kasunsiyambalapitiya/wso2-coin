@@ -109,7 +109,7 @@ func (q *Queries) DueEmails(ctx context.Context, arg DueEmailsParams) ([]DueEmai
 	return items, nil
 }
 
-const enqueueEmail = `-- name: EnqueueEmail :execrows
+const enqueueEmail = `-- name: EnqueueEmail :execresult
 
 
 INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key) VALUES (?, ?, ?, ?)
@@ -140,18 +140,30 @@ type EnqueueEmailParams struct {
 // under the License.
 // The email outbox (migration 0002): queueing, and the sender job's claim and outcomes.
 // A dedupe_key that is already there makes this a no-op, so a retried step never queues twice. The number of rows is 1
-// for a new email and 0 for a no-op (the update leaves the row as it was, which MySQL does not count).
-func (q *Queries) EnqueueEmail(ctx context.Context, arg EnqueueEmailParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, enqueueEmail,
+// for a new email and 0 for a no-op (the update leaves the row as it was, which MySQL does not count); the insert id
+// of a new email is its id, which its copies name.
+func (q *Queries) EnqueueEmail(ctx context.Context, arg EnqueueEmailParams) (sql.Result, error) {
+	return q.db.ExecContext(ctx, enqueueEmail,
 		arg.Template,
 		arg.ToEmail,
 		arg.PayloadJson,
 		arg.DedupeKey,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+}
+
+const insertEmailCopy = `-- name: InsertEmailCopy :exec
+INSERT INTO rw_email_outbox_cc (outbox_id, cc_email) VALUES (?, ?)
+`
+
+type InsertEmailCopyParams struct {
+	OutboxID int64
+	CcEmail  string
+}
+
+// One address a new email is copied to (CC), in the transaction that queued it (migration 0006).
+func (q *Queries) InsertEmailCopy(ctx context.Context, arg InsertEmailCopyParams) error {
+	_, err := q.db.ExecContext(ctx, insertEmailCopy, arg.OutboxID, arg.CcEmail)
+	return err
 }
 
 const leaseEmails = `-- name: LeaseEmails :exec
@@ -179,6 +191,44 @@ func (q *Queries) LeaseEmails(ctx context.Context, arg LeaseEmailsParams) error 
 	}
 	_, err := q.db.ExecContext(ctx, query, queryParams...)
 	return err
+}
+
+const listEmailCopies = `-- name: ListEmailCopies :many
+SELECT outbox_id, cc_email FROM rw_email_outbox_cc WHERE outbox_id IN (/*SLICE:ids*/?) ORDER BY outbox_id, cc_email
+`
+
+// The copies of the emails a claim took, in the claim's transaction, by email and then by address.
+func (q *Queries) ListEmailCopies(ctx context.Context, ids []int64) ([]EmailOutboxCC, error) {
+	query := listEmailCopies
+	var queryParams []interface{}
+	if len(ids) > 0 {
+		for _, v := range ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EmailOutboxCC
+	for rows.Next() {
+		var i EmailOutboxCC
+		if err := rows.Scan(&i.OutboxID, &i.CcEmail); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markEmailFailed = `-- name: MarkEmailFailed :exec

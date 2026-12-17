@@ -616,7 +616,7 @@ that starts with `0x0000` is refused ("Recipient wallet not found."), and a tran
 fail with `insufficient_funds`.
 The email fake (set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and `REWARDS_WEB_URL` in `.env`) accepts
 `POST /send-email` and sends nothing: `GET /sent` returns the last 50 emails it was given, oldest first, as
-`{subject, to, html}`.
+`{subject, to, cc, html}` (`cc` only for an email that has copies).
 
 ## Catalog management
 
@@ -799,7 +799,7 @@ environment but production, so real claims can be tried without writing to real 
 
 **Locally.** Run `make fakes` and set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and
 `REWARDS_WEB_URL` in `.env`. The fake sends nothing: `GET http://127.0.0.1:8081/sent` returns the last 50 emails it
-was given, oldest first, as `{subject, to, html}`. Send a claim and reject it as in the Roles section, wait up to 15
+was given, oldest first, as `{subject, to, cc, html}` (`cc` only for an email that has copies). Send a claim and reject it as in the Roles section, wait up to 15
 seconds, and read them there.
 
 ## Background jobs
