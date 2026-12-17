@@ -41,3 +41,5 @@ sql:
           rw_catalog_audit_entity_type: CatalogEntityType
           rw_payment: Payment
           rw_payments_status: PaymentStatus
+          rw_claim_evidence_deletion: ClaimEvidenceDeletion
+          rw_email_outbox_cc: EmailOutboxCC

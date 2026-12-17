@@ -413,6 +413,11 @@ type ClaimEventKey struct {
 	ClaimID    string
 }
 
+type ClaimEvidenceDeletion struct {
+	ClaimID   string
+	DeletedAt time.Time
+}
+
 type ClaimLink struct {
 	ID        int64
 	ClaimID   string
@@ -439,6 +444,11 @@ type EmailOutbox struct {
 	DedupeKey     string
 	CreatedAt     time.Time
 	SentAt        sql.NullTime
+}
+
+type EmailOutboxCC struct {
+	OutboxID int64
+	CcEmail  string
 }
 
 type EvidenceFile struct {

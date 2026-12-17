@@ -553,3 +553,37 @@ CREATE TABLE IF NOT EXISTS rw_category_icons (
     CONSTRAINT fk_category_icons_category FOREIGN KEY (category_id) REFERENCES rw_categories (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0005_rewards_category_icon.sql');
+
+-- Migration 0006_rewards_evidence_retention.sql (migrations/0006_rewards_evidence_retention.sql; its comments are its own)
+-- Rewards schema: evidence retention, and copies (CC) of an email. The evidence_retention job deletes the uploaded
+-- files of an approved claim once REWARDS_EVIDENCE_RETENTION_DAYS have passed since its approval, and emails the
+-- claimant with People Operations in CC. Two tables, so that no M1 table is altered (the service's rule: sqlc does not
+-- see a guarded ALTER, and a plain one cannot be replayed); this file only adds them (CREATE TABLE IF NOT EXISTS, so a
+-- run stopped halfway can be replayed in full), and 0001 to 0005 are never edited.
+-- rw_claim_evidence_deletions has one row per claim whose files the job deleted, written in the transaction that
+-- deletes the claim's rw_evidence_files rows: deleted_at is when, and the claim's detail shows it (evidenceDeletedAt,
+-- and an EVIDENCE_DELETED line in its history, made from this row: rw_claim_events.type is an M1 ENUM, so the line is
+-- not a row there). It holds no file name, type or size: those went with the files. claim_id has the claim's
+-- collation (ascii_bin): MySQL refuses a foreign key between columns of different collations (error 3780).
+-- rw_email_outbox_cc holds the addresses an outbox row is copied to, one row each; an email with no copy has no row.
+-- cc_email compares byte for byte like every stored email (utf8mb4_0900_bin, NO PAD) and is stored lower-cased, which
+-- ck_email_outbox_cc_cc_email_lower enforces. A row goes with its email (ON DELETE CASCADE on
+-- fk_email_outbox_cc_outbox), so the outbox retention, which deletes rows 30 days after they were queued, takes the
+-- copies' addresses with them, and a binary that knows no copies (after a rollback, or during a rolling deploy) can
+-- still delete an email that has one.
+
+CREATE TABLE IF NOT EXISTS rw_claim_evidence_deletions (
+    claim_id   CHAR(36)    CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    deleted_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (claim_id),
+    CONSTRAINT fk_claim_evidence_deletions_claim FOREIGN KEY (claim_id) REFERENCES rw_claims (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS rw_email_outbox_cc (
+    outbox_id BIGINT       NOT NULL,
+    cc_email  VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+    PRIMARY KEY (outbox_id, cc_email),
+    CONSTRAINT fk_email_outbox_cc_outbox FOREIGN KEY (outbox_id) REFERENCES rw_email_outbox (id) ON DELETE CASCADE,
+    CONSTRAINT ck_email_outbox_cc_cc_email_lower CHECK (cc_email = LOWER(cc_email))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0006_rewards_evidence_retention.sql');
