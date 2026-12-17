@@ -31,10 +31,11 @@ import (
 
 // Template names, as stored in the outbox's template column.
 const (
-	TemplateClaimWaiting   = "claim_waiting"
-	TemplateClaimRejected  = "claim_rejected"
-	TemplateClaimPaid      = "claim_paid"
-	TemplatePaymentsFailed = "payments_failed"
+	TemplateClaimWaiting    = "claim_waiting"
+	TemplateClaimRejected   = "claim_rejected"
+	TemplateClaimPaid       = "claim_paid"
+	TemplatePaymentsFailed  = "payments_failed"
+	TemplateEvidenceDeleted = "evidence_deleted"
 )
 
 // Common is what every email needs besides its payload.
@@ -69,6 +70,16 @@ type ClaimDecisionEmail struct {
 	Reason       string `json:"reason"`
 	DeciderName  string `json:"deciderName"`
 	Wallet       string `json:"wallet"`
+}
+
+// EvidenceDeletedEmail is the payload of evidence_deleted, sent to the employee, with People Operations in CC, when
+// the retention job has deleted the evidence files of their approved claim. Days is how long after the approval the
+// files were kept (REWARDS_EVIDENCE_RETENTION_DAYS when it was queued). It names no file: no name, type or size.
+type EvidenceDeletedEmail struct {
+	ClaimNo      string `json:"claimNo"`
+	FirstName    string `json:"firstName"`
+	ActivityName string `json:"activityName"`
+	Days         int    `json:"days"`
 }
 
 // FailedPayment is one line of the failed-payments digest: the claim, its coins, the failure code of its last
@@ -136,6 +147,12 @@ func Render(template string, payload []byte, common Common) (Rendered, error) {
 			return Rendered{}, err
 		}
 		return RenderPaymentsFailedEmail(d, common), nil
+	case TemplateEvidenceDeleted:
+		var d EvidenceDeletedEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderEvidenceDeletedEmail(d, common), nil
 	default:
 		return Rendered{}, fmt.Errorf("notifications: unknown template %q", template)
 	}
@@ -211,6 +228,32 @@ func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
 			"<!-- [ACTIVITY] -->", d.ActivityName,
 			"<!-- [COINS] -->", coinsText(d.Coins),
 			"<!-- [WALLET] -->", wallet,
+		},
+		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
+	})
+}
+
+// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their approved claim were
+// deleted at the end of the retention period, how many days after the approval, and that the claim and its coins are
+// not affected; it links to the claim.
+func RenderEvidenceDeletedEmail(d EvidenceDeletedEmail, c Common) Rendered {
+	activity := ""
+	if d.ActivityName != "" {
+		activity = " (" + d.ActivityName + ")"
+	}
+	when := " at the end of the retention period"
+	if d.Days > 0 {
+		when = " " + daysText(d.Days) + " after it was approved, at the end of the retention period"
+	}
+	return fill(TemplateEvidenceDeleted, c, page{
+		subject:   "The evidence files of your Rewards claim " + d.ClaimNo + " were deleted",
+		heading:   "Evidence files deleted",
+		link:      c.link(EmployeeClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "View your claim",
+		text: []string{
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+			"<!-- [ACTIVITY] -->", activity,
+			"<!-- [WHEN] -->", when,
 		},
 		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
 	})
@@ -378,6 +421,14 @@ func reasonBox(reason string) string {
 		strings.ReplaceAll(escapeHTML(text), "\n", "<br />") + `</td></tr></table>`
 }
 
+// daysText formats a number of days as "<n> days" ("1 day" for one).
+func daysText(n int) string {
+	if n == 1 {
+		return "1 day"
+	}
+	return strconv.Itoa(n) + " days"
+}
+
 // coinsText formats an amount as "<n> coins" ("1 coin" for one).
 func coinsText(n int) string {
 	if n == 1 {
@@ -400,7 +451,7 @@ var templates = loadTemplates()
 func loadTemplates() map[string]string {
 	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
 	out := make(map[string]string)
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateEvidenceDeleted} {
 		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
 	}
 	return out
