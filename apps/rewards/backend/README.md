@@ -247,6 +247,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
 | `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
 | `EVIDENCE_ORPHAN_TTL` | No | `24h` | A send refuses an upload older than this, and the cleanup job deletes unattached uploads older than this plus one hour. Change it only with the job paused (see Background jobs) |
+| `REWARDS_EVIDENCE_RETENTION_DAYS` | No | `30` | How many days after a claim is approved its evidence files are deleted, by the `evidence_retention` job (hourly, only with `EVIDENCE_ACCOUNT_URL` set; see Background jobs). The claimant is emailed (`evidence_deleted`), with `REWARDS_PEOPLE_OPS_EMAIL` in CC. Links stay, and so do the claim and its coins; rejected and withdrawn claims keep their files. A whole number from 1 to 3650; there is no "off", and anything else stops startup |
 | `AZURE_TENANT_ID` | No | none | Entra tenant of the app registration for Blob |
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
@@ -266,8 +267,8 @@ Startup logs one `security_settings` INFO line with what the environment runs wi
 what you expect shows at once: the listener, the token validator, issuer, audiences and JWKS host, the allowed
 domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
 client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
-last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
-how many debug recipients get every email (0 = none, real recipients), and the claim window. It
+last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container
+and how many days after an approval its evidence files are deleted, how many debug recipients get every email (0 = none, real recipients), and the claim window. It
 holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
 in `DATABASE_URL` is a WARN.
 

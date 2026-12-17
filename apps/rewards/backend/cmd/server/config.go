@@ -53,7 +53,9 @@ type upstreamConfig struct {
 
 // EvidenceConfig is the evidence storage setting (backend-spec §4.4). It is a
 // plain copy of the environment; the evidence package maps it to its own Config.
-// AccountURL empty means uploads are off.
+// AccountURL empty means uploads are off. RetentionDays is how many days after a
+// claim's approval the evidence_retention job deletes its files
+// (REWARDS_EVIDENCE_RETENTION_DAYS).
 type EvidenceConfig struct {
 	AccountURL     string
 	Container      string
@@ -63,7 +65,16 @@ type EvidenceConfig struct {
 	AccountKey     string
 	MaxUploadBytes int64
 	OrphanTTL      time.Duration
+	RetentionDays  int
 }
+
+// The bounds of REWARDS_EVIDENCE_RETENTION_DAYS. There is no "off": an approved claim's files are always deleted in
+// the end, at the latest ten years after the approval.
+const (
+	defaultRetentionDays = 30
+	minRetentionDays     = 1
+	maxRetentionDays     = 3650
+)
 
 // Config is every setting the service reads. All of it comes from env vars.
 type Config struct {
@@ -203,6 +214,20 @@ func (e *envReader) count(name string, def, min int) int {
 	n, err := strconv.Atoi(v)
 	if err != nil || n < min {
 		e.errs = append(e.errs, fmt.Errorf("%s must be a whole number of at least %d, got %q", name, min, v))
+		return def
+	}
+	return n
+}
+
+// countBetween reads a whole number from lo to hi, def when unset. Anything else is named, with the range.
+func (e *envReader) countBetween(name string, def, lo, hi int) int {
+	v := e.str(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		e.errs = append(e.errs, fmt.Errorf("%s must be a whole number from %d to %d, got %q", name, lo, hi, v))
 		return def
 	}
 	return n
@@ -443,6 +468,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 		AccountKey:     e.str("EVIDENCE_ACCOUNT_KEY"),
 		MaxUploadBytes: int64(e.count("EVIDENCE_MAX_UPLOAD_BYTES", 5<<20, 1)),
 		OrphanTTL:      e.duration("EVIDENCE_ORPHAN_TTL", 24*time.Hour),
+		RetentionDays:  e.countBetween("REWARDS_EVIDENCE_RETENTION_DAYS", defaultRetentionDays, minRetentionDays, maxRetentionDays),
 	}
 	e.evidenceStorage(&c.Evidence)
 
