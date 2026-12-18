@@ -110,9 +110,11 @@ SELECT id, blob_path FROM rw_evidence_files WHERE claim_id = ? ORDER BY created_
 DELETE FROM rw_evidence_files WHERE claim_id = ?;
 
 -- name: InsertEvidenceDeletion :exec
--- Records that the claim's files were deleted at the end of the retention. A claim that already has its row keeps its
--- first time.
-INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES (?, ?) ON DUPLICATE KEY UPDATE claim_id = claim_id;
+-- Records that the claim's files were deleted at the end of the retention. It is written only while the claim's file
+-- rows are locked and there, and a claim whose files went never has files again, so a claim gets one row and a
+-- duplicate is an error. A plain INSERT: ON DUPLICATE KEY UPDATE would need the UPDATE privilege (MySQL checks it even
+-- when no key is duplicated), which the service's user does not have on this table.
+INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES (?, ?);
 
 -- name: GetEvidenceDeletion :one
 -- When the claim's files were deleted at the end of the retention; no row for a claim whose files were not.

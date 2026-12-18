@@ -184,7 +184,7 @@ func (q *Queries) GetUnattachedEvidenceForUpdate(ctx context.Context, arg GetUna
 }
 
 const insertEvidenceDeletion = `-- name: InsertEvidenceDeletion :exec
-INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES (?, ?) ON DUPLICATE KEY UPDATE claim_id = claim_id
+INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES (?, ?)
 `
 
 type InsertEvidenceDeletionParams struct {
@@ -192,8 +192,10 @@ type InsertEvidenceDeletionParams struct {
 	DeletedAt time.Time
 }
 
-// Records that the claim's files were deleted at the end of the retention. A claim that already has its row keeps its
-// first time.
+// Records that the claim's files were deleted at the end of the retention. It is written only while the claim's file
+// rows are locked and there, and a claim whose files went never has files again, so a claim gets one row and a
+// duplicate is an error. A plain INSERT: ON DUPLICATE KEY UPDATE would need the UPDATE privilege (MySQL checks it even
+// when no key is duplicated), which the service's user does not have on this table.
 func (q *Queries) InsertEvidenceDeletion(ctx context.Context, arg InsertEvidenceDeletionParams) error {
 	_, err := q.db.ExecContext(ctx, insertEvidenceDeletion, arg.ClaimID, arg.DeletedAt)
 	return err
