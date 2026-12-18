@@ -28,6 +28,7 @@ import (
 type sentJSON struct {
 	Subject string   `json:"subject"`
 	To      []string `json:"to"`
+	CC      []string `json:"cc"`
 	HTML    string   `json:"html"`
 }
 
@@ -54,7 +55,8 @@ func TestFakeEmail(t *testing.T) {
 
 	_, body = call(t, srv, http.MethodGet, "/sent", nil, "")
 	got := decode[[]sentJSON](t, body)
-	if len(got) != 1 || got[0].Subject != "Rewards claim RW-0012" || got[0].HTML != "<p>Hello</p>" || strings.Join(got[0].To, ",") != "a@example.com,b@example.com" {
+	if len(got) != 1 || got[0].Subject != "Rewards claim RW-0012" || got[0].HTML != "<p>Hello</p>" || strings.Join(got[0].To, ",") != "a@example.com,b@example.com" ||
+		strings.Join(got[0].CC, ",") != "c@example.com" {
 		t.Fatalf("sent = %s", body)
 	}
 
@@ -67,6 +69,10 @@ func TestFakeEmail(t *testing.T) {
 	got = decode[[]sentJSON](t, body)
 	if len(got) != 50 || got[0].Subject != "n10" || got[49].Subject != "n59" {
 		t.Errorf("kept %d, first %q, last %q; want the last 50", len(got), got[0].Subject, got[len(got)-1].Subject)
+	}
+	// An email without copies shows none, not an empty list.
+	if strings.Contains(string(body), `"cc"`) {
+		t.Errorf("sent = %s, want no cc key on an email without copies", body)
 	}
 }
 

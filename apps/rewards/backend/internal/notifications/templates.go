@@ -31,11 +31,12 @@ import (
 
 // Template names, as stored in the outbox's template column.
 const (
-	TemplateClaimWaiting   = "claim_waiting"
-	TemplateClaimRejected  = "claim_rejected"
-	TemplateClaimPaid      = "claim_paid"
-	TemplatePaymentsFailed = "payments_failed"
-	TemplateCatalogChanged = "catalog_changed"
+	TemplateClaimWaiting    = "claim_waiting"
+	TemplateClaimRejected   = "claim_rejected"
+	TemplateClaimPaid       = "claim_paid"
+	TemplatePaymentsFailed  = "payments_failed"
+	TemplateCatalogChanged  = "catalog_changed"
+	TemplateEvidenceDeleted = "evidence_deleted"
 )
 
 // Common is what every email needs besides its payload.
@@ -70,6 +71,18 @@ type ClaimDecisionEmail struct {
 	Reason       string `json:"reason"`
 	DeciderName  string `json:"deciderName"`
 	Wallet       string `json:"wallet"`
+}
+
+// EvidenceDeletedEmail is the payload of evidence_deleted, sent to the employee, with People Operations in CC, when
+// the retention job has deleted the evidence files of their approved, rejected or withdrawn claim. Status is the
+// claim's state (APPROVED, REJECTED or WITHDRAWN), which picks the wording; Days is how long after the claim reached
+// it the files were kept (REWARDS_EVIDENCE_RETENTION_DAYS when it was queued). It names no file: no name, type or size.
+type EvidenceDeletedEmail struct {
+	ClaimNo      string `json:"claimNo"`
+	FirstName    string `json:"firstName"`
+	ActivityName string `json:"activityName"`
+	Status       string `json:"status"`
+	Days         int    `json:"days"`
 }
 
 // FailedPayment is one line of the failed-payments digest: the claim, its coins, the failure code of its last
@@ -188,6 +201,12 @@ func Render(template string, payload []byte, common Common) (Rendered, error) {
 			return Rendered{}, err
 		}
 		return RenderCatalogChangedEmail(d, common), nil
+	case TemplateEvidenceDeleted:
+		var d EvidenceDeletedEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderEvidenceDeletedEmail(d, common), nil
 	default:
 		return Rendered{}, fmt.Errorf("notifications: unknown template %q", template)
 	}
@@ -266,6 +285,53 @@ func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
 		},
 		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
 	})
+}
+
+// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their claim were deleted after
+// the retention period, which ends that many days after the claim was approved, rejected or withdrawn, and that the
+// claim (and, for an approved one, its coins) is not affected; it links to the claim. It does not say the files went on
+// the day the period ended: on the first run after the deploy, or after the setting is shortened, a claim's files go
+// later than that. With no days, or a state it does not know, it says only that they went after the retention period.
+func RenderEvidenceDeletedEmail(d EvidenceDeletedEmail, c Common) Rendered {
+	activity := ""
+	if d.ActivityName != "" {
+		activity = " (" + d.ActivityName + ")"
+	}
+	when := " after the retention period"
+	if after := retentionStart(d.Status); after != "" && d.Days > 0 {
+		when += ", which ends " + daysText(d.Days) + " " + after
+	}
+	affected := "Your claim is not affected."
+	if d.Status == "APPROVED" {
+		affected = "Your claim and its coins are not affected."
+	}
+	return fill(TemplateEvidenceDeleted, c, page{
+		subject:   "The evidence files of your Rewards claim " + d.ClaimNo + " were deleted",
+		heading:   "Evidence files deleted",
+		link:      c.link(EmployeeClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "View your claim",
+		text: []string{
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+			"<!-- [ACTIVITY] -->", activity,
+			"<!-- [WHEN] -->", when,
+			"<!-- [AFFECTED] -->", affected,
+		},
+		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
+	})
+}
+
+// retentionStart is what the evidence_deleted email counts the retention from, by the claim's state: "after it was
+// approved", "after it was rejected" or "after you withdrew it", and "" for a state it does not know.
+func retentionStart(status string) string {
+	switch status {
+	case "APPROVED":
+		return "after it was approved"
+	case "REJECTED":
+		return "after it was rejected"
+	case "WITHDRAWN":
+		return "after you withdrew it"
+	}
+	return ""
 }
 
 // RenderPaymentsFailedEmail tells People Operations which payments have been failing for over a day, as a table of
@@ -548,6 +614,14 @@ func utcText(t time.Time) string {
 	return t.UTC().Format("2 Jan 2006 15:04") + " UTC"
 }
 
+// daysText formats a number of days as "<n> days" ("1 day" for one).
+func daysText(n int) string {
+	if n == 1 {
+		return "1 day"
+	}
+	return strconv.Itoa(n) + " days"
+}
+
 // coinsText formats an amount as "<n> coins" ("1 coin" for one).
 func coinsText(n int) string {
 	if n == 1 {
@@ -570,7 +644,7 @@ var templates = loadTemplates()
 func loadTemplates() map[string]string {
 	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
 	out := make(map[string]string)
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateCatalogChanged} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateCatalogChanged, TemplateEvidenceDeleted} {
 		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
 	}
 	return out

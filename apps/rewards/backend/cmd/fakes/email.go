@@ -36,6 +36,7 @@ type mailbox struct {
 type sentEmail struct {
 	Subject string   `json:"subject"`
 	To      []string `json:"to"`
+	CC      []string `json:"cc,omitempty"`
 	HTML    string   `json:"html"`
 }
 
@@ -69,7 +70,7 @@ func (m *mailbox) handleSend(w http.ResponseWriter, r *http.Request) {
 	slog.InfoContext(r.Context(), "fake email sent", "recipients", len(req.To)+len(req.CC)+len(req.BCC))
 
 	m.mu.Lock()
-	m.sent = append(m.sent, sentEmail{Subject: req.Subject, To: req.To, HTML: string(req.Template)})
+	m.sent = append(m.sent, sentEmail{Subject: req.Subject, To: req.To, CC: req.CC, HTML: string(req.Template)})
 	if len(m.sent) > keepSent {
 		m.sent = append([]sentEmail(nil), m.sent[len(m.sent)-keepSent:]...)
 	}

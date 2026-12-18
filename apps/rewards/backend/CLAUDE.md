@@ -209,13 +209,13 @@ user assertion in the request context so slog and the clients never import Gin.
   the email exists exactly when the payment was recorded and never twice. Never undo an approval for a payment error.
 - **SUBMITTED event.** Only `InsertClaim` writes a SUBMITTED event, one per claim; the claim reads join on it for
   the claimant's name (`TestEveryClaimHasOneSubmittedEvent` guards it).
-- **Jobs.** Five jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
+- **Jobs.** Six jobs, listed in `backgroundJobs` (`cmd/server/jobs.go`) and run by the runner (`internal/jobs`): a
   MySQL `GET_LOCK` per job on its own small pool, one replica at a time. `email_outbox` (every 15 seconds) is built
   only when email is configured (`EMAIL_BASE_URL`, so there is a sender). `email_outbox_retention` (hourly) is built
   whenever jobs are on, with or without email, so its 30-day promise holds for rows queued before email was turned
-  off. `evidence_cleanup` (hourly) is built only when evidence storage is set up. `payment_retry` (every 30 seconds, first run
+  off. `evidence_cleanup` and `evidence_retention` (hourly) are built only when evidence storage is set up. `payment_retry` (every 30 seconds, first run
   30 seconds after the start) and `payments_failed_digest` (daily at 03:00 UTC, one email a day by its `payments_failed:<UTC
-  date>` key; it logs `payments_failed_digest` only when `Store.QueueEmail` reports a row written) are built whenever jobs are on. The two hourly jobs make their first
+  date>` key; it logs `payments_failed_digest` only when `Store.QueueEmail` reports a row written) are built whenever jobs are on. The three hourly jobs make their first
   run 2 minutes after the start (`Job.FirstAfter`, because Stage redeploys more often than hourly), so there is
    always at least one job, and `JOBS_ENABLED=false` turns them all off, `payment_retry` too: it is the only payer, so with jobs
   off on every replica no payment is made (approvals stay PENDING, a retry by hand only queues) until a replica runs the jobs
@@ -240,6 +240,20 @@ user assertion in the request context so slog and the clients never import Gin.
   `DeleteUpload` answers `ErrUploadAttached` for a row a claim took after the job chose it: the job keeps the
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
+  `evidence_retention` (`jobs.EvidenceRetention`) deletes the uploaded files of the claims in
+  `repository.retentionStatuses` (APPROVED, REJECTED and WITHDRAWN; the one place that says which, and
+  `DeleteRetainedEvidence` refuses any other) that reached that state more than `REWARDS_EVIDENCE_RETENTION_DAYS` ago:
+  an approval or a rejection by `decided_at`, a withdrawal by its WITHDRAWN event's `at` (it has no `decided_at`;
+  never `updated_at`, which any later update moves). At most `jobs.EvidenceRetentionBatch` (50) a run, so the first run
+  cannot email everyone at once. The `evidence_deleted` payload carries the claim's `status`, and the email words its
+  sentence by it ("after it was approved", "after it was rejected", "after you withdrew it"); a state added to the list
+  needs its wording there. `DeleteRetainedEvidence` is one transaction: lock the claim's file
+  rows (none: another run cleared it, do nothing), delete them, insert `rw_claim_evidence_deletions` and queue
+  `evidence_deleted` through `s.enqueueCC` with `REWARDS_PEOPLE_OPS_EMAIL` in CC; the job deletes the blobs after the
+  commit, so a failed blob delete leaves a blob with no row for `evidence_cleanup`'s sweep. Links are not touched.
+  `rw_claim_events.type` is an M1 ENUM, so `EVIDENCE_DELETED` is not a row there: the claim read (`withParts`,
+  `evidenceDeletion`) adds it at the end of the history from `rw_claim_evidence_deletions`, with no actor, and sets
+  `Claim.EvidenceDeletedAt` (`evidenceDeletedAt` in the API). Its log carries claim numbers and counts only.
   `email_outbox` (`jobs.Outbox`) sends what the outbox holds, except a row queued more than 30 days ago
   (`repository.OutboxMaxAge`): `ClaimDueEmails` never takes it, so a stale email is never sent, however long jobs or
   email were off. `email_outbox_retention` (`jobs.OutboxRetention`)
@@ -253,7 +267,8 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`, a new activity in `CreateActivity` and an
   edit of an activity's coins, yearly limit, hackathon switch or approver in `UpdateActivity`, the `catalog_changed`
-  notice to People Operations, `queueCatalogNotice`: no other catalog write sends one), so the email exists exactly when the
+  notice to People Operations, `queueCatalogNotice`: no other catalog write sends one), or `s.enqueueCC` for an email
+  with copies (only `evidence_deleted`, copied to People Operations), so the email exists exactly when the
   change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
   only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
   turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`; `catalog_changed:<activity id>:<version>`, one per write) is required, so a replayed step never queues twice. A
@@ -281,7 +296,11 @@ user assertion in the request context so slog and the clients never import Gin.
   SENT or FAILED row. A FAILED row is re-queued by hand (README, "After a long email outage"). A mailing-list member
   who sends a People Operations or House claim that is routed to their own list gets its `claim_waiting` email: the
   backend cannot list a group's members, so it cannot leave them out. M8 still holds, since the queues and the
-  decisions exclude a person's own claim. A new template is a file in `internal/notifications/templates`, a name in
+  decisions exclude a person's own claim. A copy (CC) is a row of `rw_email_outbox_cc` (`0006`; an M1 table is never
+  altered), written with its email and deleted with it by the foreign key's cascade; `copyAddresses` lower-cases the
+  copies and drops a blank one, one `UsableAddress` refuses, the recipient's own and repeats, without failing the
+  email. `ClaimDueEmails` reads the copies into `OutboxEmail.CC` and the job passes them to `SendEmail` as Cc; the debug
+  redirect drops them and names them in its notice. A new template is a file in `internal/notifications/templates`, a name in
   `loadTemplates`, a payload type, a case in `notifications.Render` and a row in the tests' `allTemplates`. The
   repository's own recipient, People Operations' list for `catalog_changed`, is `Store.SetPeopleOpsEmail`, set by
   `newEmail`; an email with no `page.link` has no button (`catalog_changed`: the catalog's pages need the Catalog

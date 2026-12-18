@@ -58,6 +58,7 @@ func TestLogSecuritySettings(t *testing.T) {
 	env["EMAIL_DEBUG_RECIPIENTS"] = "dev@example.com, qa@example.com"
 	env["EVIDENCE_ACCOUNT_URL"] = "https://evidence.example.com"
 	env["AZURE_TENANT_ID"], env["AZURE_CLIENT_ID"], env["AZURE_CLIENT_SECRET"] = "t", "c", "azure-secret"
+	env["REWARDS_EVIDENCE_RETENTION_DAYS"] = "45"
 	cfg, err := loadConfig(envFunc(env))
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +77,7 @@ func TestLogSecuritySettings(t *testing.T) {
 		"evidenceContainer": "rewards-evidence",
 		"hrHost":            "hr.example", "treasuryWalletEnding": "0001", "jobs": true, "email": true,
 		"emailRedirectRecipients": float64(2), "evidence": true, "evidenceHost": "evidence.example.com",
-		"claimWindowDays": float64(0),
+		"claimWindowDays": float64(0), "evidenceRetentionDays": float64(45),
 	} {
 		if l[key] != want {
 			t.Errorf("%s = %v, want %v", key, l[key], want)
