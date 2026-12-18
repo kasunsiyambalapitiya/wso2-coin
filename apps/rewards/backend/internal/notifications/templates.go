@@ -73,12 +73,14 @@ type ClaimDecisionEmail struct {
 }
 
 // EvidenceDeletedEmail is the payload of evidence_deleted, sent to the employee, with People Operations in CC, when
-// the retention job has deleted the evidence files of their approved claim. Days is how long after the approval the
-// files were kept (REWARDS_EVIDENCE_RETENTION_DAYS when it was queued). It names no file: no name, type or size.
+// the retention job has deleted the evidence files of their approved, rejected or withdrawn claim. Status is the
+// claim's state (APPROVED, REJECTED or WITHDRAWN), which picks the wording; Days is how long after the claim reached
+// it the files were kept (REWARDS_EVIDENCE_RETENTION_DAYS when it was queued). It names no file: no name, type or size.
 type EvidenceDeletedEmail struct {
 	ClaimNo      string `json:"claimNo"`
 	FirstName    string `json:"firstName"`
 	ActivityName string `json:"activityName"`
+	Status       string `json:"status"`
 	Days         int    `json:"days"`
 }
 
@@ -233,17 +235,22 @@ func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
 	})
 }
 
-// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their approved claim were
-// deleted at the end of the retention period, how many days after the approval, and that the claim and its coins are
-// not affected; it links to the claim.
+// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their claim were deleted at
+// the end of the retention period, how many days after it was approved, rejected or withdrawn, and that the claim (and,
+// for an approved one, its coins) is not affected; it links to the claim. With no days, or a state it does not know,
+// it says when the files went without saying after what.
 func RenderEvidenceDeletedEmail(d EvidenceDeletedEmail, c Common) Rendered {
 	activity := ""
 	if d.ActivityName != "" {
 		activity = " (" + d.ActivityName + ")"
 	}
 	when := " at the end of the retention period"
-	if d.Days > 0 {
-		when = " " + daysText(d.Days) + " after it was approved, at the end of the retention period"
+	if after := retentionStart(d.Status); after != "" && d.Days > 0 {
+		when = " " + daysText(d.Days) + " " + after + ", at the end of the retention period"
+	}
+	affected := "Your claim is not affected."
+	if d.Status == "APPROVED" {
+		affected = "Your claim and its coins are not affected."
 	}
 	return fill(TemplateEvidenceDeleted, c, page{
 		subject:   "The evidence files of your Rewards claim " + d.ClaimNo + " were deleted",
@@ -254,9 +261,24 @@ func RenderEvidenceDeletedEmail(d EvidenceDeletedEmail, c Common) Rendered {
 			"<!-- [CLAIM_NO] -->", d.ClaimNo,
 			"<!-- [ACTIVITY] -->", activity,
 			"<!-- [WHEN] -->", when,
+			"<!-- [AFFECTED] -->", affected,
 		},
 		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
 	})
+}
+
+// retentionStart is what the evidence_deleted email counts the retention from, by the claim's state: "after it was
+// approved", "after it was rejected" or "after you withdrew it", and "" for a state it does not know.
+func retentionStart(status string) string {
+	switch status {
+	case "APPROVED":
+		return "after it was approved"
+	case "REJECTED":
+		return "after it was rejected"
+	case "WITHDRAWN":
+		return "after you withdrew it"
+	}
+	return ""
 }
 
 // RenderPaymentsFailedEmail tells People Operations which payments have been failing for over a day, as a table of

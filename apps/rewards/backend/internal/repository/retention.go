@@ -123,10 +123,11 @@ func (s *Store) DeleteRetainedEvidence(ctx context.Context, claimID string, days
 }
 
 // evidenceDeletedEmail is the payload of the evidence_deleted email for the claim c: its number and activity, the
-// claimant's first name (the first word of the name their SUBMITTED event holds) and the retention in days. It names
-// no file, note, link or wallet.
+// claimant's first name (the first word of the name their SUBMITTED event holds), its state, which the wording
+// follows, and the retention in days. It names no file, note, link or wallet.
 func evidenceDeletedEmail(c *Claim, days int) notifications.EvidenceDeletedEmail {
-	return notifications.EvidenceDeletedEmail{ClaimNo: c.ClaimNo, FirstName: firstName(c.UserName), ActivityName: c.ActivityName, Days: days}
+	return notifications.EvidenceDeletedEmail{ClaimNo: c.ClaimNo, FirstName: firstName(c.UserName), ActivityName: c.ActivityName,
+		Status: c.Status, Days: days}
 }
 
 // evidenceDeletion fills c's EvidenceDeletedAt when the retention deleted its files, and adds the EVIDENCE_DELETED line

@@ -179,7 +179,7 @@ func TestDeleteRetainedEvidence(t *testing.T) {
 	if err := json.Unmarshal([]byte(rows[0].Payload), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if want := (notifications.EvidenceDeletedEmail{ClaimNo: c.ClaimNo, FirstName: "Sam", ActivityName: c.ActivityName, Days: 30}); payload != want {
+	if want := (notifications.EvidenceDeletedEmail{ClaimNo: c.ClaimNo, FirstName: "Sam", ActivityName: c.ActivityName, Status: "APPROVED", Days: 30}); payload != want {
 		t.Fatalf("payload %+v, want %+v", payload, want)
 	}
 	for _, private := range []string{"receipt", ".pdf", "claims/", "Did it", "credly", "0xAbC1"} {
