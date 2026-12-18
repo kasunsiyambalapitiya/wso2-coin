@@ -38,7 +38,9 @@ user assertion in the request context so slog and the clients never import Gin.
   hardening branch, the same WARN: fix them in both places.
 - **Permissions.** Every route names one `handler.Perm*`; an unknown permission is refused. `PermAuthenticated`
   is any valid token from an allowed email domain. `PermPeopleOps` and `PermManageCatalog` need a token group of
-  `AUTH_PEOPLE_OPS_GROUPS` or `AUTH_CATALOG_MANAGER_GROUPS`. Groups come only from the token's `groups` claim,
+  `AUTH_PEOPLE_OPS_GROUPS` or `AUTH_CATALOG_MANAGER_GROUPS`. `PermReadCatalogAudit` takes either group, and only
+  `GET /admin/catalog/audit` names it (security review TM-14): People Operations reads the catalog's history, while
+  the tree and every catalog write stay `PermManageCatalog`. Groups come only from the token's `groups` claim,
   matched exactly, read again on every request and never cached; `/users/me` roles are a convenience, not a gate.
   A House organizer (`REWARDS_HOUSE_APPROVER_GROUPS`, `houseId:group`) and a named approver (the lead, or the
   organizer the employee picked) are not route permissions: their reach is per claim. A route that reads or
