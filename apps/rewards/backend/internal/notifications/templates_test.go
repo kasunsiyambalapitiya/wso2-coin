@@ -55,11 +55,19 @@ const paymentsFailedJSON = `{
   ]
 }`
 
+// The file keys are evidence content the payload never carries; they are here to show that a payload which did hold
+// them would still not reach the email.
+const evidenceDeletedJSON = `{
+  "claimNo": "RW-0012", "firstName": "Sam", "activityName": "External certification", "status": "APPROVED", "days": 30,
+  "files": ["private-file.pdf"], "fileName": "private-file.pdf", "note": "private-note-text"
+}`
+
 var allTemplates = []struct{ name, payload string }{
 	{TemplateClaimWaiting, waitingJSON},
 	{TemplateClaimRejected, rejectedJSON},
 	{TemplateClaimPaid, paidJSON},
 	{TemplatePaymentsFailed, paymentsFailedJSON},
+	{TemplateEvidenceDeleted, evidenceDeletedJSON},
 }
 
 func mustRender(t *testing.T, name, payload string) Rendered {
@@ -261,6 +269,67 @@ func TestRenderClaimPaidFillsMissingParts(t *testing.T) {
 	assertOmits(t, r.HTML, "&#8230;")
 }
 
+// The retention email tells the employee, for privacy, that their claim's evidence files were deleted after the
+// retention period, when that period ends (so long after the claim was approved, rejected or withdrawn), and that the
+// claim stands (an approved one with its coins). It names no file.
+func TestRenderEvidenceDeleted(t *testing.T) {
+	r := mustRender(t, TemplateEvidenceDeleted, evidenceDeletedJSON)
+	if r.Subject != "The evidence files of your Rewards claim RW-0012 were deleted" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, `href="`+employeeLink+`"`, "View your claim", "Evidence files deleted", "Hi Sam,",
+		"For privacy, the evidence files of your Rewards claim <strong>RW-0012</strong> (External certification) were "+
+			"deleted after the retention period, which ends 30 days after it was approved. Your claim and its coins are not affected.")
+	assertOmits(t, r.HTML, "private-file", "private-note-text", ".pdf")
+	assertOnlyURLs(t, r.HTML, employeeLink)
+}
+
+// The sentence fits the state the claim ended in: approved, rejected or withdrawn by the employee. Only an approved
+// claim has coins to speak of. The subject, heading and link are the same for all three.
+func TestRenderEvidenceDeletedByState(t *testing.T) {
+	for status, want := range map[string]string{
+		"APPROVED":  "were deleted after the retention period, which ends 30 days after it was approved. Your claim and its coins are not affected.",
+		"REJECTED":  "were deleted after the retention period, which ends 30 days after it was rejected. Your claim is not affected.",
+		"WITHDRAWN": "were deleted after the retention period, which ends 30 days after you withdrew it. Your claim is not affected.",
+	} {
+		payload, _ := json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", ActivityName: "Talk", Status: status, Days: 30})
+		r := mustRender(t, TemplateEvidenceDeleted, string(payload))
+		if r.Subject != "The evidence files of your Rewards claim RW-0012 were deleted" {
+			t.Errorf("%s: subject = %q", status, r.Subject)
+		}
+		assertContains(t, r.HTML, "Hi Sam,", "Evidence files deleted", "View your claim", `href="`+employeeLink+`"`,
+			"For privacy, the evidence files of your Rewards claim <strong>RW-0012</strong> (Talk) "+want)
+		if status != "APPROVED" {
+			assertOmits(t, r.HTML, "coins", "approved")
+		}
+	}
+}
+
+// One day is "1 day"; with no activity name the brackets go too; with no number of days, or with a state the email does
+// not know (missing, another state, another spelling), the email still says the files went after the retention
+// period, without saying when it ends, and does not speak of coins. A state is never printed as it came.
+func TestRenderEvidenceDeletedFillsMissingParts(t *testing.T) {
+	payload, _ := json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", ActivityName: "Talk", Status: "REJECTED", Days: 1})
+	r := mustRender(t, TemplateEvidenceDeleted, string(payload))
+	assertContains(t, r.HTML, ">Hi,<", "(Talk) were deleted after the retention period, which ends 1 day after it was rejected.")
+
+	payload, _ = json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", Status: "WITHDRAWN"})
+	r = mustRender(t, TemplateEvidenceDeleted, string(payload))
+	assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted after the retention period. Your claim is not affected.")
+	assertOmits(t, r.HTML, "()", "0 days", "which ends", "after it", "after you")
+
+	payload, _ = json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", Status: "APPROVED"})
+	r = mustRender(t, TemplateEvidenceDeleted, string(payload))
+	assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted after the retention period. Your claim and its coins are not affected.")
+
+	for _, status := range []string{"", "WAITING", "approved", " APPROVED", "<b>REJECTED</b>"} {
+		payload, _ = json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", Status: status, Days: 30})
+		r = mustRender(t, TemplateEvidenceDeleted, string(payload))
+		assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted after the retention period. Your claim is not affected.")
+		assertOmits(t, r.HTML, "30 days", "which ends", "after it", "after you", "coins", "REJECTED", "WAITING")
+	}
+}
+
 // The digest lists each failing payment by claim, coins, reason and the time its run of failures began, longest
 // first as the job gives them, and links to the payments page.
 func TestRenderPaymentsFailed(t *testing.T) {
@@ -350,8 +419,10 @@ func TestEmailTemplatesEscape(t *testing.T) {
 		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Coins: 5, Wallet: ShortWallet("0xZoë<b>é")})
 	failed, _ := json.Marshal(PaymentsFailedDigest{Items: []FailedPayment{{ClaimNo: `RW-1"><script>`, Coins: 5,
 		FailureCode: `Café Zoë <script>alert("x")</script>`, FailedSince: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)}}})
+	deleted, _ := json.Marshal(EvidenceDeletedEmail{ClaimNo: `RW-1"><script>`, FirstName: "Zoë <i>",
+		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Status: "WITHDRAWN", Days: 30})
 	for name, p := range map[string][]byte{TemplateClaimWaiting: waiting, TemplateClaimRejected: rejected,
-		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed} {
+		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed, TemplateEvidenceDeleted: deleted} {
 		t.Run(name, func(t *testing.T) {
 			r, err := Render(name, p, testCommon)
 			if err != nil {
@@ -375,6 +446,8 @@ func TestEmailTemplatesEscape(t *testing.T) {
 	assertContains(t, r.HTML, `href="https://one.example/rewards/claims/RW-1%22%3E%3Cscript%3E"`)
 	r, _ = Render(TemplateClaimPaid, paid, testCommon)
 	assertContains(t, r.HTML, `href="https://one.example/rewards/claims/RW-1%22%3E%3Cscript%3E"`)
+	r, _ = Render(TemplateEvidenceDeleted, deleted, testCommon)
+	assertContains(t, r.HTML, `href="https://one.example/rewards/claims/RW-1%22%3E%3Cscript%3E"`)
 }
 
 // A value that holds a placeholder is shown as it is, not filled in a second time.
@@ -385,7 +458,7 @@ func TestRenderDoesNotExpandPlaceholdersInValues(t *testing.T) {
 }
 
 func TestRenderSubjectHasNoLineBreaks(t *testing.T) {
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplateEvidenceDeleted} {
 		payload, _ := json.Marshal(map[string]string{"claimNo": "RW-0012\r\nBcc: someone@example.com"})
 		r, err := Render(name, payload, testCommon)
 		if err != nil {

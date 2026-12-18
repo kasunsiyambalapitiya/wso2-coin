@@ -239,13 +239,16 @@ type claimSummaryJSON struct {
 	UpdatedAt     time.Time          `json:"updatedAt"`
 }
 
-// claimJSON is the whole Claim: the summary and what a list leaves out.
+// claimJSON is the whole Claim: the summary and what a list leaves out. evidenceDeletedAt is when the evidence_retention
+// job deleted the claim's uploaded files (evidence is empty then, and the history ends with EVIDENCE_DELETED); null for
+// a claim that keeps its files.
 type claimJSON struct {
 	claimSummaryJSON
-	Note     string              `json:"note"`
-	Evidence []claimEvidenceJSON `json:"evidence"`
-	Links    []string            `json:"links"`
-	History  []claimEventJSON    `json:"history"`
+	Note              string              `json:"note"`
+	Evidence          []claimEvidenceJSON `json:"evidence"`
+	Links             []string            `json:"links"`
+	History           []claimEventJSON    `json:"history"`
+	EvidenceDeletedAt *time.Time          `json:"evidenceDeletedAt"`
 }
 
 type claimActivityJSON struct {
@@ -286,7 +289,7 @@ type claimEvidenceJSON struct {
 	URL         *string `json:"url"`
 }
 
-// claimEventJSON: by is "you" for the caller, else the actor's name.
+// claimEventJSON: by is "you" for the caller, else the actor's name; "" for EVIDENCE_DELETED, which no person made.
 type claimEventJSON struct {
 	Type string    `json:"type"`
 	At   time.Time `json:"at"`
@@ -358,10 +361,14 @@ func claimToJSON(c *repository.Claim, callerEmail string, sign func(path, fileNa
 	out.Links = append(out.Links, c.Links...)
 	for _, e := range c.History {
 		by := e.ActorName
-		if e.ActorEmail == callerEmail {
+		if e.ActorEmail != "" && e.ActorEmail == callerEmail {
 			by = "you"
 		}
 		out.History = append(out.History, claimEventJSON{Type: e.Type, At: e.At.UTC(), By: by})
+	}
+	if c.EvidenceDeletedAt != nil {
+		at := c.EvidenceDeletedAt.UTC()
+		out.EvidenceDeletedAt = &at
 	}
 	return out
 }

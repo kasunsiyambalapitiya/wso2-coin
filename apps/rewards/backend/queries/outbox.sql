@@ -16,11 +16,20 @@
 
 -- The email outbox (migration 0002): queueing, and the sender job's claim and outcomes.
 
--- name: EnqueueEmail :execrows
+-- name: EnqueueEmail :execresult
 -- A dedupe_key that is already there makes this a no-op, so a retried step never queues twice. The number of rows is 1
--- for a new email and 0 for a no-op (the update leaves the row as it was, which MySQL does not count).
+-- for a new email and 0 for a no-op (the update leaves the row as it was, which MySQL does not count); the insert id
+-- of a new email is its id, which its copies name.
 INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key) VALUES (?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE id = id;
+
+-- name: InsertEmailCopy :exec
+-- One address a new email is copied to (CC), in the transaction that queued it (migration 0006).
+INSERT INTO rw_email_outbox_cc (outbox_id, cc_email) VALUES (?, ?);
+
+-- name: ListEmailCopies :many
+-- The copies of the emails a claim took, in the claim's transaction, by email and then by address.
+SELECT outbox_id, cc_email FROM rw_email_outbox_cc WHERE outbox_id IN (sqlc.slice('ids')) ORDER BY outbox_id, cc_email;
 
 -- name: DueEmails :many
 -- At most 20 PENDING rows that are due, the one due longest ago first (then by id). That is the order of

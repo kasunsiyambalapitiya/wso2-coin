@@ -229,6 +229,58 @@ func TestConfigLaunchDateAndWindow(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+// REWARDS_EVIDENCE_RETENTION_DAYS is how many days after a claim is approved, rejected or withdrawn its evidence files
+// are deleted: 30 unless set, a whole number from 1 to 3650. There is no "off": anything else stops startup, named
+// with the other problems.
+func TestConfigEvidenceRetentionDays(t *testing.T) {
+	cases := []struct {
+		name, value string
+		want        int
+		wantErr     bool
+	}{
+		{name: "unset", want: 30},
+		{name: "one day", value: "1", want: 1},
+		{name: "a year", value: "365", want: 365},
+		{name: "ten years", value: "3650", want: 3650},
+		{name: "trimmed", value: " 45 ", want: 45},
+		{name: "zero", value: "0", wantErr: true},
+		{name: "negative", value: "-30", wantErr: true},
+		{name: "over ten years", value: "3651", wantErr: true},
+		{name: "not a number", value: "thirty", wantErr: true},
+		{name: "a duration", value: "720h", wantErr: true},
+		{name: "a fraction", value: "1.5", wantErr: true},
+		{name: "off", value: "off", wantErr: true},
+	}
+	for _, tc := range cases {
+		env := baseEnv()
+		if tc.value != "" {
+			env["REWARDS_EVIDENCE_RETENTION_DAYS"] = tc.value
+		}
+		cfg, err := loadConfig(envFunc(env))
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "REWARDS_EVIDENCE_RETENTION_DAYS must be a whole number from 1 to 3650") {
+				t.Errorf("%s: err = %v, want it to name REWARDS_EVIDENCE_RETENTION_DAYS and its range", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if cfg.Evidence.RetentionDays != tc.want {
+			t.Errorf("%s: retention %d days, want %d", tc.name, cfg.Evidence.RetentionDays, tc.want)
+		}
+	}
+
+	// A bad value is named together with the other problems, not on its own.
+	env := baseEnv()
+	env["REWARDS_EVIDENCE_RETENTION_DAYS"] = "0"
+	env["PORT"] = "80a"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_EVIDENCE_RETENTION_DAYS") || !strings.Contains(err.Error(), "PORT") {
+		t.Fatalf("err = %v, want both REWARDS_EVIDENCE_RETENTION_DAYS and PORT named", err)
+	}
+}
+
 // The three role variables: comma lists of token groups, and the House groups as houseId:group pairs.
 func TestConfigApproverGroups(t *testing.T) {
 	env := baseEnv()

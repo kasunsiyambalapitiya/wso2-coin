@@ -152,6 +152,8 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 			VALUES ('e-1', 'you@wso2.com', 'blob/e-1', 'f.pdf', 'application/pdf', 10)`,
 		`INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key)
 			VALUES ('claim_waiting', 'you@example.com', '{}', 'claim_waiting:c-1')`,
+		`INSERT INTO rw_email_outbox_cc (outbox_id, cc_email)
+			SELECT id, 'people-ops@example.com' FROM rw_email_outbox WHERE dedupe_key = 'claim_waiting:c-1'`,
 		`INSERT INTO rw_catalog_audit (entity_type, entity_id, action, actor_email, after_json)
 			VALUES ('ACTIVITY', 'act', 'created', 'you@example.com', '{}')`,
 	} {
@@ -178,10 +180,10 @@ func TestStoredEmailsAreLowerCase(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	// Eight at milestone 1, the outbox's to_email and the catalog audit's actor_email; a lower bound keeps a query that
-	// matches nothing from passing.
-	if len(cols) < 10 {
-		t.Fatalf("found %d email columns, want at least 10", len(cols))
+	// Eight at milestone 1, the outbox's to_email, the catalog audit's actor_email and the outbox copies' cc_email; a
+	// lower bound keeps a query that matches nothing from passing.
+	if len(cols) < 11 {
+		t.Fatalf("found %d email columns, want at least 11", len(cols))
 	}
 
 	for _, c := range cols {
@@ -325,5 +327,51 @@ func TestCatalogAuditActionAndJSONChecks(t *testing.T) {
 		if _, err := db.Exec(update); err == nil {
 			t.Errorf("%s was accepted", update)
 		}
+	}
+}
+
+// The two tables of evidence retention (0006): a claim has at most one deletion row, and only a claim that exists has
+// one; an email's copies (CC) belong to an outbox row that exists, one row per address, and go with it.
+func TestEvidenceRetentionTables(t *testing.T) {
+	ctx := context.Background()
+	db := testdb.Open(t)
+	if err := repository.New(db).SyncCatalog(ctx, schemaSeed); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertClaim(db, "c-1", "you@example.com", "c-1", "n"); err != nil {
+		t.Fatal(err)
+	}
+	var me *mysql.MySQLError
+	if _, err := db.Exec(`INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES ('c-1', UTC_TIMESTAMP(6))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES ('c-1', UTC_TIMESTAMP(6))`); !errors.As(err, &me) || me.Number != 1062 {
+		t.Errorf("a second deletion row for one claim: %v, want a duplicate entry", err)
+	}
+	if _, err := db.Exec(`INSERT INTO rw_claim_evidence_deletions (claim_id, deleted_at) VALUES ('no-such-claim', UTC_TIMESTAMP(6))`); !errors.As(err, &me) || me.Number != 1452 ||
+		!strings.Contains(me.Message, "fk_claim_evidence_deletions_claim") {
+		t.Errorf("a deletion row for no claim: %v, want fk_claim_evidence_deletions_claim refused", err)
+	}
+
+	if _, err := db.Exec(`INSERT INTO rw_email_outbox (template, to_email, payload_json, dedupe_key)
+		VALUES ('evidence_deleted', 'you@example.com', '{}', 'evidence_deleted:c-1')`); err != nil {
+		t.Fatal(err)
+	}
+	id := scalar[int64](t, db, `SELECT id FROM rw_email_outbox WHERE dedupe_key = 'evidence_deleted:c-1'`)
+	if _, err := db.Exec(`INSERT INTO rw_email_outbox_cc (outbox_id, cc_email) VALUES (?, 'people-ops@example.com'), (?, 'other@example.com')`, id, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rw_email_outbox_cc (outbox_id, cc_email) VALUES (?, 'people-ops@example.com')`, id); !errors.As(err, &me) || me.Number != 1062 {
+		t.Errorf("one address twice on one email: %v, want a duplicate entry", err)
+	}
+	if _, err := db.Exec(`INSERT INTO rw_email_outbox_cc (outbox_id, cc_email) VALUES (?, 'people-ops@example.com')`, id+1000); !errors.As(err, &me) || me.Number != 1452 ||
+		!strings.Contains(me.Message, "fk_email_outbox_cc_outbox") {
+		t.Errorf("a copy of no email: %v, want fk_email_outbox_cc_outbox refused", err)
+	}
+	if _, err := db.Exec(`DELETE FROM rw_email_outbox WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox_cc`); n != 0 {
+		t.Errorf("%d copies left after their email was deleted, want none", n)
 	}
 }
