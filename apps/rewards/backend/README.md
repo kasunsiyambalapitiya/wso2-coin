@@ -1063,7 +1063,23 @@ first deploy, and again for each environment:
   net: a deleted blob can then be undeleted, for the soft delete retention; the `evidence_deleted` email tells the
   employee their files were deleted, so keep that retention short (the default 7 days). No lifecycle rule is needed:
   `evidence_retention` deletes an approved, rejected or withdrawn claim's files after `REWARDS_EVIDENCE_RETENTION_DAYS`, and `evidence_cleanup`
-  removes what no claim took.
+  removes what no claim took. **Keep blob versioning off** on the account: the jobs delete a blob's current version
+  only, so with versioning on every earlier version of a deleted file would stay.
+- **Evidence retention (the first deploy of the version that has it).** Run the DevOps script
+  `0004_evidence_retention_20261217.sql` (or `make migrate`) and confirm the grants (above). The job first runs 2
+  minutes after a new replica starts. A replica of the previous version that is still running then can take its
+  `evidence_deleted` emails from the outbox; it does not know the template, so it marks them `FAILED` (`render: ...`)
+  for good, and their dedupe key never queues them again. Let the rollout finish within those 2 minutes, or, after it,
+  queue those emails again by hand with a user that may `UPDATE` the outbox (they keep their copies, so People
+  Operations is still in CC):
+
+  ```sql
+  UPDATE rw_email_outbox
+  SET status = 'PENDING', attempts = 0, next_attempt_at = UTC_TIMESTAMP(6)
+  WHERE template = 'evidence_deleted' AND status = 'FAILED' AND last_error LIKE 'render:%';
+  ```
+
+  The first runs also work through every claim already past the retention, 50 an hour, each with its email.
 - **Email (once per environment).** Run `make migrate` before the deploy: `0002` creates `rw_email_outbox`, and the
   service refuses to start until the newest migration is applied. The service's database user needs DML on
   `rw_email_outbox`, `DELETE` included (`email_outbox_retention` deletes settled rows after 30 days), and `UPDATE` if ops will re-queue failed emails by hand,
