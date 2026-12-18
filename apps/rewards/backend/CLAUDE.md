@@ -241,9 +241,13 @@ user assertion in the request context so slog and the clients never import Gin.
   blob, logs a warning (`rowsAttached`), goes on and ends the run failed, so a TTL mismatch between replicas is
   seen; never ignore it. Keep blob soft-delete on (README, "Evidence storage").
   `evidence_retention` (`jobs.EvidenceRetention`) deletes the uploaded files of the claims in
-  `repository.retentionStatuses` (APPROVED only; the one place that says which, and `DeleteRetainedEvidence` refuses
-  any other) decided more than `REWARDS_EVIDENCE_RETENTION_DAYS` ago, at most `jobs.EvidenceRetentionBatch` (50) a run
-  so the first run cannot email everyone at once. `DeleteRetainedEvidence` is one transaction: lock the claim's file
+  `repository.retentionStatuses` (APPROVED, REJECTED and WITHDRAWN; the one place that says which, and
+  `DeleteRetainedEvidence` refuses any other) that reached that state more than `REWARDS_EVIDENCE_RETENTION_DAYS` ago:
+  an approval or a rejection by `decided_at`, a withdrawal by its WITHDRAWN event's `at` (it has no `decided_at`;
+  never `updated_at`, which any later update moves). At most `jobs.EvidenceRetentionBatch` (50) a run, so the first run
+  cannot email everyone at once. The `evidence_deleted` payload carries the claim's `status`, and the email words its
+  sentence by it ("after it was approved", "after it was rejected", "after you withdrew it"); a state added to the list
+  needs its wording there. `DeleteRetainedEvidence` is one transaction: lock the claim's file
   rows (none: another run cleared it, do nothing), delete them, insert `rw_claim_evidence_deletions` and queue
   `evidence_deleted` through `s.enqueueCC` with `REWARDS_PEOPLE_OPS_EMAIL` in CC; the job deletes the blobs after the
   commit, so a failed blob delete leaves a blob with no row for `evidence_cleanup`'s sweep. Links are not touched.

@@ -250,7 +250,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `EVIDENCE_CONTAINER` | No | `rewards-evidence` | The private evidence container (Azure naming rules) |
 | `EVIDENCE_MAX_UPLOAD_BYTES` | No | `5242880` | The largest file accepted (5 MiB) |
 | `EVIDENCE_ORPHAN_TTL` | No | `24h` | A send refuses an upload older than this, and the cleanup job deletes unattached uploads older than this plus one hour. Change it only with the job paused (see Background jobs) |
-| `REWARDS_EVIDENCE_RETENTION_DAYS` | No | `30` | How many days after a claim is approved its evidence files are deleted, by the `evidence_retention` job (hourly, only with `EVIDENCE_ACCOUNT_URL` set; see Background jobs). The claimant is emailed (`evidence_deleted`), with `REWARDS_PEOPLE_OPS_EMAIL` in CC. Links stay, and so do the claim and its coins; rejected and withdrawn claims keep their files. A whole number from 1 to 3650; there is no "off", and anything else stops startup |
+| `REWARDS_EVIDENCE_RETENTION_DAYS` | No | `30` | How many days after a claim is approved, rejected or withdrawn its evidence files are deleted, by the `evidence_retention` job (hourly, only with `EVIDENCE_ACCOUNT_URL` set; see Background jobs). The claimant is emailed (`evidence_deleted`), with `REWARDS_PEOPLE_OPS_EMAIL` in CC. Links stay, and so do the claim and, for an approved one, its coins; a waiting claim keeps its files. A whole number from 1 to 3650; there is no "off", and anything else stops startup |
 | `AZURE_TENANT_ID` | No | none | Entra tenant of the app registration for Blob |
 | `AZURE_CLIENT_ID` | No | none | The app registration's client id, or a user-assigned managed identity's |
 | `AZURE_CLIENT_SECRET` | No | none | The app registration's secret (a Choreo secret). Without it the managed identity is used. Needs the two above |
@@ -282,7 +282,7 @@ how many hosts it checks (not the hosts), the listener, the token validator, iss
 allowed domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
 client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
 last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container
-and how many days after an approval its evidence files are deleted, how many debug recipients get every email (0 = none, real recipients), and the claim window. It
+and how many days after a claim is approved, rejected or withdrawn its evidence files are deleted, how many debug recipients get every email (0 = none, real recipients), and the claim window. It
 holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
 in `DATABASE_URL` is a WARN.
 
@@ -455,7 +455,7 @@ and the caller may decide it. Its files carry read URLs only while the claim wai
 (`approvals.EvidenceWindow`), never once it is withdrawn, and only for a caller who may decide it now: a decider who has
 lost the role still opens the claim, but its files are listed without a URL (`approvals.MayOpenEvidence`). The rejection
 and approval answers follow the same rule. The employee's own `GET /claims/{claimNo}` is not limited.
-Once an approved claim's files are deleted at the end of the retention (`REWARDS_EVIDENCE_RETENTION_DAYS`, see
+Once a claim's files are deleted at the end of the retention (`REWARDS_EVIDENCE_RETENTION_DAYS`, see
 evidence_retention under Background jobs), both reads answer `evidence: []`, `evidenceDeletedAt` (the time; `null` for
 a claim that keeps its files) and an `EVIDENCE_DELETED` line, `by` empty, at the end of `history`; the links stay.
 
@@ -747,7 +747,7 @@ them are `REWARDS_WEB_URL` plus a path.
 | `claim_rejected` | A claim is rejected | The employee who sent it | The claim, the decider's name and the reason; a link to the claim |
 | `claim_paid` | A payment is recorded as paid | The employee who sent the claim | The claim, its coins and the last four characters of the wallet they went to ("We paid 10 coins … to your wallet …8F3A"); a link to the claim |
 | `payments_failed` | Daily at 03:00 UTC, when payments have been failing for over a day (`payments_failed_digest`) | `REWARDS_PEOPLE_OPS_EMAIL` | Each such payment's claim number, coins, failure code and the time its failures began (the first 50, and a count of the rest), and a link to `/people-ops/rewards/payments`; no name, address or wallet |
-| `evidence_deleted` | The evidence files of an approved claim are deleted at the end of the retention (`evidence_retention`) | The employee who sent the claim, with `REWARDS_PEOPLE_OPS_EMAIL` in CC (no copy when it is unset) | "For privacy, the evidence files of your Rewards claim RW-0012 (activity) were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected." (the number is `REWARDS_EVIDENCE_RETENTION_DAYS`); a link to the claim; no file name |
+| `evidence_deleted` | The evidence files of an approved, rejected or withdrawn claim are deleted at the end of the retention (`evidence_retention`) | The employee who sent the claim, with `REWARDS_PEOPLE_OPS_EMAIL` in CC (no copy when it is unset) | "For privacy, the evidence files of your Rewards claim RW-0012 (activity) were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected." For a rejected claim "after it was rejected", for a withdrawn one "after you withdrew it", each followed by "Your claim is not affected." (the number is `REWARDS_EVIDENCE_RETENTION_DAYS`; the payload carries the claim's `status` for the wording); a link to the claim; no file name |
 
 **Recipients.** A claim to a lead or a named organizer is emailed to that person. A People Operations claim goes to
 `REWARDS_PEOPLE_OPS_EMAIL`. A House claim goes to its House's address in `REWARDS_HOUSE_APPROVER_EMAILS` when the
@@ -952,21 +952,25 @@ The log line `evidence_cleanup` carries counts only (`rows`, `rowsDeleted`, `row
 
 ### evidence_retention
 
-An approved claim keeps its uploaded evidence files for `REWARDS_EVIDENCE_RETENTION_DAYS` (30 unless set) after its
-approval; then, for privacy, they are deleted. Each run takes the claims that are `APPROVED`, were decided
-(`decided_at`) more than that many days ago and still have an uploaded file, oldest decision first, at most 50 a run:
-each one queues an email, so the first run after the deploy (or after the setting is shortened) does not email
-hundreds of people at once, and the hourly runs that follow catch up. For each claim, one transaction locks and
+An approved, rejected or withdrawn claim keeps its uploaded evidence files for `REWARDS_EVIDENCE_RETENTION_DAYS` (30
+unless set) after it reached that state; then, for privacy, they are deleted. A waiting claim keeps them. Each run takes
+the claims that are `APPROVED`, `REJECTED` or `WITHDRAWN`, reached that state more than that many days ago and still
+have an uploaded file, oldest first, at most 50 a run. An approval or a rejection counts from its decision
+(`decided_at`); a withdrawal has no `decided_at`, so it counts from its `WITHDRAWN` event in `rw_claim_events`, which
+the withdrawal writes and nothing changes afterwards (not from `updated_at`, which any later update of the row would
+move). The query reads the files that are left (`idx_evidence_files_claim_created`), each claim by its primary key and a
+withdrawn claim's events by `idx_claim_events_claim`, so it needs no new index. The batch is small because each claim
+queues an email: the first run after the deploy (or after the setting is shortened) does not email hundreds of people
+at once, and the hourly runs that follow catch up. For each claim, one transaction locks and
 deletes its `rw_evidence_files` rows, records the time in `rw_claim_evidence_deletions` and queues the
 `evidence_deleted` email to the employee with `REWARDS_PEOPLE_OPS_EMAIL` in CC (dedupe key
 `evidence_deleted:<claim id>`; nothing is queued while email is off, and the files go all the same); then the job
 deletes the claim's blobs. The row goes before its blob, as in `evidence_cleanup`: a crash, or a blob that cannot be
 deleted, leaves a blob with no row, and `evidence_cleanup`'s sweep deletes it within the hour (it is far older than the
 orphan TTL). A second replica, or a second run, that reaches the same claim finds no file and does nothing, so the email
-goes once. The links, the claim, its payment and its coins are not touched. Rejected and withdrawn claims keep their
-files for now: the states are listed in one place (`retentionStatuses` in `internal/repository/retention.go`), so adding
-one later is a small change (a rejected claim also needs its own wording in the email; a withdrawn claim has no
-`decided_at`, so it needs its own time).
+goes once. The links, the claim, its state, its payment and its coins are not touched. The states are listed in one
+place (`retentionStatuses` in `internal/repository/retention.go`), and the store refuses a claim in any other. The email
+says how long after the claim was approved, rejected or withdrawn the files went (see Emails).
 
 The claim then reads, for the employee (`GET /claims/{claimNo}`) and the approvers (`GET /approvals/claims/{claimNo}`),
 with `evidence` empty, `evidenceDeletedAt` set and an `EVIDENCE_DELETED` line (`by` empty: no person made it) at the end
@@ -1056,7 +1060,7 @@ first deploy, and again for each environment:
   lost. **Turn on blob soft delete** on the storage account (a retention of 7 days or more) as the safety
   net: a deleted blob can then be undeleted, for the soft delete retention; the `evidence_deleted` email tells the
   employee their files were deleted, so keep that retention short (the default 7 days). No lifecycle rule is needed:
-  `evidence_retention` deletes an approved claim's files after `REWARDS_EVIDENCE_RETENTION_DAYS`, and `evidence_cleanup`
+  `evidence_retention` deletes an approved, rejected or withdrawn claim's files after `REWARDS_EVIDENCE_RETENTION_DAYS`, and `evidence_cleanup`
   removes what no claim took.
 - **Email (once per environment).** Run `make migrate` before the deploy: `0002` creates `rw_email_outbox`, and the
   service refuses to start until the newest migration is applied. The service's database user needs DML on

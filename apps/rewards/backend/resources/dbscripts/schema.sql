@@ -556,8 +556,8 @@ INSERT IGNORE INTO rw_applied_migrations (filename) VALUES ('0005_rewards_catego
 
 -- Migration 0006_rewards_evidence_retention.sql (migrations/0006_rewards_evidence_retention.sql; its comments are its own)
 -- Rewards schema: evidence retention, and copies (CC) of an email. The evidence_retention job deletes the uploaded
--- files of an approved claim once REWARDS_EVIDENCE_RETENTION_DAYS have passed since its approval, and emails the
--- claimant with People Operations in CC. Two tables, so that no M1 table is altered (the service's rule: sqlc does not
+-- files of an approved, rejected or withdrawn claim once REWARDS_EVIDENCE_RETENTION_DAYS have passed since it reached
+-- that state, and emails the claimant with People Operations in CC. Two tables, so that no M1 table is altered (the service's rule: sqlc does not
 -- see a guarded ALTER, and a plain one cannot be replayed); this file only adds them (CREATE TABLE IF NOT EXISTS, so a
 -- run stopped halfway can be replayed in full), and 0001 to 0005 are never edited.
 -- rw_claim_evidence_deletions has one row per claim whose files the job deleted, written in the transaction that
