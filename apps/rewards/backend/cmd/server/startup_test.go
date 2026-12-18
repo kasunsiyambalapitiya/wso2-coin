@@ -120,3 +120,67 @@ func TestLogSecuritySettingsWarnsOnTLSOverride(t *testing.T) {
 		}
 	}
 }
+
+// Outside production an unset REWARDS_PRODUCTION_HOSTS is one WARN at startup, naming the setting and the environment:
+// the upstreams cannot be checked against production's. A list, or production (which ignores the setting), is silent.
+func TestWarnNoProductionHosts(t *testing.T) {
+	for _, tc := range []struct {
+		environment string
+		hosts       []string
+		wantWarn    bool
+	}{
+		{"local", nil, true},
+		{"dev", nil, true},
+		{"stage", nil, true},
+		{"stage", []string{"ts.prod.example"}, false},
+		{"dev", []string{"ts.prod.example", "hr.prod.example"}, false},
+		{"production", nil, false},
+	} {
+		logs := captureJSON(t)
+		warnNoProductionHosts(&Config{Environment: tc.environment, ProductionHosts: tc.hosts})
+		got := logs()
+		warned := len(got) == 1 && got[0]["level"] == "WARN" && strings.Contains(got[0]["msg"].(string), "REWARDS_PRODUCTION_HOSTS") &&
+			got[0]["environment"] == tc.environment
+		if warned != tc.wantWarn || (!tc.wantWarn && len(got) != 0) {
+			t.Errorf("%s with %d hosts: log %v, want one WARN: %v", tc.environment, len(tc.hosts), got, tc.wantWarn)
+		}
+	}
+}
+
+// security_settings says the environment and whether the production-host check is on, with the number of hosts and
+// never the hosts. In production the check is off, whatever the list says.
+func TestLogSecuritySettingsEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		environment string
+		hosts       string
+		wantCheck   bool
+		wantCount   float64
+	}{
+		{"stage", "ts.prod.example, hr.prod.example", true, 2},
+		{"dev", "", false, 0},
+		{"local", "ts.prod.example", true, 1},
+		{"production", "ts.prod.example, hr.prod.example", false, 0},
+	} {
+		env := baseEnv()
+		env["REWARDS_ENVIRONMENT"] = tc.environment
+		env["REWARDS_PRODUCTION_HOSTS"] = tc.hosts
+		cfg, err := loadConfig(envFunc(env))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.environment, err)
+		}
+		logs := captureJSON(t)
+		logSecuritySettings(cfg)
+		got := logs()
+		if len(got) != 1 || got[0]["msg"] != "security_settings" {
+			t.Fatalf("%s: log = %v, want one security_settings line", tc.environment, got)
+		}
+		l := got[0]
+		if l["environment"] != tc.environment || l["productionHostCheck"] != tc.wantCheck || l["productionHostCount"] != tc.wantCount {
+			t.Errorf("%s: environment %v, productionHostCheck %v, productionHostCount %v; want %s, %v, %v",
+				tc.environment, l["environment"], l["productionHostCheck"], l["productionHostCount"], tc.environment, tc.wantCheck, tc.wantCount)
+		}
+		if raw, _ := json.Marshal(l); strings.Contains(string(raw), "prod.example") {
+			t.Errorf("%s: security_settings names a production host: %s", tc.environment, raw)
+		}
+	}
+}

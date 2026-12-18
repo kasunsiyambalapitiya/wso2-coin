@@ -48,6 +48,7 @@ func baseEnv() map[string]string {
 		"TRANSACTION_SERVICE_BASE_URL": "https://ts.example",
 		"HR_ENTITY_BASE_URL":           "https://hr.example/graphql",
 		"REWARDS_LAUNCH_DATE":          "2027-01-01",
+		"REWARDS_ENVIRONMENT":          "local", // exempt from the email rules, so a test sets only what it checks
 
 		"REWARDS_TREASURY_WALLET_ADDRESS": "0x7265776172647374726561737572790000000001",
 	}
@@ -100,7 +101,7 @@ func TestLoadConfigNamesEveryMissingVar(t *testing.T) {
 	}
 	for _, v := range []string{"AUTH_JWKS_ENDPOINT", "AUTH_ISSUER", "AUTH_AUDIENCE", "OAUTH2_CLIENT_ID",
 		"OAUTH2_CLIENT_SECRET", "OAUTH2_TOKEN_URL", "TRANSACTION_SERVICE_BASE_URL", "HR_ENTITY_BASE_URL",
-		"REWARDS_LAUNCH_DATE", "DB_HOST", "REWARDS_TREASURY_WALLET_ADDRESS"} {
+		"REWARDS_LAUNCH_DATE", "DB_HOST", "REWARDS_TREASURY_WALLET_ADDRESS", "REWARDS_ENVIRONMENT"} {
 		if !strings.Contains(err.Error(), v) {
 			t.Errorf("error does not name %s: %v", v, err)
 		}
@@ -1000,5 +1001,386 @@ func TestMailAddressIsTheOutboxsRule(t *testing.T) {
 		if got != strings.ToLower(strings.TrimSpace(raw)) {
 			t.Errorf("mailAddress(%.40q) = %q, want it trimmed and lower-cased", raw, got)
 		}
+	}
+}
+
+// REWARDS_ENVIRONMENT is required and is one of four lower-case names: anything else stops startup with an error that
+// names the values allowed, collected with the other config errors.
+func TestConfigEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string // value "-" = unset
+		want        string // "" = refused
+	}{
+		{"unset", "-", ""},
+		{"empty", "", ""},
+		{"blank", " \t", ""},
+		{"capitalised", "Production", ""},
+		{"upper case", "STAGE", ""},
+		{"short name", "prod", ""},
+		{"another name", "staging", ""},
+		{"unknown", "qa", ""},
+		{"two names", "dev,stage", ""},
+		{"local", "local", "local"},
+		{"dev", "dev", "dev"},
+		{"stage", "stage", "stage"},
+		{"production", "production", "production"},
+		{"trimmed", " stage ", "stage"},
+	} {
+		env := baseEnv()
+		delete(env, "REWARDS_ENVIRONMENT")
+		if tc.value != "-" {
+			env["REWARDS_ENVIRONMENT"] = tc.value
+		}
+		cfg, err := loadConfig(envFunc(env))
+		if tc.want == "" {
+			if err == nil || !strings.Contains(err.Error(), "REWARDS_ENVIRONMENT") || !strings.Contains(err.Error(), "local, dev, stage, production") {
+				t.Errorf("%s: err = %v, want REWARDS_ENVIRONMENT refused, naming the values allowed", tc.name, err)
+			}
+			continue
+		}
+		if err != nil || cfg.Environment != tc.want {
+			t.Errorf("%s: environment %v, err %v; want %q", tc.name, cfg, err, tc.want)
+		}
+	}
+
+	// It is collected with the other errors: a bad environment does not hide another bad variable.
+	env := baseEnv()
+	env["REWARDS_ENVIRONMENT"], env["REWARDS_LAUNCH_DATE"] = "qa", "soon"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_ENVIRONMENT") || !strings.Contains(err.Error(), "REWARDS_LAUNCH_DATE") {
+		t.Errorf("err = %v, want both variables named", err)
+	}
+}
+
+// The email rules of each environment: dev and stage need the debug redirect whenever email is configured, production
+// refuses it, and local (the fakes) is exempt from both. A blank EMAIL_DEBUG_RECIPIENTS is unset; one that is set but
+// refused for its addresses is reported once, by its own error, not also as missing. No error echoes an address.
+func TestConfigEnvironmentEmailRules(t *testing.T) {
+	const missing, refused = "unset EMAIL_BASE_URL", "REWARDS_ENVIRONMENT=production refuses EMAIL_DEBUG_RECIPIENTS"
+	for _, tc := range []struct {
+		name, environment string
+		email             bool
+		debug             string
+		want              string // "" = loads
+		notWant           string
+	}{
+		{name: "dev, email, no debug list", environment: "dev", email: true, want: missing},
+		{name: "stage, email, no debug list", environment: "stage", email: true, want: missing},
+		{name: "stage, email, blank debug list", environment: "stage", email: true, debug: "  ", want: missing},
+		{name: "stage, email, a debug list with no address", environment: "stage", email: true, debug: ",", want: "holds no address", notWant: missing},
+		{name: "stage, email, a bad debug list", environment: "stage", email: true, debug: "nobody", want: "item 1 is not", notWant: missing},
+		{name: "dev, email, debug list", environment: "dev", email: true, debug: "qa@example.com"},
+		{name: "stage, email, debug list", environment: "stage", email: true, debug: "qa@example.com, dev@example.com"},
+		{name: "dev, no email, no debug list", environment: "dev"},
+		{name: "stage, no email, no debug list", environment: "stage"},
+		{name: "stage, no email, debug list", environment: "stage", debug: "qa@example.com"},
+		{name: "production, email, debug list", environment: "production", email: true, debug: "qa@example.com", want: refused},
+		{name: "production, no email, debug list", environment: "production", debug: "qa@example.com", want: refused},
+		{name: "production, a debug list with no address", environment: "production", email: true, debug: ",", want: refused},
+		{name: "production, email, no debug list", environment: "production", email: true},
+		{name: "production, email, blank debug list", environment: "production", email: true, debug: " "},
+		{name: "local, email, no debug list", environment: "local", email: true},
+		{name: "local, email, debug list", environment: "local", email: true, debug: "qa@example.com"},
+		{name: "local, no email, debug list", environment: "local", debug: "qa@example.com"},
+	} {
+		env := baseEnv()
+		if tc.email {
+			env = emailEnv()
+		}
+		env["REWARDS_ENVIRONMENT"] = tc.environment
+		if tc.environment == "production" {
+			env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com" // its own rule (TestConfigProductionNeedsPeopleOpsEmail)
+		}
+		if tc.debug != "" {
+			env["EMAIL_DEBUG_RECIPIENTS"] = tc.debug
+		}
+		_, err := loadConfig(envFunc(env))
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v, want it to load", tc.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "EMAIL_DEBUG_RECIPIENTS") {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+			continue
+		}
+		if tc.notWant != "" && strings.Contains(err.Error(), tc.notWant) {
+			t.Errorf("%s: err = %v, want no %q", tc.name, err, tc.notWant)
+		}
+		if strings.Contains(err.Error(), "@") {
+			t.Errorf("%s: the error echoes an address: %v", tc.name, err)
+		}
+	}
+	// The missing-list error says what to do: set the list, or turn email off.
+	env := emailEnv()
+	env["REWARDS_ENVIRONMENT"] = "stage"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "set EMAIL_DEBUG_RECIPIENTS") || !strings.Contains(err.Error(), "unset EMAIL_BASE_URL") {
+		t.Errorf("err = %v, want it to say: set EMAIL_DEBUG_RECIPIENTS, or unset EMAIL_BASE_URL", err)
+	}
+}
+
+// Tokens decoded without a signature check are for local runs only: dev, stage and production refuse
+// AUTH_TOKEN_VALIDATOR_ENABLED=false with an error that names the environment and the fix, even with every upstream on
+// loopback (the loopback rule alone would let it start, listening where nothing reaches it). Local loads, the
+// validator on loads everywhere, and an unknown environment is reported once, by its own error.
+func TestConfigEnvironmentRefusesDecodeOnly(t *testing.T) {
+	const refused = "requires AUTH_TOKEN_VALIDATOR_ENABLED=true"
+	for _, environment := range []string{"dev", "stage", "production"} {
+		env := decodeOnlyEnv()
+		env["REWARDS_ENVIRONMENT"] = environment
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "REWARDS_ENVIRONMENT="+environment+" "+refused) {
+			t.Errorf("%s, decode-only: err = %v, want %q", environment, err, "REWARDS_ENVIRONMENT="+environment+" "+refused)
+		}
+
+		env = baseEnv()
+		env["REWARDS_ENVIRONMENT"] = environment
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("%s, validator on: %v, want it to load", environment, err)
+		}
+	}
+
+	if _, err := loadConfig(envFunc(decodeOnlyEnv())); err != nil {
+		t.Errorf("local, decode-only: %v, want it to load", err)
+	}
+
+	env := decodeOnlyEnv()
+	env["REWARDS_ENVIRONMENT"] = "qa"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_ENVIRONMENT must be one of") || strings.Contains(err.Error(), refused) {
+		t.Errorf("unknown environment, decode-only: err = %v, want only the environment error", err)
+	}
+}
+
+// Production with email on needs REWARDS_PEOPLE_OPS_EMAIL: without it no email reaches People Operations and emails
+// name no contact. Production without email, and every other environment, loads without it (startup warns). A set
+// but malformed address is reported once, by its own error. No error echoes an address.
+func TestConfigProductionNeedsPeopleOpsEmail(t *testing.T) {
+	const refused = "REWARDS_ENVIRONMENT=production sends email (EMAIL_BASE_URL is set) but REWARDS_PEOPLE_OPS_EMAIL is not"
+	env := emailEnv()
+	env["REWARDS_ENVIRONMENT"] = "production"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), refused) || strings.Contains(err.Error(), "@") {
+		t.Errorf("production, email, no People Operations address: err = %v, want %q", err, refused)
+	}
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "  "
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("production, email, blank People Operations address: err = %v, want %q", err, refused)
+	}
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "people ops"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_PEOPLE_OPS_EMAIL must be one plain ASCII email address") || strings.Contains(err.Error(), refused) {
+		t.Errorf("production, email, malformed People Operations address: err = %v, want only the address error", err)
+	}
+	env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("production, email, People Operations address: %v, want it to load", err)
+	}
+
+	env = baseEnv()
+	env["REWARDS_ENVIRONMENT"] = "production"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("production, no email, no People Operations address: %v, want it to load", err)
+	}
+	for _, environment := range []string{"local", "dev", "stage"} {
+		env = emailEnv()
+		env["REWARDS_ENVIRONMENT"] = environment
+		env["EMAIL_DEBUG_RECIPIENTS"] = "qa@example.com"
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("%s, email, no People Operations address: %v, want it to load", environment, err)
+		}
+	}
+}
+
+// productionHostsEnv is baseEnv in the given environment with every upstream set, the email service and the evidence
+// storage included, and REWARDS_PRODUCTION_HOSTS listing hosts none of them is on. Production gets the People
+// Operations address its email needs, and the others the debug list.
+func productionHostsEnv(environment string) map[string]string {
+	env := emailEnv()
+	env["REWARDS_ENVIRONMENT"] = environment
+	if environment == "production" {
+		env["REWARDS_PEOPLE_OPS_EMAIL"] = "people-ops@example.com"
+	} else {
+		env["EMAIL_DEBUG_RECIPIENTS"] = "qa@example.com"
+	}
+	env["HR_ENTITY_TOKEN_URL"] = "https://hr-idp.example/token"
+	env["EVIDENCE_ACCOUNT_URL"] = "https://evidence.example.com"
+	env["REWARDS_PRODUCTION_HOSTS"] = "ts.prod.example, hr.prod.example,idp.prod.example, hr-idp.prod.example, email.prod.example, evidence.prod.example, db.prod.example, fd00::5"
+	return env
+}
+
+// Outside production an upstream on a host listed in REWARDS_PRODUCTION_HOSTS stops startup, for every kind of
+// upstream URL: the error names the variable and the setting, and prints neither the URL nor the host. The match is
+// on the host alone (no port), case-insensitive and exact: a subdomain or a longer name is not a hit.
+func TestConfigProductionHostHit(t *testing.T) {
+	hits := map[string]string{
+		"TRANSACTION_SERVICE_BASE_URL": "https://ts.prod.example",
+		"HR_ENTITY_BASE_URL":           "https://HR.Prod.Example/graphql",
+		"OAUTH2_TOKEN_URL":             "https://idp.prod.example:8443/oauth2/token",
+		"HR_ENTITY_TOKEN_URL":          "https://hr-idp.prod.example/token",
+		"EMAIL_BASE_URL":               "https://email.prod.example/",
+		"EVIDENCE_ACCOUNT_URL":         "https://evidence.prod.example",
+	}
+	for _, environment := range []string{"local", "dev", "stage"} {
+		if _, err := loadConfig(envFunc(productionHostsEnv(environment))); err != nil {
+			t.Fatalf("%s with no upstream on a production host: %v", environment, err)
+		}
+		for name, url := range hits {
+			env := productionHostsEnv(environment)
+			env[name] = url
+			_, err := loadConfig(envFunc(env))
+			if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "REWARDS_PRODUCTION_HOSTS") {
+				t.Errorf("%s, %s on a production host: err = %v, want %s and REWARDS_PRODUCTION_HOSTS named", environment, name, err, name)
+				continue
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "prod.example") {
+				t.Errorf("%s, %s: the error prints the URL or the host: %v", environment, name, err)
+			}
+			if strings.Count(err.Error(), "REWARDS_PRODUCTION_HOSTS") != 1 {
+				t.Errorf("%s, %s: want one hit, got %v", environment, name, err)
+			}
+		}
+	}
+
+	// HR's token endpoint defaults to OAUTH2_TOKEN_URL: a hit on that one URL is named once, by the variable that was set.
+	env := productionHostsEnv("stage")
+	delete(env, "HR_ENTITY_TOKEN_URL")
+	env["OAUTH2_TOKEN_URL"] = "https://idp.prod.example/token"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "OAUTH2_TOKEN_URL") || strings.Contains(err.Error(), "HR_ENTITY_TOKEN_URL") {
+		t.Errorf("a shared token endpoint on a production host: err = %v, want OAUTH2_TOKEN_URL named, and not HR_ENTITY_TOKEN_URL", err)
+	}
+
+	// Every hit is named at once.
+	env = productionHostsEnv("dev")
+	env["TRANSACTION_SERVICE_BASE_URL"], env["EMAIL_BASE_URL"] = hits["TRANSACTION_SERVICE_BASE_URL"], hits["EMAIL_BASE_URL"]
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "TRANSACTION_SERVICE_BASE_URL") || !strings.Contains(err.Error(), "EMAIL_BASE_URL") {
+		t.Errorf("two hits: err = %v, want both named", err)
+	}
+
+	// Exact host match only: a subdomain, a longer name or a name that merely contains the host is no hit.
+	for _, near := range []string{"https://api.ts.prod.example", "https://ts.prod.example.other", "https://xts.prod.example", "https://prod.example"} {
+		env := productionHostsEnv("stage")
+		env["TRANSACTION_SERVICE_BASE_URL"] = near
+		if _, err := loadConfig(envFunc(env)); err != nil {
+			t.Errorf("%s: %v, want no hit", near, err)
+		}
+	}
+}
+
+// The database joins the production-host check outside production, by the host of DB_HOST or of DATABASE_URL's
+// address: the same comparison (host only, case-insensitive, exact), an error naming the variable and never the DSN
+// or its password. A Unix socket has no host and is no hit. Production ignores the list for the database too.
+func TestConfigProductionHostDatabase(t *testing.T) {
+	type dbCase struct {
+		name    string
+		set     map[string]string // DATABASE_URL set means DB_HOST is removed
+		hitName string            // "" = loads
+	}
+	cases := []dbCase{
+		{"DB_HOST on a production host", map[string]string{"DB_HOST": "db.prod.example"}, "DB_HOST"},
+		{"DB_HOST in capitals", map[string]string{"DB_HOST": "DB.Prod.Example"}, "DB_HOST"},
+		{"DB_HOST with its own port", map[string]string{"DB_HOST": "db.prod.example", "DB_PORT": "3307"}, "DB_HOST"},
+		{"DB_HOST an IPv6 address", map[string]string{"DB_HOST": "[fd00::5]"}, "DB_HOST"},
+		{"DATABASE_URL on a production host", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(db.prod.example:3306)/hris_rewards"}, "DATABASE_URL"},
+		{"DATABASE_URL in capitals, no port", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(DB.PROD.EXAMPLE)/hris_rewards"}, "DATABASE_URL"},
+		{"DB_HOST a subdomain", map[string]string{"DB_HOST": "replica.db.prod.example"}, ""},
+		{"DB_HOST a longer name", map[string]string{"DB_HOST": "db.prod.example.other"}, ""},
+		{"DATABASE_URL elsewhere", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(db.stage.example:3306)/hris_rewards"}, ""},
+		{"DATABASE_URL a Unix socket", map[string]string{"DATABASE_URL": "app:s3cret-pw@unix(/var/run/mysqld/mysqld.sock)/hris_rewards"}, ""},
+	}
+	apply := func(env map[string]string, tc dbCase) {
+		if _, ok := tc.set["DATABASE_URL"]; ok {
+			delete(env, "DB_HOST")
+		}
+		for k, v := range tc.set {
+			env[k] = v
+		}
+	}
+	for _, environment := range []string{"local", "dev", "stage"} {
+		for _, tc := range cases {
+			env := productionHostsEnv(environment)
+			apply(env, tc)
+			_, err := loadConfig(envFunc(env))
+			if tc.hitName == "" {
+				if err != nil {
+					t.Errorf("%s, %s: %v, want no hit", environment, tc.name, err)
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.hitName+" points at a production host") || !strings.Contains(err.Error(), "REWARDS_PRODUCTION_HOSTS") {
+				t.Errorf("%s, %s: err = %v, want %s named as a production host", environment, tc.name, err, tc.hitName)
+				continue
+			}
+			for _, leak := range []string{"prod.example", "PROD.EXAMPLE", "fd00", "s3cret", "app:", "@tcp", "hris_rewards"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("%s, %s: the error prints %q: %v", environment, tc.name, leak, err)
+				}
+			}
+			if strings.Count(err.Error(), "REWARDS_PRODUCTION_HOSTS") != 1 {
+				t.Errorf("%s, %s: want one hit, got %v", environment, tc.name, err)
+			}
+		}
+	}
+
+	// Production ignores the list for the database as for the upstreams: its own database loads, by either setting.
+	for _, tc := range cases {
+		env := productionHostsEnv("production")
+		apply(env, tc)
+		if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.ProductionHosts != nil {
+			t.Errorf("production, %s: %v, %v; want it to load, the list ignored", tc.name, cfg, err)
+		}
+	}
+
+	// The database is not an upstream: the decode-only loopback rule still allows a remote one (a local run on Stage
+	// data), and only the production-host check refuses a production one.
+	env := decodeOnlyEnv()
+	env["DB_HOST"] = "db.stage.example"
+	env["REWARDS_PRODUCTION_HOSTS"] = "db.prod.example"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("decode-only with a remote database not on the list: %v, want it to load", err)
+	}
+	env["DB_HOST"] = "db.prod.example"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "DB_HOST points at a production host") || strings.Contains(err.Error(), "AUTH_TOKEN_VALIDATOR_ENABLED") {
+		t.Errorf("decode-only on the production database: err = %v, want only the production-host hit", err)
+	}
+}
+
+// REWARDS_PRODUCTION_HOSTS outside production: comma-separated host names, lower-cased, repeats dropped. A scheme, a
+// port, a path or a value with no host stops startup, naming the setting and the item's position. In production the
+// setting is ignored: an upstream on a listed host loads, a malformed list loads, and nothing is kept.
+func TestConfigProductionHostsSetting(t *testing.T) {
+	env := productionHostsEnv("stage")
+	env["REWARDS_PRODUCTION_HOSTS"] = " TS.Prod.Example , hr.prod.example,,ts.prod.example, 10.1.2.3, fd00::1"
+	cfg, err := loadConfig(envFunc(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"ts.prod.example", "hr.prod.example", "10.1.2.3", "fd00::1"}; !reflect.DeepEqual(cfg.ProductionHosts, want) {
+		t.Errorf("hosts = %q, want %q", cfg.ProductionHosts, want)
+	}
+	env["REWARDS_PRODUCTION_HOSTS"] = ""
+	if cfg, err := loadConfig(envFunc(env)); err != nil || cfg.ProductionHosts != nil {
+		t.Errorf("unset: %v, %v; want no hosts and no error", cfg, err)
+	}
+
+	for _, bad := range []string{
+		"https://ts.prod.example", "ts.prod.example:443", "ts.prod.example/path", "user@ts.prod.example", "ts prod.example",
+		"[fd00::1]", ".prod.example", "ts..prod.example", "ts.prod.example.", "ts.prod.example,ts.prod.example:443", ",", " , ,",
+	} {
+		env := productionHostsEnv("dev")
+		env["REWARDS_PRODUCTION_HOSTS"] = bad
+		if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_PRODUCTION_HOSTS") {
+			t.Errorf("%q: err = %v, want REWARDS_PRODUCTION_HOSTS refused", bad, err)
+		}
+	}
+
+	env = productionHostsEnv("production")
+	env["TRANSACTION_SERVICE_BASE_URL"] = "https://ts.prod.example"
+	env["HR_ENTITY_BASE_URL"] = "https://hr.prod.example/graphql"
+	env["EMAIL_BASE_URL"] = "https://email.prod.example"
+	cfg, err = loadConfig(envFunc(env))
+	if err != nil || cfg.ProductionHosts != nil {
+		t.Errorf("production with its own hosts listed: %v, %v; want it to load, the list ignored", cfg, err)
+	}
+	env["REWARDS_PRODUCTION_HOSTS"] = "https://ts.prod.example:443"
+	if _, err := loadConfig(envFunc(env)); err != nil {
+		t.Errorf("production with a malformed list: %v, want it ignored", err)
 	}
 }
