@@ -65,8 +65,29 @@ type EvidenceConfig struct {
 	OrphanTTL      time.Duration
 }
 
+// The values of REWARDS_ENVIRONMENT, the deployment a process runs as. Nothing else ties a component to its
+// environment, so a Stage component given a production value would pay real coins and email real employees; the
+// marker lets startup refuse the settings that are wrong for the environment it names (environmentRules). Every
+// environment but production also refuses an upstream on a host of REWARDS_PRODUCTION_HOSTS.
+const (
+	envLocal      = "local"      // a developer's machine, against the fakes (cmd/fakes): no email rule
+	envDev        = "dev"        // email needs the debug redirect
+	envStage      = "stage"      // the same rules as dev
+	envProduction = "production" // the debug redirect is refused, and REWARDS_PRODUCTION_HOSTS is ignored
+)
+
+// environments is every value REWARDS_ENVIRONMENT takes, in the order its error names them.
+var environments = []string{envLocal, envDev, envStage, envProduction}
+
 // Config is every setting the service reads. All of it comes from env vars.
 type Config struct {
+	// Environment is REWARDS_ENVIRONMENT: local, dev, stage or production. loadConfig refuses any other value.
+	Environment string
+	// ProductionHosts is REWARDS_PRODUCTION_HOSTS, lower-cased and without repeats: the host names of production's
+	// upstreams, which no upstream may point at outside production. It is nil in production, which ignores the
+	// setting, and when the setting is unset (startup warns then, warnNoProductionHosts).
+	ProductionHosts []string
+
 	Port string
 	// ListenHost is the address the server listens on: every interface (""), or only 127.0.0.1 when tokens are
 	// decoded without a signature check (AUTH_TOKEN_VALIDATOR_ENABLED=false), so a hand-made token works only on
@@ -380,6 +401,7 @@ func (e *envReader) addressList(name, value string) []string {
 func loadConfig(get func(string) string) (*Config, error) {
 	e := &envReader{get: get}
 	c := &Config{
+		Environment:        e.environment(),
 		Port:               e.port("PORT", "8080"),
 		ReadTimeout:        e.duration("REST_READ_TIMEOUT", 60*time.Second),
 		WriteTimeout:       e.duration("REST_WRITE_TIMEOUT", 60*time.Second),
@@ -484,23 +506,156 @@ func loadConfig(get func(string) string) (*Config, error) {
 	// startup warns then (warnDecodeOnly).
 	if !c.Auth.ValidatorEnabled {
 		c.ListenHost = "127.0.0.1"
-		for name, u := range map[string]string{
-			"TRANSACTION_SERVICE_BASE_URL": c.TransactionService.BaseURL,
-			"HR_ENTITY_BASE_URL":           c.HR.BaseURL,
-			"OAUTH2_TOKEN_URL":             c.OAuth2TokenURL,
-			"HR_ENTITY_TOKEN_URL":          c.HR.TokenURL,
-			"EMAIL_BASE_URL":               c.Email.BaseURL,
-			"EVIDENCE_ACCOUNT_URL":         c.Evidence.AccountURL,
-		} {
-			if u != "" && !httpsec.IsLoopbackURL(u) {
+		upstreams := upstreamURLs(c)
+		for _, name := range slices.Sorted(maps.Keys(upstreams)) {
+			if u := upstreams[name]; u != "" && !httpsec.IsLoopbackURL(u) {
 				e.errs = append(e.errs, fmt.Errorf("AUTH_TOKEN_VALIDATOR_ENABLED=false is allowed only when every upstream and the evidence storage are loopback; %s is not", name))
 			}
 		}
 	}
+	e.environmentRules(c)
 	if len(e.errs) > 0 {
 		return nil, errors.Join(e.errs...)
 	}
 	return c, nil
+}
+
+// environment reads REWARDS_ENVIRONMENT. It is required, and it is one of the four names exactly as written in
+// environments (lower case: "Production" is refused, as a typo that reads as production must not run as anything
+// else). A missing or unknown value is an error that names the values allowed, and returns "", which turns off the
+// rules that depend on the environment: the one error is enough.
+func (e *envReader) environment() string {
+	allowed := strings.Join(environments, ", ")
+	v := e.str("REWARDS_ENVIRONMENT")
+	switch {
+	case slices.Contains(environments, v):
+		return v
+	case v == "":
+		e.errs = append(e.errs, fmt.Errorf("REWARDS_ENVIRONMENT is required: one of %s", allowed))
+	default:
+		e.errs = append(e.errs, fmt.Errorf("REWARDS_ENVIRONMENT must be one of %s, in lower case, got %q", allowed, v))
+	}
+	return ""
+}
+
+// upstreamURLs is every upstream the service calls, by the variable that sets it: transaction-service, HR Entity,
+// the token endpoints, the email service and the evidence storage ("" when unset). HR_ENTITY_TOKEN_URL is listed only
+// when it is set apart from OAUTH2_TOKEN_URL: by default it is the same URL, which is checked once, under the
+// variable that was set. Two checks read it: the loopback rule of decode-only tokens and the production-host check
+// (environmentRules), so a new upstream goes here and both cover it.
+func upstreamURLs(c *Config) map[string]string {
+	urls := map[string]string{
+		"TRANSACTION_SERVICE_BASE_URL": c.TransactionService.BaseURL,
+		"HR_ENTITY_BASE_URL":           c.HR.BaseURL,
+		"OAUTH2_TOKEN_URL":             c.OAuth2TokenURL,
+		"EMAIL_BASE_URL":               c.Email.BaseURL,
+		"EVIDENCE_ACCOUNT_URL":         c.Evidence.AccountURL,
+	}
+	if c.HR.TokenURL != c.OAuth2TokenURL {
+		urls["HR_ENTITY_TOKEN_URL"] = c.HR.TokenURL
+	}
+	return urls
+}
+
+// environmentRules applies what REWARDS_ENVIRONMENT enforces, once every other setting is read (the security review
+// that found nothing tied a deployment to its environment):
+//
+//   - dev and stage: with email configured (EMAIL_BASE_URL), EMAIL_DEBUG_RECIPIENTS is required. Without it a test
+//     system emails the real employees and mailing lists. The error says how to fix it either way.
+//   - production: EMAIL_DEBUG_RECIPIENTS is refused, set with or without email: it would send every real employee's
+//     email to the debug addresses instead. With email configured, REWARDS_PEOPLE_OPS_EMAIL is required: without it
+//     no email reaches People Operations and emails name no contact (elsewhere startup only warns,
+//     warnMissingRecipients). A set but malformed address is reported once, by optionalAddress.
+//   - local: neither email rule. A local run talks to the fakes (cmd/fakes), which send nothing.
+//   - every environment but local: AUTH_TOKEN_VALIDATOR_ENABLED=false is refused. Unchecked tokens are for a
+//     developer's machine; elsewhere the loopback rule alone would let the service start where nothing reaches it,
+//     an outage with no clear cause, and this names the actual mistake.
+//   - every environment but production: when REWARDS_PRODUCTION_HOSTS is set, an upstream on a listed host stops
+//     startup (upstreamURLs, the hosts compared without the port, case-insensitively and exactly; the error names
+//     the variable, never the URL), and so does a database on one. Unset, startup warns (warnNoProductionHosts).
+//     Production ignores the setting, and a malformed value there does not stop it.
+//
+// The debug list is read as set: a blank value is unset, as addressList reads it, and a value addressList refused
+// is still set, so it is reported once, by addressList, and not also as missing. An unknown environment applies no
+// rule: environment has reported it.
+func (e *envReader) environmentRules(c *Config) {
+	if c.Environment != "" && c.Environment != envLocal && !c.Auth.ValidatorEnabled {
+		e.errs = append(e.errs, fmt.Errorf("REWARDS_ENVIRONMENT=%s requires AUTH_TOKEN_VALIDATOR_ENABLED=true: "+
+			"decoding tokens without a signature check is for local runs only", c.Environment))
+	}
+	debugSet := e.str("EMAIL_DEBUG_RECIPIENTS") != ""
+	switch c.Environment {
+	case envLocal:
+	case envDev, envStage:
+		if c.Email.BaseURL != "" && !debugSet {
+			e.errs = append(e.errs, fmt.Errorf("REWARDS_ENVIRONMENT=%s sends email (EMAIL_BASE_URL is set) but EMAIL_DEBUG_RECIPIENTS is not: "+
+				"set EMAIL_DEBUG_RECIPIENTS to the testers' addresses, or unset EMAIL_BASE_URL to turn email off", c.Environment))
+		}
+	case envProduction:
+		if debugSet {
+			e.errs = append(e.errs, errors.New("REWARDS_ENVIRONMENT=production refuses EMAIL_DEBUG_RECIPIENTS: "+
+				"it would send every employee's email to the debug addresses; unset it"))
+		}
+		if c.Email.BaseURL != "" && e.str("REWARDS_PEOPLE_OPS_EMAIL") == "" {
+			e.errs = append(e.errs, errors.New("REWARDS_ENVIRONMENT=production sends email (EMAIL_BASE_URL is set) but REWARDS_PEOPLE_OPS_EMAIL is not: "+
+				"set it to People Operations' mailing list, or no email reaches People Operations and emails name no contact"))
+		}
+		return
+	default:
+		return
+	}
+	c.ProductionHosts = e.hostList("REWARDS_PRODUCTION_HOSTS", e.str("REWARDS_PRODUCTION_HOSTS"))
+	upstreams := upstreamURLs(c)
+	for _, name := range slices.Sorted(maps.Keys(upstreams)) {
+		u, err := url.Parse(upstreams[name])
+		if upstreams[name] == "" || err != nil {
+			continue // unset, or secureURL has reported it
+		}
+		if slices.Contains(c.ProductionHosts, strings.ToLower(u.Hostname())) {
+			e.errs = append(e.errs, productionHostHit(c.Environment, name))
+		}
+	}
+	// The database is checked the same way, by the host databaseDSN parsed (DB_HOST, or DATABASE_URL's address; none
+	// for a Unix socket), and named by its variable, never by the DSN, which holds the password: a component that is
+	// not production on the production database is the worst case the marker exists for. It is not in upstreamURLs,
+	// so the decode-only loopback rule leaves it out: a local run may use a Stage database (warnDecodeOnly).
+	if c.DB.Host != "" && slices.Contains(c.ProductionHosts, strings.ToLower(c.DB.Host)) {
+		e.errs = append(e.errs, productionHostHit(c.Environment, c.DB.Setting))
+	}
+}
+
+// productionHostHit is the error for a setting that points at a host of REWARDS_PRODUCTION_HOSTS. It names the
+// variable and never its value: a URL or a DSN can carry more than the host.
+func productionHostHit(environment, name string) error {
+	return fmt.Errorf("REWARDS_ENVIRONMENT=%s, but %s points at a production host (one listed in REWARDS_PRODUCTION_HOSTS)", environment, name)
+}
+
+// hostNameRe is a host name as REWARDS_PRODUCTION_HOSTS takes it, lower-cased: dot-separated labels of letters,
+// digits, hyphens and underscores, with no empty label, so a scheme, a port, a path, a user or a trailing dot is refused.
+var hostNameRe = regexp.MustCompile(`^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$`)
+
+// hostList reads a comma-separated list of host names (REWARDS_PRODUCTION_HOSTS) and returns them lower-cased, in
+// order, without repeats, empty items dropped. An IP address is taken too, an IPv6 one without brackets, as
+// url.URL.Hostname gives it. Each is compared with an upstream's host exactly, so anything a host name cannot hold
+// is refused, naming the variable and the item's position. A value that is set but holds no host (",") stops startup
+// too: it would turn the check off silently.
+func (e *envReader) hostList(name, value string) []string {
+	if strings.TrimSpace(value) != "" && len(splitComma(value)) == 0 {
+		e.errs = append(e.errs, fmt.Errorf("%s is set but holds no host; unset it, or list production's upstream hosts", name))
+		return nil
+	}
+	var out []string
+	for i, item := range splitComma(value) {
+		host := strings.ToLower(item)
+		if _, err := netip.ParseAddr(host); err != nil && !hostNameRe.MatchString(host) {
+			e.errs = append(e.errs, fmt.Errorf("%s must be comma-separated host names, with no scheme, port or path; item %d is not", name, i+1))
+			continue
+		}
+		if !slices.Contains(out, host) {
+			out = append(out, host)
+		}
+	}
+	return out
 }
 
 // warnMissingRecipients says at startup what the recipient settings leave without a mailbox: People Operations
@@ -534,9 +689,11 @@ func warnMissingRecipients(cfg *Config) {
 
 // dbSettings is what the startup log says about the database: its host and name, whether that is this machine, the TLS
 // mode ("off", "on", or "custom-ca" with DB_CA_CERT), and whether DB_TLS=false cleared a tls= that DATABASE_URL
-// asked for. None of it is secret.
+// asked for. Setting is the variable the host came from, DATABASE_URL or DB_HOST, which the production-host check
+// names (environmentRules). None of it is secret.
 type dbSettings struct {
 	Host          string
+	Setting       string
 	Name          string
 	Loopback      bool
 	TLS           string
@@ -547,7 +704,9 @@ type dbSettings struct {
 // DB_* variables, and forces the session settings the service relies on.
 func databaseDSN(e *envReader) (string, dbSettings) {
 	var mc *mysql.Config
+	setting := "DB_HOST"
 	if raw := e.str("DATABASE_URL"); raw != "" {
+		setting = "DATABASE_URL"
 		parsed, err := mysql.ParseDSN(raw)
 		if err != nil {
 			e.errs = append(e.errs, fmt.Errorf("DATABASE_URL is not a valid go-sql-driver DSN: %w", err))
@@ -570,7 +729,7 @@ func databaseDSN(e *envReader) (string, dbSettings) {
 	mc.Params["time_zone"] = "'+00:00'"
 	mc.Params["transaction_isolation"] = "'READ-COMMITTED'"
 	mc.Params["sql_mode"] = sqlMode
-	db := dbSettings{Host: dbHost(mc), Name: mc.DBName, TLS: "off"}
+	db := dbSettings{Host: dbHost(mc), Setting: setting, Name: mc.DBName, TLS: "off"}
 	db.Loopback = mc.Net == "unix" || httpsec.IsLoopbackHost(db.Host)
 	if e.boolOn("DB_TLS") {
 		if pem := e.str("DB_CA_CERT"); pem != "" {

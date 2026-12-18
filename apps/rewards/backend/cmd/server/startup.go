@@ -35,18 +35,34 @@ func warnDecodeOnly(cfg *Config) {
 	}
 }
 
+// warnNoProductionHosts says at startup, outside production, that REWARDS_PRODUCTION_HOSTS is unset: nothing then
+// checks that the upstreams and the database are not production's, so a component given a production URL or database
+// by mistake uses it (and can pay real coins, email real employees or change production's data). Production ignores the setting, and a list turns the check on, so
+// both say nothing. It does not stop startup.
+func warnNoProductionHosts(cfg *Config) {
+	if cfg.Environment == envProduction || len(cfg.ProductionHosts) > 0 {
+		return
+	}
+	slog.Warn("REWARDS_PRODUCTION_HOSTS is not set: the upstreams and the database cannot be checked against production's hosts", "environment", cfg.Environment)
+}
+
 // logSecuritySettings writes one INFO line, security_settings, with the settings that decide who may call the
 // service and where its data goes, so a value that differs between environments (a debug redirect that is off, a
 // database reached without TLS, another environment's wallet) shows in the log (security review TM-7, TM-12). It
-// holds no secret, no person's address and no wallet address: hosts, ids, group names, counts (the abuse limits
-// among them: how many waiting claims one person may have and how many reads a minute), and the last four characters
-// of the treasury wallet. It also warns when DB_TLS=false cleared a tls= that DATABASE_URL asked for.
+// starts with the environment (REWARDS_ENVIRONMENT) and whether the production-host check is on, with the number of
+// hosts it checks against, not the hosts. It holds no secret, no person's address and no wallet address: hosts, ids,
+// group names, counts (the abuse limits among them: how many waiting claims one person may have and how many reads a
+// minute), and the last four characters of the treasury wallet. It also warns when DB_TLS=false cleared a tls= that
+// DATABASE_URL asked for.
 func logSecuritySettings(cfg *Config) {
 	listen := cfg.ListenHost
 	if listen == "" {
 		listen = "all"
 	}
 	attrs := []any{
+		"environment", cfg.Environment,
+		"productionHostCheck", len(cfg.ProductionHosts) > 0,
+		"productionHostCount", len(cfg.ProductionHosts),
 		"listenHost", listen,
 		"tokenValidator", cfg.Auth.ValidatorEnabled,
 		"issuer", cfg.Auth.Issuer,
