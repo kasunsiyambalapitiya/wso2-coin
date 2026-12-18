@@ -14,7 +14,7 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Rewards database update: evidence retention and email copies (Go migration 0006_rewards_evidence_retention.sql).
+-- Rewards database update: evidence retention and email copies (PR #84; Go migration 0006_rewards_evidence_retention.sql).
 --
 -- For a database created from an earlier schema.sql, or updated by the earlier files of this folder: run the files
 -- of dbscripts/migrations that rw_applied_migrations does not list yet, in the order of their numbers, each once,
