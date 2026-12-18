@@ -951,9 +951,9 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 		t.Fatalf("evidence_deleted emails sent = %v, want %v (all sent: %v)", deleted, want, sender.sent)
 	}
 	for to, sentence := range map[string]string{
-		"sam@example.com": "were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected.",
-		"ria@example.com": "were deleted 30 days after it was rejected, at the end of the retention period. Your claim is not affected.",
-		"wes@example.com": "were deleted 30 days after you withdrew it, at the end of the retention period. Your claim is not affected.",
+		"sam@example.com": "were deleted after the retention period, which ends 30 days after it was approved. Your claim and its coins are not affected.",
+		"ria@example.com": "were deleted after the retention period, which ends 30 days after it was rejected. Your claim is not affected.",
+		"wes@example.com": "were deleted after the retention period, which ends 30 days after you withdrew it. Your claim is not affected.",
 	} {
 		if body := sender.bodies[to]; !strings.Contains(body, sentence) {
 			t.Errorf("the email to %s does not say %q: %s", to, sentence, body)

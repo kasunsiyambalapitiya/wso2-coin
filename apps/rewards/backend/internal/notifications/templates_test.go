@@ -269,9 +269,9 @@ func TestRenderClaimPaidFillsMissingParts(t *testing.T) {
 	assertOmits(t, r.HTML, "&#8230;")
 }
 
-// The retention email tells the employee, for privacy, that their claim's evidence files were deleted at the end of
-// the retention period, how long after the claim was approved, rejected or withdrawn, and that the claim stands (an
-// approved one with its coins). It names no file.
+// The retention email tells the employee, for privacy, that their claim's evidence files were deleted after the
+// retention period, when that period ends (so long after the claim was approved, rejected or withdrawn), and that the
+// claim stands (an approved one with its coins). It names no file.
 func TestRenderEvidenceDeleted(t *testing.T) {
 	r := mustRender(t, TemplateEvidenceDeleted, evidenceDeletedJSON)
 	if r.Subject != "The evidence files of your Rewards claim RW-0012 were deleted" {
@@ -279,7 +279,7 @@ func TestRenderEvidenceDeleted(t *testing.T) {
 	}
 	assertContains(t, r.HTML, `href="`+employeeLink+`"`, "View your claim", "Evidence files deleted", "Hi Sam,",
 		"For privacy, the evidence files of your Rewards claim <strong>RW-0012</strong> (External certification) were "+
-			"deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected.")
+			"deleted after the retention period, which ends 30 days after it was approved. Your claim and its coins are not affected.")
 	assertOmits(t, r.HTML, "private-file", "private-note-text", ".pdf")
 	assertOnlyURLs(t, r.HTML, employeeLink)
 }
@@ -288,9 +288,9 @@ func TestRenderEvidenceDeleted(t *testing.T) {
 // claim has coins to speak of. The subject, heading and link are the same for all three.
 func TestRenderEvidenceDeletedByState(t *testing.T) {
 	for status, want := range map[string]string{
-		"APPROVED":  "were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected.",
-		"REJECTED":  "were deleted 30 days after it was rejected, at the end of the retention period. Your claim is not affected.",
-		"WITHDRAWN": "were deleted 30 days after you withdrew it, at the end of the retention period. Your claim is not affected.",
+		"APPROVED":  "were deleted after the retention period, which ends 30 days after it was approved. Your claim and its coins are not affected.",
+		"REJECTED":  "were deleted after the retention period, which ends 30 days after it was rejected. Your claim is not affected.",
+		"WITHDRAWN": "were deleted after the retention period, which ends 30 days after you withdrew it. Your claim is not affected.",
 	} {
 		payload, _ := json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", ActivityName: "Talk", Status: status, Days: 30})
 		r := mustRender(t, TemplateEvidenceDeleted, string(payload))
@@ -306,27 +306,27 @@ func TestRenderEvidenceDeletedByState(t *testing.T) {
 }
 
 // One day is "1 day"; with no activity name the brackets go too; with no number of days, or with a state the email does
-// not know (missing, another state, another spelling), the email still says the files went at the end of the
-// retention period, without saying after what, and does not speak of coins. A state is never printed as it came.
+// not know (missing, another state, another spelling), the email still says the files went after the retention
+// period, without saying when it ends, and does not speak of coins. A state is never printed as it came.
 func TestRenderEvidenceDeletedFillsMissingParts(t *testing.T) {
 	payload, _ := json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", ActivityName: "Talk", Status: "REJECTED", Days: 1})
 	r := mustRender(t, TemplateEvidenceDeleted, string(payload))
-	assertContains(t, r.HTML, ">Hi,<", "(Talk) were deleted 1 day after it was rejected, at the end of the retention period.")
+	assertContains(t, r.HTML, ">Hi,<", "(Talk) were deleted after the retention period, which ends 1 day after it was rejected.")
 
 	payload, _ = json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", Status: "WITHDRAWN"})
 	r = mustRender(t, TemplateEvidenceDeleted, string(payload))
-	assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted at the end of the retention period. Your claim is not affected.")
-	assertOmits(t, r.HTML, "()", "0 days", "after")
+	assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted after the retention period. Your claim is not affected.")
+	assertOmits(t, r.HTML, "()", "0 days", "which ends", "after it", "after you")
 
 	payload, _ = json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", Status: "APPROVED"})
 	r = mustRender(t, TemplateEvidenceDeleted, string(payload))
-	assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted at the end of the retention period. Your claim and its coins are not affected.")
+	assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted after the retention period. Your claim and its coins are not affected.")
 
 	for _, status := range []string{"", "WAITING", "approved", " APPROVED", "<b>REJECTED</b>"} {
 		payload, _ = json.Marshal(EvidenceDeletedEmail{ClaimNo: "RW-0012", FirstName: "Sam", Status: status, Days: 30})
 		r = mustRender(t, TemplateEvidenceDeleted, string(payload))
-		assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted at the end of the retention period. Your claim is not affected.")
-		assertOmits(t, r.HTML, "30 days", "after", "coins", "REJECTED", "WAITING")
+		assertContains(t, r.HTML, "<strong>RW-0012</strong> were deleted after the retention period. Your claim is not affected.")
+		assertOmits(t, r.HTML, "30 days", "which ends", "after it", "after you", "coins", "REJECTED", "WAITING")
 	}
 }
 

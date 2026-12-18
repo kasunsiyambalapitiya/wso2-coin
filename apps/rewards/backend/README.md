@@ -747,7 +747,7 @@ them are `REWARDS_WEB_URL` plus a path.
 | `claim_rejected` | A claim is rejected | The employee who sent it | The claim, the decider's name and the reason; a link to the claim |
 | `claim_paid` | A payment is recorded as paid | The employee who sent the claim | The claim, its coins and the last four characters of the wallet they went to ("We paid 10 coins … to your wallet …8F3A"); a link to the claim |
 | `payments_failed` | Daily at 03:00 UTC, when payments have been failing for over a day (`payments_failed_digest`) | `REWARDS_PEOPLE_OPS_EMAIL` | Each such payment's claim number, coins, failure code and the time its failures began (the first 50, and a count of the rest), and a link to `/people-ops/rewards/payments`; no name, address or wallet |
-| `evidence_deleted` | The evidence files of an approved, rejected or withdrawn claim are deleted at the end of the retention (`evidence_retention`) | The employee who sent the claim, with `REWARDS_PEOPLE_OPS_EMAIL` in CC (no copy when it is unset) | "For privacy, the evidence files of your Rewards claim RW-0012 (activity) were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected." For a rejected claim "after it was rejected", for a withdrawn one "after you withdrew it", each followed by "Your claim is not affected." (the number is `REWARDS_EVIDENCE_RETENTION_DAYS`; the payload carries the claim's `status` for the wording); a link to the claim; no file name |
+| `evidence_deleted` | The evidence files of an approved, rejected or withdrawn claim are deleted at the end of the retention (`evidence_retention`) | The employee who sent the claim, with `REWARDS_PEOPLE_OPS_EMAIL` in CC (no copy when it is unset) | "For privacy, the evidence files of your Rewards claim RW-0012 (activity) were deleted after the retention period, which ends 30 days after it was approved. Your claim and its coins are not affected." For a rejected claim "after it was rejected", for a withdrawn one "after you withdrew it", each followed by "Your claim is not affected." It says when the period ends, not that the files went that day: a claim already past it at the deploy has its files deleted later (the number is `REWARDS_EVIDENCE_RETENTION_DAYS`; the payload carries the claim's `status` for the wording); a link to the claim; no file name |
 
 **Recipients.** A claim to a lead or a named organizer is emailed to that person. A People Operations claim goes to
 `REWARDS_PEOPLE_OPS_EMAIL`. A House claim goes to its House's address in `REWARDS_HOUSE_APPROVER_EMAILS` when the
@@ -970,7 +970,9 @@ deleted, leaves a blob with no row, and `evidence_cleanup`'s sweep deletes it wi
 orphan TTL). A second replica, or a second run, that reaches the same claim finds no file and does nothing, so the email
 goes once. The links, the claim, its state, its payment and its coins are not touched. The states are listed in one
 place (`retentionStatuses` in `internal/repository/retention.go`), and the store refuses a claim in any other. The email
-says how long after the claim was approved, rejected or withdrawn the files went (see Emails).
+says the files went after the retention period and when that period ends, counted from the approval, rejection or
+withdrawal (see Emails); it does not claim they went that very day, since the first runs after the deploy reach older
+claims late.
 
 The claim then reads, for the employee (`GET /claims/{claimNo}`) and the approvers (`GET /approvals/claims/{claimNo}`),
 with `evidence` empty, `evidenceDeletedAt` set and an `EVIDENCE_DELETED` line (`by` empty: no person made it) at the end

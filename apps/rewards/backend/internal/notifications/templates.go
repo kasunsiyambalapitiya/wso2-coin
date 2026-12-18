@@ -235,18 +235,19 @@ func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
 	})
 }
 
-// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their claim were deleted at
-// the end of the retention period, how many days after it was approved, rejected or withdrawn, and that the claim (and,
-// for an approved one, its coins) is not affected; it links to the claim. With no days, or a state it does not know,
-// it says when the files went without saying after what.
+// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their claim were deleted after
+// the retention period, which ends that many days after the claim was approved, rejected or withdrawn, and that the
+// claim (and, for an approved one, its coins) is not affected; it links to the claim. It does not say the files went on
+// the day the period ended: on the first run after the deploy, or after the setting is shortened, a claim's files go
+// later than that. With no days, or a state it does not know, it says only that they went after the retention period.
 func RenderEvidenceDeletedEmail(d EvidenceDeletedEmail, c Common) Rendered {
 	activity := ""
 	if d.ActivityName != "" {
 		activity = " (" + d.ActivityName + ")"
 	}
-	when := " at the end of the retention period"
+	when := " after the retention period"
 	if after := retentionStart(d.Status); after != "" && d.Days > 0 {
-		when = " " + daysText(d.Days) + " " + after + ", at the end of the retention period"
+		when += ", which ends " + daysText(d.Days) + " " + after
 	}
 	affected := "Your claim is not affected."
 	if d.Status == "APPROVED" {
