@@ -927,6 +927,54 @@ func TestAdminCatalogAuditDefaults(t *testing.T) {
 	}
 }
 
+// People Operations reads the audit and nothing else of the catalog (security review TM-14): through the guard, as
+// cmd/server mounts the two reads (NoStore, then the route's permission), a People Operations group reaches the
+// audit and is refused the tree, a Catalog Manager group reaches both, and anyone else neither. The group is read
+// from the token on every request: the same user who loses the group is refused at once. Every answer, the
+// refusals included, is no-store.
+func TestAdminCatalogAuditReaders(t *testing.T) {
+	captureLogs(t) // the guard logs every refusal
+	g := NewAccessGuard(testAccess())
+	store := &fakeAdminCatalog{}
+	h := NewAdminCatalogHandler(store)
+	serve := func(u *reqctx.User, path string) *httptest.ResponseRecorder {
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Request = c.Request.WithContext(reqctx.WithUser(c.Request.Context(), u))
+		})
+		r.GET("/admin/catalog", NoStore(), g.Require(PermManageCatalog), h.Tree)
+		r.GET("/admin/catalog/audit", NoStore(), g.Require(PermReadCatalogAudit), h.Audit)
+		return do(r, http.MethodGet, path, "")
+	}
+	user := func(groups ...string) *reqctx.User {
+		return &reqctx.User{Email: "reader@wso2.com", UserID: "u-7", Groups: groups}
+	}
+	for _, tc := range []struct {
+		name        string
+		user        *reqctx.User
+		audit, tree int
+	}{
+		{"people ops", user("po-a"), http.StatusOK, http.StatusForbidden},
+		{"the other people ops group", user("po-b"), http.StatusOK, http.StatusForbidden},
+		{"catalog manager", user("cat"), http.StatusOK, http.StatusOK},
+		{"both", user("po-a", "cat"), http.StatusOK, http.StatusOK},
+		{"the same user without the group", user(), http.StatusForbidden, http.StatusForbidden},
+		{"house organizer", user("house-phoenix-organizers"), http.StatusForbidden, http.StatusForbidden},
+		{"outside the domain", &reqctx.User{Email: "x@partner.com", UserID: "u-8", Groups: []string{"po-a", "cat"}}, http.StatusForbidden, http.StatusForbidden},
+	} {
+		for path, want := range map[string]int{"/admin/catalog/audit?entityType=ACTIVITY": tc.audit, "/admin/catalog": tc.tree} {
+			store.calls = nil
+			rec := serve(tc.user, path)
+			if rec.Code != want || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s, %s: %d with Cache-Control %q, want %d with no-store", tc.name, path, rec.Code, rec.Header().Get("Cache-Control"), want)
+			}
+			if asked := len(store.calls) > 0; asked != (want == http.StatusOK) {
+				t.Errorf("%s, %s: store asked %v, want %v", tc.name, path, asked, want == http.StatusOK)
+			}
+		}
+	}
+}
+
 // entityType is one of the three kinds, exactly; entityId is a catalog id; the page is in range. Anything else is
 // 400 with no errorCode before the store is asked.
 func TestAdminCatalogAuditRefusals(t *testing.T) {

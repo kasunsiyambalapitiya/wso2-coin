@@ -72,9 +72,10 @@ var expectedPerms = map[string]handler.Permission{
 	"POST /approvals/claims/:claimNo/rejection": handler.PermAuthenticated,
 	"POST /approvals/claims/:claimNo/approval":  handler.PermAuthenticated,
 
-	// Catalog management: every route is the catalog manager's. A person who is only People Operations is refused.
+	// Catalog management: every route is the catalog manager's, but for the audit, which People Operations may read
+	// too (security review TM-14). A person who is only People Operations is refused the tree and every write.
 	"GET /admin/catalog":                        handler.PermManageCatalog,
-	"GET /admin/catalog/audit":                  handler.PermManageCatalog,
+	"GET /admin/catalog/audit":                  handler.PermReadCatalogAudit,
 	"POST /admin/categories":                    handler.PermManageCatalog,
 	"PUT /admin/categories/:id":                 handler.PermManageCatalog,
 	"POST /admin/categories/:id/move":           handler.PermManageCatalog,
@@ -632,7 +633,8 @@ func TestRoutePermissionMatrix(t *testing.T) {
 	table := append(routeTable(&app{}),
 		routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil},
 		routeDef{http.MethodGet, "/probe-people-ops", handler.PermPeopleOps, nil, nil},
-		routeDef{http.MethodGet, "/probe-manage-catalog", handler.PermManageCatalog, nil, nil})
+		routeDef{http.MethodGet, "/probe-manage-catalog", handler.PermManageCatalog, nil, nil},
+		routeDef{http.MethodGet, "/probe-read-catalog-audit", handler.PermReadCatalogAudit, nil, nil})
 	for i := range table {
 		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusTeapot) }
 	}
@@ -651,8 +653,8 @@ func TestRoutePermissionMatrix(t *testing.T) {
 	// the token holds it, else 403 with no errorCode. A route added to the table later is covered the same way.
 	holds := map[string][]handler.Permission{
 		"employee":  {handler.PermAuthenticated},
-		"peopleOps": {handler.PermAuthenticated, handler.PermPeopleOps},
-		"catalog":   {handler.PermAuthenticated, handler.PermManageCatalog},
+		"peopleOps": {handler.PermAuthenticated, handler.PermPeopleOps, handler.PermReadCatalogAudit},
+		"catalog":   {handler.PermAuthenticated, handler.PermManageCatalog, handler.PermReadCatalogAudit},
 	}
 	for _, rt := range table {
 		path := regexp.MustCompile(`:[A-Za-z]+`).ReplaceAllString(rt.Path, "0192f3a4-5b6c-7d8e-9f01-23456789abcd")

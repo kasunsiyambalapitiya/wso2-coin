@@ -88,6 +88,14 @@ func TestAccessGuard(t *testing.T) {
 		{"catalog, its group", PermManageCatalog, inGroups("cat"), 204},
 		{"catalog, people ops group", PermManageCatalog, inGroups("po-a"), 403},
 		{"catalog, house group", PermManageCatalog, inGroups("house-griffin-organizers"), 403},
+		{"catalog audit, employee", PermReadCatalogAudit, employee, 403},
+		{"catalog audit, catalog group", PermReadCatalogAudit, inGroups("cat"), 204},
+		{"catalog audit, people ops group", PermReadCatalogAudit, inGroups("po-a"), 204},
+		{"catalog audit, the other people ops group", PermReadCatalogAudit, inGroups("po-b"), 204},
+		{"catalog audit, both groups", PermReadCatalogAudit, inGroups("po-b", "cat"), 204},
+		{"catalog audit, house group", PermReadCatalogAudit, inGroups("house-phoenix-organizers"), 403},
+		{"catalog audit, a prefix of a group", PermReadCatalogAudit, inGroups("po", "ca"), 403},
+		{"catalog audit, outside domain", PermReadCatalogAudit, &reqctx.User{Email: "x@partner.com", UserID: "u-2", Groups: []string{"po-a", "cat"}}, 403},
 	}
 	for _, tc := range cases {
 		rec := call(guardedRouter(g, tc.perm, tc.user))
@@ -180,7 +188,7 @@ func TestGuardWithNoGroups(t *testing.T) {
 	if houses := g.GroupedHouses(); !reflect.DeepEqual(houses, []int{}) {
 		t.Errorf("grouped houses = %#v", houses)
 	}
-	for _, p := range []Permission{PermPeopleOps, PermManageCatalog} {
+	for _, p := range []Permission{PermPeopleOps, PermManageCatalog, PermReadCatalogAudit} {
 		if g.Has(u, p) {
 			t.Errorf("%v granted with no group configured", p)
 		}
@@ -197,7 +205,7 @@ func TestGuardIgnoresBlankGroups(t *testing.T) {
 		CatalogManagerGroups: []string{"", "cat"},
 		HouseGroups:          map[int][]string{3: {""}, 4: {"", "griffin"}, 5: nil},
 	})
-	if g.Has(inGroups(""), PermPeopleOps) {
+	if g.Has(inGroups(""), PermPeopleOps) || g.Has(inGroups(""), PermReadCatalogAudit) {
 		t.Error("an empty token group matched an empty configured group")
 	}
 	if got := g.GroupedHouses(); !reflect.DeepEqual(got, []int{4}) {
@@ -268,7 +276,8 @@ func TestGuardWarnsUnsetGroups(t *testing.T) {
 
 func TestPermissionNames(t *testing.T) {
 	for p, want := range map[Permission]string{
-		PermAuthenticated: "authenticated", PermPeopleOps: "people_ops", PermManageCatalog: "manage_catalog", Permission(0): "unknown",
+		PermAuthenticated: "authenticated", PermPeopleOps: "people_ops", PermManageCatalog: "manage_catalog",
+		PermReadCatalogAudit: "read_catalog_audit", Permission(0): "unknown",
 	} {
 		if p.String() != want {
 			t.Errorf("Permission(%d) = %q, want %q", int(p), p.String(), want)

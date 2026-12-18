@@ -41,6 +41,10 @@ const (
 	PermPeopleOps
 	// PermManageCatalog is Catalog Manager: a token group of AUTH_CATALOG_MANAGER_GROUPS.
 	PermManageCatalog
+	// PermReadCatalogAudit is Catalog Manager or People Operations: a token group of AUTH_CATALOG_MANAGER_GROUPS or
+	// of AUTH_PEOPLE_OPS_GROUPS. Only the catalog audit's read (GET /admin/catalog/audit) names it, so People
+	// Operations can see who changed the catalog without reaching the tree or any write (security review TM-14).
+	PermReadCatalogAudit
 )
 
 func (p Permission) String() string {
@@ -51,6 +55,8 @@ func (p Permission) String() string {
 		return "people_ops"
 	case PermManageCatalog:
 		return "manage_catalog"
+	case PermReadCatalogAudit:
+		return "read_catalog_audit"
 	}
 	return "unknown"
 }
@@ -204,6 +210,8 @@ func (g *AccessGuard) Has(u *reqctx.User, perm Permission) bool {
 		return hasGroup(u.Groups, g.peopleOpsGroups)
 	case PermManageCatalog:
 		return hasGroup(u.Groups, g.catalogGroups)
+	case PermReadCatalogAudit:
+		return hasGroup(u.Groups, g.catalogGroups) || hasGroup(u.Groups, g.peopleOpsGroups)
 	}
 	return false
 }
