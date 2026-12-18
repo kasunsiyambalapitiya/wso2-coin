@@ -799,23 +799,30 @@ func (f someBlobsFail) Delete(ctx context.Context, path string) error {
 	return f.memBlobs.Delete(ctx, path)
 }
 
-// copiesTo records each email's subject, recipients and copies.
+// copiesTo records each email's subject, recipients and copies, and its body by recipient.
 type copiesTo struct {
-	mu   sync.Mutex
-	sent []string // "subject|to|cc"
+	mu     sync.Mutex
+	sent   []string          // "subject|to|cc"
+	bodies map[string]string // by "to"
 }
 
-func (m *copiesTo) SendEmail(_ context.Context, to, cc, _, _ []string, subject, _ string, _ []notifications.EmailAttachment) error {
+func (m *copiesTo) SendEmail(_ context.Context, to, cc, _, _ []string, subject, body string, _ []notifications.EmailAttachment) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sent = append(m.sent, subject+"|"+strings.Join(to, ",")+"|"+strings.Join(cc, ","))
+	if m.bodies == nil {
+		m.bodies = map[string]string{}
+	}
+	m.bodies[strings.Join(to, ",")] = body
 	return nil
 }
 
-// The evidence retention end to end: the files of the claim approved 31 days ago go (rows, blobs, and the blob whose
-// delete failed, which evidence_cleanup's sweep removes once its row is gone); the claim approved 10 days ago keeps
-// its file. The claimant gets the evidence_deleted email with People Operations in CC, once: a second run finds
-// nothing to do. The run with a failed blob delete is saved as failed; the next one as ok.
+// The evidence retention end to end, for the three states it covers: the files of the claims approved, rejected and
+// withdrawn 31 days ago go (rows, blobs, and the blob whose delete failed, which evidence_cleanup's sweep removes once
+// its row is gone); the claims approved, rejected and withdrawn 10 days ago keep theirs. A withdrawal counts from its
+// WITHDRAWN event: the recent one's row was last updated 40 days ago and still keeps its file. Each claimant of an old
+// claim gets the evidence_deleted email with People Operations in CC, once (a second run finds nothing to do), worded
+// for the claim's state. The run with a failed blob delete is saved as failed; the next one as ok.
 func TestEvidenceRetentionOnMySQL(t *testing.T) {
 	db := testdb.Open(t)
 	s := repository.New(db)
@@ -828,7 +835,7 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 	install := installID(t, s)
 	now := time.Now().UTC()
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
-	claimWith := func(email string, files int, approvedAgo time.Duration) (*repository.Claim, []string) {
+	claimWith := func(email string, files int, status string, ago time.Duration) (*repository.Claim, []string) {
 		t.Helper()
 		var ids, paths []string
 		for range files {
@@ -838,7 +845,7 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 			if err := s.CreateUpload(ctx, u); err != nil {
 				t.Fatal(err)
 			}
-			blobs.put(u.BlobPath, now.Add(-approvedAgo-time.Hour))
+			blobs.put(u.BlobPath, now.Add(-ago-time.Hour))
 			ids, paths = append(ids, id), append(paths, u.BlobPath)
 		}
 		c, err := s.InsertClaim(ctx, repository.NewClaim{
@@ -850,16 +857,38 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c, err = s.ApproveClaim(ctx, c.ID, c.Version, repository.Decider{Email: "po@example.com", Name: "Pat Ops"}, "rewards:claim:"+c.ID); err != nil {
+		po := repository.Decider{Email: "po@example.com", Name: "Pat Ops"}
+		switch status {
+		case "APPROVED":
+			c, err = s.ApproveClaim(ctx, c.ID, c.Version, po, "rewards:claim:"+c.ID)
+		case "REJECTED":
+			c, err = s.RejectClaim(ctx, c.ID, c.Version, po, "Not this time.")
+		case "WITHDRAWN":
+			c, err = s.WithdrawClaim(ctx, email, c.ClaimNo, "Sam Fernando")
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(`UPDATE rw_claims SET decided_at = ? WHERE id = ?`, now.Add(-approvedAgo), c.ID); err != nil {
+		if status == "WITHDRAWN" {
+			_, err = db.Exec(`UPDATE rw_claim_events SET at = ? WHERE claim_id = ? AND type = 'WITHDRAWN'`, now.Add(-ago), c.ID)
+			if err == nil {
+				_, err = db.Exec(`UPDATE rw_claims SET updated_at = ? WHERE id = ?`, now.Add(-40*24*time.Hour), c.ID)
+			}
+		} else {
+			_, err = db.Exec(`UPDATE rw_claims SET decided_at = ? WHERE id = ?`, now.Add(-ago), c.ID)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		return c, paths
 	}
-	old, oldPaths := claimWith("sam@example.com", 2, 31*24*time.Hour)
-	recent, recentPaths := claimWith("kim@example.com", 1, 10*24*time.Hour)
+	old, oldPaths := claimWith("sam@example.com", 2, "APPROVED", 31*24*time.Hour)
+	rejected, _ := claimWith("ria@example.com", 1, "REJECTED", 31*24*time.Hour)
+	withdrawn, _ := claimWith("wes@example.com", 1, "WITHDRAWN", 31*24*time.Hour)
+	recent, recentPaths := claimWith("kim@example.com", 1, "APPROVED", 10*24*time.Hour)
+	recentRejected, recentRejectedPaths := claimWith("rex@example.com", 1, "REJECTED", 10*24*time.Hour)
+	recentWithdrawn, recentWithdrawnPaths := claimWith("wil@example.com", 1, "WITHDRAWN", 10*24*time.Hour)
+	kept := append(append(slices.Clone(recentPaths), recentRejectedPaths...), recentWithdrawnPaths...)
 	captureLogs(t)
 
 	retention := func(b BlobDeleter) Job {
@@ -879,19 +908,21 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 	if st := state("evidence_retention"); st != "failed" {
 		t.Fatalf("the run with a failed blob delete is %q, want failed", st)
 	}
-	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM rw_evidence_files WHERE claim_id = ?`, old.ID).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("%d file rows left on the old claim (%v), want none", n, err)
+	for _, c := range []*repository.Claim{old, rejected, withdrawn} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM rw_evidence_files WHERE claim_id = ?`, c.ID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("%d file rows left on %s, %s 31 days ago (%v), want none", n, c.ClaimNo, c.Status, err)
+		}
 	}
-	if want := []string{oldPaths[1], recentPaths[0]}; !slices.Equal(blobs.paths(), sorted(want)) {
-		t.Fatalf("blobs left = %v, want the one whose delete failed and the recent claim's", blobs.paths())
+	if want := append([]string{oldPaths[1]}, kept...); !slices.Equal(blobs.paths(), sorted(want)) {
+		t.Fatalf("blobs left = %v, want the one whose delete failed and the recent claims' %v", blobs.paths(), sorted(want))
 	}
 
 	NewRunner(s).tick(ctx, Job{Name: "evidence_cleanup", Every: time.Hour, Run: func(ctx context.Context, _ repository.JobState) (string, error) {
 		return "", EvidenceCleanup(s, blobs, install, 24*time.Hour, time.Now)(ctx)
 	}})
-	if !slices.Equal(blobs.paths(), recentPaths) {
-		t.Fatalf("blobs left after the sweep = %v, want only the recent claim's %v", blobs.paths(), recentPaths)
+	if !slices.Equal(blobs.paths(), sorted(kept)) {
+		t.Fatalf("blobs left after the sweep = %v, want only the recent claims' %v", blobs.paths(), sorted(kept))
 	}
 
 	NewRunner(s).tick(ctx, retention(blobs))
@@ -911,12 +942,28 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 			deleted = append(deleted, e)
 		}
 	}
-	if want := []string{"The evidence files of your Rewards claim " + old.ClaimNo + " were deleted|sam@example.com|people-ops@example.com"}; !slices.Equal(deleted, want) {
+	want := []string{
+		"The evidence files of your Rewards claim " + old.ClaimNo + " were deleted|sam@example.com|people-ops@example.com",
+		"The evidence files of your Rewards claim " + rejected.ClaimNo + " were deleted|ria@example.com|people-ops@example.com",
+		"The evidence files of your Rewards claim " + withdrawn.ClaimNo + " were deleted|wes@example.com|people-ops@example.com",
+	}
+	if !slices.Equal(sorted(deleted), sorted(want)) {
 		t.Fatalf("evidence_deleted emails sent = %v, want %v (all sent: %v)", deleted, want, sender.sent)
 	}
-	read, err := s.ClaimDetail(ctx, "kim@example.com", recent.ClaimNo)
-	if err != nil || len(read.Evidence) != 1 || read.EvidenceDeletedAt != nil {
-		t.Fatalf("the recent claim: %+v, %v; want its file and no deletion", read, err)
+	for to, sentence := range map[string]string{
+		"sam@example.com": "were deleted 30 days after it was approved, at the end of the retention period. Your claim and its coins are not affected.",
+		"ria@example.com": "were deleted 30 days after it was rejected, at the end of the retention period. Your claim is not affected.",
+		"wes@example.com": "were deleted 30 days after you withdrew it, at the end of the retention period. Your claim is not affected.",
+	} {
+		if body := sender.bodies[to]; !strings.Contains(body, sentence) {
+			t.Errorf("the email to %s does not say %q: %s", to, sentence, body)
+		}
+	}
+	for _, c := range []*repository.Claim{recent, recentRejected, recentWithdrawn} {
+		read, err := s.ClaimDetail(ctx, c.UserEmail, c.ClaimNo)
+		if err != nil || len(read.Evidence) != 1 || read.EvidenceDeletedAt != nil {
+			t.Fatalf("%s, %s 10 days ago: %+v, %v; want its file and no deletion", c.ClaimNo, c.Status, read, err)
+		}
 	}
 }
 

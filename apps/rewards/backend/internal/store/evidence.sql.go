@@ -243,15 +243,16 @@ func (q *Queries) ListClaimEvidence(ctx context.Context, claimID sql.NullString)
 const listClaimsPastRetention = `-- name: ListClaimsPastRetention :many
 SELECT c.id, c.claim_no
 FROM rw_claims c
-WHERE c.status IN (/*SLICE:statuses*/?) AND c.decided_at < ?
+WHERE c.status IN (/*SLICE:statuses*/?)
+  AND COALESCE(c.decided_at, (SELECT MIN(e.at) FROM rw_claim_events e WHERE e.claim_id = c.id AND e.type = 'WITHDRAWN')) < ?
   AND EXISTS (SELECT 1 FROM rw_evidence_files f WHERE f.claim_id = c.id)
-ORDER BY c.decided_at, c.id
+ORDER BY COALESCE(c.decided_at, (SELECT MIN(e.at) FROM rw_claim_events e WHERE e.claim_id = c.id AND e.type = 'WITHDRAWN')), c.id
 LIMIT ?
 `
 
 type ListClaimsPastRetentionParams struct {
 	Statuses      []ClaimStatus
-	DecidedBefore sql.NullTime
+	ReachedBefore sql.NullTime
 	Limit         int32
 }
 
@@ -260,10 +261,17 @@ type ListClaimsPastRetentionRow struct {
 	ClaimNo sql.NullString
 }
 
-// The evidence retention (migration 0006). The evidence_retention job's candidates: claims in one of the statuses (repository.retentionStatuses, the one place
-// that says which) decided before the cutoff that still have an uploaded file, the oldest decision first. Once its
-// files are gone a claim is never chosen again. The scan reads the claims of those statuses
-// (idx_claims_status_kind_created) and each one's files by idx_evidence_files_claim_created; it runs once an hour.
+// The evidence retention (migration 0006). The evidence_retention job's candidates: claims in one of the statuses
+// (repository.retentionStatuses, the one place that says which) that reached it before the cutoff and still have an
+// uploaded file, the oldest first. A claim reached APPROVED or REJECTED at its decided_at; a WITHDRAWN claim has none
+// (ck_claims_decided), so it is the time of its WITHDRAWN event, which the withdrawal writes in its own transaction and
+// nothing changes after (updated_at would move with any later update of the row). The first one is taken, though a
+// claim has one: WithdrawClaim's conditional update lets a single withdrawal through. Once its files are gone a claim
+// is never chosen again. MySQL runs the EXISTS as a semi-join from the files: it reads idx_evidence_files_claim_created,
+// which holds only the files the retention has not deleted yet, looks each claim up by its primary key, and reads a
+// withdrawn claim's events by idx_claim_events_claim; then it sorts what is due. So the run reads the live files, not
+// every claim ever decided, and needs no new index. It runs once an hour. The time is written twice, in the filter and
+// the order, as sqlc reads no derived table here.
 func (q *Queries) ListClaimsPastRetention(ctx context.Context, arg ListClaimsPastRetentionParams) ([]ListClaimsPastRetentionRow, error) {
 	query := listClaimsPastRetention
 	var queryParams []interface{}
@@ -275,7 +283,7 @@ func (q *Queries) ListClaimsPastRetention(ctx context.Context, arg ListClaimsPas
 	} else {
 		query = strings.Replace(query, "/*SLICE:statuses*/?", "NULL", 1)
 	}
-	queryParams = append(queryParams, arg.DecidedBefore)
+	queryParams = append(queryParams, arg.ReachedBefore)
 	queryParams = append(queryParams, arg.Limit)
 	rows, err := q.db.QueryContext(ctx, query, queryParams...)
 	if err != nil {

@@ -35,7 +35,7 @@ const EvidenceRetentionBatch = 50
 // deletes one claim's file rows, records the deletion and queues the evidence_deleted email in one transaction, and
 // returns the blob paths; a claim another run has cleared returns none.
 type EvidenceRetentionStore interface {
-	ClaimsPastRetention(ctx context.Context, decidedBefore time.Time, limit int) ([]repository.RetentionClaim, error)
+	ClaimsPastRetention(ctx context.Context, reachedBefore time.Time, limit int) ([]repository.RetentionClaim, error)
 	DeleteRetainedEvidence(ctx context.Context, claimID string, days int, cc string) ([]string, error)
 }
 
@@ -44,10 +44,11 @@ type BlobDeleter interface {
 	Delete(ctx context.Context, path string) error
 }
 
-// EvidenceRetention is the hourly job that deletes the uploaded evidence files of the claims approved more than days
-// ago (REWARDS_EVIDENCE_RETENTION_DAYS), at most EvidenceRetentionBatch claims a run, the oldest approval first. For each one
-// the store deletes the file rows, records the deletion on the claim and queues the evidence_deleted email to the
-// claimant, copied to peopleOps (REWARDS_PEOPLE_OPS_EMAIL; "" for no copy), in one transaction; then the job deletes
+// EvidenceRetention is the hourly job that deletes the uploaded evidence files of the claims approved, rejected or
+// withdrawn more than days ago (REWARDS_EVIDENCE_RETENTION_DAYS; the store says which states, and from when), at most
+// EvidenceRetentionBatch claims a run, the oldest first. For each one the store deletes the file rows, records the
+// deletion on the claim and queues the evidence_deleted email to the claimant, worded for the claim's state and
+// copied to peopleOps (REWARDS_PEOPLE_OPS_EMAIL; "" for no copy), in one transaction; then the job deletes
 // the blobs. The row goes before its blob, as in evidence_cleanup: a crash, or a blob that cannot be deleted, leaves
 // a blob with no row, which evidence_cleanup's sweep deletes once it is older than the orphan TTL. A claim cleared by
 // another run in between returns no file and is skipped, so its email is queued once.

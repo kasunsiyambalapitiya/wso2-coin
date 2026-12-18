@@ -107,7 +107,8 @@ type jobDeps struct {
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
 //   - evidence_retention, hourly with its first run firstCleanup after the start, deletes the uploaded files of the
-//     claims approved more than REWARDS_EVIDENCE_RETENTION_DAYS ago, at most jobs.EvidenceRetentionBatch claims a run,
+//     claims approved, rejected or withdrawn more than REWARDS_EVIDENCE_RETENTION_DAYS ago, at most
+//     jobs.EvidenceRetentionBatch claims a run,
 //     and queues the evidence_deleted email to each claimant with REWARDS_PEOPLE_OPS_EMAIL in CC (nothing is queued
 //     while email is off; the files go all the same). Like the cleanup it exists only when evidence storage is set
 //     up: without it there are no blobs to delete, and evidence_cleanup's sweep deletes a blob whose delete failed.

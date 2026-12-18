@@ -30,12 +30,14 @@ import (
 )
 
 // retentionStatuses are the claim states whose uploaded evidence files the evidence_retention job deletes once the
-// retention (REWARDS_EVIDENCE_RETENTION_DAYS) has passed since the claim's decision (decided_at). It is the one place
-// that says which: ClaimsPastRetention chooses by it and DeleteRetainedEvidence refuses any other claim. Every state
-// here is final, so a claim once chosen stays chosen. APPROVED only, for now. REJECTED could be added as it is (it has
-// a decided_at), with wording of its own in the evidence_deleted email, which says "after it was approved"; WITHDRAWN
-// has no decided_at (ck_claims_decided), so it would need a time of its own (the WITHDRAWN event's) in the query too.
-var retentionStatuses = []string{claims.StatusApproved}
+// retention (REWARDS_EVIDENCE_RETENTION_DAYS) has passed since the claim reached the state: an approval or a rejection
+// at its decided_at, a withdrawal at its WITHDRAWN event's time (a withdrawn claim has no decided_at,
+// ck_claims_decided; ListClaimsPastRetention reads the event). It is the one place that says which:
+// ClaimsPastRetention chooses by it and DeleteRetainedEvidence refuses any other claim. Every state here is final, so
+// a claim once chosen stays chosen. The evidence_deleted email words its sentence by the state
+// (notifications.RenderEvidenceDeletedEmail), so a state added here needs its wording there, and a time in the query
+// if it has no decided_at.
+var retentionStatuses = []string{claims.StatusApproved, claims.StatusRejected, claims.StatusWithdrawn}
 
 // errNotRetained is DeleteRetainedEvidence's refusal of a claim that is not in a retention status.
 var errNotRetained = errors.New("repository: the claim's evidence is not subject to retention")
@@ -47,15 +49,15 @@ type RetentionClaim struct {
 }
 
 // ClaimsPastRetention lists up to limit claims whose evidence files are due for deletion: in a retention status
-// (retentionStatuses), decided before decidedBefore and with at least one uploaded file left, the oldest decision
-// first. Links are not files: a claim with links only is never listed.
-func (s *Store) ClaimsPastRetention(ctx context.Context, decidedBefore time.Time, limit int) ([]RetentionClaim, error) {
+// (retentionStatuses), in it since before reachedBefore (decided_at, or the WITHDRAWN event's time) and with at least
+// one uploaded file left, the oldest first. Links are not files: a claim with links only is never listed.
+func (s *Store) ClaimsPastRetention(ctx context.Context, reachedBefore time.Time, limit int) ([]RetentionClaim, error) {
 	statuses := make([]store.ClaimStatus, 0, len(retentionStatuses))
 	for _, st := range retentionStatuses {
 		statuses = append(statuses, store.ClaimStatus(st))
 	}
 	rows, err := s.q.ListClaimsPastRetention(ctx, store.ListClaimsPastRetentionParams{
-		Statuses: statuses, DecidedBefore: sql.NullTime{Time: decidedBefore.UTC(), Valid: true}, Limit: capInt32(limit),
+		Statuses: statuses, ReachedBefore: sql.NullTime{Time: reachedBefore.UTC(), Valid: true}, Limit: capInt32(limit),
 	})
 	if err != nil {
 		return nil, err
@@ -75,8 +77,9 @@ func (s *Store) ClaimsPastRetention(ctx context.Context, decidedBefore time.Time
 //  3. delete the file rows;
 //  4. record the deletion at the store's clock (rw_claim_evidence_deletions; a claim that has its row keeps its time);
 //  5. queue the evidence_deleted email to the claimant, copied to cc (People Operations; "" for no copy), saying the
-//     files were deleted days after the approval (enqueueCC: nothing while email is off, an unusable address skips the
-//     email with a warning once the deletion is stored, and the email can never fail it; keyed by the claim's id).
+//     files were deleted days after the claim was approved, rejected or withdrawn, by the state read in step 2
+//     (enqueueCC: nothing while email is off, an unusable address skips the email with a warning once the deletion is
+//     stored, and the email can never fail it; keyed by the claim's id).
 //
 // It returns the blob paths of the deleted rows, in upload order, for the caller to delete afterwards: the row goes
 // before its blob, as in the cleanup job, so a crash or a failed blob delete leaves a blob with no row, which the
@@ -131,7 +134,7 @@ func evidenceDeletedEmail(c *Claim, days int) notifications.EvidenceDeletedEmail
 }
 
 // evidenceDeletion fills c's EvidenceDeletedAt when the retention deleted its files, and adds the EVIDENCE_DELETED line
-// at the end of its history (the deletion comes after the decision, the claim's last event). The line is made here, not
+// at the end of its history (the deletion comes after the decision or the withdrawal, the claim's last event). The line is made here, not
 // read from rw_claim_events, whose type is an M1 ENUM that is never altered; no person made it, so it has no actor.
 func evidenceDeletion(ctx context.Context, q *store.Queries, c *Claim) error {
 	at, err := q.GetEvidenceDeletion(ctx, c.ID)

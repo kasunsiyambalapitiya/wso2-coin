@@ -46,9 +46,9 @@ type fakeRetentionStore struct {
 	cc        []string
 }
 
-func (f *fakeRetentionStore) ClaimsPastRetention(_ context.Context, decidedBefore time.Time, limit int) ([]repository.RetentionClaim, error) {
+func (f *fakeRetentionStore) ClaimsPastRetention(_ context.Context, reachedBefore time.Time, limit int) ([]repository.RetentionClaim, error) {
 	*f.ops = append(*f.ops, "due")
-	f.asked, f.limits = append(f.asked, decidedBefore), append(f.limits, limit)
+	f.asked, f.limits = append(f.asked, reachedBefore), append(f.limits, limit)
 	if f.dueErr != nil {
 		return nil, f.dueErr
 	}
@@ -79,9 +79,10 @@ func newRetention(days int) (*fakeRetentionStore, *fakeBlobs, func(context.Conte
 	return s, b, EvidenceRetention(s, b, days, peopleOps, func() time.Time { return evidenceRetentionNow })
 }
 
-// The job asks for the claims approved more than the retention ago, at most EvidenceRetentionBatch of them, and for each one
-// has the store delete its rows (recording the deletion and queueing the email, copied to People Operations, with the
-// number of days), then deletes its blobs. A claim's rows always go before its blobs.
+// The job asks for the claims approved, rejected or withdrawn more than the retention ago, at most
+// EvidenceRetentionBatch of them, and for each one has the store delete its rows (recording the deletion and queueing
+// the email, copied to People Operations, with the number of days), then deletes its blobs. A claim's rows always go
+// before its blobs.
 func TestEvidenceRetention(t *testing.T) {
 	captureLogs(t)
 	store, _, run := newRetention(30)
@@ -94,7 +95,7 @@ func TestEvidenceRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := evidenceRetentionNow.Add(-30 * 24 * time.Hour); len(store.asked) != 1 || !store.asked[0].Equal(want) || store.limits[0] != EvidenceRetentionBatch || EvidenceRetentionBatch != 50 {
-		t.Fatalf("asked for claims decided before %v, limit %v (batch %d); want before %v, limit 50", store.asked, store.limits, EvidenceRetentionBatch, want)
+		t.Fatalf("asked for claims that reached their state before %v, limit %v (batch %d); want before %v, limit 50", store.asked, store.limits, EvidenceRetentionBatch, want)
 	}
 	want := []string{"due", "rows " + a.ID, "blob " + retentionPath(1, 1), "blob " + retentionPath(1, 2), "rows " + b.ID, "blob " + retentionPath(2, 1), "rows " + empty.ID}
 	if !slices.Equal(*store.ops, want) {
@@ -105,7 +106,7 @@ func TestEvidenceRetention(t *testing.T) {
 	}
 }
 
-// The setting decides the cutoff: a year's retention asks for the claims approved more than 365 days ago.
+// The setting decides the cutoff: a year's retention asks for the claims that reached their state more than 365 days ago.
 func TestEvidenceRetentionDays(t *testing.T) {
 	captureLogs(t)
 	store, _, run := newRetention(365)

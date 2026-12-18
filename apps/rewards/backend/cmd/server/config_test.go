@@ -229,8 +229,9 @@ func TestConfigLaunchDateAndWindow(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
-// REWARDS_EVIDENCE_RETENTION_DAYS is how many days after a claim's approval its evidence files are deleted: 30 unless
-// set, a whole number from 1 to 3650. There is no "off": anything else stops startup, named with the other problems.
+// REWARDS_EVIDENCE_RETENTION_DAYS is how many days after a claim is approved, rejected or withdrawn its evidence files
+// are deleted: 30 unless set, a whole number from 1 to 3650. There is no "off": anything else stops startup, named
+// with the other problems.
 func TestConfigEvidenceRetentionDays(t *testing.T) {
 	cases := []struct {
 		name, value string

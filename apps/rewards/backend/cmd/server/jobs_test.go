@@ -288,8 +288,8 @@ func TestBackgroundJobs(t *testing.T) {
 		t.Fatalf("cleanup cutoff = %v, want about %v: EVIDENCE_ORPHAN_TTL plus the margin", stub.cutoff, want)
 	}
 	// evidence_retention runs hourly, its first run minutes after the start like the cleanup's. It asks for the claims
-	// approved more than REWARDS_EVIDENCE_RETENTION_DAYS ago, 50 a run, and has their files deleted with that number of
-	// days in the email and People Operations in CC.
+	// approved, rejected or withdrawn more than REWARDS_EVIDENCE_RETENTION_DAYS ago, 50 a run, and has their files
+	// deleted with that number of days in the email and People Operations in CC.
 	evRetention := list[2]
 	if evRetention.Every != time.Hour || evRetention.Daily != nil {
 		t.Fatalf("evidence_retention = %+v, want every hour", evRetention)

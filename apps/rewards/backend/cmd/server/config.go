@@ -54,8 +54,8 @@ type upstreamConfig struct {
 // EvidenceConfig is the evidence storage setting (backend-spec §4.4). It is a
 // plain copy of the environment; the evidence package maps it to its own Config.
 // AccountURL empty means uploads are off. RetentionDays is how many days after a
-// claim's approval the evidence_retention job deletes its files
-// (REWARDS_EVIDENCE_RETENTION_DAYS).
+// claim is approved, rejected or withdrawn the evidence_retention job deletes its
+// files (REWARDS_EVIDENCE_RETENTION_DAYS).
 type EvidenceConfig struct {
 	AccountURL     string
 	Container      string
@@ -68,8 +68,8 @@ type EvidenceConfig struct {
 	RetentionDays  int
 }
 
-// The bounds of REWARDS_EVIDENCE_RETENTION_DAYS. There is no "off": an approved claim's files are always deleted in
-// the end, at the latest ten years after the approval.
+// The bounds of REWARDS_EVIDENCE_RETENTION_DAYS. There is no "off": the files of an approved, rejected or withdrawn
+// claim are always deleted in the end, at the latest ten years after the claim reached that state.
 const (
 	defaultRetentionDays = 30
 	minRetentionDays     = 1
