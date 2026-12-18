@@ -16,7 +16,12 @@
 
 package repository
 
-import "time"
+import (
+	"context"
+	"time"
+
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
+)
 
 // SetClock gives the store another clock, for the tests of the external package that pin the time of a write.
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
@@ -38,3 +43,13 @@ var (
 	FKConstraint = fkConstraint
 	ActivityGone = activityGone
 )
+
+// QueueEmailWithCC adds one outbox row copied to cc, in a transaction of its own, as a change that queues an email with
+// copies does (enqueueCC), for the tests of the external package. queued is QueueEmail's.
+func (s *Store) QueueEmailWithCC(ctx context.Context, template, to string, cc []string, payload any, dedupe string) (queued bool, err error) {
+	err = s.inTx(ctx, func(q *store.Queries) error {
+		queued, _, err = s.enqueueRow(ctx, q, template, to, cc, payload, dedupe)
+		return err
+	})
+	return queued, err
+}

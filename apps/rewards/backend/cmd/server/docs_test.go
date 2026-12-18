@@ -36,7 +36,7 @@ func readDoc(t *testing.T, path string) string {
 // envNames is every variable config.go reads, by its helper call: e.str("X"), e.must("X"), e.duration("X", …).
 func envNames(t *testing.T) []string {
 	t.Helper()
-	re := regexp.MustCompile(`\be\.(?:str|or|must|duration|count|boolOn|date|port)\("([A-Z][A-Z0-9_]+)"`)
+	re := regexp.MustCompile(`\be\.(?:str|or|must|duration|count|countBetween|boolOn|date|port)\("([A-Z][A-Z0-9_]+)"`)
 	seen := map[string]bool{}
 	for _, m := range re.FindAllStringSubmatch(readDoc(t, "config.go"), -1) {
 		seen[m[1]] = true

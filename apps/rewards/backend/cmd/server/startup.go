@@ -87,6 +87,7 @@ func logSecuritySettings(cfg *Config) {
 		"evidence", cfg.Evidence.AccountURL != "",
 		"evidenceHost", hostOf(cfg.Evidence.AccountURL),
 		"evidenceContainer", cfg.Evidence.Container,
+		"evidenceRetentionDays", cfg.Evidence.RetentionDays,
 		"webHost", hostOf(cfg.WebURL),
 		"claimWindowDays", cfg.ClaimWindowDays,
 		"maxWaitingClaims", cfg.MaxWaitingClaims,

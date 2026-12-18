@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -41,13 +42,15 @@ const (
 	reasonRunes = 256
 )
 
-// OutboxEmail is one queued email, as the sender job gets it. Attempts is how many were made before this claim
-// (the claim itself counts one more in the row). LeasedUntil is the end of the lease the claim took on the row, the
-// same for the whole batch: the hand-back of a row the run never tried (ReleaseEmails) names it.
+// OutboxEmail is one queued email, as the sender job gets it. CC is the addresses it is copied to, in address order,
+// nil for none. Attempts is how many were made before this claim (the claim itself counts one more in the row).
+// LeasedUntil is the end of the lease the claim took on the row, the same for the whole batch: the hand-back of a row
+// the run never tried (ReleaseEmails) names it.
 type OutboxEmail struct {
 	ID          int64
 	Template    string
 	To          string
+	CC          []string
 	Payload     []byte
 	Attempts    int
 	LeasedUntil time.Time
@@ -72,13 +75,23 @@ const maxAddress = 320
 // already there is ignored, so a replayed step never queues twice, and an empty one is an error. payload is
 // encoded as JSON; it holds what the template needs and never evidence content (no note, link or file).
 func (s *Store) enqueue(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) (skipped string, err error) {
-	_, skipped, err = s.enqueueRow(ctx, q, template, to, payload, dedupe)
+	_, skipped, err = s.enqueueRow(ctx, q, template, to, nil, payload, dedupe)
 	return skipped, err
 }
 
-// enqueueRow is enqueue that also says whether it wrote a row: not while email is off, not for an address it skips
-// (skipped says why), not for a dedupe key that is already there.
-func (s *Store) enqueueRow(ctx context.Context, q *store.Queries, template, to string, payload any, dedupe string) (queued bool, skipped string, err error) {
+// enqueueCC is enqueue for an email that is also copied (CC) to the addresses cc, which are stored with it, in q, and
+// sent with it (rw_email_outbox_cc). A copy is never a reason to skip the email: an empty address, one the outbox cannot
+// take (UsableAddress; the settings that give a copy are checked by the same rule at startup, so this does not happen
+// to a configured one), a repeat and the recipient's own address are left out, and with none left the email goes to its
+// recipient alone. A replay of the dedupe key adds no copy.
+func (s *Store) enqueueCC(ctx context.Context, q *store.Queries, template, to string, cc []string, payload any, dedupe string) (skipped string, err error) {
+	_, skipped, err = s.enqueueRow(ctx, q, template, to, cc, payload, dedupe)
+	return skipped, err
+}
+
+// enqueueRow is enqueue, with the copies cc (enqueueCC; nil for none), that also says whether it wrote a row: not
+// while email is off, not for an address it skips (skipped says why), not for a dedupe key that is already there.
+func (s *Store) enqueueRow(ctx context.Context, q *store.Queries, template, to string, cc []string, payload any, dedupe string) (queued bool, skipped string, err error) {
 	if dedupe == "" {
 		// The unique index on the key would queue the first such email and silently drop every later one. A bug
 		// in the caller, so it is refused even while email is off, where a test would otherwise never see it.
@@ -98,8 +111,42 @@ func (s *Store) enqueueRow(ctx context.Context, q *store.Queries, template, to s
 	if err != nil {
 		return false, "", fmt.Errorf("encode %s payload: %w", template, err)
 	}
-	rows, err := q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
-	return rows > 0, "", err
+	res, err := q.EnqueueEmail(ctx, store.EnqueueEmailParams{Template: template, ToEmail: to, PayloadJson: b, DedupeKey: dedupe})
+	if err != nil {
+		return false, "", err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil || rows == 0 {
+		return false, "", err
+	}
+	copies := copyAddresses(to, cc)
+	if len(copies) == 0 {
+		return true, "", nil
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return false, "", err
+	}
+	for _, c := range copies {
+		if err := q.InsertEmailCopy(ctx, store.InsertEmailCopyParams{OutboxID: id, CcEmail: c}); err != nil {
+			return false, "", err
+		}
+	}
+	return true, "", nil
+}
+
+// copyAddresses is cc as the outbox stores it: each address trimmed and lower-cased, and without an empty one, one
+// UsableAddress refuses, a repeat or to itself (to is already trimmed and lower-cased). nil when none is left.
+func copyAddresses(to string, cc []string) []string {
+	var out []string
+	for _, c := range cc {
+		c = strings.ToLower(strings.TrimSpace(c))
+		if c == "" || c == to || !UsableAddress(c) || slices.Contains(out, c) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // The problems an enqueue that skips an email reports.
@@ -143,7 +190,7 @@ func UsableAddress(addr string) bool {
 // was written: false while email is off, for an address that is skipped (logged here) and for a dedupe key that was
 // already there, so a caller that reports a queued email can tell the truth.
 func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any, dedupe string) (queued bool, err error) {
-	queued, skipped, err := s.enqueueRow(ctx, s.q, template, to, payload, dedupe)
+	queued, skipped, err := s.enqueueRow(ctx, s.q, template, to, nil, payload, dedupe)
 	if err != nil {
 		return false, err
 	}
@@ -152,7 +199,7 @@ func (s *Store) QueueEmail(ctx context.Context, template, to string, payload any
 }
 
 // ClaimDueEmails takes up to 20 due rows created within OutboxMaxAge (an older one is stale and never sent), the
-// one due longest ago first, with FOR UPDATE SKIP LOCKED, and leases
+// one due longest ago first, with FOR UPDATE SKIP LOCKED, reads their copies (CC), and leases
 // them for OutboxLease in the same transaction, so sending happens outside it. The lease counts one attempt and
 // moves next_attempt_at, so a replica that dies mid-send leaves a row that comes due again; a run that stops
 // before it has tried a row gives that attempt back (ReleaseEmails). What keeps two replicas from sending the
@@ -173,7 +220,17 @@ func (s *Store) ClaimDueEmails(ctx context.Context) ([]OutboxEmail, error) {
 		ids := make([]int64, 0, len(rows))
 		for _, r := range rows {
 			ids = append(ids, r.ID)
-			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, Payload: r.PayloadJson,
+		}
+		copies, err := q.ListEmailCopies(ctx, ids)
+		if err != nil {
+			return err
+		}
+		cc := make(map[int64][]string)
+		for _, c := range copies {
+			cc[c.OutboxID] = append(cc[c.OutboxID], c.CcEmail)
+		}
+		for _, r := range rows {
+			out = append(out, OutboxEmail{ID: r.ID, Template: r.Template, To: r.ToEmail, CC: cc[r.ID], Payload: r.PayloadJson,
 				Attempts: int(r.Attempts), LeasedUntil: leasedUntil})
 		}
 		return q.LeaseEmails(ctx, store.LeaseEmailsParams{NextAttemptAt: leasedUntil, Ids: ids})

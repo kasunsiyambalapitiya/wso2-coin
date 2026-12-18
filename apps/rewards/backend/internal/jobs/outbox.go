@@ -152,7 +152,7 @@ func (o *Outbox) Run(ctx context.Context) (err error) {
 			}
 			continue
 		}
-		if err := o.sender.SendEmail(ctx, []string{e.To}, nil, nil, replyTo, r.Subject, r.HTML, nil); err != nil {
+		if err := o.sender.SendEmail(ctx, []string{e.To}, e.CC, nil, replyTo, r.Subject, r.HTML, nil); err != nil {
 			if ctx.Err() != nil {
 				// Cut off by the shutdown, not refused by the service: not a try. This row goes back with the
 				// rest.
