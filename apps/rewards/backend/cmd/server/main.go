@@ -70,6 +70,7 @@ func run() error {
 	logSecuritySettings(cfg)
 	warnDecodeOnly(cfg)
 	warnMissingRecipients(cfg)
+	warnNoProductionHosts(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
