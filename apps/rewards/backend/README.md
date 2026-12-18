@@ -227,7 +227,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `DB_USER` | With `DB_*` | none | MySQL user (DML only in Choreo) |
 | `DB_PASSWORD` | With `DB_*` | none | MySQL password (a Choreo secret) |
 | `DB_NAME` | With `DB_*` | none | Database name |
-| `DB_TLS` | No | `true` | TLS to MySQL; `false` for a local database. `false` also clears a `tls=` in `DATABASE_URL`, and startup warns then |
+| `DB_TLS` | No | `true` | TLS to MySQL. `false` is only for a database on this machine (`localhost`, a loopback address or a Unix socket): for any other host it stops startup in every environment, `local` included, naming `DB_TLS` and the host. `false` also clears a `tls=` in `DATABASE_URL`, and startup warns then |
 | `DB_CA_CERT` | No | none | PEM of a private CA for the MySQL server; `\n` is allowed in a one-line value |
 | `DB_MAX_OPEN_CONNS` | No | `10` | Pool size; idle is half. The job locks use a small pool of their own |
 | `OAUTH2_CLIENT_ID` | Yes | none | Rewards' own client-credentials app |
@@ -275,6 +275,9 @@ otherwise pay real coins and email real employees). Each problem is named with t
 | `dev`, `stage` | Refused: unchecked tokens are for local runs only | Required when `EMAIL_BASE_URL` is set; the error says to set it or to unset `EMAIL_BASE_URL` | Optional; unset warns when email is on | Checked when set; unset warns |
 | `production` | Refused, as in `dev` and `stage` | Refused: it would send every employee's email to the debug addresses | Required when `EMAIL_BASE_URL` is set: without it no email reaches People Operations and emails name no contact | Ignored |
 
+One rule holds in every environment, `local` included: `DB_TLS=false` stops startup unless the database is on this
+machine (`localhost`, a loopback address or a Unix socket), so a database elsewhere is always reached over TLS.
+
 Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
 what you expect shows at once: the environment (`REWARDS_ENVIRONMENT`), whether the production-host check is on and
 how many hosts it checks (not the hosts), the listener, the token validator, issuer, audiences and JWKS host, the
@@ -283,7 +286,7 @@ client id and the hosts of the token endpoint (HR's too when it differs), the up
 last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
 how many debug recipients get every email (0 = none, real recipients), and the claim window. It
 holds no secret, no person's address and no whole wallet address. A `DB_TLS=false` that clears a `tls=` asked for
-in `DATABASE_URL` is a WARN.
+in `DATABASE_URL` is a WARN (a database on this machine; for any other, `DB_TLS=false` stops startup).
 
 ## Authentication
 

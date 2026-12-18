@@ -295,7 +295,9 @@ user assertion in the request context so slog and the clients never import Gin.
   (`AUTH_TOKEN_VALIDATOR_ENABLED=false`) refused outside local, the debug list required with
   email in dev and stage and refused in production, `REWARDS_PEOPLE_OPS_EMAIL` required with email in production, and outside production no upstream and no database on a host of
   `REWARDS_PRODUCTION_HOSTS`. A new upstream goes in `upstreamURLs`, which that check and the decode-only loopback rule
-  both read; the database is checked apart (`dbSettings.Host`), and only by the production-host check.
+  both read; the database is checked apart (`dbSettings.Host`), by the production-host check and, in every
+  environment, local included, by `databaseDSN`, which refuses `DB_TLS=false` unless the database is on this machine
+  (`dbSettings.Loopback`: localhost, a loopback address or a Unix socket).
 
 ## How to add an endpoint
 
