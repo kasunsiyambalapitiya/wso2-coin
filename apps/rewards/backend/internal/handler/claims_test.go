@@ -700,7 +700,7 @@ func TestGetEvidenceDeletedAtRetention(t *testing.T) {
 	c.Evidence = nil
 	c.EvidenceDeletedAt = &deleted
 	c.History = append(c.History,
-		repository.Event{Type: repository.EventApproved, ActorEmail: "lead@wso2.com", ActorName: "Nimal Perera", At: decided},
+		repository.Event{Type: repository.EventApproved, ActorEmail: "lead@example.com", ActorName: "Nimal Perera", At: decided},
 		repository.Event{Type: repository.EventEvidenceDeleted, At: deleted})
 	signer := &fakeSigner{}
 	rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: c}, signer), "RW-0012")
