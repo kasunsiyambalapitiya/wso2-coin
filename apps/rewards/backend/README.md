@@ -54,7 +54,8 @@ curl http://localhost:8080/health/dependencies
 `.env.example` already points the server at the fakes, so no further setup is needed:
 `TRANSACTION_SERVICE_BASE_URL=http://127.0.0.1:8081`, `HR_ENTITY_BASE_URL=http://127.0.0.1:8081/graphql`,
 `OAUTH2_TOKEN_URL=http://127.0.0.1:8081/token` (any client id and secret are accepted),
-`AUTH_TOKEN_VALIDATOR_ENABLED=false`, `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass) and `REWARDS_TREASURY_WALLET_ADDRESS`, the fakes' treasury wallet (see "The local fakes").
+`AUTH_TOKEN_VALIDATOR_ENABLED=false`, `REWARDS_ENVIRONMENT=local` (no email rule; see "Configuration reference"), `REWARDS_LAUNCH_DATE=2026-01-01` (a past date, so today's claims pass) and `REWARDS_TREASURY_WALLET_ADDRESS`, the fakes' treasury wallet (see "The local fakes").
+With `REWARDS_PRODUCTION_HOSTS` unset, startup logs one WARN that the upstreams and the database cannot be checked against production's; locally that is expected.
 Without the fakes running, `/users/me` reports `hrAvailable: false`, `/wallets` answers 503, and `GET /employees` and an approval answer 503 `hr_unavailable` (an approval reads the employee's HR status first, so without HR nothing is stored).
 A local database migrated before `rw_install` was added to `0001` has no install id, so the server refuses to start
 ("rw_install has no row") and `make migrate` does not run `0001` again: drop and recreate the database, then
@@ -96,7 +97,7 @@ curl -H "x-jwt-assertion: $JWT" http://localhost:8080/wallets
 curl -H "x-jwt-assertion: $JWT" http://localhost:8080/catalog
 ```
 
-Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` unless every upstream and the evidence storage are loopback, and
+Startup refuses `AUTH_TOKEN_VALIDATOR_ENABLED=false` outside `REWARDS_ENVIRONMENT=local`, and unless every upstream and the evidence storage are loopback, and
 the server then listens on `127.0.0.1` only and answers 403 to a request whose `Host` is not `localhost`, `127.0.0.1`
 or `[::1]` (a web page that rebinds its own name to 127.0.0.1 cannot reach it), so a hand-made token works only from
 your machine. The database may be
@@ -202,6 +203,8 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 
 | Var | Required | Default | Description |
 |---|---|---|---|
+| `REWARDS_ENVIRONMENT` | Yes | none | The deployment this is: `local`, `dev`, `stage` or `production`, in lower case. Anything else stops startup, naming the values allowed. It decides what startup enforces (see "What each environment enforces" below) and is the first field of `security_settings` |
+| `REWARDS_PRODUCTION_HOSTS` | No (warns) | none | Outside production: the host names of production's upstreams and database, comma separated, with no scheme, port or path (an IP address is allowed, IPv6 without brackets), for example `transactions.prod.example,hr.prod.example,db.prod.example`. Startup stops when the host of `TRANSACTION_SERVICE_BASE_URL`, `HR_ENTITY_BASE_URL`, `OAUTH2_TOKEN_URL`, `HR_ENTITY_TOKEN_URL`, `EMAIL_BASE_URL`, `EVIDENCE_ACCOUNT_URL` or the database (`DB_HOST`, or the address in `DATABASE_URL`; a Unix socket has none) is one of them (case-insensitive, exact: a subdomain is not a match), naming the variable but not the URL or the DSN. `AUTH_JWKS_ENDPOINT` and `REWARDS_WEB_URL` are not checked: production and Stage may share the identity provider's host. A malformed item, or a value with no host in it (`,`), stops startup. Unset outside production: one startup WARN that the upstreams and the database cannot be checked. Ignored in production. `security_settings` logs whether the check is on and how many hosts it has, not the hosts. The database stays out of the `AUTH_TOKEN_VALIDATOR_ENABLED=false` loopback rule: a local run may use a Stage database |
 | `PORT` | No | `8080` | Listen port |
 | `REST_READ_TIMEOUT` | No | `60s` | HTTP server read timeout |
 | `REST_WRITE_TIMEOUT` | No | `60s` | HTTP server write timeout |
@@ -211,12 +214,12 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `AUTH_JWKS_ENDPOINT` | Yes | none | JWKS URL the token signature is checked against (`https`) |
 | `AUTH_ISSUER` | Yes | none | Expected token issuer |
 | `AUTH_AUDIENCE` | Yes | none | Expected audience; a comma list |
-| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Startup refuses it unless every upstream and the evidence storage are loopback; the server then listens on `127.0.0.1` only. A remote database is allowed, with a warning |
+| `AUTH_TOKEN_VALIDATOR_ENABLED` | No | `true` | `false` = decode only, no signature check. Allowed only with `REWARDS_ENVIRONMENT=local`: `dev`, `stage` and `production` refuse it at startup. Startup also refuses it unless every upstream and the evidence storage are loopback; the server then listens on `127.0.0.1` only. A remote database is allowed, with a warning |
 | `AUTH_ALLOWED_EMAIL_DOMAINS` | No | `wso2.com` | Comma list; other domains get 403 `not_wso2` |
 | `AUTH_PEOPLE_OPS_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller People Operations (`people_ops`). Exact match, nothing cached. Unset: nobody holds the role |
 | `AUTH_CATALOG_MANAGER_GROUPS` | No (warns) | none | Comma list of token `groups` values that make a caller a Catalog Manager (`catalog_manager`). Unset: nobody holds the role |
 | `REWARDS_HOUSE_APPROVER_GROUPS` | No (warns) | none | `houseId:group` pairs, comma separated, for example `3:house-phoenix-organizers,4:house-griffin-organizers`. A House id may repeat to give it several groups. A member of a House's group is a House organizer (`house_organizer`) for it. The id is a whole number of at least 1; anything else stops startup. Unset: no House has a group |
-| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown |
+| `REWARDS_PEOPLE_OPS_EMAIL` | No (warns) | none | People Operations' mailing list: it gets the emails for the claims People Operations decides and the daily digest of payments that keep failing, and is the Reply-To and the "Something wrong?" contact of every email. One plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, lower-cased; anything else stops startup. Unset: those emails are not sent (the digest included) and no contact is shown; startup warns, and with `REWARDS_ENVIRONMENT=production` and `EMAIL_BASE_URL` set it stops |
 | `REWARDS_HOUSE_APPROVER_EMAILS` | No (warns) | none | `houseId:address` pairs, comma separated, one address per House, for example `3:house-phoenix@wso2.com`. A claim of a House emails its House's address; a House that has an approver group (`REWARDS_HOUSE_APPROVER_GROUPS`) and no address emails the People Operations address instead (startup warns). An address is one plain ASCII address (no list, bracket, quote or colon characters), at most 320 characters, and is lower-cased. A House named twice, or an entry without a House id of 1 or more and such an address, stops startup. An address for a House that has no approver group is never used (People Operations decides that House's claims); startup warns, naming the House |
 | `DATABASE_URL` | One of the two | none | go-sql-driver DSN for MySQL. Wins over the `DB_*` set |
 | `DB_HOST` | With `DB_*` | none | MySQL host name or IP address (an IPv6 address bracketed or not); a port goes in `DB_PORT`, and one in `DB_HOST` stops startup |
@@ -254,7 +257,7 @@ when it is unset or empty. A malformed value stops startup too, and every proble
 | `EMAIL_BASE_URL` | No | none | The infra email-service (`https`, or loopback `http`). Unset = email is off: nothing is queued and the outbox job does not run, so an event while it is off never gets an email (no backlog is built to go out when it is switched on); emails queued while it was on stay PENDING and go out when it is on again, unless they are 30 days old by then: the sender never sends an email queued more than 30 days ago, and the retention job deletes every row 30 days after it was queued, sent or not. Startup logs that once. It uses the shared OAuth2 app |
 | `EMAIL_SCOPES` | No | none | Scopes asked for the email service; a comma list |
 | `EMAIL_FROM_ADDRESS` | With `EMAIL_BASE_URL` | none | The fixed From address of every email. One plain ASCII address (the rule of the recipient settings: no list, bracket, quote or colon characters); anything else stops startup, naming the variable but not the address. It is sent as written |
-| `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). A value with no address in it (`,`) also stops startup, since it would turn the redirect off. `security_settings` logs how many there are. When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Set it in every non-production environment |
+| `EMAIL_DEBUG_RECIPIENTS` | No | none | A comma list of plain addresses, the same rule as the other recipient settings (anything else stops startup, naming the variable but not the address). A value with no address in it (`,`) also stops startup, since it would turn the redirect off. `security_settings` logs how many there are. When set, every email goes only to these addresses, marked "[Test copy]" and with the intended recipients in a notice. Required with `EMAIL_BASE_URL` when `REWARDS_ENVIRONMENT` is `dev` or `stage`, and refused (set or not with email) in `production`; startup stops otherwise. Blank counts as unset |
 | `REWARDS_WEB_URL` | With `EMAIL_BASE_URL` | none | One WSO2's address, the base of the links in emails (`https`; loopback `http` is allowed). A link is this value plus a path, so it takes no query or fragment. A value that is not a secure URL, or that carries a query or a fragment, stops startup |
 
 Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is allowed). With
@@ -262,9 +265,20 @@ Every base URL, `REWARDS_WEB_URL` included, must be `https` (loopback `http` is 
 loopback, and the server listens on `127.0.0.1` only. Startup never calls
 Azure or the email service: an outage or a missing role cannot stop the service from starting.
 
+**What each environment enforces.** Nothing else ties a component to its environment, so `REWARDS_ENVIRONMENT` lets
+startup refuse a setting that is wrong for the environment it names (a Stage component given production values would
+otherwise pay real coins and email real employees). Each problem is named with the other config errors.
+
+| `REWARDS_ENVIRONMENT` | `AUTH_TOKEN_VALIDATOR_ENABLED=false` | `EMAIL_DEBUG_RECIPIENTS` | `REWARDS_PEOPLE_OPS_EMAIL` | `REWARDS_PRODUCTION_HOSTS` |
+|---|---|---|---|---|
+| `local` | Allowed, with the loopback rule above | No rule: a local run talks to the fakes (`make fakes`), which send nothing | Optional; unset warns when email is on | Checked when set; unset warns |
+| `dev`, `stage` | Refused: unchecked tokens are for local runs only | Required when `EMAIL_BASE_URL` is set; the error says to set it or to unset `EMAIL_BASE_URL` | Optional; unset warns when email is on | Checked when set; unset warns |
+| `production` | Refused, as in `dev` and `stage` | Refused: it would send every employee's email to the debug addresses | Required when `EMAIL_BASE_URL` is set: without it no email reaches People Operations and emails name no contact | Ignored |
+
 Startup logs one `security_settings` INFO line with what the environment runs with, so a value that differs from
-what you expect shows at once: the listener, the token validator, issuer, audiences and JWKS host, the allowed
-domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
+what you expect shows at once: the environment (`REWARDS_ENVIRONMENT`), whether the production-host check is on and
+how many hosts it checks (not the hosts), the listener, the token validator, issuer, audiences and JWKS host, the
+allowed domains and the approver group names, the database host, name and TLS mode (`off`, `on` or `custom-ca`), the OAuth2
 client id and the hosts of the token endpoint (HR's too when it differs), the upstreams and `REWARDS_WEB_URL`, the
 last four characters of the treasury wallet, whether jobs, email and evidence storage are on, the evidence container,
 how many debug recipients get every email (0 = none, real recipients), and the claim window. It
@@ -794,7 +808,8 @@ the retention deletes a `FAILED` row 30 days after it was created, and it is gon
 copy never reaches the real People Operations list), the "Something wrong? Contact" line of the body names the same
 addresses instead of the People Operations address, and a notice at the top of the body names the people it was
 meant for and the Reply-To it had (as text, not a link). Production emails are not changed. Set it in every
-environment but production, so real claims can be tried without writing to real people.
+environment but production, so real claims can be tried without writing to real people: startup enforces both
+halves (`REWARDS_ENVIRONMENT` `dev` or `stage` with email on needs it, `production` refuses it).
 
 **Locally.** Run `make fakes` and set `EMAIL_BASE_URL=http://127.0.0.1:8081`, `EMAIL_FROM_ADDRESS` and
 `REWARDS_WEB_URL` in `.env`. The fake sends nothing: `GET http://127.0.0.1:8081/sent` returns the last 50 emails it
@@ -937,6 +952,12 @@ Choreo Service `rewards-api`, Go buildpack, port 8080, `schemaFilePath: openapi.
 first deploy, and again for each environment:
 
 - **Build variable `GOOGLE_BUILDABLE=./cmd/server`.** Without it the buildpack builds `.`, which has no Go files.
+- **Environment marker (each environment).** Set `REWARDS_ENVIRONMENT` to the environment's name (`dev`, `stage` or
+  `production`); the service refuses to start without it. Outside production, set `REWARDS_PRODUCTION_HOSTS` to the
+  host names of production's upstreams (transaction-service, HR Entity, the token endpoints, the email service and
+  the evidence storage account) and of production's database, so a production URL or database given to this
+  environment stops startup; check that the `security_settings` line shows `productionHostCheck=true` and the
+  expected `productionHostCount`. In production with email on, set `REWARDS_PEOPLE_OPS_EMAIL`, or startup stops.
 - **Endpoint security on.** The gateway sets `x-jwt-assertion` only for a secured endpoint; without it every call is 401.
 - **transaction-service audience (each environment, and whenever transaction-service's settings change).** It reads
   `JWT_AUDIENCE` (and `USER_JWT_AUDIENCE`, which defaults to it) and checks it only when set. Confirm it is unset, or
@@ -995,8 +1016,9 @@ first deploy, and again for each environment:
   `rw_email_outbox`, `DELETE` included (`email_outbox_retention` deletes settled rows after 30 days), and `UPDATE` if ops will re-queue failed emails by hand. Set `EMAIL_BASE_URL`,
   `EMAIL_FROM_ADDRESS` (the email service accepts one pre-approved sender), `REWARDS_WEB_URL`,
   `REWARDS_PEOPLE_OPS_EMAIL` and `REWARDS_HOUSE_APPROVER_EMAILS`; the shared OAuth2 app must be allowed to call the
-  email service (`EMAIL_SCOPES` if it needs one). Set `EMAIL_DEBUG_RECIPIENTS` in every environment but production.
-  Without `EMAIL_BASE_URL` the service runs with email off (see Emails).
+  email service (`EMAIL_SCOPES` if it needs one). Set `EMAIL_DEBUG_RECIPIENTS` in every environment but production:
+  with `REWARDS_ENVIRONMENT` `dev` or `stage` the service refuses to start with email on and no debug list, and with
+  `production` it refuses to start with one. Without `EMAIL_BASE_URL` the service runs with email off (see Emails).
 - **Payout (once per environment).** Run `make migrate` before the deploy: `0004` creates `rw_payments`. The service's
   database user needs `SELECT`, `INSERT` and `UPDATE` on `rw_payments` (an approval inserts the payment and the payout
   updates it; nothing deletes one), or an approval is a 500 and a payment is never recorded as paid. The payments page,
