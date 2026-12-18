@@ -491,8 +491,8 @@ func loadConfig(get func(string) string) (*Config, error) {
 	c.EmailDebug = e.addressList("EMAIL_DEBUG_RECIPIENTS", e.str("EMAIL_DEBUG_RECIPIENTS"))
 
 	// Decode-only tokens are for local runs: the server listens on 127.0.0.1 only, and every upstream and the
-	// evidence storage must be loopback. The database may be elsewhere (a run that debugs against Stage data):
-	// startup warns then (warnDecodeOnly).
+	// evidence storage must be loopback. The database may be elsewhere (a run that debugs against Stage data), over
+	// TLS as any remote database is (databaseDSN): startup warns then (warnDecodeOnly).
 	if !c.Auth.ValidatorEnabled {
 		c.ListenHost = "127.0.0.1"
 		upstreams := upstreamURLs(c)
@@ -679,7 +679,7 @@ func warnMissingRecipients(cfg *Config) {
 // dbSettings is what the startup log says about the database: its host and name, whether that is this machine, the TLS
 // mode ("off", "on", or "custom-ca" with DB_CA_CERT), and whether DB_TLS=false cleared a tls= that DATABASE_URL
 // asked for. Setting is the variable the host came from, DATABASE_URL or DB_HOST, which the production-host check
-// names (environmentRules). None of it is secret.
+// (environmentRules) and the DB_TLS=false rule (databaseDSN) name. None of it is secret.
 type dbSettings struct {
 	Host          string
 	Setting       string
@@ -691,6 +691,10 @@ type dbSettings struct {
 
 // databaseDSN builds the go-sql-driver DSN from DATABASE_URL, or from the
 // DB_* variables, and forces the session settings the service relies on.
+// DB_TLS=false is allowed only for a database on this machine (localhost, a
+// loopback address or a Unix socket), in every environment, local included:
+// for any other host it is an error that names the variable and the host,
+// never the DSN, which holds the password.
 func databaseDSN(e *envReader) (string, dbSettings) {
 	var mc *mysql.Config
 	setting := "DB_HOST"
@@ -735,12 +739,18 @@ func databaseDSN(e *envReader) (string, dbSettings) {
 	} else {
 		db.TLSOverridden = mc.TLSConfig != "" && mc.TLSConfig != "false"
 		mc.TLSConfig = ""
+		// A host of "" with no socket is a DB_HOST that is missing or malformed, which has its own error.
+		if !db.Loopback && db.Host != "" {
+			e.errs = append(e.errs, fmt.Errorf("DB_TLS=false is allowed only for a database on this machine (localhost, a loopback address or a Unix socket); "+
+				"the host of %s is %s: unset DB_TLS to connect over TLS", setting, db.Host))
+		}
 	}
 	return mc.FormatDSN(), db
 }
 
 // dbHostSetting is DB_HOST without one pair of surrounding brackets, so ::1 and [::1] are the same host. A value that
-// still holds a colon and is not an IP address carries a port, which belongs in DB_PORT: it stops startup.
+// still holds a colon and is not an IP address carries a port, which belongs in DB_PORT: it stops startup, and the
+// host is returned empty, as a missing one is, so the checks that read the host do not report it again.
 func (e *envReader) dbHostSetting() string {
 	h := e.must("DB_HOST")
 	if len(h) > 1 && h[0] == '[' && h[len(h)-1] == ']' {
@@ -748,6 +758,7 @@ func (e *envReader) dbHostSetting() string {
 	}
 	if _, err := netip.ParseAddr(h); err != nil && strings.Contains(h, ":") {
 		e.errs = append(e.errs, fmt.Errorf("DB_HOST must be a host name or IP address, without a port (set DB_PORT)"))
+		return ""
 	}
 	return h
 }

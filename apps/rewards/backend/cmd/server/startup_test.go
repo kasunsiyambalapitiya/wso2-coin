@@ -95,27 +95,33 @@ func TestLogSecuritySettings(t *testing.T) {
 	}
 }
 
-// DB_TLS=false that clears a tls= of DATABASE_URL is a warning; DB_TLS=false with no tls= asked for is not.
+// DB_TLS=false that clears a tls= of DATABASE_URL is a warning; DB_TLS=false with no tls= asked for is not. Both are
+// for a database on this machine: elsewhere loadConfig refuses DB_TLS=false (TestConfigDBTLSOffNeedsALocalDatabase).
 func TestLogSecuritySettingsWarnsOnTLSOverride(t *testing.T) {
-	for dsn, wantWarn := range map[string]bool{
-		"app:pw@tcp(db.example:3306)/rewards?tls=true":        true,
-		"app:pw@tcp(db.example:3306)/rewards?tls=skip-verify": true,
-		"app:pw@tcp(db.example:3306)/rewards":                 false,
-		"app:pw@tcp(db.example:3306)/rewards?tls=false":       false,
+	for _, tc := range []struct {
+		dsn      string
+		wantWarn bool
+		host     string
+	}{
+		{"app:pw@tcp(127.0.0.1:3306)/rewards?tls=true", true, "127.0.0.1"},
+		{"app:pw@tcp(localhost:3306)/rewards?tls=skip-verify", true, "localhost"},
+		{"app:pw@unix(/var/run/mysqld/mysqld.sock)/rewards?tls=true", true, ""},
+		{"app:pw@tcp(127.0.0.1:3306)/rewards", false, "127.0.0.1"},
+		{"app:pw@tcp(127.0.0.1:3306)/rewards?tls=false", false, "127.0.0.1"},
 	} {
 		env := baseEnv()
 		delete(env, "DB_HOST")
-		env["DATABASE_URL"], env["DB_TLS"] = dsn, "false"
+		env["DATABASE_URL"], env["DB_TLS"] = tc.dsn, "false"
 		cfg, err := loadConfig(envFunc(env))
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s: %v", tc.dsn, err)
 		}
 		logs := captureJSON(t)
 		logSecuritySettings(cfg)
 		got := logs()
-		warned := len(got) == 2 && got[1]["level"] == "WARN" && strings.Contains(got[1]["msg"].(string), "DB_TLS=false") && got[1]["dbHost"] == "db.example"
-		if warned != wantWarn || cfg.DB.TLS != "off" {
-			t.Errorf("%s: log %v, TLS %q; want a warning: %v, TLS off", dsn, got, cfg.DB.TLS, wantWarn)
+		warned := len(got) == 2 && got[1]["level"] == "WARN" && strings.Contains(got[1]["msg"].(string), "DB_TLS=false") && got[1]["dbHost"] == tc.host
+		if warned != tc.wantWarn || cfg.DB.TLS != "off" {
+			t.Errorf("%s: log %v, TLS %q; want a warning: %v, TLS off", tc.dsn, got, cfg.DB.TLS, tc.wantWarn)
 		}
 	}
 }

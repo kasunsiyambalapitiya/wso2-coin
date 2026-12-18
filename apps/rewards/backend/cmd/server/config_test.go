@@ -801,6 +801,82 @@ func TestDatabaseURLWins(t *testing.T) {
 	}
 }
 
+// DB_TLS=false is for a database on this machine only (localhost, a loopback address or a Unix socket). For any other
+// host it stops startup in every environment, local included, with one error that names DB_TLS, the variable the host
+// came from and the host, and never the user, the password or the DSN. A missing or malformed DB_HOST is reported
+// once, by its own error.
+func TestConfigDBTLSOffNeedsALocalDatabase(t *testing.T) {
+	type dbCase struct {
+		name    string
+		set     map[string]string // DATABASE_URL set means DB_HOST is removed
+		setting string            // "" = loads
+		host    string
+	}
+	cases := []dbCase{
+		{"DB_HOST remote", map[string]string{"DB_HOST": "db.example"}, "DB_HOST", "db.example"},
+		{"DB_HOST remote, DB_TLS=0", map[string]string{"DB_HOST": "db.example", "DB_TLS": "0"}, "DB_HOST", "db.example"},
+		{"DB_HOST remote, DB_TLS=no", map[string]string{"DB_HOST": "db.example", "DB_TLS": "no"}, "DB_HOST", "db.example"},
+		{"DB_HOST a remote address", map[string]string{"DB_HOST": "10.1.2.3"}, "DB_HOST", "10.1.2.3"},
+		{"DB_HOST a remote IPv6 address", map[string]string{"DB_HOST": "[fd00::5]"}, "DB_HOST", "fd00::5"},
+		{"DATABASE_URL remote", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(db.stage.example:3306)/hris_rewards"}, "DATABASE_URL", "db.stage.example"},
+		{"DATABASE_URL remote, tls= asked for", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(db.stage.example:3306)/hris_rewards?tls=true"}, "DATABASE_URL", "db.stage.example"},
+		{"DB_HOST 127.0.0.1", map[string]string{"DB_HOST": "127.0.0.1"}, "", ""},
+		{"DB_HOST 127.0.0.2", map[string]string{"DB_HOST": "127.0.0.2"}, "", ""},
+		{"DB_HOST localhost", map[string]string{"DB_HOST": "LocalHost"}, "", ""},
+		{"DB_HOST ::1", map[string]string{"DB_HOST": "::1"}, "", ""},
+		{"DB_HOST [::1]", map[string]string{"DB_HOST": "[::1]"}, "", ""},
+		{"DATABASE_URL on this machine", map[string]string{"DATABASE_URL": "app:s3cret-pw@tcp(127.0.0.1:3306)/hris_rewards?tls=true"}, "", ""},
+		{"DATABASE_URL a Unix socket", map[string]string{"DATABASE_URL": "app:s3cret-pw@unix(/var/run/mysqld/mysqld.sock)/hris_rewards"}, "", ""},
+		{"DB_HOST remote, TLS on", map[string]string{"DB_HOST": "db.example", "DB_TLS": "true"}, "", ""},
+	}
+	for _, environment := range environments {
+		for _, tc := range cases {
+			env := baseEnv()
+			env["REWARDS_ENVIRONMENT"] = environment
+			env["DB_TLS"] = "false"
+			if _, ok := tc.set["DATABASE_URL"]; ok {
+				delete(env, "DB_HOST")
+			}
+			for k, v := range tc.set {
+				env[k] = v
+			}
+			cfg, err := loadConfig(envFunc(env))
+			if tc.setting == "" {
+				if err != nil {
+					t.Errorf("%s, %s: %v, want it to load", environment, tc.name, err)
+				} else if tc.set["DB_TLS"] != "true" && (cfg.DB.TLS != "off" || strings.Contains(cfg.DatabaseDSN, "tls=")) {
+					t.Errorf("%s, %s: TLS %q, DSN %s; want TLS off", environment, tc.name, cfg.DB.TLS, cfg.DatabaseDSN)
+				}
+				continue
+			}
+			if err == nil {
+				t.Errorf("%s, %s: loaded, want DB_TLS=false refused", environment, tc.name)
+				continue
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "DB_TLS=false") || !strings.Contains(msg, tc.setting) || !strings.Contains(msg, tc.host) ||
+				strings.Count(msg, "\n") != 0 {
+				t.Errorf("%s, %s: err = %v, want one error naming DB_TLS=false, %s and %s", environment, tc.name, err, tc.setting, tc.host)
+			}
+			for _, leak := range []string{"s3cret", "app:", "@tcp", "hris_rewards", "pw"} {
+				if strings.Contains(msg, leak) {
+					t.Errorf("%s, %s: the error prints %q: %v", environment, tc.name, leak, err)
+				}
+			}
+		}
+	}
+
+	// A DB_HOST that is missing, or that carries a port, is named by its own error and not also by this one.
+	for _, host := range []string{"", "db.example:3306", "127.0.0.1:3306"} {
+		env := baseEnv()
+		env["DB_HOST"], env["DB_TLS"] = host, "false"
+		_, err := loadConfig(envFunc(env))
+		if err == nil || !strings.Contains(err.Error(), "DB_HOST") || strings.Contains(err.Error(), "DB_TLS") {
+			t.Errorf("DB_HOST %q: err = %v, want only the DB_HOST error", host, err)
+		}
+	}
+}
+
 func TestSplitComma(t *testing.T) {
 	if got := strings.Join(splitComma(" a, ,b ,, c"), "|"); got != "a|b|c" {
 		t.Fatalf("splitComma = %q", got)
