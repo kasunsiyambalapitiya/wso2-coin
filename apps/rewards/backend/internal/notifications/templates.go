@@ -358,8 +358,8 @@ func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
 
 // RenderCatalogChangedEmail tells People Operations that an activity was created, with its coins, yearly limit,
 // hackathon switch and approver, or that one or more of those changed, each as before and after (a field that did not change is left
-// out). It has no button: the catalog's page and its history need the Catalog Manager permission, so a link would
-// only lead People Operations to a refusal. The last line says where the change is recorded instead.
+// out). It has no button; the last line says the change is recorded in the catalog history, which People Operations
+// may read.
 func RenderCatalogChangedEmail(d CatalogChangedEmail, c Common) Rendered {
 	action, heading := "changed", "Activity changed"
 	if d.created() {

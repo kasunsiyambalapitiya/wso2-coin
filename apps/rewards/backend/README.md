@@ -751,8 +751,8 @@ leaves its claims in the queues and decidable.
 `action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
 a retired item, a `PUT` of the values the item has) log none.
 
-**People Operations is told.** Only Catalog Managers can read the history, so a manager could raise an activity's
-coins and a friend's claim would be paid within a minute with nobody else seeing it. A security review asked for an
+**People Operations is told.** A manager could raise an activity's coins and a friend's claim would be paid within a
+minute, before anyone read the history. A security review asked for an
 independent check, and the application owner chose an email to People Operations: a new activity, and an edit that
 changes an activity's coins, yearly limit, hackathon switch or approver, queue one `catalog_changed` email to
 `REWARDS_PEOPLE_OPS_EMAIL` (see Emails) in the write's own transaction, so it exists exactly when the write committed
@@ -760,9 +760,9 @@ and a refused write (a version conflict, a retired parent) leaves none. The hack
 the activity under the once-per-hackathon rule, which changes what can be claimed as a yearly limit does. An edit of
 the name, hint or limit wording alone, a `PUT` that changes nothing, a move, a retire, a restore, a delete and every
 write to a category or a sub-category send none. The email names the activity, its category and sub-category, each of
-the four terms (its value for a create, before and after for each one an edit changed), who made the write and when; it has no button, since the catalog's pages need
-the Catalog Manager permission, and says the change is in the catalog history. It is not a review step: the write
-stands whatever People Operations does, and nobody gets new read access.
+the four terms (its value for a create, before and after for each one an edit changed), who made the write and when; it has no button, and says the change is in the catalog history, which People
+Operations may read (`read_catalog_audit`, see Roles). It is not a review step: the write stands whatever People
+Operations does.
 
 ## Emails
 

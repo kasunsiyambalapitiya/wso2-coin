@@ -313,8 +313,7 @@ user assertion in the request context so slog and the clients never import Gin.
   redirect drops them and names them in its notice. A new template is a file in `internal/notifications/templates`, a name in
   `loadTemplates`, a payload type, a case in `notifications.Render` and a row in the tests' `allTemplates`. The
   repository's own recipient, People Operations' list for `catalog_changed`, is `Store.SetPeopleOpsEmail`, set by
-  `newEmail`; an email with no `page.link` has no button (`catalog_changed`: the catalog's pages need the Catalog
-  Manager permission).
+  `newEmail`; an email with no `page.link` has no button (`catalog_changed`, which points to the catalog history in words).
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`
