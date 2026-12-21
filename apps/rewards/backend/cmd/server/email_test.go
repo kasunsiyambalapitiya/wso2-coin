@@ -31,10 +31,14 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/handler"
 )
 
-// switchStub records whether email queueing was turned on.
-type switchStub struct{ on bool }
+// switchStub records whether email queueing was turned on, and the People Operations address it was given.
+type switchStub struct {
+	on        bool
+	peopleOps string
+}
 
-func (s *switchStub) EnableEmail() { s.on = true }
+func (s *switchStub) EnableEmail()                  { s.on = true }
+func (s *switchStub) SetPeopleOpsEmail(addr string) { s.peopleOps = addr }
 
 // Without EMAIL_BASE_URL nothing is queued (the repository's switch stays off), there is no sender for the
 // outbox job, the health probe says not_configured, and startup says so once.
@@ -45,9 +49,9 @@ func TestNewEmailOff(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	queue := &switchStub{}
-	sender, probe := newEmail(&Config{}, queue)
-	if sender != nil || queue.on {
-		t.Fatalf("sender = %v, queueing on = %v; want neither", sender, queue.on)
+	sender, probe := newEmail(&Config{PeopleOpsEmail: "people-ops@example.com"}, queue)
+	if sender != nil || queue.on || queue.peopleOps != "" {
+		t.Fatalf("sender = %v, queueing on = %v, People Operations = %q; want none of them", sender, queue.on, queue.peopleOps)
 	}
 	if probe.Name != "email" || probe.Check(context.Background()) != handler.StatusNotConfigured {
 		t.Fatalf("probe = %q %q, want email not_configured", probe.Name, probe.Check(context.Background()))
@@ -57,8 +61,9 @@ func TestNewEmailOff(t *testing.T) {
 	}
 }
 
-// With EMAIL_BASE_URL set the repository queues mail, the sender goes to the email service, and the probe asks
-// its /health. EMAIL_DEBUG_RECIPIENTS wraps the sender in the debug redirect, so only those addresses get mail.
+// With EMAIL_BASE_URL set the repository queues mail, and knows People Operations' address for the catalog notices
+// it queues itself; the sender goes to the email service, and the probe asks its /health. EMAIL_DEBUG_RECIPIENTS wraps
+// the sender in the debug redirect, so only those addresses get mail.
 func TestNewEmailOn(t *testing.T) {
 	var sentTo []string
 	var logs bytes.Buffer
@@ -88,11 +93,13 @@ func TestNewEmailOn(t *testing.T) {
 		Email:            upstreamConfig{BaseURL: srv.URL, TokenURL: srv.URL + "/token", ClientID: "cid", ClientSecret: "secret"},
 		EmailFromAddress: "rewards@example.com",
 		EmailDebug:       []string{"dev@example.com"},
+		PeopleOpsEmail:   "people-ops@example.com",
 	}
 	queue := &switchStub{}
 	sender, probe := newEmail(cfg, queue)
-	if sender == nil || !queue.on {
-		t.Fatalf("sender = %v, queueing on = %v; want both", sender, queue.on)
+	if sender == nil || !queue.on || queue.peopleOps != "people-ops@example.com" {
+		t.Fatalf("sender = %v, queueing on = %v, People Operations = %q; want a sender, queueing on and people-ops@example.com",
+			sender, queue.on, queue.peopleOps)
 	}
 	if probe.Name != "email" || probe.Check(context.Background()) != handler.StatusOK {
 		t.Fatalf("probe = %q, want email ok", probe.Name)

@@ -19,7 +19,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -111,27 +110,9 @@ func (s *Store) catalogTxFor(ctx context.Context, k catalog.Kind, a Actor, fn fu
 }
 
 // lockCategorySet takes the category lock on conn, waiting up to wait seconds, and returns the function that lets it
-// go. A connection whose lock may still be held when the release fails is dropped, not returned to the pool: its
-// next user would inherit it.
+// go (userLock, which drops a connection whose lock may still be held when the release fails).
 func lockCategorySet(ctx context.Context, conn *sql.Conn, wait int) (release func(), err error) {
-	var name string
-	if err := conn.QueryRowContext(ctx,
-		"SELECT CONCAT('rewards:', LEFT(SHA2(DATABASE(), 256), 16), ':', ?)", categorySetLock).Scan(&name); err != nil {
-		return nil, err
-	}
-	var got sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", name, wait).Scan(&got); err != nil {
-		return nil, err
-	}
-	if !got.Valid || got.Int64 != 1 {
-		return nil, ErrCategorySetBusy
-	}
-	return func() {
-		var released sql.NullInt64
-		if err := conn.QueryRowContext(context.WithoutCancel(ctx), "SELECT RELEASE_LOCK(?)", name).Scan(&released); err != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-	}, nil
+	return userLock(ctx, conn, categorySetLock, wait, ErrCategorySetBusy)
 }
 
 // parentRow is the locked parent of an item: its id and whether it is active. A category has none (id "").

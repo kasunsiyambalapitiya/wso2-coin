@@ -174,12 +174,14 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		"not active":       {submit.ErrNotActive, 403, "not_active_employee"},
 		"wallet not owned": {submit.ErrWalletNotOwned, 403, "wallet_not_owned"},
 		"limit":            {repository.ErrLimitReached, 409, "limit_reached"},
+		"waiting cap":      {repository.ErrWaitingLimitReached{Max: 20}, 409, "waiting_limit_reached"},
 		"event claimed":    {repository.ErrEventClaimed{ClaimNo: "RW-0009"}, 409, "event_already_claimed"},
 		"no wallet":        {submit.ErrNoWallet, 409, "no_wallet"},
 		"no lead":          {submit.ErrNoLead, 409, "no_lead"},
 		"inactive":         {repository.ErrActivityInactive, 409, "activity_inactive"},
 		"hr down":          {fmt.Errorf("%w: %w", submit.ErrHRUnavailable, errors.New("dial tcp: refused")), 503, "hr_unavailable"},
 		"coins down":       {fmt.Errorf("%w: %w", submit.ErrCoinsUnavailable, errors.New("timeout")), 503, "coins_unavailable"},
+		"claimant busy":    {fmt.Errorf("insert: %w", repository.ErrClaimantBusy), 503, "claim_busy"},
 		"database":         {fmt.Errorf("insert: %w", dup), 500, ""},
 	} {
 		h := NewClaimsHandler(&fakeSubmitter{err: tc.err}, &fakeStore{}, noURLs())
@@ -196,6 +198,20 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 	h := NewClaimsHandler(&fakeSubmitter{err: repository.ErrEventClaimed{ClaimNo: "RW-0009"}}, &fakeStore{}, noURLs())
 	if _, body := send(h, sendBody); !strings.Contains(body, `"message":"You already claimed this hackathon in RW-0009."`) {
 		t.Errorf("event_already_claimed body = %s", body)
+	}
+	// A send that could not get its sender's lock in time stored nothing, so its message says a retry is safe.
+	h = NewClaimsHandler(&fakeSubmitter{err: fmt.Errorf("insert: %w", repository.ErrClaimantBusy)}, &fakeStore{}, noURLs())
+	if _, body := send(h, sendBody); decodeString[errorBody](t, body).Message != "Another claim of yours is still being sent. Try again in a moment." {
+		t.Errorf("claim_busy body = %s", body)
+	}
+	// The waiting cap's refusal names the cap the store counted against (REWARDS_MAX_WAITING_CLAIMS), however the
+	// service wrapped it, and says what to do about it.
+	for _, limit := range []int{1, 20} {
+		h = NewClaimsHandler(&fakeSubmitter{err: fmt.Errorf("insert: %w", repository.ErrWaitingLimitReached{Max: limit})}, &fakeStore{}, noURLs())
+		want := fmt.Sprintf("You have %d claims waiting for a decision. Withdraw one or wait for a decision, then send this claim.", limit)
+		if status, body := send(h, sendBody); status != http.StatusConflict || decodeString[errorBody](t, body).Message != want {
+			t.Errorf("waiting cap %d: %d %s, want 409 %q", limit, status, body, want)
+		}
 	}
 	// The no-lead refusal tells the employee what to do about it.
 	h = NewClaimsHandler(&fakeSubmitter{err: fmt.Errorf("lead: %w", submit.ErrNoLead)}, &fakeStore{}, noURLs())
@@ -469,7 +485,7 @@ func TestListShape(t *testing.T) {
 		t.Errorf("counts = %v, want %v", body.Counts, wantCounts)
 	}
 	for i, item := range body.Items {
-		for _, absent := range []string{"note", "evidence", "links", "history"} {
+		for _, absent := range []string{"note", "evidence", "links", "history", "evidenceDeletedAt"} {
 			if _, ok := item[absent]; ok {
 				t.Errorf("item %d has %q: %s", i, absent, raw)
 			}
@@ -686,6 +702,44 @@ func TestGetStorageOff(t *testing.T) {
 	rec = getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: c}, signer), "RW-0012")
 	if !strings.Contains(rec.Body.String(), `"evidence":[]`) || len(signer.calls) != 0 {
 		t.Errorf("links only: %s, signed %v", rec.Body, signer.calls)
+	}
+}
+
+// A claim whose files the retention deleted says so: evidenceDeletedAt is the time, the file list is empty (nothing to
+// sign) and the history ends with EVIDENCE_DELETED, by nobody. A claim whose files were not deleted carries
+// evidenceDeletedAt as null, never left out.
+func TestGetEvidenceDeletedAtRetention(t *testing.T) {
+	c := leadClaim()
+	c.Status = claims.StatusApproved
+	decided, deleted := sentAt.Add(time.Hour), sentAt.Add(31*24*time.Hour)
+	c.DecidedAt, c.DecidedByName = &decided, "Nimal Perera"
+	c.Evidence = nil
+	c.EvidenceDeletedAt = &deleted
+	c.History = append(c.History,
+		repository.Event{Type: repository.EventApproved, ActorEmail: "lead@example.com", ActorName: "Nimal Perera", At: decided},
+		repository.Event{Type: repository.EventEvidenceDeleted, At: deleted})
+	signer := &fakeSigner{}
+	rec := getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: c}, signer), "RW-0012")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get = %d %s", rec.Code, rec.Body)
+	}
+	raw := rec.Body.String()
+	top := decodeString[map[string]json.RawMessage](t, raw)
+	var at time.Time
+	if err := json.Unmarshal(top["evidenceDeletedAt"], &at); err != nil || !at.Equal(deleted) {
+		t.Fatalf("evidenceDeletedAt = %s, want %v", top["evidenceDeletedAt"], deleted)
+	}
+	if !strings.Contains(raw, `"evidence":[]`) || len(signer.calls) != 0 {
+		t.Fatalf("evidence: %s, signed %v; want an empty list and nothing signed", raw, signer.calls)
+	}
+	got := decodeString[claimBody](t, raw)
+	if n := len(got.History); n != 3 || got.History[2].Type != "EVIDENCE_DELETED" || got.History[2].By != "" || !got.History[2].At.Equal(deleted) {
+		t.Fatalf("history = %+v, want it to end with EVIDENCE_DELETED at %v by nobody", got.History, deleted)
+	}
+
+	rec = getClaim(NewClaimsHandler(&fakeSubmitter{}, &fakeStore{detail: leadClaim()}, &fakeSigner{}), "RW-0012")
+	if top := decodeString[map[string]json.RawMessage](t, rec.Body.String()); string(top["evidenceDeletedAt"]) != "null" {
+		t.Fatalf("evidenceDeletedAt of a claim that keeps its files = %s, want null", top["evidenceDeletedAt"])
 	}
 }
 

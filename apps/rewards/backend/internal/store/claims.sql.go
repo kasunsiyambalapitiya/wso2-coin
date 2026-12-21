@@ -44,6 +44,19 @@ func (q *Queries) CountClaimsByStatus(ctx context.Context, userEmail string) ([]
 	return items, nil
 }
 
+const countWaitingClaims = `-- name: CountWaitingClaims :one
+SELECT COUNT(*) FROM rw_claims WHERE user_email = ? AND status = 'WAITING'
+`
+
+// How many WAITING claims the claimant has (REWARDS_MAX_WAITING_CLAIMS). A plain read: the send transaction makes it
+// under the claimant's lock (repository.withClaimantLock), so no other send of the same person is in flight.
+func (q *Queries) CountWaitingClaims(ctx context.Context, userEmail string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countWaitingClaims, userEmail)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteEventKeyByClaim = `-- name: DeleteEventKeyByClaim :exec
 DELETE FROM rw_claim_event_keys WHERE claim_id = ?
 `

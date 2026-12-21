@@ -755,3 +755,65 @@ func TestClaimSkipsStaleEmails(t *testing.T) {
 		t.Fatalf("second claim = %v, %v; want nothing: the stale row is never taken", emailIDs(again), err)
 	}
 }
+
+// An email can be copied (CC) to other addresses. They are stored trimmed and lower-cased, one row each, without
+// blanks, repeats, the recipient itself or an address the outbox cannot take, and the claim hands them to the sender
+// with the email, in address order. An email without copies has none; a replay of the dedupe key adds none; nothing
+// is written while email is off; and the copies go with their email when the retention deletes it.
+func TestOutboxCopies(t *testing.T) {
+	db, s := openOutbox(t)
+	ctx := context.Background()
+	cc := []string{" People-Ops@Example.com ", "", "people-ops@example.com", "YOU@example.com", "not an address", "audit@example.com"}
+	queued, err := s.QueueEmailWithCC(ctx, "evidence_deleted", "you@example.com", cc, map[string]string{"claimNo": "RW-0012"}, "evidence_deleted:c-1")
+	if err != nil || !queued {
+		t.Fatalf("queued %v, %v; want a row", queued, err)
+	}
+	if queued, err := s.QueueEmailWithCC(ctx, "evidence_deleted", "you@example.com", []string{"late@example.com"}, map[string]string{}, "evidence_deleted:c-1"); err != nil || queued {
+		t.Fatalf("a replay of the dedupe key: queued %v, %v; want nothing", queued, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox_cc`); n != 2 {
+		t.Fatalf("%d copies stored, want 2 (people-ops and audit, once each)", n)
+	}
+	if _, err := s.QueueEmail(ctx, "claim_waiting", "lead@example.com", map[string]string{"claimNo": "RW-0013"}, "claim_waiting:c-2"); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := s.QueueEmailWithCC(ctx, "evidence_deleted", "other@example.com", []string{"", "  "}, map[string]string{}, "evidence_deleted:c-3"); err != nil || !queued {
+		t.Fatalf("an email whose copies are all blank: queued %v, %v; want the email", queued, err)
+	}
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET next_attempt_at = '2000-01-01 00:00:00'`); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := s.ClaimDueEmails(ctx)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("claimed %d rows, %v; want 3", len(rows), err)
+	}
+	byTo := map[string]repository.OutboxEmail{}
+	for _, r := range rows {
+		byTo[r.To] = r
+	}
+	if got := byTo["you@example.com"].CC; !slices.Equal(got, []string{"audit@example.com", "people-ops@example.com"}) {
+		t.Errorf("copies of the evidence_deleted email = %q, want audit@example.com and people-ops@example.com", got)
+	}
+	if got := byTo["lead@example.com"].CC; got != nil {
+		t.Errorf("copies of an email queued without any = %q, want none", got)
+	}
+	if got := byTo["other@example.com"].CC; got != nil {
+		t.Errorf("copies of an email whose copies were all blank = %q, want none", got)
+	}
+
+	off := repository.New(db)
+	if queued, err := off.QueueEmailWithCC(ctx, "evidence_deleted", "you@example.com", []string{"people-ops@example.com"}, map[string]string{}, "evidence_deleted:c-4"); err != nil || queued {
+		t.Fatalf("email off: queued %v, %v; want nothing", queued, err)
+	}
+
+	if _, err := db.Exec(`UPDATE rw_email_outbox SET status = 'SENT', created_at = '2000-01-01 00:00:00'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteSettledEmails(ctx, time.Now().UTC().Add(-repository.OutboxMaxAge), 500); err != nil || n != 3 {
+		t.Fatalf("retention deleted %d, %v; want the 3 emails", n, err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM rw_email_outbox_cc`); n != 0 {
+		t.Fatalf("%d copies left after the retention deleted their emails, want none", n)
+	}
+}

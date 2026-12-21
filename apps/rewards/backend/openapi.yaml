@@ -22,7 +22,7 @@ paths:
   /users/me:
     get:
       summary: "The signed-in user, their roles and what HR says about them"
-      description: "Used for the claim form's approver line and the portal menu. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null. roles, organizedHouseIds and namedApprover do not depend on HR: roles and organizedHouseIds come from the token's groups, namedApprover from the claims table, and all three are filled when HR is down."
+      description: "Used for the claim form's approver line and the portal menu. HR is read through a one-hour cache and never fails the call: when the caller's own HR record cannot be read the answer is 200 with hrAvailable false and employeeStatus, canClaim, leadName and house all null. When HR answers but has no record of the caller, hrAvailable is true, canClaim is false and the other three are null. The lead's email is never returned, only the display name; a failed lead lookup leaves leadName null. roles, organizedHouseIds and namedApprover do not depend on HR: roles and organizedHouseIds come from the token's groups, namedApprover from the claims table, and all three are filled when HR is down. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       responses:
         "200":
           description: "OK"
@@ -34,12 +34,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /users/me/limits:
     get:
       summary: "The caller's yearly limits"
-      description: "Every active activity with a yearly limit, in shelf order, with how many of its slots the caller's waiting and approved claims hold in the year (the calendar year of the date completed). An activity nothing was sent for has used 0. Rejected and withdrawn claims do not count."
+      description: "Every active activity with a yearly limit, in shelf order, with how many of its slots the caller's waiting and approved claims hold in the year (the calendar year of the date completed). An activity nothing was sent for has used 0. Rejected and withdrawn claims do not count. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - name: "year"
           in: "query"
@@ -68,12 +70,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /catalog:
     get:
       summary: "Claim rules and the activity catalog"
-      description: "The launch date, the claim window and every active category with its sub-categories and activities, in shelf order. Cached by the browser for five minutes (Cache-Control: private, max-age=300). Needs no HR check: browsing works while HR is down."
+      description: "The launch date, the claim window and every active category with its sub-categories and activities, in shelf order. Cached by the browser for five minutes (Cache-Control: private, max-age=300). Needs no HR check: browsing works while HR is down. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       responses:
         "200":
           description: "OK"
@@ -90,12 +94,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /wallets:
     get:
       summary: "The caller's own wallets, default first. Never cached"
-      description: "Proxy of transaction-service GET /wallets/me. Shared wallets are not listed. A caller with no wallet gets an empty array. Cache-Control: no-store."
+      description: "Proxy of transaction-service GET /wallets/me. Shared wallets are not listed. A caller with no wallet gets an empty array. Cache-Control: no-store. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       responses:
         "200":
           description: "OK"
@@ -113,6 +119,8 @@ paths:
         "401":
           "$ref": "#/components/responses/Error"
         "403":
+          "$ref": "#/components/responses/Error"
+        "429":
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
@@ -266,7 +274,7 @@ paths:
   /claims:
     get:
       summary: "List the caller's claims"
-      description: "The caller's claims, newest first, a page at a time. An item is the Claim without note, evidence, links and history (GET /claims/{claimNo} has those). total is the number of claims in the list before paging (with status, the claims in that state); counts is how many claims the caller has in each of the four states, always all four, whatever status says. Not cached (Cache-Control no-store)."
+      description: "The caller's claims, newest first, a page at a time. An item is the Claim without note, evidence, links and history (GET /claims/{claimNo} has those). total is the number of claims in the list before paging (with status, the claims in that state); counts is how many claims the caller has in each of the four states, always all four, whatever status says. Not cached (Cache-Control no-store). Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - name: "status"
           in: "query"
@@ -319,11 +327,13 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
     post:
       summary: "Send a claim"
-      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. The transaction reads the activity again under a shared lock and applies it as it is then, so a retire, an edit or a delete of the activity at the same moment is either before the send (and the send is answered as one made just after it: activity_inactive, limit_reached under a lowered limit, or the event-name errors for a hackathon switch turned on or off) or after it. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. The approver's email is never returned. Rate limited to 10 requests a minute per user."
+      description: "Checks the claim (dates, note, evidence, organizer, hackathon name), reads the caller's HR record (status, lead or House) and own wallets, resolves the approver and stores the claim as WAITING with a snapshot of its activity, coins and approver, all in one transaction with its yearly-limit slot, its links, its uploads and its hackathon name. The transaction reads the activity again under a shared lock and applies it as it is then, so a retire, an edit or a delete of the activity at the same moment is either before the send (and the send is answered as one made just after it: activity_inactive, limit_reached under a lowered limit, or the event-name errors for a hackathon switch turned on or off) or after it. A repeated clientRequestId returns the claim the first send made, with 200, and does nothing else. A caller who already has REWARDS_MAX_WAITING_CLAIMS claims WAITING (20 by default) is refused with 409 waiting_limit_reached and nothing is stored or emailed; withdrawn and decided claims do not count, and one person's parallel sends are counted one after the other, so they cannot pass the cap together. The approver's email is never returned. Rate limited to 10 requests a minute per user."
       requestBody:
         required: true
         content:
@@ -358,7 +368,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
         "409":
-          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired or deleted, including while the claim was being sent)"
+          description: "limit_reached (the activity's yearly limit is used for the year of dateCompleted); waiting_limit_reached (the caller already has REWARDS_MAX_WAITING_CLAIMS claims waiting for a decision; the message names the number, e.g. \"You have 20 claims waiting for a decision. Withdraw one or wait for a decision, then send this claim.\"); event_already_claimed (a waiting or approved hackathon claim has the same name and year; the message names that claim, e.g. \"You already claimed this hackathon in RW-0009.\"); no_wallet; no_lead (the activity is approved by the employee's lead and HR has none who can approve it: no managerEmail, the employee's own email, one HR has no record of, or a lead who has left); activity_inactive (the activity was retired or deleted, including while the claim was being sent)"
           content:
             application/json:
               schema:
@@ -374,7 +384,7 @@ paths:
         "500":
           "$ref": "#/components/responses/Error"
         "503":
-          description: "HR or its directory failed (errorCode hr_unavailable; the claim is not sent), or transaction-service failed (errorCode coins_unavailable)"
+          description: "HR or its directory failed (errorCode hr_unavailable; the claim is not sent), transaction-service failed (errorCode coins_unavailable), or another send of the caller's held their lock for 10 seconds (errorCode claim_busy: \"Another claim of yours is still being sent. Try again in a moment.\"; nothing was stored, so a retry is safe)"
           content:
             application/json:
               schema:
@@ -382,7 +392,7 @@ paths:
   /claims/{claimNo}:
     get:
       summary: "One of the caller's claims, with its evidence and history"
-      description: "The whole Claim: note, links, history, and every uploaded file with a read URL that works for 15 minutes and downloads the file under its own name. A file's url is null when evidence storage is off or holds no signing key. Someone else's claim and an unknown number are the same 404. Not cached (Cache-Control no-store): the URLs are signed and the status changes."
+      description: "The whole Claim: note, links, history, and every uploaded file with a read URL that works for 15 minutes and downloads the file under its own name. A file's url is null when evidence storage is off or holds no signing key. An approved, rejected or withdrawn claim's files are deleted once REWARDS_EVIDENCE_RETENTION_DAYS (30 unless set) have passed since it reached that state (its decision, or its withdrawal): evidence is then empty, evidenceDeletedAt says when, and the history ends with an EVIDENCE_DELETED line; the links, the claim and, for an approved one, its coins stay. Someone else's claim and an unknown number are the same 404. Not cached (Cache-Control no-store): the URLs are signed and the status changes. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - name: "claimNo"
           in: "path"
@@ -415,6 +425,8 @@ paths:
         "403":
           "$ref": "#/components/responses/Error"
         "404":
+          "$ref": "#/components/responses/Error"
+        "429":
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
@@ -468,7 +480,7 @@ paths:
   /approvals/queue:
     get:
       summary: "The waiting claims routed to the caller"
-      description: "The caller's approver queue: waiting claims sent to them by name (as the lead or as the organizer the employee picked), to a House whose group they are in, and, for People Operations, to People Operations or to a House that has no group, oldest first. Never the caller's own claim, whatever their roles. What they hold is read from the token and the claims table on every request. Narrow it with activityId, categoryId or both. total is the number of claims in the queue before paging. An item has no links, files or history (GET /approvals/claims/{claimNo} has those). Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The caller's approver queue: waiting claims sent to them by name (as the lead or as the organizer the employee picked), to a House whose group they are in, and, for People Operations, to People Operations or to a House that has no group, oldest first. Never the caller's own claim, whatever their roles. What they hold is read from the token and the claims table on every request. Narrow it with activityId, categoryId or both. total is the number of claims in the queue before paging. An item has no links, files or history (GET /approvals/claims/{claimNo} has those). Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - "$ref": "#/components/parameters/ActivityFilter"
         - "$ref": "#/components/parameters/CategoryFilter"
@@ -497,12 +509,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /approvals/waiting:
     get:
       summary: "Every waiting claim but the caller's (People Operations)"
-      description: "Every waiting claim, whoever it is routed to, oldest first, except the caller's own. For People Operations only: a token without a People Operations group is 403, with no errorCode. The same filters, paging and item as GET /approvals/queue. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "Every waiting claim, whoever it is routed to, oldest first, except the caller's own. For People Operations only: a token without a People Operations group is 403, with no errorCode. The same filters, paging and item as GET /approvals/queue. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - "$ref": "#/components/parameters/ActivityFilter"
         - "$ref": "#/components/parameters/CategoryFilter"
@@ -531,12 +545,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /approvals/decided:
     get:
       summary: "The claims the caller decided"
-      description: "The claims the caller approved or rejected, the newest decision first. total is the number before paging. Only limit and offset apply. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The claims the caller approved or rejected, the newest decision first. total is the number before paging. Only limit and offset apply. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - "$ref": "#/components/parameters/PageLimit"
         - "$ref": "#/components/parameters/PageOffset"
@@ -563,12 +579,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /approvals/claims/{claimNo}:
     get:
       summary: "One claim, as its approver sees it"
-      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key, and null unless the caller may decide the claim and it is waiting or was decided less than 30 days ago: a withdrawn claim's files, an older decision's and those of a claim the caller decided but may no longer decide are listed without a URL), its history (\"you\" for the caller's own lines) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The claim with its claimant, its version, every uploaded file with a read URL that works for 15 minutes (null when evidence storage is off or holds no signing key, and null unless the caller may decide the claim and it is waiting or was decided less than 30 days ago: a withdrawn claim's files, an older decision's and those of a claim the caller decided but may no longer decide are listed without a URL), its history (\"you\" for the caller's own lines), evidenceDeletedAt (when the files of an approved, rejected or withdrawn claim were deleted at the end of the retention period, REWARDS_EVIDENCE_RETENTION_DAYS after its decision or withdrawal: evidence is then empty and the history ends with EVIDENCE_DELETED; null otherwise) and canDecide: true when the caller may approve or reject it now (it is waiting and in their queue, or they are People Operations). Who may open it: People Operations (any claim but their own), the approver it is routed to (lead, organizer, a House organizer), and whoever decided it, who keeps seeing it after losing the right to decide it. The caller's own claim is 403 own_claim, whatever roles they hold. A claim the caller may not open and an unknown number are the same 404, so nothing tells them whether a claim exists. No approver address is returned. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - name: "claimNo"
           in: "path"
@@ -605,6 +623,8 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorPayload"
         "404":
+          "$ref": "#/components/responses/Error"
+        "429":
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
@@ -743,7 +763,7 @@ paths:
   /admin/catalog:
     get:
       summary: "The whole catalog, for its managers"
-      description: "Every category with its sub-categories and activities, retired ones too, in shelf order (the order of the claim form). Each item carries the version a write must name (the number of its change-history rows: 0 for a seeded item no one has written), and each activity says whether a claim ever used it (claimed: it can be retired but not deleted), whether it is a hackathon activity and whether it is automatic (tenure: no write is allowed). Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "Every category with its sub-categories and activities, retired ones too, in shelf order (the order of the claim form). Each item carries the version a write must name (the number of its change-history rows: 0 for a seeded item no one has written), and each activity says whether a claim ever used it (claimed: it can be retired but not deleted), whether it is a hackathon activity and whether it is automatic (tenure: no write is allowed). Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       responses:
         "200":
           description: "OK; categories is an empty array when there is none"
@@ -761,12 +781,14 @@ paths:
           "$ref": "#/components/responses/Error"
         "403":
           "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
   /admin/catalog/audit:
     get:
       summary: "The catalog's change history"
-      description: "Every write to the catalog, newest first: who made it, when, and the item's fields before and after (before is null for a create, after for a delete). A move is listed on the moved item only; the siblings that it renumbers have no entry. Narrow it to one kind with entityType, to one item with entityType and entityId, or to an id of any kind with entityId alone; leave both out for the whole catalog. total is the number of entries that match before paging. The history outlives the items it describes, so a deleted item's changes are still listed. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "Every write to the catalog, newest first: who made it, when, and the item's fields before and after (before is null for a create, after for a delete). A move is listed on the moved item only; the siblings that it renumbers have no entry. Narrow it to one kind with entityType, to one item with entityType and entityId, or to an id of any kind with entityId alone; leave both out for the whole catalog. total is the number of entries that match before paging. The history outlives the items it describes, so a deleted item's changes are still listed. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - name: "entityType"
           in: "query"
@@ -817,6 +839,8 @@ paths:
         "401":
           "$ref": "#/components/responses/Error"
         "403":
+          "$ref": "#/components/responses/Error"
+        "429":
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
@@ -1349,7 +1373,7 @@ paths:
   /admin/activities:
     post:
       summary: "Add an activity"
-      description: "Adds an activity at the end of its sub-category. Its id is the slug of its name, as for a category (an id a deleted activity had is not given again). The texts are trimmed; the name is 1 to 200 characters, the hint at most 300 and the limit wording at most 60 (a blank hint or limit wording is stored as none), coins 1 to 10,000, maxPerYear 1 to 127 or null for no yearly limit. approver is any kind but AUTOMATIC, which the system adds (tenure) and no write can set. hackathon puts the activity in the hackathon group, where a claim counts once per hackathon. The answer is the new activity. An unknown sub-category is 404, a retired one 409 parent_retired. A create, and a delete of any kind, takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Adds an activity at the end of its sub-category. Its id is the slug of its name, as for a category (an id a deleted activity had is not given again). The texts are trimmed; the name is 1 to 200 characters, the hint at most 300 and the limit wording at most 60 (a blank hint or limit wording is stored as none), coins 1 to 10,000, maxPerYear 1 to 127 or null for no yearly limit. approver is any kind but AUTOMATIC, which the system adds (tenure) and no write can set. hackathon puts the activity in the hackathon group, where a claim counts once per hackathon. The answer is the new activity. An unknown sub-category is 404, a retired one 409 parent_retired. A create, and a delete of any kind, takes the database's category lock (so a create never takes the slug of an item whose delete is under way); one that cannot get it within 10 seconds is 503 catalog_busy and wrote nothing. Every new activity emails People Operations (the catalog_changed email to REWARDS_PEOPLE_OPS_EMAIL, queued in the same transaction as the write, so a refused create sends none): its coins, yearly limit, hackathon switch and approver, and who created it; nothing is sent while email is off or with no People Operations address, and the create goes through all the same. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       requestBody:
         required: true
         content:
@@ -1406,7 +1430,7 @@ paths:
   /admin/activities/{id}:
     put:
       summary: "Edit an activity"
-      description: "Replaces every editable field of the activity (name, hint, coins, maxPerYear, limitText, approver, hackathon), under the same rules as a create; there is no partial update. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the activity sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. A yearly limit added to an activity (or the hackathon switch turned on) counts claims from the day it is set: claims already sent that year are not counted. The answer is the activity as it is now, at its new version. A body that gives the activity the values it already has changes nothing: the answer is the same 200 with the activity at its current version, with no history entry and no new version. Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
+      description: "Replaces every editable field of the activity (name, hint, coins, maxPerYear, limitText, approver, hackathon), under the same rules as a create; there is no partial update. The body names the version the caller read (GET /admin/catalog, or the answer to the last write): another write since then is 409 version_conflict, so no one overwrites a change they did not see. Where the activity sits never changes. A catalog edit never changes a claim already sent: it keeps the coins, approver and names it was sent with. A yearly limit added to an activity (or the hackathon switch turned on) counts claims from the day it is set: claims already sent that year are not counted. The answer is the activity as it is now, at its new version. A body that gives the activity the values it already has changes nothing: the answer is the same 200 with the activity at its current version, with no history entry and no new version. An edit that changes the coins, maxPerYear, hackathon or the approver emails People Operations (the catalog_changed email to REWARDS_PEOPLE_OPS_EMAIL, queued in the same transaction as the write, so a refused edit sends none), with each changed field before and after and who changed it; an edit of the name, hint or limitText alone, and a body that changes nothing, send none, and nothing is sent while email is off or with no People Operations address (the edit goes through all the same). Catalog Managers only (the token's group is read on every request); anyone else is 403. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to 60 requests a minute per user, shared with the decisions and the other admin writes."
       parameters:
         - "$ref": "#/components/parameters/CatalogId"
       requestBody:
@@ -1621,7 +1645,7 @@ paths:
   /admin/payments:
     get:
       summary: "The payments, for People Operations"
-      description: "The payments of approved claims. Without status, the open ones (PENDING and FAILED), oldest first, which is what People Operations works from; with status PENDING or FAILED, that one of them; with PAID, the paid ones, newest first. total is the number of payments in that list before paging, and counts has the number in each status whatever the list is narrowed to. A payment is PENDING until its first attempt ends, then PAID or FAILED; a FAILED one carries the failureCode of its last attempt and, when the payout tries it again by itself, the time of that attempt (nextAttemptAt, null when only a person retries it: wallet_not_found, reference_conflict and rejected). A payment the treasury guard holds (the treasury is not confirmed: treasury_mismatch, or treasury_unavailable) is FAILED with that code but is not an attempt: its attempts stay as they were, its nextAttemptAt is a minute away each time, and the job pays it as soon as the guard passes, so it needs no retry by hand. failedSince is when the current run of failures began, a hold included. walletAddress is the wallet the claim named, which the coins go to; the wallet that paid is not returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The payments of approved claims. Without status, the open ones (PENDING and FAILED), oldest first, which is what People Operations works from; with status PENDING or FAILED, that one of them; with PAID, the paid ones, newest first. total is the number of payments in that list before paging, and counts has the number in each status whatever the list is narrowed to. A payment is PENDING until its first attempt ends, then PAID or FAILED; a FAILED one carries the failureCode of its last attempt and, when the payout tries it again by itself, the time of that attempt (nextAttemptAt, null when only a person retries it: wallet_not_found, reference_conflict and rejected). A payment the treasury guard holds (the treasury is not confirmed: treasury_mismatch, or treasury_unavailable) is FAILED with that code but is not an attempt: its attempts stay as they were, its nextAttemptAt is a minute away each time, and the job pays it as soon as the guard passes, so it needs no retry by hand. failedSince is when the current run of failures began, a hold included. walletAddress is the wallet the claim named, which the coins go to; the wallet that paid is not returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       parameters:
         - name: "status"
           in: "query"
@@ -1657,6 +1681,8 @@ paths:
         "401":
           "$ref": "#/components/responses/Error"
         "403":
+          "$ref": "#/components/responses/Error"
+        "429":
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
@@ -1710,7 +1736,7 @@ paths:
   /admin/treasury:
     get:
       summary: "The treasury wallet and its balance, for People Operations"
-      description: "The wallet Rewards pays from (walletAddress, the pinned REWARDS_TREASURY_WALLET_ADDRESS), its balance, the threshold under which it is called low (REWARDS_TREASURY_LOW_BALANCE, a whole number of coins; 0 turns the warning off) and whether it is (low: the balance is under the threshold; false while balance is null and for a threshold of 0). pinState is the treasury guard's last result: ok (transaction-service reports the pinned wallet as Rewards' own), mismatch (it reports another wallet: payments are held), error (the last check failed: payments are held) or unknown (not checked yet; the call runs the check when it is due, so this is rare). A held payment sends nothing and is no failed attempt: it keeps its attempts, is tried again every minute and is paid at the first run after the guard passes. pinState is also mismatch when the wallet transaction-service reports now is not the pinned one, whatever the guard last saw. The call reads that wallet itself, and when it disagrees with the guard's state (another wallet while the guard was ok, or the pinned wallet while it was mismatch, error or unknown) it makes the guard check again at once, so the payments stop, or go on, then and not at the guard's next check. balance is a decimal string, and null unless pinState is ok and the wallet reported is the pinned one: the balance of another wallet is never returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 included; the 401 of the token check for a missing or invalid token comes before the route and carries none."
+      description: "The wallet Rewards pays from (walletAddress, the pinned REWARDS_TREASURY_WALLET_ADDRESS), its balance, the threshold under which it is called low (REWARDS_TREASURY_LOW_BALANCE, a whole number of coins; 0 turns the warning off) and whether it is (low: the balance is under the threshold; false while balance is null and for a threshold of 0). pinState is the treasury guard's last result: ok (transaction-service reports the pinned wallet as Rewards' own), mismatch (it reports another wallet: payments are held), error (the last check failed: payments are held) or unknown (not checked yet; the call runs the check when it is due, so this is rare). A held payment sends nothing and is no failed attempt: it keeps its attempts, is tried again every minute and is paid at the first run after the guard passes. pinState is also mismatch when the wallet transaction-service reports now is not the pinned one, whatever the guard last saw. The call reads that wallet itself, and when it disagrees with the guard's state (another wallet while the guard was ok, or the pinned wallet while it was mismatch, error or unknown) it makes the guard check again at once, so the payments stop, or go on, then and not at the guard's next check. balance is a decimal string, and null unless pinState is ok and the wallet reported is the pinned one: the balance of another wallet is never returned. For People Operations only (the token's group is read on every request): anyone else is 403, with no errorCode. Every answer of this route has Cache-Control no-store, the guard's 401 and 403 and the 429 included; the 401 of the token check for a missing or invalid token comes before the route and carries none. Rate limited to REWARDS_READS_PER_MINUTE requests a minute per user (120 by default), shared with the other reads (GET /employees has its own limit)."
       responses:
         "200":
           description: "OK"
@@ -1727,6 +1753,8 @@ paths:
         "401":
           "$ref": "#/components/responses/Error"
         "403":
+          "$ref": "#/components/responses/Error"
+        "429":
           "$ref": "#/components/responses/Error"
         "500":
           "$ref": "#/components/responses/Error"
@@ -2228,17 +2256,19 @@ components:
       properties:
         type:
           type: "string"
+          description: "EVIDENCE_DELETED is the end of the retention period: the claim's uploaded files were deleted (evidenceDeletedAt is its time). It comes after the decision or the withdrawal, last"
           enum:
             - "SUBMITTED"
             - "WITHDRAWN"
             - "APPROVED"
             - "REJECTED"
+            - "EVIDENCE_DELETED"
         at:
           type: "string"
           format: "date-time"
         by:
           type: "string"
-          description: "\"you\" for the caller, else the person's name"
+          description: "\"you\" for the caller, else the person's name; empty for EVIDENCE_DELETED, which no person made"
       required:
         - "type"
         - "at"
@@ -2357,11 +2387,17 @@ components:
               type: "array"
               items:
                 "$ref": "#/components/schemas/ClaimEvent"
+            evidenceDeletedAt:
+              type: "string"
+              format: "date-time"
+              nullable: true
+              description: "When the claim's uploaded files were deleted at the end of the retention period (an approved, rejected or withdrawn claim's, REWARDS_EVIDENCE_RETENTION_DAYS after its decision or withdrawal; the employee was emailed, with People Operations in CC). evidence is then empty; links stay. Null for a claim that keeps its files"
           required:
             - "note"
             - "evidence"
             - "links"
             - "history"
+            - "evidenceDeletedAt"
     ClaimCounts:
       type: "object"
       description: "How many claims the caller has in each state, all four always present"

@@ -31,10 +31,12 @@ import (
 
 // Template names, as stored in the outbox's template column.
 const (
-	TemplateClaimWaiting   = "claim_waiting"
-	TemplateClaimRejected  = "claim_rejected"
-	TemplateClaimPaid      = "claim_paid"
-	TemplatePaymentsFailed = "payments_failed"
+	TemplateClaimWaiting    = "claim_waiting"
+	TemplateClaimRejected   = "claim_rejected"
+	TemplateClaimPaid       = "claim_paid"
+	TemplatePaymentsFailed  = "payments_failed"
+	TemplateCatalogChanged  = "catalog_changed"
+	TemplateEvidenceDeleted = "evidence_deleted"
 )
 
 // Common is what every email needs besides its payload.
@@ -71,6 +73,18 @@ type ClaimDecisionEmail struct {
 	Wallet       string `json:"wallet"`
 }
 
+// EvidenceDeletedEmail is the payload of evidence_deleted, sent to the employee, with People Operations in CC, when
+// the retention job has deleted the evidence files of their approved, rejected or withdrawn claim. Status is the
+// claim's state (APPROVED, REJECTED or WITHDRAWN), which picks the wording; Days is how long after the claim reached
+// it the files were kept (REWARDS_EVIDENCE_RETENTION_DAYS when it was queued). It names no file: no name, type or size.
+type EvidenceDeletedEmail struct {
+	ClaimNo      string `json:"claimNo"`
+	FirstName    string `json:"firstName"`
+	ActivityName string `json:"activityName"`
+	Status       string `json:"status"`
+	Days         int    `json:"days"`
+}
+
 // FailedPayment is one line of the failed-payments digest: the claim, its coins, the failure code of its last
 // attempt and when its current run of failures began. It holds no name, address or wallet.
 type FailedPayment struct {
@@ -84,6 +98,51 @@ type FailedPayment struct {
 // been failing for over a day.
 type PaymentsFailedDigest struct {
 	Items []FailedPayment `json:"items"`
+}
+
+// The actions a catalog_changed email reports (CatalogChangedEmail.Action).
+const (
+	CatalogCreated = "created"
+	CatalogChanged = "changed"
+)
+
+// ActivityTerms are the fields of an activity that decide what a claim pays, how often it can be claimed and who
+// approves it, the ones a catalog_changed email reports. MaxPerYear is the yearly limit, nil for none. Hackathon is the
+// hackathon switch: it puts the activity in the hackathon group, where a claim counts once per hackathon name, so
+// switching it changes what can be claimed as a limit does. Approver is the activity's kind as the catalog stores it
+// (catalog.Approver*), which the email puts in words.
+type ActivityTerms struct {
+	Coins      int    `json:"coins"`
+	MaxPerYear *int   `json:"maxPerYear"`
+	Hackathon  bool   `json:"hackathon"`
+	Approver   string `json:"approver"`
+}
+
+// Equal reports whether t and u have the same coins, yearly limit, hackathon switch and approver. The repository
+// queues a catalog_changed email for an edit only when they differ, and the email shows the ones that do.
+func (t ActivityTerms) Equal(u ActivityTerms) bool {
+	return t.Coins == u.Coins && sameLimit(t.MaxPerYear, u.MaxPerYear) && t.Hackathon == u.Hackathon && t.Approver == u.Approver
+}
+
+// sameLimit reports whether two yearly limits are the same: both none, or both the same number.
+func sameLimit(a, b *int) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+
+// CatalogChangedEmail is the payload of catalog_changed, sent to People Operations when a Catalog Manager creates an
+// activity or changes its coins, yearly limit, hackathon switch or approver: a security review asked for a check by someone other than
+// the Catalog Managers, the only ones who can read the catalog history, on a change that moves money or decides who
+// approves. Action is CatalogCreated or CatalogChanged. Before is the terms before an edit, nil for a create; After
+// is the terms the write left. The names are the activity's after the write, and its category's and sub-category's.
+// ChangedBy is who made the write, their name or, when the token gave none, their email; ChangedAt is the time of the
+// write's audit row. It carries nothing of a claim or of evidence.
+type CatalogChangedEmail struct {
+	Action          string         `json:"action"`
+	ActivityName    string         `json:"activityName"`
+	CategoryName    string         `json:"categoryName"`
+	SubcategoryName string         `json:"subcategoryName"`
+	Before          *ActivityTerms `json:"before,omitempty"`
+	After           ActivityTerms  `json:"after"`
+	ChangedBy       string         `json:"changedBy"`
+	ChangedAt       time.Time      `json:"changedAt"`
 }
 
 // PaymentsPath is where People Operations works the payments in One WSO2 (plan's call 15).
@@ -136,6 +195,18 @@ func Render(template string, payload []byte, common Common) (Rendered, error) {
 			return Rendered{}, err
 		}
 		return RenderPaymentsFailedEmail(d, common), nil
+	case TemplateCatalogChanged:
+		var d CatalogChangedEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderCatalogChangedEmail(d, common), nil
+	case TemplateEvidenceDeleted:
+		var d EvidenceDeletedEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderEvidenceDeletedEmail(d, common), nil
 	default:
 		return Rendered{}, fmt.Errorf("notifications: unknown template %q", template)
 	}
@@ -216,6 +287,53 @@ func RenderClaimPaidEmail(d ClaimDecisionEmail, c Common) Rendered {
 	})
 }
 
+// RenderEvidenceDeletedEmail tells the employee that, for privacy, the evidence files of their claim were deleted after
+// the retention period, which ends that many days after the claim was approved, rejected or withdrawn, and that the
+// claim (and, for an approved one, its coins) is not affected; it links to the claim. It does not say the files went on
+// the day the period ended: on the first run after the deploy, or after the setting is shortened, a claim's files go
+// later than that. With no days, or a state it does not know, it says only that they went after the retention period.
+func RenderEvidenceDeletedEmail(d EvidenceDeletedEmail, c Common) Rendered {
+	activity := ""
+	if d.ActivityName != "" {
+		activity = " (" + d.ActivityName + ")"
+	}
+	when := " after the retention period"
+	if after := retentionStart(d.Status); after != "" && d.Days > 0 {
+		when += ", which ends " + daysText(d.Days) + " " + after
+	}
+	affected := "Your claim is not affected."
+	if d.Status == "APPROVED" {
+		affected = "Your claim and its coins are not affected."
+	}
+	return fill(TemplateEvidenceDeleted, c, page{
+		subject:   "The evidence files of your Rewards claim " + d.ClaimNo + " were deleted",
+		heading:   "Evidence files deleted",
+		link:      c.link(EmployeeClaimPath(url.PathEscape(d.ClaimNo))),
+		linkLabel: "View your claim",
+		text: []string{
+			"<!-- [CLAIM_NO] -->", d.ClaimNo,
+			"<!-- [ACTIVITY] -->", activity,
+			"<!-- [WHEN] -->", when,
+			"<!-- [AFFECTED] -->", affected,
+		},
+		html: []string{"<!-- [GREETING] -->", greeting(d.FirstName)},
+	})
+}
+
+// retentionStart is what the evidence_deleted email counts the retention from, by the claim's state: "after it was
+// approved", "after it was rejected" or "after you withdrew it", and "" for a state it does not know.
+func retentionStart(status string) string {
+	switch status {
+	case "APPROVED":
+		return "after it was approved"
+	case "REJECTED":
+		return "after it was rejected"
+	case "WITHDRAWN":
+		return "after you withdrew it"
+	}
+	return ""
+}
+
 // RenderPaymentsFailedEmail tells People Operations which payments have been failing for over a day, as a table of
 // the first maxDigestRows, and links to the payments page.
 func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
@@ -238,8 +356,111 @@ func RenderPaymentsFailedEmail(d PaymentsFailedDigest, c Common) Rendered {
 	})
 }
 
+// RenderCatalogChangedEmail tells People Operations that an activity was created, with its coins, yearly limit,
+// hackathon switch and approver, or that one or more of those changed, each as before and after (a field that did not change is left
+// out). It has no button: the catalog's page and its history need the Catalog Manager permission, so a link would
+// only lead People Operations to a refusal. The last line says where the change is recorded instead.
+func RenderCatalogChangedEmail(d CatalogChangedEmail, c Common) Rendered {
+	action, heading := "changed", "Activity changed"
+	if d.created() {
+		action, heading = "created", "Activity created"
+	}
+	at := ""
+	if !d.ChangedAt.IsZero() {
+		at = " on " + utcText(d.ChangedAt)
+	}
+	return fill(TemplateCatalogChanged, c, page{
+		subject: "Rewards activity " + action + ": " + d.ActivityName,
+		heading: heading,
+		text: []string{
+			"<!-- [CHANGED_BY] -->", cmp.Or(d.ChangedBy, "A Catalog Manager"),
+			"<!-- [ACTION] -->", action,
+			"<!-- [ACTIVITY] -->", d.ActivityName,
+			"<!-- [CHANGED_AT] -->", at,
+		},
+		html: []string{"<!-- [DETAILS] -->", detailsTable(termRows(d))},
+	})
+}
+
+// created reports whether the email is about a new activity. An edit's payload always has its terms before; one
+// without them can only be shown as a create, with each value.
+func (d CatalogChangedEmail) created() bool { return d.Action == CatalogCreated || d.Before == nil }
+
+// termRows are the rows of a catalog_changed email: where the activity sits, then its terms. A create (no Before)
+// shows each term's value; an edit shows "before → after" for each term that changed and leaves out the others.
+func termRows(d CatalogChangedEmail) [][2]string {
+	rows := [][2]string{{"Category", d.CategoryName}, {"Sub-category", d.SubcategoryName}}
+	a := d.After
+	if d.created() {
+		return append(rows,
+			[2]string{"Coins", coinsText(a.Coins)},
+			[2]string{"Yearly limit", yearlyLimitText(a.MaxPerYear)},
+			[2]string{"Hackathon", yesNo(a.Hackathon)},
+			[2]string{"Approver", approverText(a.Approver)})
+	}
+	b := *d.Before
+	if b.Coins != a.Coins {
+		rows = append(rows, [2]string{"Coins", coinsText(b.Coins) + " → " + coinsText(a.Coins)})
+	}
+	if !sameLimit(b.MaxPerYear, a.MaxPerYear) {
+		rows = append(rows, [2]string{"Yearly limit", yearlyLimitText(b.MaxPerYear) + " → " + yearlyLimitText(a.MaxPerYear)})
+	}
+	if b.Hackathon != a.Hackathon {
+		rows = append(rows, [2]string{"Hackathon", yesNo(b.Hackathon) + " → " + yesNo(a.Hackathon)})
+	}
+	if b.Approver != a.Approver {
+		rows = append(rows, [2]string{"Approver", approverText(b.Approver) + " → " + approverText(a.Approver)})
+	}
+	return rows
+}
+
+// yearlyLimitText is a yearly limit in the catalog's words (the webapp's limitLabel without the limit wording): "No
+// yearly limit", "Once a year", "Up to twice a year", "Up to 5 times a year".
+func yearlyLimitText(n *int) string {
+	switch {
+	case n == nil:
+		return "No yearly limit"
+	case *n == 1:
+		return "Once a year"
+	case *n == 2:
+		return "Up to twice a year"
+	default:
+		return "Up to " + strconv.Itoa(*n) + " times a year"
+	}
+}
+
+// yesNo is the hackathon switch in words: "Yes" when the activity is in the hackathon group (a claim counts once per
+// hackathon name), "No" when it is not.
+func yesNo(on bool) string {
+	if on {
+		return "Yes"
+	}
+	return "No"
+}
+
+// approverText is an activity's approver kind in words, as the catalog manager's form names it. AUTOMATIC is never
+// written through the catalog, so it should not reach here; it and a kind this list does not know are shown as
+// stored, so a change to the approver is never left blank.
+func approverText(kind string) string {
+	switch kind {
+	case "LEAD":
+		return "Lead"
+	case "PEOPLE_OPS":
+		return "People Operations"
+	case "HOUSE_OR_PEOPLE_OPS":
+		return "House organizer or People Operations"
+	case "ORGANIZER":
+		return "Organizer"
+	case "ORGANIZER_OR_PEOPLE_OPS":
+		return "Organizer or People Operations"
+	default:
+		return kind
+	}
+}
+
 // page is one email's values. text values are plain and escaped by fill; html
-// values are markup already built from escaped values.
+// values are markup already built from escaped values. An email with no link has
+// no button.
 type page struct {
 	subject, heading, link, linkLabel string
 	text, html                        []string
@@ -250,8 +471,7 @@ func fill(name string, c Common, p page) Rendered {
 	pairs := []string{
 		"<!-- [SUBJECT] -->", escapeHTML(subject),
 		"<!-- [HEADING] -->", escapeHTML(p.heading),
-		"<!-- [LINK_URL] -->", escapeHTML(p.link),
-		"<!-- [LINK_LABEL] -->", escapeHTML(p.linkLabel),
+		"<!-- [BUTTON] -->", button(p.link, p.linkLabel),
 		"<!-- [HOME_URL] -->", escapeHTML(c.link("/rewards")),
 		"<!-- [CONTACT_LINE] -->", contactLine(c.ContactEmail),
 		"<!-- [YEAR] -->", strconv.Itoa(time.Now().UTC().Year()),
@@ -271,6 +491,17 @@ const (
 	// boxStyle is the shaded box the details table and the reason share.
 	boxStyle = `margin:0 0 20px; background-color:#fff7f0; border:1px solid #ffd9bf; font-size:14px; line-height:20px;`
 )
+
+// button is the orange button under an email's content that opens link, or nothing when there is no link.
+func button(link, label string) string {
+	if link == "" {
+		return ""
+	}
+	return `<table border="0" cellpadding="0" cellspacing="0" style="margin:28px 0 0;"><tr>` +
+		`<td align="center" bgcolor="#ff7300" style="background-color:#ff7300; border-radius:4px;">` +
+		`<a href="` + escapeHTML(link) + `" style="display:inline-block; padding:12px 24px; color:#ffffff; font-family:Arial, Helvetica, sans-serif; font-size:15px; font-weight:bold; text-decoration:none;">` +
+		escapeHTML(label) + `</a></td></tr></table>`
+}
 
 // contactLine is the "Something wrong?" line under the button, or nothing when no address is given. It mirrors the
 // contact paragraph of the Swag Store's layout, so both apps' emails end alike. Production names one address
@@ -352,10 +583,7 @@ func failedTable(items []FailedPayment) string {
 	b.WriteString(`<tr style="` + mutedStyle + `"><td style="` + cell + `">Claim</td><td style="` + cell + `">Coins</td>` +
 		`<td style="` + cell + `">Reason</td><td style="` + cell + `">Failing since</td></tr>`)
 	for _, it := range items[:min(len(items), maxDigestRows)] {
-		since := ""
-		if !it.FailedSince.IsZero() {
-			since = it.FailedSince.UTC().Format("2 Jan 2006 15:04") + " UTC"
-		}
+		since := utcText(it.FailedSince)
 		fmt.Fprintf(&b, `<tr><td style="%[1]s font-weight:bold;">%[2]s</td><td style="%[1]s">%[3]s</td><td style="%[1]s">%[4]s</td><td style="%[1]s">%[5]s</td></tr>`,
 			cell, escapeHTML(it.ClaimNo), escapeHTML(coinsText(it.Coins)),
 			escapeHTML(strings.ReplaceAll(it.FailureCode, "_", " ")), escapeHTML(since))
@@ -376,6 +604,22 @@ func reasonBox(reason string) string {
 	return `<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">` +
 		`<tr><td style="padding:12px 14px;"><span style="` + mutedStyle + `">Reason</span><br />` +
 		strings.ReplaceAll(escapeHTML(text), "\n", "<br />") + `</td></tr></table>`
+}
+
+// utcText is a time as the emails write it, in UTC: "4 Mar 2027 21:30 UTC". The zero time is "".
+func utcText(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2 Jan 2006 15:04") + " UTC"
+}
+
+// daysText formats a number of days as "<n> days" ("1 day" for one).
+func daysText(n int) string {
+	if n == 1 {
+		return "1 day"
+	}
+	return strconv.Itoa(n) + " days"
 }
 
 // coinsText formats an amount as "<n> coins" ("1 coin" for one).
@@ -400,7 +644,7 @@ var templates = loadTemplates()
 func loadTemplates() map[string]string {
 	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
 	out := make(map[string]string)
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateCatalogChanged, TemplateEvidenceDeleted} {
 		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
 	}
 	return out

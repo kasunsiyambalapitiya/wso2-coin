@@ -17,6 +17,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -24,10 +25,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/catalog"
+	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/notifications"
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/store"
 )
 
@@ -430,14 +433,19 @@ func (s *Store) UpdateSubcategory(ctx context.Context, a Actor, id string, versi
 }
 
 // CreateActivity adds an activity at the end of its sub-category. ErrNotFound for an unknown sub-category,
-// ErrParentRetired for a retired one. The approver is never AUTOMATIC (a *catalog.FieldError).
+// ErrParentRetired for a retired one. The approver is never AUTOMATIC (a *catalog.FieldError). It queues the
+// catalog_changed email to People Operations in the same transaction (queueCatalogNotice): a new activity sets coins, a
+// yearly limit, the hackathon switch and an approver for the first time.
 func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID string, f catalog.ActivityFields) (*AdminActivity, error) {
 	f, err := catalog.CheckActivity(f)
 	if err != nil {
 		return nil, err
 	}
 	var out *AdminActivity
+	// skipped is the problem with People Operations' address, when the email was skipped.
+	var skipped string
 	err = s.categorySetTx(ctx, a, func(w catalogWrite) error { // the category lock, for the slug: see newSlug
+		skipped = "" // a deadlock retry starts again
 		parent, err := w.q.LockSubcategory(w.ctx, subcategoryID)
 		if err != nil {
 			return notFound(err)
@@ -463,8 +471,12 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 		if err != nil {
 			return err
 		}
-		version, err := w.created(catalog.KindActivity, id, snapshotActivity(row))
+		after := snapshotActivity(row)
+		version, err := w.created(catalog.KindActivity, id, after)
 		if err != nil {
+			return err
+		}
+		if skipped, err = s.queueCatalogNotice(w, id, version, nil, after); err != nil {
 			return err
 		}
 		out = adminActivityOf(row, false, version)
@@ -473,6 +485,7 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 	if err != nil {
 		return nil, err
 	}
+	logSkipped(ctx, notifications.TemplateCatalogChanged, skipped) // only now that the activity is stored
 	return out, nil
 }
 
@@ -480,7 +493,11 @@ func (s *Store) CreateActivity(ctx context.Context, a Actor, subcategoryID strin
 // version and whatever the fields, so it is decided before the field rules: an AUTOMATIC activity read from the tree
 // and sent back unchanged has the approver AUTOMATIC, which the rules refuse for any other activity (400
 // approver_not_allowed), and the documented answer is 409 automatic_activity. The claims already sent keep the
-// coins, name and limit they were sent with (M11). As for UpdateCategory, fields it already has change nothing.
+// coins, name and limit they were sent with (M11). As for UpdateCategory, fields it already has change nothing. An
+// edit that changes the coins, the yearly limit, the hackathon switch (which puts the activity under the
+// once-per-hackathon rule) or the approver queues the catalog_changed email to People Operations in the same
+// transaction (queueCatalogNotice); an edit of the name, hint or limit wording alone, and one that changes nothing,
+// queues none.
 func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version int, f catalog.ActivityFields) (item *AdminActivity, changed bool, err error) {
 	// The flag never changes for a row, so it is read without a lock here; the transaction below checks it again
 	// under the row lock. An unknown id (or a failed read, which the transaction meets again) falls through: the field
@@ -492,8 +509,9 @@ func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version 
 	if err != nil {
 		return nil, false, err
 	}
+	var skipped string // the problem with People Operations' address, when the email was skipped
 	err = s.catalogTx(ctx, a, func(w catalogWrite) error {
-		item, changed = nil, false
+		item, changed, skipped = nil, false, ""
 		row, err := w.q.LockActivity(w.ctx, id)
 		if err != nil {
 			return notFound(err)
@@ -516,15 +534,21 @@ func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version 
 		if err != nil {
 			return err
 		}
-		if changed, err = w.written(catalog.KindActivity, id, snapshotActivity(row), snapshotActivity(after)); err != nil {
-			return err
-		}
-		claimed, err := w.q.IsActivityClaimed(w.ctx, id)
-		if err != nil {
+		before, edited := snapshotActivity(row), snapshotActivity(after)
+		if changed, err = w.written(catalog.KindActivity, id, before, edited); err != nil {
 			return err
 		}
 		if changed {
 			n++
+			if !termsOf(before).Equal(termsOf(edited)) {
+				if skipped, err = s.queueCatalogNotice(w, id, n, &before, edited); err != nil {
+					return err
+				}
+			}
+		}
+		claimed, err := w.q.IsActivityClaimed(w.ctx, id)
+		if err != nil {
+			return err
 		}
 		item = adminActivityOf(after, claimed, n)
 		return nil
@@ -532,7 +556,40 @@ func (s *Store) UpdateActivity(ctx context.Context, a Actor, id string, version 
 	if err != nil {
 		return nil, false, err
 	}
+	logSkipped(ctx, notifications.TemplateCatalogChanged, skipped) // only now that the edit is stored
 	return item, changed, nil
+}
+
+// termsOf is the coins, yearly limit, hackathon switch and approver of an activity snapshot, the terms a
+// catalog_changed email reports.
+func termsOf(a activitySnapshot) notifications.ActivityTerms {
+	return notifications.ActivityTerms{Coins: int(a.Coins), MaxPerYear: a.MaxPerYear, Hackathon: a.Hackathon, Approver: a.Approver}
+}
+
+// queueCatalogNotice queues the catalog_changed email to People Operations (SetPeopleOpsEmail) about the activity id,
+// in the catalog write's own transaction, so the email exists exactly when the write committed and a refused or
+// rolled-back write leaves none. before is the activity as it was, nil for a create; after is as the write left it, at
+// version, the version the write gave it: the dedupe key catalog_changed:<id>:<version> is one per write, as a deleted
+// activity's id is never given again (newSlug). The category's and sub-category's names are a plain read of the rows
+// the activity sits under (GetActivity), for the email only. It returns enqueue's answer: nothing is queued while
+// email is off, and a missing or unusable address is a skipped email (the caller logs it once the write has
+// committed), never a failed write. The payload holds the terms, the names and who made the write, no claim or
+// evidence.
+func (s *Store) queueCatalogNotice(w catalogWrite, id string, version int, before *activitySnapshot, after activitySnapshot) (skipped string, err error) {
+	where, err := w.q.GetActivity(w.ctx, id)
+	if err != nil {
+		return "", err
+	}
+	e := notifications.CatalogChangedEmail{
+		Action: notifications.CatalogCreated, ActivityName: after.Name, CategoryName: where.CategoryName,
+		SubcategoryName: where.SubcategoryName, After: termsOf(after), ChangedBy: cmp.Or(w.who.Name, w.who.Email), ChangedAt: w.now,
+	}
+	if before != nil {
+		was := termsOf(*before)
+		e.Action, e.Before = notifications.CatalogChanged, &was
+	}
+	dedupe := notifications.TemplateCatalogChanged + ":" + id + ":" + strconv.Itoa(version)
+	return s.enqueue(w.ctx, w.q, notifications.TemplateCatalogChanged, s.peopleOpsEmail, e, dedupe)
 }
 
 func adminActivityOf(r store.LockActivityRow, claimed bool, version int) *AdminActivity {

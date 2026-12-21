@@ -120,8 +120,11 @@ type Recipients interface {
 }
 
 // Deps is what the service reads and writes through. OrphanTTL is EVIDENCE_ORPHAN_TTL: an upload older than this
-// can no longer be sent. A nil Recipients means nobody is notified: the claim carries no NotifyTo and is sent as
-// usual, which keeps every Deps that leaves it out working.
+// can no longer be sent. MaxWaiting is REWARDS_MAX_WAITING_CLAIMS, how many claims one person may have WAITING: it goes
+// on every claim (repository.NewClaim.MaxWaiting), and the send transaction refuses a claimant who already has that
+// many (repository.ErrWaitingLimitReached). It has no "off" value: a Deps that leaves it at 0 has every claim refused
+// by the repository. A nil Recipients means nobody is notified: the claim carries no NotifyTo and is sent as usual,
+// which keeps every Deps that leaves it out working.
 type Deps struct {
 	Activities Activities
 	Employees  Employees
@@ -130,6 +133,7 @@ type Deps struct {
 	Claims     Claims
 	Recipients Recipients
 	OrphanTTL  time.Duration
+	MaxWaiting int
 }
 
 // Service sends claims.
@@ -163,8 +167,8 @@ type checked struct {
 // Submit sends user's claim and returns it. replayed is true when a claim with this clientRequestId already
 // existed, or a parallel send of the same request stored it first: that claim is returned and nothing else is
 // done. Refusals are *claims.Error, *InvalidError, the errors of this package and the repository's
-// ErrActivityInactive, ErrEvidenceNotUsable, ErrLimitReached and ErrEventClaimed, and the *claims.Error of an event-name
-// rule that the activity, changed since it was read, makes apply.
+// ErrActivityInactive, ErrEvidenceNotUsable, ErrLimitReached, ErrWaitingLimitReached and ErrEventClaimed, and the
+// *claims.Error of an event-name rule that the activity, changed since it was read, makes apply.
 func (s *Service) Submit(ctx context.Context, user *reqctx.User, req Request) (claim *repository.Claim, replayed bool, err error) {
 	email := normEmail(user.Email)
 	requestID := strings.ToLower(strings.TrimSpace(req.ClientRequestID))
@@ -210,7 +214,7 @@ func (s *Service) Submit(ctx context.Context, user *reqctx.User, req Request) (c
 		ActivityID: a.ID, ActivityName: a.Name, CategoryName: a.CategoryName, SubcategoryName: a.SubcategoryName,
 		Coins: a.Coins, MaxPerYear: a.MaxPerYear, Approver: approver,
 		EventGroup: a.EventGroup, EventName: c.eventName, EventKey: c.eventKey, EventNameAsSent: req.EventName,
-		DateCompleted: c.date, Note: c.note, WalletAddress: c.wallet,
+		DateCompleted: c.date, Note: c.note, WalletAddress: c.wallet, MaxWaiting: s.deps.MaxWaiting,
 	}
 	if c.organizerEmail != nil {
 		n.OrganizerEmail = *c.organizerEmail
@@ -376,17 +380,21 @@ func (s *Service) checkWallet(ctx context.Context, wallet string) error {
 }
 
 // afterRefusal handles a send the transaction refused. A clash on the request key means a parallel send of the
-// same request won; so may a refusal over a slot, a hackathon name or an upload that send took first. Either way
-// the winner's claim exists now and is replayed. Otherwise the refusal stands.
+// same request won; so may a refusal over a slot, the waiting cap, a hackathon name or an upload that send took first.
+// Either way the winner's claim exists now and is replayed. Otherwise the refusal stands.
 func (s *Service) afterRefusal(ctx context.Context, n repository.NewClaim, err error) (*repository.Claim, bool, error) {
-	var held repository.ErrEventClaimed
+	var (
+		held    repository.ErrEventClaimed
+		waiting repository.ErrWaitingLimitReached
+	)
 	dupRequest := errors.Is(err, repository.ErrDuplicateRequest)
-	// A refusal that a parallel send of the same request could have caused (it took the slot, the hackathon name or
-	// the uploads, or its claim was stored before the activity was retired or changed, which makes the event-name rule
-	// of the activity as it is now refuse the repeat) is first checked against the claim that request may have stored.
+	// A refusal that a parallel send of the same request could have caused (it took the slot, the last place under the
+	// waiting cap, the hackathon name or the uploads, or its claim was stored before the activity was retired or changed,
+	// which makes the event-name rule of the activity as it is now refuse the repeat) is first checked against the claim
+	// that request may have stored.
 	var rule *claims.Error
-	if dupRequest || errors.Is(err, repository.ErrLimitReached) || errors.Is(err, repository.ErrEvidenceNotUsable) || errors.As(err, &held) ||
-		errors.Is(err, repository.ErrActivityInactive) || errors.As(err, &rule) {
+	if dupRequest || errors.Is(err, repository.ErrLimitReached) || errors.As(err, &waiting) || errors.Is(err, repository.ErrEvidenceNotUsable) ||
+		errors.As(err, &held) || errors.Is(err, repository.ErrActivityInactive) || errors.As(err, &rule) {
 		prev, lookupErr := s.byRequest(ctx, n.UserEmail, n.ClientRequestID)
 		if lookupErr != nil || prev != nil {
 			return s.replay(ctx, prev, lookupErr)
@@ -397,6 +405,9 @@ func (s *Service) afterRefusal(ctx context.Context, n repository.NewClaim, err e
 	}
 	if errors.Is(err, repository.ErrLimitReached) {
 		slog.InfoContext(ctx, "limit_reached", "activityId", n.ActivityID)
+	}
+	if errors.As(err, &waiting) {
+		slog.InfoContext(ctx, "waiting_limit_reached", "activityId", n.ActivityID)
 	}
 	return nil, false, err
 }

@@ -100,10 +100,30 @@ var expectedPerms = map[string]handler.Permission{
 	"GET /admin/treasury":                 handler.PermPeopleOps,
 }
 
+// testReadsPerMinute is the reads bucket's size the route tests build the table with: REWARDS_READS_PER_MINUTE's
+// default.
+const testReadsPerMinute = 120
+
 // expectedLimits is every rate limit, written out by hand: the bucket a route shares and how many requests
 // per minute one user gets. A route absent from the map has no limit. A route added to the table with a limit
 // (or a limit changed) without a row here fails the test, so each feature adds its rows.
 var expectedLimits = map[string]rateLimit{
+	// Every read shares the reads bucket (REWARDS_READS_PER_MINUTE, 120 by default) but the organizer search, which is
+	// called as the user types and keeps its own (security review: GET /wallets calls transaction-service each time).
+	"GET /users/me":                    {"reads", 120},
+	"GET /users/me/limits":             {"reads", 120},
+	"GET /catalog":                     {"reads", 120},
+	"GET /wallets":                     {"reads", 120},
+	"GET /claims":                      {"reads", 120},
+	"GET /claims/:claimNo":             {"reads", 120},
+	"GET /approvals/queue":             {"reads", 120},
+	"GET /approvals/waiting":           {"reads", 120},
+	"GET /approvals/decided":           {"reads", 120},
+	"GET /approvals/claims/:claimNo":   {"reads", 120},
+	"GET /admin/catalog":               {"reads", 120},
+	"GET /admin/catalog/audit":         {"reads", 120},
+	"GET /admin/payments":              {"reads", 120},
+	"GET /admin/treasury":              {"reads", 120},
 	"GET /employees":                   {"search", 60},
 	"POST /evidence":                   {"evidence", 20},
 	"DELETE /evidence/:id":             {"evidence", 20},
@@ -114,7 +134,7 @@ var expectedLimits = map[string]rateLimit{
 	"POST /approvals/claims/:claimNo/rejection": {"admin", 60},
 	"POST /approvals/claims/:claimNo/approval":  {"admin", 60},
 
-	// The catalog writes share that bucket; the tree and the history are reads and have no limit.
+	// The catalog writes share that bucket; the tree and the history are reads (above).
 	"POST /admin/categories":                    {"admin", 60},
 	"PUT /admin/categories/:id":                 {"admin", 60},
 	"POST /admin/categories/:id/move":           {"admin", 60},
@@ -134,7 +154,7 @@ var expectedLimits = map[string]rateLimit{
 	"POST /admin/activities/:id/restoration":    {"admin", 60},
 	"DELETE /admin/activities/:id":              {"admin", 60},
 
-	// A retry by hand is an admin write; the list and the treasury are reads.
+	// A retry by hand is an admin write; the list and the treasury are reads (above).
 	"POST /admin/payments/:claimNo/retry": {"admin", 60},
 }
 
@@ -144,7 +164,7 @@ func gin2openapi(path string) string {
 
 func TestRoutePermissionsMatchSpec(t *testing.T) {
 	got := map[string]handler.Permission{}
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		key := r.Method + " " + r.Path
 		if _, dup := got[key]; dup {
 			t.Errorf("route %s registered twice", key)
@@ -165,7 +185,7 @@ func TestRoutePermissionsMatchSpec(t *testing.T) {
 
 func TestRouteRateLimitsMatchSpec(t *testing.T) {
 	limited := map[string]bool{}
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		key := r.Method + " " + r.Path
 		want, ok := expectedLimits[key]
 		switch {
@@ -187,7 +207,7 @@ func TestRouteRateLimitsMatchSpec(t *testing.T) {
 	}
 	// A bucket is one limit: two routes sharing a name must share its size too.
 	size := map[string]int{}
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		if r.Limit == nil {
 			continue
 		}
@@ -195,6 +215,54 @@ func TestRouteRateLimitsMatchSpec(t *testing.T) {
 			t.Errorf("bucket %q is %d/min on one route and %d/min on another", r.Limit.name, n, r.Limit.perMinute)
 		}
 		size[r.Limit.name] = r.Limit.perMinute
+	}
+}
+
+// Every GET of the table shares the reads bucket, sized by the number routeTable is given (REWARDS_READS_PER_MINUTE),
+// but the organizer search, which keeps its search bucket; every write keeps a bucket of its own kind, never the reads.
+// /health and /health/dependencies are not in the table, so no bucket touches them.
+func TestReadsShareOneBucket(t *testing.T) {
+	const size = 7 // not the default, so a hard-coded number in the table would show
+	reads := 0
+	for _, r := range routeTable(&app{}, size) {
+		key := r.Method + " " + r.Path
+		switch {
+		case strings.HasPrefix(r.Path, "/health"):
+			t.Errorf("%s is in the route table; the health checks skip auth and every limit", key)
+		case r.Limit == nil:
+			t.Errorf("%s has no rate limit", key)
+		case key == "GET /employees":
+			if r.Limit.name != "search" {
+				t.Errorf("%s uses the %q bucket, want its own search bucket", key, r.Limit.name)
+			}
+		case r.Method == http.MethodGet:
+			reads++
+			if *r.Limit != (rateLimit{"reads", size}) {
+				t.Errorf("%s is limited to %s %d/min, want reads %d/min", key, r.Limit.name, r.Limit.perMinute, size)
+			}
+		case r.Limit.name == "reads":
+			t.Errorf("%s is a write in the reads bucket", key)
+		}
+	}
+	if reads != 14 {
+		t.Errorf("%d reads use the reads bucket, want the 14 GETs other than the organizer search", reads)
+	}
+}
+
+// Every route with a rate limit documents the limiter's 429 in openapi.yaml, as the limited routes always have.
+func TestOpenAPILimitedRoutesDocument429(t *testing.T) {
+	doc := loadOpenAPI(t)
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
+		if r.Limit == nil {
+			continue
+		}
+		op, ok := doc.Paths[gin2openapi(r.Path)][strings.ToLower(r.Method)]
+		if !ok {
+			continue // TestEveryRegisteredRouteIsInOpenAPI says so
+		}
+		if _, ok := op.Responses["429"]; !ok {
+			t.Errorf("%s %s is rate limited (%s) but documents no 429", r.Method, gin2openapi(r.Path), r.Limit.name)
+		}
 	}
 }
 
@@ -216,7 +284,7 @@ func TestRoutesBuild(t *testing.T) {
 		}
 	}()
 	r := newRouter(routerDeps{auth: func(c *gin.Context) {}, guard: quietGuard(),
-		limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
+		limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}, readsPerMinute: testReadsPerMinute})
 	for _, path := range []string{"/health", "/health/dependencies"} {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -235,7 +303,7 @@ func TestRouterLocalOnly(t *testing.T) {
 	for _, localOnly := range []bool{true, false} {
 		authRan := false
 		r := newRouter(routerDeps{auth: func(c *gin.Context) { authRan = true }, guard: quietGuard(),
-			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}, localOnly: localOnly})
+			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}, readsPerMinute: testReadsPerMinute, localOnly: localOnly})
 		for host, local := range map[string]bool{"localhost:8080": true, "rebind.example:8080": false} {
 			authRan = false
 			req := httptest.NewRequest(http.MethodGet, "/health", nil)
@@ -269,7 +337,7 @@ func TestMiddlewareLogsRefusalsAndRecoversAuthPanics(t *testing.T) {
 	} {
 		buf.Reset()
 		r := newRouter(routerDeps{auth: tc.auth, guard: quietGuard(),
-			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}})
+			limiter: middleware.NewLimiter(), app: &app{health: handler.NewHealthHandler(nil)}, readsPerMinute: testReadsPerMinute})
 		rec := httptest.NewRecorder()
 		func() {
 			defer func() {
@@ -336,7 +404,7 @@ func TestEveryRegisteredRouteIsInOpenAPI(t *testing.T) {
 		}
 	}
 	registered := map[string]bool{"GET /health": true}
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		registered[r.Method+" "+gin2openapi(r.Path)] = true
 	}
 	for key := range registered {
@@ -435,8 +503,8 @@ func TestOpenAPIMeCarriesRoles(t *testing.T) {
 }
 
 // catalogCodes is every response a catalog route documents, by the rules of its handler: the success it answers, the
-// guard's 401 and 403, the fixed 500, a 400 for all but the tree, and for a write the 413 (it has a body, but a
-// DELETE), the limiter's 429, a 404 for an item or a parent, a 409 for a refusal of the store and the 503 of the
+// guard's 401 and 403, the fixed 500, the limiter's 429 (the reads bucket for the tree and the history, the admin
+// bucket for a write), a 400 for all but the tree, and for a write the 413 (it has a body, but a DELETE), a 404 for an item or a parent, a 409 for a refusal of the store and the 503 of the
 // category lock for the writes that take it (every create and delete, and the move, retirement and restoration of a
 // category).
 func catalogCodes(method, path string) []string {
@@ -444,9 +512,9 @@ func catalogCodes(method, path string) []string {
 	add := func(c ...string) { codes = append(codes, c...) }
 	switch {
 	case path == "/admin/catalog":
-		return append(codes, "200")
+		return append(codes, "200", "429")
 	case path == "/admin/catalog/audit":
-		return append(codes, "200", "400")
+		return append(codes, "200", "400", "429")
 	}
 	add("400", "429")
 	byID := strings.Contains(path, "{id}")
@@ -488,7 +556,7 @@ func isPaymentsPath(path string) bool {
 func TestOpenAPICatalogRoutesDocumentTheirAnswers(t *testing.T) {
 	doc := loadOpenAPI(t)
 	checked := 0
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		if !strings.HasPrefix(r.Path, "/admin/") || isPaymentsPath(r.Path) {
 			continue
 		}
@@ -522,20 +590,21 @@ func TestOpenAPICatalogRoutesDocumentTheirAnswers(t *testing.T) {
 }
 
 // paymentsCodes is every response a payments route documents, by the rules of its handler: the success it answers, the
-// guard's 401 and 403, the fixed 500, and what each route adds: the list a 400 for a bad status or page; the retry a 400
-// for a bad claim number, the limiter's 429, a 404 and a 409 (already_paid, payment_in_progress), and no 413, as it
-// reads no body; the treasury a 503 coins_unavailable.
+// guard's 401 and 403, the fixed 500, the limiter's 429 (the reads bucket for the list and the treasury, the admin
+// bucket for the retry), and what each route adds: the list a 400 for a bad status or page; the retry a 400 for a bad
+// claim number, a 404 and a 409 (already_paid, payment_in_progress), and no 413, as it reads no body; the treasury a
+// 503 coins_unavailable.
 var paymentsCodes = map[string][]string{
-	"GET /admin/payments":                  {"200", "400", "401", "403", "500"},
+	"GET /admin/payments":                  {"200", "400", "401", "403", "429", "500"},
 	"POST /admin/payments/{claimNo}/retry": {"200", "400", "401", "403", "404", "409", "429", "500"},
-	"GET /admin/treasury":                  {"200", "401", "403", "500", "503"},
+	"GET /admin/treasury":                  {"200", "401", "403", "429", "500", "503"},
 }
 
 // Every payments route documents the answers its handler gives, and the 409 of the retry names both of its codes.
 func TestOpenAPIPaymentRoutesDocumentTheirAnswers(t *testing.T) {
 	doc := loadOpenAPI(t)
 	checked := 0
-	for _, r := range routeTable(&app{}) {
+	for _, r := range routeTable(&app{}, testReadsPerMinute) {
 		if !isPaymentsPath(r.Path) {
 			continue
 		}
@@ -629,7 +698,7 @@ func TestRoutePermissionMatrix(t *testing.T) {
 
 	// Every handler is replaced with a stub: this test is about the guard. The probe rows keep the matrix
 	// meaningful for the permissions no route uses yet.
-	table := append(routeTable(&app{}),
+	table := append(routeTable(&app{}, testReadsPerMinute),
 		routeDef{http.MethodGet, "/probe", handler.PermAuthenticated, nil, nil},
 		routeDef{http.MethodGet, "/probe-people-ops", handler.PermPeopleOps, nil, nil},
 		routeDef{http.MethodGet, "/probe-manage-catalog", handler.PermManageCatalog, nil, nil})
@@ -693,7 +762,7 @@ func TestPrivateRoutesAreNotCached(t *testing.T) {
 	defer slog.SetDefault(prev)
 	guard := quietGuard()
 	probe := &rateLimit{"probe", 2}
-	table := append(routeTable(&app{}), routeDef{http.MethodGet, "/admin/probe-limited", handler.PermAuthenticated, probe, nil})
+	table := append(routeTable(&app{}, testReadsPerMinute), routeDef{http.MethodGet, "/admin/probe-limited", handler.PermAuthenticated, probe, nil})
 	for i := range table {
 		table[i].Handler = func(c *gin.Context) { c.Status(http.StatusNoContent) }
 	}
