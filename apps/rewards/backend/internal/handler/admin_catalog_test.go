@@ -934,7 +934,9 @@ func TestAdminCatalogAuditDefaults(t *testing.T) {
 // refusals included, is no-store.
 func TestAdminCatalogAuditReaders(t *testing.T) {
 	captureLogs(t) // the guard logs every refusal
-	g := NewAccessGuard(testAccess())
+	cfg := testAccess()
+	cfg.AllowedDomains = []string{"example.com"} // RFC 2606 test addresses only
+	g := NewAccessGuard(cfg)
 	store := &fakeAdminCatalog{}
 	h := NewAdminCatalogHandler(store)
 	serve := func(u *reqctx.User, path string) *httptest.ResponseRecorder {
@@ -947,7 +949,7 @@ func TestAdminCatalogAuditReaders(t *testing.T) {
 		return do(r, http.MethodGet, path, "")
 	}
 	user := func(groups ...string) *reqctx.User {
-		return &reqctx.User{Email: "reader@wso2.com", UserID: "u-7", Groups: groups}
+		return &reqctx.User{Email: "reader@example.com", UserID: "u-7", Groups: groups}
 	}
 	for _, tc := range []struct {
 		name        string
@@ -960,7 +962,7 @@ func TestAdminCatalogAuditReaders(t *testing.T) {
 		{"both", user("po-a", "cat"), http.StatusOK, http.StatusOK},
 		{"the same user without the group", user(), http.StatusForbidden, http.StatusForbidden},
 		{"house organizer", user("house-phoenix-organizers"), http.StatusForbidden, http.StatusForbidden},
-		{"outside the domain", &reqctx.User{Email: "x@partner.com", UserID: "u-8", Groups: []string{"po-a", "cat"}}, http.StatusForbidden, http.StatusForbidden},
+		{"outside the domain", &reqctx.User{Email: "x@partner.example", UserID: "u-8", Groups: []string{"po-a", "cat"}}, http.StatusForbidden, http.StatusForbidden},
 	} {
 		for path, want := range map[string]int{"/admin/catalog/audit?entityType=ACTIVITY": tc.audit, "/admin/catalog": tc.tree} {
 			store.calls = nil
