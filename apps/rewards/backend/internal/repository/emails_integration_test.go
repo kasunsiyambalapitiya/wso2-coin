@@ -113,7 +113,7 @@ func (employeesUnderNimal) Lookup(_ context.Context, email string) (*hr.Employee
 func emailService(s *repository.Store, recipients submit.Recipients) *submit.Service {
 	return submit.New(submit.Deps{
 		Activities: s, Employees: employeesUnderNimal{}, Directory: noDirectory{}, Claims: s, OrphanTTL: orphanTTL,
-		Wallets: ownWallets{{Address: "0xAbC1", Default: true}}, Recipients: recipients,
+		Wallets: ownWallets{{Address: "0xAbC1", Default: true}}, Recipients: recipients, MaxWaiting: testMaxWaiting,
 	}, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), 0, func() time.Time { return time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC) })
 }
 

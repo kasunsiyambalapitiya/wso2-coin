@@ -32,6 +32,11 @@ VALUES (sqlc.arg(id), sqlc.arg(user_email), sqlc.arg(user_id), sqlc.arg(client_r
 -- Naming updated_at keeps it at the insert time: the claim number is part of sending, not a change.
 UPDATE rw_claims SET claim_no = ?, updated_at = updated_at WHERE id = ?;
 
+-- name: CountWaitingClaims :one
+-- How many WAITING claims the claimant has (REWARDS_MAX_WAITING_CLAIMS). A plain read: the send transaction makes it
+-- under the claimant's lock (repository.withClaimantLock), so no other send of the same person is in flight.
+SELECT COUNT(*) FROM rw_claims WHERE user_email = ? AND status = 'WAITING';
+
 -- name: LockActivityForClaim :one
 -- The activity's rules as the send transaction needs them, read again under a shared lock: a retire, an edit and a
 -- delete all take the row's exclusive lock, so each of them is either committed before this read (and seen) or waits

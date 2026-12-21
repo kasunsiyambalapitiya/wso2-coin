@@ -41,6 +41,11 @@ import (
 
 const orphanTTL = 24 * time.Hour
 
+// testMaxWaiting is the waiting cap newClaim and the services of these tests send under: far above what any test
+// keeps waiting for one person (the race tests send dozens for one), so only the waiting-cap tests, which set their own
+// cap, ever meet it.
+const testMaxWaiting = 1000
+
 func perYear(n int) *int { return &n }
 
 // claimSeed is the part of design §4 these tests send claims for: two limited activities, the two hackathon
@@ -101,7 +106,7 @@ func newClaim(t *testing.T, s *repository.Store, email, activityID, date string)
 		ActivityID: a.ID, ActivityName: a.Name, CategoryName: a.CategoryName, SubcategoryName: a.SubcategoryName,
 		Coins: a.Coins, MaxPerYear: a.MaxPerYear, EventGroup: a.EventGroup,
 		Approver:      catalog.Resolved{Kind: catalog.ApproverPeopleOps},
-		DateCompleted: d, Note: "Did it. 🎉", WalletAddress: "0xAbC1",
+		DateCompleted: d, Note: "Did it. 🎉", WalletAddress: "0xAbC1", MaxWaiting: testMaxWaiting,
 	}
 	switch a.Approver {
 	case catalog.ApproverHouseOrPeopleOps:
@@ -311,7 +316,7 @@ func TestSubmitIdempotent(t *testing.T) {
 		gate := newGate(s, copies)
 		svc := submit.New(submit.Deps{
 			Activities: s, Employees: activeEmployees{}, Directory: noDirectory{}, Claims: gate, OrphanTTL: orphanTTL,
-			Wallets: ownWallets{{Address: "0xAbC1", Default: true}},
+			Wallets: ownWallets{{Address: "0xAbC1", Default: true}}, MaxWaiting: testMaxWaiting,
 		}, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), 0, func() time.Time { return time.Date(2027, 3, 10, 9, 0, 0, 0, time.UTC) })
 		req := submit.Request{
 			ClientRequestID: uuid.NewString(), ActivityID: tc.activity, DateCompleted: "2027-03-02", Note: "Did it.",

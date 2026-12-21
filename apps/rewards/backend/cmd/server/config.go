@@ -53,7 +53,9 @@ type upstreamConfig struct {
 
 // EvidenceConfig is the evidence storage setting (backend-spec §4.4). It is a
 // plain copy of the environment; the evidence package maps it to its own Config.
-// AccountURL empty means uploads are off.
+// AccountURL empty means uploads are off. RetentionDays is how many days after a
+// claim is approved, rejected or withdrawn the evidence_retention job deletes its
+// files (REWARDS_EVIDENCE_RETENTION_DAYS).
 type EvidenceConfig struct {
 	AccountURL     string
 	Container      string
@@ -63,7 +65,16 @@ type EvidenceConfig struct {
 	AccountKey     string
 	MaxUploadBytes int64
 	OrphanTTL      time.Duration
+	RetentionDays  int
 }
+
+// The bounds of REWARDS_EVIDENCE_RETENTION_DAYS. There is no "off": the files of an approved, rejected or withdrawn
+// claim are always deleted in the end, at the latest ten years after the claim reached that state.
+const (
+	defaultRetentionDays = 30
+	minRetentionDays     = 1
+	maxRetentionDays     = 3650
+)
 
 // The values of REWARDS_ENVIRONMENT, the deployment a process runs as. Nothing else ties a component to its
 // environment, so a Stage component given a production value would pay real coins and email real employees; the
@@ -124,6 +135,15 @@ type Config struct {
 	LaunchDate time.Time
 	// ClaimWindowDays is how many days back a claim may name; 0 means no limit.
 	ClaimWindowDays int
+	// MaxWaitingClaims is how many claims one person may have WAITING at once (REWARDS_MAX_WAITING_CLAIMS, at least
+	// 1): a send past it is refused with 409 waiting_limit_reached. Every waiting claim emails the approver it names,
+	// so without a cap one person could fill an approver's inbox (security review).
+	MaxWaitingClaims int
+	// ReadsPerMinute is how many reads one user may make a minute on this replica (REWARDS_READS_PER_MINUTE, at least
+	// 1): the size of the reads bucket every GET shares but the organizer search (routeTable). Over it, 429
+	// rate_limited. GET /wallets calls transaction-service on every request, so the reads had to have a limit
+	// (security review).
+	ReadsPerMinute int
 
 	Evidence EvidenceConfig
 
@@ -134,9 +154,11 @@ type Config struct {
 	EmailDebug       []string
 	// WebURL is One WSO2's address, the base of the links in emails (REWARDS_WEB_URL).
 	WebURL string
-	// PeopleOpsEmail is People Operations' mailing list: it gets the claims routed to People Operations, and is
-	// the reply-to and the contact line of every email. HouseApproverEmails has one address per House. Both are
-	// lower-cased; "" and a missing House mean no address.
+	// PeopleOpsEmail is People Operations' mailing list: it gets the claims routed to People Operations, the daily
+	// digest of failing payments and the catalog-change notices (a new activity, or an edit of an activity's coins,
+	// yearly limit, hackathon switch or approver: an independent check on the Catalog Managers, from a security
+	// review), and is the reply-to and the contact line of every email. HouseApproverEmails has one address per
+	// House. Both are lower-cased; "" and a missing House mean no address.
 	PeopleOpsEmail      string
 	HouseApproverEmails map[int]string
 }
@@ -224,6 +246,20 @@ func (e *envReader) count(name string, def, min int) int {
 	n, err := strconv.Atoi(v)
 	if err != nil || n < min {
 		e.errs = append(e.errs, fmt.Errorf("%s must be a whole number of at least %d, got %q", name, min, v))
+		return def
+	}
+	return n
+}
+
+// countBetween reads a whole number from lo to hi, def when unset. Anything else is named, with the range.
+func (e *envReader) countBetween(name string, def, lo, hi int) int {
+	v := e.str(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		e.errs = append(e.errs, fmt.Errorf("%s must be a whole number from %d to %d, got %q", name, lo, hi, v))
 		return def
 	}
 	return n
@@ -455,6 +491,8 @@ func loadConfig(get func(string) string) (*Config, error) {
 
 	c.LaunchDate = e.date("REWARDS_LAUNCH_DATE")
 	c.ClaimWindowDays = e.count("REWARDS_CLAIM_WINDOW_DAYS", 0, 0)
+	c.MaxWaitingClaims = e.count("REWARDS_MAX_WAITING_CLAIMS", 20, 1)
+	c.ReadsPerMinute = e.count("REWARDS_READS_PER_MINUTE", 120, 1)
 
 	c.Evidence = EvidenceConfig{
 		AccountURL:     e.str("EVIDENCE_ACCOUNT_URL"),
@@ -465,6 +503,7 @@ func loadConfig(get func(string) string) (*Config, error) {
 		AccountKey:     e.str("EVIDENCE_ACCOUNT_KEY"),
 		MaxUploadBytes: int64(e.count("EVIDENCE_MAX_UPLOAD_BYTES", 5<<20, 1)),
 		OrphanTTL:      e.duration("EVIDENCE_ORPHAN_TTL", 24*time.Hour),
+		RetentionDays:  e.countBetween("REWARDS_EVIDENCE_RETENTION_DAYS", defaultRetentionDays, minRetentionDays, maxRetentionDays),
 	}
 	e.evidenceStorage(&c.Evidence)
 
@@ -648,7 +687,7 @@ func (e *envReader) hostList(name, value string) []string {
 }
 
 // warnMissingRecipients says at startup what the recipient settings leave without a mailbox: People Operations
-// with no address, and each House that has an approver group but no address (its claims then go to the People
+// with no address (which also turns off the catalog-change notices, the security review's check on Catalog Managers), and each House that has an approver group but no address (its claims then go to the People
 // Operations address, and to nobody when that is unset too). It also names each House that has an address but no
 // approver group: People Operations decides that House's claims, so the address is never used. It says nothing
 // while email is off: nothing is queued then, and newEmail has said so once. None of it stops startup.
@@ -657,7 +696,7 @@ func warnMissingRecipients(cfg *Config) {
 		return
 	}
 	if cfg.PeopleOpsEmail == "" {
-		slog.Warn("REWARDS_PEOPLE_OPS_EMAIL is not set: no email reaches People Operations, and emails name no contact")
+		slog.Warn("REWARDS_PEOPLE_OPS_EMAIL is not set: no email reaches People Operations, so catalog-change notices are off, and emails name no contact")
 	}
 	for _, id := range slices.Sorted(maps.Keys(cfg.Access.HouseGroups)) {
 		if cfg.HouseApproverEmails[id] != "" {

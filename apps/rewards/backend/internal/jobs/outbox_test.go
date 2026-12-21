@@ -155,16 +155,22 @@ type mailSender struct {
 	onSend   func()
 	subjects []string
 	to       [][]string
+	cc       [][]string
+	bcc      [][]string
 	replyTo  [][]string
+	bodies   []string
 }
 
-func (m *mailSender) SendEmail(_ context.Context, to, _, _, replyTo []string, subject, _ string, _ []notifications.EmailAttachment) error {
+func (m *mailSender) SendEmail(_ context.Context, to, cc, bcc, replyTo []string, subject, body string, _ []notifications.EmailAttachment) error {
 	if m.onSend != nil {
 		defer m.onSend()
 	}
 	m.subjects = append(m.subjects, subject)
 	m.to = append(m.to, to)
+	m.cc = append(m.cc, cc)
+	m.bcc = append(m.bcc, bcc)
 	m.replyTo = append(m.replyTo, replyTo)
+	m.bodies = append(m.bodies, body)
 	if m.failWith != nil {
 		if err := m.failWith(len(m.subjects)); err != nil {
 			return err
@@ -226,6 +232,49 @@ func TestOutboxRunSends(t *testing.T) {
 	}
 	if !slices.Equal(sender.to[0], []string{"lead@example.com"}) || !slices.Equal(sender.replyTo[0], []string{peopleOps}) {
 		t.Fatalf("to %v, reply-to %v", sender.to[0], sender.replyTo[0])
+	}
+}
+
+// An email's copies (CC) go out with it, as the claim read them from the row; an email without copies carries none at
+// all, not an empty list.
+func TestOutboxRunSendsCopies(t *testing.T) {
+	captureLogs(t) // the job logs each email; this test is about what it does with it
+	copied := waitingEmail(1, "you@example.com", 0)
+	copied.CC = []string{"audit@example.com", peopleOps}
+	store := newFakeOutbox(copied, waitingEmail(2, "lead@example.com", 0))
+	sender := &mailSender{}
+	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(store.sent, []int64{1, 2}) || len(sender.cc) != 2 {
+		t.Fatalf("sent %v, %d sends; want both sent", store.sent, len(sender.cc))
+	}
+	if !slices.Equal(sender.to[0], []string{"you@example.com"}) || !slices.Equal(sender.cc[0], []string{"audit@example.com", peopleOps}) {
+		t.Fatalf("first email: to %v, cc %v; want the recipient and its two copies", sender.to[0], sender.cc[0])
+	}
+	if sender.cc[1] != nil || sender.bcc[0] != nil || sender.bcc[1] != nil {
+		t.Fatalf("cc of the email without copies %v, bcc %v / %v; want none at all", sender.cc[1], sender.bcc[0], sender.bcc[1])
+	}
+}
+
+// Debug mail mode covers the copies: with EMAIL_DEBUG_RECIPIENTS set, the email goes only to the debug addresses, the
+// copy is not sent, and the notice at the top names it with the recipient, so a test run never reaches People
+// Operations' real list.
+func TestOutboxRunCopiesUnderTheDebugRedirect(t *testing.T) {
+	captureLogs(t) // the job logs each email; this test is about what it does with it
+	copied := waitingEmail(1, "you@example.com", 0)
+	copied.CC = []string{peopleOps}
+	store := newFakeOutbox(copied)
+	inner := &mailSender{}
+	sender := notifications.WithDebugRedirect(inner, []string{"qa@example.com"})
+	if err := newOutbox(store, sender, time.Unix(1_800_000_000, 0)).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(inner.to) != 1 || !slices.Equal(inner.to[0], []string{"qa@example.com"}) || inner.cc[0] != nil || inner.bcc[0] != nil {
+		t.Fatalf("to %v, cc %v, bcc %v; want only the debug address", inner.to, inner.cc, inner.bcc)
+	}
+	if !strings.Contains(inner.bodies[0], "To: you@example.com; Cc: "+peopleOps) {
+		t.Fatalf("the notice does not name the recipient and the copy: %s", inner.bodies[0])
 	}
 }
 

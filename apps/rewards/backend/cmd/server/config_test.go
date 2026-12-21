@@ -229,6 +229,90 @@ func TestConfigLaunchDateAndWindow(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+// The abuse limits of the security review: each is a whole number of at least 1 with a default, and anything else
+// stops startup, naming the variable. There is no 0 for "off".
+func TestConfigAbuseLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		def  int
+		got  func(*Config) int
+	}{
+		{"REWARDS_MAX_WAITING_CLAIMS", 20, func(c *Config) int { return c.MaxWaitingClaims }},
+		{"REWARDS_READS_PER_MINUTE", 120, func(c *Config) int { return c.ReadsPerMinute }},
+	} {
+		cfg, err := loadConfig(envFunc(baseEnv()))
+		if err != nil || tc.got(cfg) != tc.def {
+			t.Errorf("%s unset: %v, %v; want %d", tc.name, tc.got(cfg), err, tc.def)
+		}
+		for value, want := range map[string]int{"1": 1, " 5 ": 5, "500": 500} {
+			env := baseEnv()
+			env[tc.name] = value
+			if cfg, err := loadConfig(envFunc(env)); err != nil || tc.got(cfg) != want {
+				t.Errorf("%s=%q: %+v, %v; want %d", tc.name, value, cfg, err, want)
+			}
+		}
+		for _, value := range []string{"0", "-1", "1.5", "ten", "20 claims"} {
+			env := baseEnv()
+			env[tc.name] = value
+			if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), tc.name+" must be a whole number of at least 1") {
+				t.Errorf("%s=%q: err = %v, want it refused", tc.name, value, err)
+			}
+		}
+	}
+}
+
+// REWARDS_EVIDENCE_RETENTION_DAYS is how many days after a claim is approved, rejected or withdrawn its evidence files
+// are deleted: 30 unless set, a whole number from 1 to 3650. There is no "off": anything else stops startup, named
+// with the other problems.
+func TestConfigEvidenceRetentionDays(t *testing.T) {
+	cases := []struct {
+		name, value string
+		want        int
+		wantErr     bool
+	}{
+		{name: "unset", want: 30},
+		{name: "one day", value: "1", want: 1},
+		{name: "a year", value: "365", want: 365},
+		{name: "ten years", value: "3650", want: 3650},
+		{name: "trimmed", value: " 45 ", want: 45},
+		{name: "zero", value: "0", wantErr: true},
+		{name: "negative", value: "-30", wantErr: true},
+		{name: "over ten years", value: "3651", wantErr: true},
+		{name: "not a number", value: "thirty", wantErr: true},
+		{name: "a duration", value: "720h", wantErr: true},
+		{name: "a fraction", value: "1.5", wantErr: true},
+		{name: "off", value: "off", wantErr: true},
+	}
+	for _, tc := range cases {
+		env := baseEnv()
+		if tc.value != "" {
+			env["REWARDS_EVIDENCE_RETENTION_DAYS"] = tc.value
+		}
+		cfg, err := loadConfig(envFunc(env))
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "REWARDS_EVIDENCE_RETENTION_DAYS must be a whole number from 1 to 3650") {
+				t.Errorf("%s: err = %v, want it to name REWARDS_EVIDENCE_RETENTION_DAYS and its range", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if cfg.Evidence.RetentionDays != tc.want {
+			t.Errorf("%s: retention %d days, want %d", tc.name, cfg.Evidence.RetentionDays, tc.want)
+		}
+	}
+
+	// A bad value is named together with the other problems, not on its own.
+	env := baseEnv()
+	env["REWARDS_EVIDENCE_RETENTION_DAYS"] = "0"
+	env["PORT"] = "80a"
+	if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), "REWARDS_EVIDENCE_RETENTION_DAYS") || !strings.Contains(err.Error(), "PORT") {
+		t.Fatalf("err = %v, want both REWARDS_EVIDENCE_RETENTION_DAYS and PORT named", err)
+	}
+}
+
 // The three role variables: comma lists of token groups, and the House groups as houseId:group pairs.
 func TestConfigApproverGroups(t *testing.T) {
 	env := baseEnv()
@@ -608,6 +692,9 @@ func TestWarnMissingRecipients(t *testing.T) {
 	got := warnings()
 	if len(got) != 3 || !strings.Contains(got[0], "REWARDS_PEOPLE_OPS_EMAIL") {
 		t.Fatalf("warnings = %q, want one for People Operations and one each for Houses 3 and 5", got)
+	}
+	if !strings.Contains(got[0], "catalog-change notices are off") {
+		t.Errorf("warning %q: want it to say the catalog-change notices are off", got[0])
 	}
 	for i, id := range []string{"houseId=3", "houseId=5"} {
 		line := got[i+1]

@@ -33,7 +33,8 @@ func simple(f func(ctx context.Context) error) func(context.Context, repository.
 	return func(ctx context.Context, _ repository.JobState) (string, error) { return "", f(ctx) }
 }
 
-// firstCleanup is the wait before the first run of an hourly job (the evidence cleanup and the outbox retention).
+// firstCleanup is the wait before the first run of an hourly job (the evidence cleanup and retention, and the outbox
+// retention).
 // Stage redeploys more often than hourly, so a replica would be replaced before an hourly tick ever came; the run a
 // few minutes after the start still takes the job's lock, so replicas starting together do not all run it.
 const firstCleanup = 2 * time.Minute
@@ -71,10 +72,12 @@ func warnEmailJobsDisabled(mailer notifications.Sender) {
 		"this replica sends none; they wait until a replica runs the jobs (JOBS_ENABLED), and then all of them go out at once")
 }
 
-// jobStore is what the jobs read and write: the evidence cleanup's rows, the email outbox, to send from and to
-// delete from, and the failing payments the digest reads (repository.Store).
+// jobStore is what the jobs read and write: the evidence cleanup's rows, the claims whose evidence is past the
+// retention, the email outbox, to send from and to delete from, and the failing payments the digest reads
+// (repository.Store).
 type jobStore interface {
 	jobs.OrphanStore
+	jobs.EvidenceRetentionStore
 	jobs.OutboxStore
 	jobs.RetentionStore
 	jobs.DigestStore
@@ -103,6 +106,12 @@ type jobDeps struct {
 //     a name, and the 30 days are a promise about them. It takes its own lock.
 //   - evidence_cleanup, hourly with its first run firstCleanup after the start; it exists only when evidence
 //     storage is set up, since without storage there are no uploads to clean.
+//   - evidence_retention, hourly with its first run firstCleanup after the start, deletes the uploaded files of the
+//     claims approved, rejected or withdrawn more than REWARDS_EVIDENCE_RETENTION_DAYS ago, at most
+//     jobs.EvidenceRetentionBatch claims a run,
+//     and queues the evidence_deleted email to each claimant with REWARDS_PEOPLE_OPS_EMAIL in CC (nothing is queued
+//     while email is off; the files go all the same). Like the cleanup it exists only when evidence storage is set
+//     up: without it there are no blobs to delete, and evidence_cleanup's sweep deletes a blob whose delete failed.
 //   - payment_retry, every 30 seconds with its first run 30 seconds after the start, pays the payments that are due
 //     (PENDING or FAILED with their next attempt come and no lease running), at most paymentBatch a run, one at a time.
 //     An approval writes its payment due at once and a retry by hand only makes one due now, so this job is what pays
@@ -122,7 +131,10 @@ func backgroundJobs(cfg *Config, d jobDeps) []jobs.Job {
 	list = append(list, jobs.Job{Name: "email_outbox_retention", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(retention)})
 	if d.Blobs.Health() != evidence.HealthNotConfigured {
 		cleanup := jobs.EvidenceCleanup(d.Repo, d.Blobs, d.InstallID, cfg.Evidence.OrphanTTL, time.Now)
-		list = append(list, jobs.Job{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(cleanup)})
+		evRetention := jobs.EvidenceRetention(d.Repo, d.Blobs, cfg.Evidence.RetentionDays, cfg.PeopleOpsEmail, time.Now)
+		list = append(list,
+			jobs.Job{Name: "evidence_cleanup", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(cleanup)},
+			jobs.Job{Name: "evidence_retention", Every: time.Hour, FirstAfter: firstCleanup, Run: simple(evRetention)})
 	}
 	list = append(list,
 		jobs.Job{Name: "payment_retry", Every: paymentInterval, FirstAfter: paymentInterval, Run: simple(func(ctx context.Context) error {
