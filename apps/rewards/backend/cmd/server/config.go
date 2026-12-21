@@ -154,9 +154,11 @@ type Config struct {
 	EmailDebug       []string
 	// WebURL is One WSO2's address, the base of the links in emails (REWARDS_WEB_URL).
 	WebURL string
-	// PeopleOpsEmail is People Operations' mailing list: it gets the claims routed to People Operations, and is
-	// the reply-to and the contact line of every email. HouseApproverEmails has one address per House. Both are
-	// lower-cased; "" and a missing House mean no address.
+	// PeopleOpsEmail is People Operations' mailing list: it gets the claims routed to People Operations, the daily
+	// digest of failing payments and the catalog-change notices (a new activity, or an edit of an activity's coins,
+	// yearly limit, hackathon switch or approver: an independent check on the Catalog Managers, from a security
+	// review), and is the reply-to and the contact line of every email. HouseApproverEmails has one address per
+	// House. Both are lower-cased; "" and a missing House mean no address.
 	PeopleOpsEmail      string
 	HouseApproverEmails map[int]string
 }
@@ -685,7 +687,7 @@ func (e *envReader) hostList(name, value string) []string {
 }
 
 // warnMissingRecipients says at startup what the recipient settings leave without a mailbox: People Operations
-// with no address, and each House that has an approver group but no address (its claims then go to the People
+// with no address (which also turns off the catalog-change notices, the security review's check on Catalog Managers), and each House that has an approver group but no address (its claims then go to the People
 // Operations address, and to nobody when that is unset too). It also names each House that has an address but no
 // approver group: People Operations decides that House's claims, so the address is never used. It says nothing
 // while email is off: nothing is queued then, and newEmail has said so once. None of it stops startup.
@@ -694,7 +696,7 @@ func warnMissingRecipients(cfg *Config) {
 		return
 	}
 	if cfg.PeopleOpsEmail == "" {
-		slog.Warn("REWARDS_PEOPLE_OPS_EMAIL is not set: no email reaches People Operations, and emails name no contact")
+		slog.Warn("REWARDS_PEOPLE_OPS_EMAIL is not set: no email reaches People Operations, so catalog-change notices are off, and emails name no contact")
 	}
 	for _, id := range slices.Sorted(maps.Keys(cfg.Access.HouseGroups)) {
 		if cfg.HouseApproverEmails[id] != "" {

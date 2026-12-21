@@ -693,6 +693,9 @@ func TestWarnMissingRecipients(t *testing.T) {
 	if len(got) != 3 || !strings.Contains(got[0], "REWARDS_PEOPLE_OPS_EMAIL") {
 		t.Fatalf("warnings = %q, want one for People Operations and one each for Houses 3 and 5", got)
 	}
+	if !strings.Contains(got[0], "catalog-change notices are off") {
+		t.Errorf("warning %q: want it to say the catalog-change notices are off", got[0])
+	}
 	for i, id := range []string{"houseId=3", "houseId=5"} {
 		line := got[i+1]
 		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, id) || !strings.Contains(line, "nobody") ||
