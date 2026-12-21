@@ -229,6 +229,38 @@ func TestConfigLaunchDateAndWindow(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+// The abuse limits of the security review: each is a whole number of at least 1 with a default, and anything else
+// stops startup, naming the variable. There is no 0 for "off".
+func TestConfigAbuseLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		def  int
+		got  func(*Config) int
+	}{
+		{"REWARDS_MAX_WAITING_CLAIMS", 20, func(c *Config) int { return c.MaxWaitingClaims }},
+		{"REWARDS_READS_PER_MINUTE", 120, func(c *Config) int { return c.ReadsPerMinute }},
+	} {
+		cfg, err := loadConfig(envFunc(baseEnv()))
+		if err != nil || tc.got(cfg) != tc.def {
+			t.Errorf("%s unset: %v, %v; want %d", tc.name, tc.got(cfg), err, tc.def)
+		}
+		for value, want := range map[string]int{"1": 1, " 5 ": 5, "500": 500} {
+			env := baseEnv()
+			env[tc.name] = value
+			if cfg, err := loadConfig(envFunc(env)); err != nil || tc.got(cfg) != want {
+				t.Errorf("%s=%q: %+v, %v; want %d", tc.name, value, cfg, err, want)
+			}
+		}
+		for _, value := range []string{"0", "-1", "1.5", "ten", "20 claims"} {
+			env := baseEnv()
+			env[tc.name] = value
+			if _, err := loadConfig(envFunc(env)); err == nil || !strings.Contains(err.Error(), tc.name+" must be a whole number of at least 1") {
+				t.Errorf("%s=%q: err = %v, want it refused", tc.name, value, err)
+			}
+		}
+	}
+}
+
 // REWARDS_EVIDENCE_RETENTION_DAYS is how many days after a claim is approved, rejected or withdrawn its evidence files
 // are deleted: 30 unless set, a whole number from 1 to 3650. There is no "off": anything else stops startup, named
 // with the other problems.

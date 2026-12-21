@@ -39,6 +39,10 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/testdb"
 )
 
+// maxWaiting is the waiting cap the claims of these tests are sent under: REWARDS_MAX_WAITING_CLAIMS' default, which no
+// test here comes near.
+const maxWaiting = 20
+
 // memBlobs is a container in memory: path to the time it last changed.
 type memBlobs struct {
 	mu    sync.Mutex
@@ -123,7 +127,7 @@ func TestEvidenceCleanupKeepsToItsOwnDatabase(t *testing.T) {
 		e := env{db: db, s: s, install: installID(t, s)}
 		mk := func() repository.Upload {
 			id := uuid.NewString()
-			u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(e.install, id, "pdf", now),
+			u := repository.Upload{ID: id, OwnerEmail: "you@example.com", BlobPath: evidence.BlobPath(e.install, id, "pdf", now),
 				FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
 			if err := s.CreateUpload(ctx, u); err != nil {
 				t.Fatal(err)
@@ -132,10 +136,10 @@ func TestEvidenceCleanupKeepsToItsOwnDatabase(t *testing.T) {
 		}
 		orphan, claimed := mk(), mk()
 		if _, err := s.InsertClaim(ctx, repository.NewClaim{
-			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			UserEmail: "you@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-			Note: "Did it.", WalletAddress: "0xAbC1",
+			Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, []string{claimed.ID}, nil, 24*time.Hour); err != nil {
 			t.Fatal(err)
 		}
@@ -195,7 +199,7 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
 	mk := func(n int, age time.Duration) repository.Upload {
 		id := uuid.NewString()
-		u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
+		u := repository.Upload{ID: id, OwnerEmail: "you@example.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
 			FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: int64(100 + n)}
 		if err := s.CreateUpload(ctx, u); err != nil {
 			t.Fatal(err)
@@ -211,10 +215,10 @@ func TestEvidenceCleanupOnMySQL(t *testing.T) {
 	young := mk(4, time.Hour)
 	taken := mk(5, time.Hour)
 	if _, err := s.InsertClaim(ctx, repository.NewClaim{
-		UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+		UserEmail: "you@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-		Note: "Did it.", WalletAddress: "0xAbC1",
+		Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 	}, []string{taken.ID}, []string{"https://example.com/x"}, 24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +306,7 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 	now := time.Now().UTC()
 	blobs := &memBlobs{blobs: map[string]time.Time{}}
 	id := uuid.NewString()
-	u := repository.Upload{ID: id, OwnerEmail: "you@wso2.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
+	u := repository.Upload{ID: id, OwnerEmail: "you@example.com", BlobPath: evidence.BlobPath(install, id, "pdf", now),
 		FileName: "receipt.pdf", ContentType: "application/pdf", SizeBytes: 100}
 	if err := s.CreateUpload(ctx, u); err != nil {
 		t.Fatal(err)
@@ -314,10 +318,10 @@ func TestEvidenceCleanupSaysSoWhenAClaimTakesAnUpload(t *testing.T) {
 
 	store := attachingStore{Store: s, attach: func(uploadID string) {
 		if _, err := s.InsertClaim(ctx, repository.NewClaim{
-			UserEmail: "you@wso2.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
+			UserEmail: "you@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-			Note: "Did it.", WalletAddress: "0xAbC1",
+			Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, []string{uploadID}, []string{"https://example.com/x"}, 72*time.Hour); err != nil {
 			t.Errorf("the other replica's send: %v", err)
 		}
@@ -543,7 +547,7 @@ func failedClaim(t *testing.T, s *repository.Store, db *sql.DB, code string, sin
 		UserEmail: "sam@example.com", UserID: "u-1", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 		ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 		Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC),
-		Note: "Did it.", WalletAddress: "0xAbC1",
+		Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 	}, nil, nil, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -689,7 +693,7 @@ func TestOutboxJobSkipsTheWaitingEmailOfAWithdrawnClaimOnMySQL(t *testing.T) {
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
-			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
 			t.Fatal(err)
@@ -745,7 +749,7 @@ func TestOutboxJobSkipsTheWaitingEmailOfAnApprovedClaimOnMySQL(t *testing.T) {
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
-			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, nil, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
 			t.Fatal(err)
@@ -852,7 +856,7 @@ func TestEvidenceRetentionOnMySQL(t *testing.T) {
 			UserEmail: email, UserID: "u-" + email, UserName: "Sam Fernando", ClientRequestID: uuid.NewString(), ActivityID: "fire-marshal",
 			ActivityName: "Fire Marshal", CategoryName: "Safety", SubcategoryName: "Fire", Coins: 5,
 			Approver: catalog.Resolved{Kind: catalog.ApproverPeopleOps}, NotifyTo: "people-ops@example.com",
-			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1",
+			DateCompleted: time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC), Note: "Did it.", WalletAddress: "0xAbC1", MaxWaiting: maxWaiting,
 		}, ids, []string{"https://example.com/x"}, 24*time.Hour)
 		if err != nil {
 			t.Fatal(err)

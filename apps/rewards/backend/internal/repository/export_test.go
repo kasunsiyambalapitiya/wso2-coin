@@ -30,6 +30,13 @@ func (s *Store) SetClock(now func() time.Time) { s.now = now }
 // test can hold the lock and see the refusal (ErrCategorySetBusy) without waiting the server's 10.
 func (s *Store) SetCategoryWait(seconds int) { s.categoryWait = seconds }
 
+// SetClaimantWait shortens how long a send waits for its claimant's lock, in seconds, so a test can hold the lock and
+// see the refusal (ErrClaimantBusy) without waiting the server's 10.
+func (s *Store) SetClaimantWait(seconds int) { s.claimantWait = seconds }
+
+// ClaimantLockSuffix is the suffix of a claimant's lock name, for the test that holds the lock from outside.
+var ClaimantLockSuffix = claimantLockSuffix
+
 // FKConstraint and ActivityGone are the helpers that read a foreign key violation, for the test that feeds them the
 // messages of a real server.
 var (

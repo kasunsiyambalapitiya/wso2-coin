@@ -77,7 +77,7 @@ func TestLogSecuritySettings(t *testing.T) {
 		"evidenceContainer": "rewards-evidence",
 		"hrHost":            "hr.example", "treasuryWalletEnding": "0001", "jobs": true, "email": true,
 		"emailRedirectRecipients": float64(2), "evidence": true, "evidenceHost": "evidence.example.com",
-		"claimWindowDays": float64(0), "evidenceRetentionDays": float64(45),
+		"claimWindowDays": float64(0), "evidenceRetentionDays": float64(45), "maxWaitingClaims": float64(20), "readsPerMinute": float64(120),
 	} {
 		if l[key] != want {
 			t.Errorf("%s = %v, want %v", key, l[key], want)

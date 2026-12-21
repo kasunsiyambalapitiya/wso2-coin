@@ -130,7 +130,15 @@ user assertion in the request context so slog and the clients never import Gin.
   `NewClaim.EventNameAsSent`, the name the request carried (`event_name_required` for a group switched on with no name,
   `event_name_not_allowed` for a group switched off with one, `ErrEventClaimed` for a name that is held). A name, coins,
   hint or approver change is not applied (the claim keeps its snapshot). `submit.afterRefusal` replays a claim this
-  request already stored before it reports any of these. The yearly limit added to an activity, or the hackathon switch
+  request already stored before it reports any of these. The waiting cap (`REWARDS_MAX_WAITING_CLAIMS`,
+  `NewClaim.MaxWaiting`, at least 1: below 1 `InsertClaim` refuses the claim, there is no "off") is `checkWaiting`, a
+  plain count of the claimant's WAITING claims before `takeSlot`, `ErrWaitingLimitReached` (409 `waiting_limit_reached`).
+  The count holds only because `InsertClaim` runs under the claimant's MySQL user lock (`withClaimantLock`:
+  `rewards:<16 hex of SHA2(DATABASE())>:claimant:<24 hex of SHA-256 of the email>`, no address in the name; 10 s, then
+  `ErrClaimantBusy`, 503 `claim_busy`), so one person's sends are serial: the cap has no row to lock as the yearly limit has, a count
+  without the lock lets two parallel sends both pass, and a locking count after the insert deadlocks under parallel
+  sends. Never write a claim outside that lock. `afterRefusal` replays for `ErrWaitingLimitReached` too, since a parallel
+  copy of the request counts the claim it stored. The yearly limit added to an activity, or the hackathon switch
   turned on, counts claims from that day on: claims already sent that year are not counted (decided: not backfilled, not
   refused). The foreign-key answer is told by the
   foreign key's name (`fk_claims_activity`, `fk_claim_quota_activity`: `fkConstraint`, `activityGone`), not by error
@@ -319,11 +327,14 @@ user assertion in the request context so slog and the clients never import Gin.
 ## How to add an endpoint
 
 1. Add the handler method (and its interface methods) in `internal/handler/<resource>.go`.
-2. Add a row to `routeTable` in `cmd/server/routes.go` with its `Perm*` and a rate limit if the spec gives one.
-   Use the same Gin param name as neighbouring paths (Gin panics on `:id` vs `:slug` in one segment).
-3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`, and to `expectedLimits` if the route has a
-   rate limit (`TestRouteRateLimitsMatchSpec` fails on a limit that is not written there).
-4. Document the operation in `openapi.yaml` with a `403` response.
+2. Add a row to `routeTable` in `cmd/server/routes.go` with its `Perm*` and its rate limit: a `GET` takes
+   `limitReads` (`REWARDS_READS_PER_MINUTE`, per user and per replica) unless the spec gives it a bucket of its own, as
+   the organizer search has; a write takes the bucket the spec gives. Use the same Gin param name as neighbouring paths
+   (Gin panics on `:id` vs `:slug` in one segment).
+3. Add the row to `expectedPerms` in `cmd/server/routes_test.go`, and to `expectedLimits` (`TestRouteRateLimitsMatchSpec`
+   fails on a limit that is not written there, and `TestReadsShareOneBucket` on a `GET` outside the reads bucket).
+4. Document the operation in `openapi.yaml` with a `403` response, and a `429` for a limited route
+   (`TestOpenAPILimitedRoutesDocument429`).
 5. Add the request, with its `pm.test` assertions, to `postman/collections/Rewards API` (one `*.request.yaml` per
    request, folders in end-to-end order). Run it from this directory against a local stack (fakes, Azurite,
    `AUTH_TOKEN_VALIDATOR_ENABLED=false`): `postman collection run "postman/collections/Rewards API" -e "postman/environments/Rewards local.environment.yaml"`

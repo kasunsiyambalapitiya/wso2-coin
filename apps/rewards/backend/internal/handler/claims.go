@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -36,7 +37,8 @@ import (
 )
 
 // Messages and codes of sending a claim (backend-spec §6.1). The rule refusals carry their own message
-// (*claims.Error); the hackathon refusal names the claim that holds the name.
+// (*claims.Error); the hackathon refusal names the claim that holds the name, and the waiting cap's message names the
+// cap (ErrMsgWaitingLimitReached, below).
 const (
 	ErrMsgUnknownActivity   = "activityId is not an activity in the catalog."
 	ErrMsgEvidenceNotUsable = "One of the files can't be sent with this claim any more. Remove it and upload it again."
@@ -47,6 +49,7 @@ const (
 	ErrMsgLimitReached      = "You have already used this activity's yearly limit for that year."
 	ErrMsgActivityInactive  = "This activity can no longer be claimed."
 	ErrMsgHRUnavailable     = "Your HR record can't be read right now, so the claim can't be sent. Please try again later."
+	ErrMsgClaimBusy         = "Another claim of yours is still being sent. Try again in a moment."
 	errMsgBadYear           = "year must be a year from 2000 to 2100."
 	errMsgBadStatus         = "status must be WAITING, APPROVED, REJECTED or WITHDRAWN."
 	errMsgBadClaimNo        = "Invalid claim number."
@@ -58,10 +61,16 @@ const (
 	CodeNoWallet            = "no_wallet"
 	CodeNoLead              = "no_lead"
 	CodeLimitReached        = "limit_reached"
+	CodeWaitingLimitReached = "waiting_limit_reached"
 	CodeEventAlreadyClaimed = "event_already_claimed"
 	CodeActivityInactive    = "activity_inactive"
 	CodeStateConflict       = "state_conflict"
+	CodeClaimBusy           = "claim_busy"
 )
+
+// ErrMsgWaitingLimitReached is the waiting cap's message (repository.ErrWaitingLimitReached, 409
+// waiting_limit_reached), formatted with the cap, REWARDS_MAX_WAITING_CLAIMS.
+const ErrMsgWaitingLimitReached = "You have %d claims waiting for a decision. Withdraw one or wait for a decision, then send this claim."
 
 // The years GET /users/me/limits answers for.
 const (
@@ -154,6 +163,7 @@ func writeSubmitError(c *gin.Context, err error) {
 		rule    *claims.Error
 		invalid *submit.InvalidError
 		held    repository.ErrEventClaimed
+		waiting repository.ErrWaitingLimitReached
 	)
 	switch {
 	case errors.As(err, &rule):
@@ -170,6 +180,8 @@ func writeSubmitError(c *gin.Context, err error) {
 		writeErrorCode(c, http.StatusForbidden, ErrMsgWalletNotOwned, CodeWalletNotOwned)
 	case errors.Is(err, repository.ErrLimitReached):
 		writeErrorCode(c, http.StatusConflict, ErrMsgLimitReached, CodeLimitReached)
+	case errors.As(err, &waiting):
+		writeErrorCode(c, http.StatusConflict, fmt.Sprintf(ErrMsgWaitingLimitReached, waiting.Max), CodeWaitingLimitReached)
 	case errors.As(err, &held):
 		writeErrorCode(c, http.StatusConflict, held.Error(), CodeEventAlreadyClaimed)
 	case errors.Is(err, submit.ErrNoWallet):
@@ -184,6 +196,11 @@ func writeSubmitError(c *gin.Context, err error) {
 	case errors.Is(err, submit.ErrCoinsUnavailable):
 		slog.ErrorContext(c.Request.Context(), "claims: transaction-service failed while sending a claim", "err", apierror.LogSafe(err))
 		writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgCoinsUnavailable, CodeCoinsUnavailable)
+	case errors.Is(err, repository.ErrClaimantBusy):
+		// Nothing was stored, so a retry is safe, as with the catalog's lock (503 catalog_busy). A wait this long
+		// means a send is stuck, so it is logged, without the sender.
+		slog.WarnContext(c.Request.Context(), "claims: the sender's lock was busy for the whole wait")
+		writeErrorCode(c, http.StatusServiceUnavailable, ErrMsgClaimBusy, CodeClaimBusy)
 	default:
 		writeInternal(c, "claims: send failed", err)
 	}

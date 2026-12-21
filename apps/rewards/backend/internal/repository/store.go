@@ -57,6 +57,8 @@ type Store struct {
 	// categoryWait is how many seconds a write to the set of categories waits for the category lock
 	// (categorySetWait; a test shortens it).
 	categoryWait int
+	// claimantWait is how many seconds a send waits for its claimant's lock (claimantWait; a test shortens it).
+	claimantWait int
 
 	// emailOn is whether enqueue writes outbox rows (EnableEmail). It starts off.
 	emailOn atomic.Bool
@@ -64,7 +66,7 @@ type Store struct {
 
 // New wraps db.
 func New(db *sql.DB) *Store {
-	return &Store{db: db, locks: db, q: store.New(db), now: time.Now, categoryWait: categorySetWait}
+	return &Store{db: db, locks: db, q: store.New(db), now: time.Now, categoryWait: categorySetWait, claimantWait: claimantWait}
 }
 
 // UseLockPool takes job locks on connections from pool instead of the main
