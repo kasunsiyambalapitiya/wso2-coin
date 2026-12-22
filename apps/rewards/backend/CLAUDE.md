@@ -275,11 +275,20 @@ user assertion in the request context so slog and the clients never import Gin.
 - **Emails.** A row goes into `rw_email_outbox` in the transaction of the change that causes it, through
   `s.enqueue` (a new claim in `InsertClaim`, a rejection in `RejectClaim`, a new activity in `CreateActivity` and an
   edit of an activity's coins, yearly limit, hackathon switch or approver in `UpdateActivity`, the `catalog_changed`
-  notice to People Operations, `queueCatalogNotice`: no other catalog write sends one), or `s.enqueueCC` for an email
-  with copies (only `evidence_deleted`, copied to People Operations), so the email exists exactly when the
-  change committed and a refused change leaves none. Nothing is queued while email is off (`EnableEmail` is called
-  only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is later
-  turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`; `catalog_changed:<activity id>:<version>`, one per write) is required, so a replayed step never queues twice. A
+  notice to People Operations, `queueCatalogNotice`; a retire in `RetireCatalogItem` (`retireOrRestore`, the retire
+  only, and only when it changed the row) and a delete in `DeleteCatalogItem` of a category, a sub-category or an
+  activity, the `catalog_removed` notice to People Operations, `removalNotice` built from the rows the write locked,
+  before a delete removes its row, and `queueRemovalNotice` after the audit row: no other catalog write sends one, a
+  restore and a move included), or `s.enqueueCC` for an email with copies (only `evidence_deleted`, copied to People
+  Operations), so the email exists exactly when the change committed and a refused change leaves none.
+  `catalog_removed` is a template of its own, not an action of `catalog_changed`: a binary rolled back to an earlier
+  release fails an unknown template's row (`render:`) instead of showing an unknown action as "Activity created"; keep
+  a new kind of catalog notice a new template for the same reason. Nothing is queued while email is off (`EnableEmail`
+  is called only when `EMAIL_BASE_URL` is set), so no backlog builds; a row already queued stays PENDING if email is
+  later turned off, until the retention drops it 30 days after it was queued. A dedupe key (`<template>:<claim id>`;
+  `catalog_changed:<activity id>:<version>` and `catalog_removed:<category|subcategory|activity>:<id>:<version>`, one
+  per write: the version the write made, which a delete does not take back, since the audit rows stay) is required, so
+  a replayed step never queues twice. A
   recipient that is missing or fails `repository.UsableAddress` (one plain ASCII address; the settings use the same
   rule) skips the email with a WARN (`email_skipped`: template and problem, logged after the commit, never the
   address) and never fails the change. A payload holds what the template needs and never evidence content: no
@@ -309,10 +318,14 @@ user assertion in the request context so slog and the clients never import Gin.
   copies and drops a blank one, one `UsableAddress` refuses, the recipient's own and repeats, without failing the
   email. `ClaimDueEmails` reads the copies into `OutboxEmail.CC` and the job passes them to `SendEmail` as Cc; the debug
   redirect drops them and names them in its notice. A new template is a file in `internal/notifications/templates`, a name in
-  `loadTemplates`, a payload type, a case in `notifications.Render` and a row in the tests' `allTemplates`. The
-  repository's own recipient, People Operations' list for `catalog_changed`, is `Store.SetPeopleOpsEmail`, set by
-  `newEmail`; an email with no `page.link` has no button (`catalog_changed`: the catalog's pages need the Catalog
-  Manager permission).
+  `loadTemplates`, a payload type, a case in `notifications.Render` and a row in the tests' `allTemplates`
+  (`TestEveryTemplateFileIsLoaded` fails on a file missing from either list). The
+  repository's own recipient, People Operations' list for `catalog_changed` and `catalog_removed`, is
+  `Store.SetPeopleOpsEmail`, set by `newEmail`; an email with no `page.link` has no button (`catalog_changed` and
+  `catalog_removed`: the catalog's pages need the Catalog Manager permission). `detailsTable` leaves out a row with no
+  value and the whole box when no row is left (a category's `catalog_removed`). The `catalog_removed` wording
+  (`removalEffect`) states what the catalog's rules make true (a retire is refused with an active child, a delete with
+  a claim or any child); a change to those rules changes the wording.
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`
