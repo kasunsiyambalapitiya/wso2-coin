@@ -420,7 +420,9 @@ lead, a lead who is the employee, a lead HR has no record of, or a lead who has 
 directory (and HR again for the organizer: one HR no longer lists as `Active` or `Marked leaver` is 400
 `organizer_not_found`, and one whose HR `managerEmail` is the caller's, a direct report, is 400
 `organizer_reports_to_you`: "Someone who reports to you can't approve your claim. Pick another organizer, or leave
-it blank and People Operations will review it."), the caller's own wallets, and stores the claim in one transaction with its yearly-limit
+it blank and People Operations will review it." Only the direct line is checked, and the emails are compared as text,
+as the lead checks compare them, so an HR `managerEmail` on one domain does not match a caller signed in on another,
+such as wso2.com and choreolabs.com), the caller's own wallets, and stores the claim in one transaction with its yearly-limit
 slot, links, uploads, `SUBMITTED` event and hackathon name. A caller who already has `REWARDS_MAX_WAITING_CLAIMS` (20
 by default) claims `WAITING` is refused there with 409 `waiting_limit_reached` ("You have 20 claims waiting for a
 decision. Withdraw one or wait for a decision, then send this claim.", the number being the setting), and nothing is

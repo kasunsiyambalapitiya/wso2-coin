@@ -352,6 +352,9 @@ func organizerNotFound() *claims.Error {
 // organizerReportsToYou refuses an organizer whom HR lists as reporting to the claimant (400
 // organizer_reports_to_you): a direct report deciding their lead's claim is the collusion RW-R8 names. Only the
 // direct line is checked, as HR gives each person one managerEmail; blank leaves the claim to People Operations.
+// The emails are compared as text, as the lead checks compare them: someone known by two addresses (a wso2.com
+// and a choreolabs.com one) is two people to this check, so an HR managerEmail on one domain does not match a
+// caller signed in on the other.
 func organizerReportsToYou() *claims.Error {
 	return &claims.Error{Code: CodeOrganizerReportsToYou,
 		Message: "Someone who reports to you can't approve your claim. Pick another organizer, or leave it blank and People Operations will review it."}
