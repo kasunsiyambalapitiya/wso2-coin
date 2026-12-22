@@ -24,6 +24,7 @@ import (
 	"html"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ const (
 	TemplateClaimPaid       = "claim_paid"
 	TemplatePaymentsFailed  = "payments_failed"
 	TemplateCatalogChanged  = "catalog_changed"
+	TemplateCatalogRemoved  = "catalog_removed"
 	TemplateEvidenceDeleted = "evidence_deleted"
 )
 
@@ -107,10 +109,10 @@ const (
 )
 
 // ActivityTerms are the fields of an activity that decide what a claim pays, how often it can be claimed and who
-// approves it, the ones a catalog_changed email reports. MaxPerYear is the yearly limit, nil for none. Hackathon is the
-// hackathon switch: it puts the activity in the hackathon group, where a claim counts once per hackathon name, so
-// switching it changes what can be claimed as a limit does. Approver is the activity's kind as the catalog stores it
-// (catalog.Approver*), which the email puts in words.
+// approves it, the ones a catalog_changed email reports and a catalog_removed email shows for an activity. MaxPerYear
+// is the yearly limit, nil for none. Hackathon is the hackathon switch: it puts the activity in the hackathon group,
+// where a claim counts once per hackathon name, so switching it changes what can be claimed as a limit does. Approver
+// is the activity's kind as the catalog stores it (catalog.Approver*), which the email puts in words.
 type ActivityTerms struct {
 	Coins      int    `json:"coins"`
 	MaxPerYear *int   `json:"maxPerYear"`
@@ -141,6 +143,39 @@ type CatalogChangedEmail struct {
 	SubcategoryName string         `json:"subcategoryName"`
 	Before          *ActivityTerms `json:"before,omitempty"`
 	After           ActivityTerms  `json:"after"`
+	ChangedBy       string         `json:"changedBy"`
+	ChangedAt       time.Time      `json:"changedAt"`
+}
+
+// The actions a catalog_removed email reports (CatalogRemovedEmail.Action).
+const (
+	CatalogRetired = "retired"
+	CatalogDeleted = "deleted"
+)
+
+// The kinds of item a catalog_removed email names (CatalogRemovedEmail.Kind).
+const (
+	CatalogKindCategory    = "category"
+	CatalogKindSubcategory = "subcategory"
+	CatalogKindActivity    = "activity"
+)
+
+// CatalogRemovedEmail is the payload of catalog_removed, sent to People Operations when a Catalog Manager retires or
+// deletes a category, a sub-category or an activity: the same check as catalog_changed, by someone who is not a Catalog
+// Manager, on a write that takes something off the claim form or out of the catalog. It is a template of its own, not
+// an action of catalog_changed, so a binary that does not know it (one rolled back to an earlier release) fails the row
+// as an unknown template instead of showing it as an activity created. Action is CatalogRetired or CatalogDeleted and
+// Kind is CatalogKindCategory, CatalogKindSubcategory or CatalogKindActivity. Name is the item's; CategoryName is its
+// category's, for a sub-category or an activity, and SubcategoryName its sub-category's, for an activity. Terms are an
+// activity's coins, yearly limit, hackathon switch and approver as the row stood, nil for a category or a sub-category.
+// ChangedBy and ChangedAt are as in CatalogChangedEmail. It carries nothing of a claim or of evidence.
+type CatalogRemovedEmail struct {
+	Action          string         `json:"action"`
+	Kind            string         `json:"kind"`
+	Name            string         `json:"name"`
+	CategoryName    string         `json:"categoryName,omitempty"`
+	SubcategoryName string         `json:"subcategoryName,omitempty"`
+	Terms           *ActivityTerms `json:"terms,omitempty"`
 	ChangedBy       string         `json:"changedBy"`
 	ChangedAt       time.Time      `json:"changedAt"`
 }
@@ -201,6 +236,12 @@ func Render(template string, payload []byte, common Common) (Rendered, error) {
 			return Rendered{}, err
 		}
 		return RenderCatalogChangedEmail(d, common), nil
+	case TemplateCatalogRemoved:
+		var d CatalogRemovedEmail
+		if err := decodePayload(template, payload, &d); err != nil {
+			return Rendered{}, err
+		}
+		return RenderCatalogRemovedEmail(d, common), nil
 	case TemplateEvidenceDeleted:
 		var d EvidenceDeletedEmail
 		if err := decodePayload(template, payload, &d); err != nil {
@@ -392,11 +433,7 @@ func termRows(d CatalogChangedEmail) [][2]string {
 	rows := [][2]string{{"Category", d.CategoryName}, {"Sub-category", d.SubcategoryName}}
 	a := d.After
 	if d.created() {
-		return append(rows,
-			[2]string{"Coins", coinsText(a.Coins)},
-			[2]string{"Yearly limit", yearlyLimitText(a.MaxPerYear)},
-			[2]string{"Hackathon", yesNo(a.Hackathon)},
-			[2]string{"Approver", approverText(a.Approver)})
+		return append(rows, termValues(a)...)
 	}
 	b := *d.Before
 	if b.Coins != a.Coins {
@@ -412,6 +449,90 @@ func termRows(d CatalogChangedEmail) [][2]string {
 		rows = append(rows, [2]string{"Approver", approverText(b.Approver) + " → " + approverText(a.Approver)})
 	}
 	return rows
+}
+
+// termValues are an activity's four terms as rows, each with its value.
+func termValues(t ActivityTerms) [][2]string {
+	return [][2]string{
+		{"Coins", coinsText(t.Coins)},
+		{"Yearly limit", yearlyLimitText(t.MaxPerYear)},
+		{"Hackathon", yesNo(t.Hackathon)},
+		{"Approver", approverText(t.Approver)},
+	}
+}
+
+// RenderCatalogRemovedEmail tells People Operations that a category, a sub-category or an activity was retired or
+// deleted, what that means for the claim form and the claims (removalEffect), where the item sat and, for an activity,
+// its terms as they stood. Like catalog_changed it has no button, as the catalog's pages need the Catalog Manager
+// permission, and its last line says where the change is recorded instead.
+func RenderCatalogRemovedEmail(d CatalogRemovedEmail, c Common) Rendered {
+	kind, action := removedKind(d.Kind), removedAction(d.Action)
+	at := ""
+	if !d.ChangedAt.IsZero() {
+		at = " on " + utcText(d.ChangedAt)
+	}
+	rows := [][2]string{{"Category", d.CategoryName}, {"Sub-category", d.SubcategoryName}}
+	if d.Terms != nil {
+		rows = append(rows, termValues(*d.Terms)...)
+	}
+	return fill(TemplateCatalogRemoved, c, page{
+		subject: "Rewards " + kind + " " + action + ": " + d.Name,
+		heading: strings.ToUpper(kind[:1]) + kind[1:] + " " + action,
+		text: []string{
+			"<!-- [CHANGED_BY] -->", cmp.Or(d.ChangedBy, "A Catalog Manager"),
+			"<!-- [ACTION] -->", action,
+			"<!-- [KIND] -->", kind,
+			"<!-- [NAME] -->", d.Name,
+			"<!-- [CHANGED_AT] -->", at,
+		},
+		html: []string{
+			"<!-- [EFFECT] -->", paragraph(removalEffect(d)),
+			"<!-- [DETAILS] -->", detailsTable(rows),
+		},
+	})
+}
+
+// removedKind is the item of a catalog_removed email in words: "category", "sub-category" or "activity", and "catalog
+// item" for a kind it does not know. Each starts with an ASCII letter, which the heading capitalises.
+func removedKind(kind string) string {
+	switch kind {
+	case CatalogKindCategory:
+		return "category"
+	case CatalogKindSubcategory:
+		return "sub-category"
+	case CatalogKindActivity:
+		return "activity"
+	}
+	return "catalog item"
+}
+
+// removedAction is what was done in words: "retired" or "deleted", and for an action it does not know "removed", which
+// every change this template reports is.
+func removedAction(action string) string {
+	switch action {
+	case CatalogRetired, CatalogDeleted:
+		return action
+	}
+	return "removed"
+}
+
+// removalEffect is the line of a catalog_removed email on what the change means, each true by the catalog's rules. A
+// retire takes the item off the claim form; claims already sent for a retired activity keep it and stay decidable; a
+// category or sub-category with an active child cannot be retired. A delete is refused for an activity a claim used and
+// for a category or sub-category with anything under it, retired or not. "" for an action or a kind it does not know.
+func removalEffect(d CatalogRemovedEmail) string {
+	parent := d.Kind == CatalogKindCategory || d.Kind == CatalogKindSubcategory
+	switch {
+	case d.Action == CatalogRetired && d.Kind == CatalogKindActivity:
+		return "It is no longer on the claim form. Claims already sent for it are not affected: waiting ones can still be approved or rejected."
+	case d.Action == CatalogDeleted && d.Kind == CatalogKindActivity:
+		return "No claim had used it, so no claim is affected."
+	case d.Action == CatalogRetired && parent:
+		return "It is no longer on the claim form. Nothing under it was still active."
+	case d.Action == CatalogDeleted && parent:
+		return "It had nothing under it, so no activity or claim is affected."
+	}
+	return ""
 }
 
 // yearlyLimitText is a yearly limit in the catalog's words (the webapp's limitLabel without the limit wording): "No
@@ -534,6 +655,14 @@ func greeting(firstName string) string {
 	return `<p style="` + paraStyle + `">` + escapeHTML("Hi"+name+",") + `</p>`
 }
 
+// paragraph is s as a paragraph of an email's content, or nothing for "".
+func paragraph(s string) string {
+	if s == "" {
+		return ""
+	}
+	return `<p style="` + paraStyle + `">` + escapeHTML(s) + `</p>`
+}
+
 // approverReason is the line that says why this approver got the claim, from the kind the claim recorded.
 // A kind it does not know gets no line.
 func approverReason(d ClaimWaitingEmail) string {
@@ -553,11 +682,14 @@ func approverReason(d ClaimWaitingEmail) string {
 	default:
 		return ""
 	}
-	return `<p style="` + paraStyle + `">` + escapeHTML(s) + `</p>`
+	return paragraph(s)
 }
 
-// detailsTable is a box of label and value rows. A row with no value is left out.
+// detailsTable is a box of label and value rows. A row with no value is left out, and with no row left there is no box.
 func detailsTable(rows [][2]string) string {
+	if !slices.ContainsFunc(rows, func(row [2]string) bool { return row[1] != "" }) {
+		return ""
+	}
 	var b strings.Builder
 	b.WriteString(`<table border="0" cellpadding="0" cellspacing="0" width="100%" style="` + boxStyle + `">`)
 	for _, row := range rows {
@@ -644,7 +776,8 @@ var templates = loadTemplates()
 func loadTemplates() map[string]string {
 	layout := strings.Replace(readTemplate("layout"), "<!-- [LOGO_SRC] -->", wso2LogoURL, 1)
 	out := make(map[string]string)
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateCatalogChanged, TemplateEvidenceDeleted} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplatePaymentsFailed, TemplateCatalogChanged,
+		TemplateCatalogRemoved, TemplateEvidenceDeleted} {
 		out[name] = strings.Replace(layout, "<!-- [CONTENT] -->", strings.TrimSpace(readTemplate(name)), 1)
 	}
 	return out

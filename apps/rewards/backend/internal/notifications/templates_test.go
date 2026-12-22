@@ -65,6 +65,15 @@ const catalogChangedJSON = `{
   "claimNo": "RW-0012", "note": "private-note-text"
 }`
 
+// The extra keys are claim and evidence data the removal notice never carries; they are here to show that a payload
+// which did hold them would still not reach the email.
+const catalogRemovedJSON = `{
+  "action": "retired", "kind": "activity", "name": "Blood donation", "categoryName": "Sustainability",
+  "subcategoryName": "Volunteering", "terms": {"coins": 5, "maxPerYear": 2, "approver": "ORGANIZER"},
+  "changedBy": "Ada Admin", "changedAt": "2027-05-01T10:00:00.123456Z",
+  "claimNo": "RW-0012", "note": "private-note-text"
+}`
+
 // The file keys are evidence content the payload never carries; they are here to show that a payload which did hold
 // them would still not reach the email.
 const evidenceDeletedJSON = `{
@@ -78,6 +87,7 @@ var allTemplates = []struct{ name, payload string }{
 	{TemplateClaimPaid, paidJSON},
 	{TemplatePaymentsFailed, paymentsFailedJSON},
 	{TemplateCatalogChanged, catalogChangedJSON},
+	{TemplateCatalogRemoved, catalogRemovedJSON},
 	{TemplateEvidenceDeleted, evidenceDeletedJSON},
 }
 
@@ -575,6 +585,179 @@ func TestActivityTermsEqual(t *testing.T) {
 	}
 }
 
+// removalEmail renders a catalog_removed email for d.
+func removalEmail(t *testing.T, d CatalogRemovedEmail) Rendered {
+	t.Helper()
+	payload, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustRender(t, TemplateCatalogRemoved, string(payload))
+}
+
+// The label cells of where a removed item sat.
+const (
+	categoryRow    = ">Category</td>"
+	subcategoryRow = ">Sub-category</td>"
+)
+
+// detailsBox is the shaded box of a details table (boxStyle); an email with no row has none.
+const detailsBox = "background-color:#fff7f0"
+
+// The lines of a catalog_removed email that say what the change means, one for each action and kind. Each is true by
+// the catalog's rules: a retire is refused for a category or sub-category with an active child, a delete for an
+// activity a claim used and for a category or sub-category with anything under it.
+const (
+	activityRetiredLine = "It is no longer on the claim form. Claims already sent for it are not affected: waiting ones can still be approved or rejected."
+	activityDeletedLine = "No claim had used it, so no claim is affected."
+	parentRetiredLine   = "It is no longer on the claim form. Nothing under it was still active."
+	parentDeletedLine   = "It had nothing under it, so no activity or claim is affected."
+)
+
+// Each of the six removals (a category, a sub-category or an activity, retired or deleted) is reported with its own
+// subject and heading, who did it and when, the line on what it means and where the item sat; an activity also with its
+// coins, yearly limit, hackathon switch and approver as they stood. There is no button: People Operations cannot open
+// the catalog's page or its history, so the email says where the change is recorded instead.
+func TestRenderCatalogRemoved(t *testing.T) {
+	at := time.Date(2027, 5, 1, 10, 0, 0, 123456000, time.UTC)
+	terms := &ActivityTerms{Coins: 5, MaxPerYear: limitOf(2), Hackathon: true, Approver: "ORGANIZER"}
+	activityRows := []string{categoryRow, ">Sustainability<", subcategoryRow, ">Volunteering<", coinsRow, ">5 coins<",
+		limitRow, ">Up to twice a year<", hackathonRow, ">Yes<", approverRow, ">Organizer<"}
+	for _, tc := range []struct {
+		name, subject, heading, first, line string
+		d                                   CatalogRemovedEmail
+		rows, omit                          []string
+	}{
+		{
+			name: "activity retired", subject: "Rewards activity retired: Blood donation", heading: "Activity retired",
+			first: "Ada Admin retired the Rewards activity <strong>Blood donation</strong> on 1 May 2027 10:00 UTC.", line: activityRetiredLine,
+			d: CatalogRemovedEmail{Action: CatalogRetired, Kind: CatalogKindActivity, Name: "Blood donation", CategoryName: "Sustainability",
+				SubcategoryName: "Volunteering", Terms: terms},
+			rows: activityRows, omit: []string{activityDeletedLine, parentRetiredLine, parentDeletedLine},
+		},
+		{
+			name: "activity deleted", subject: "Rewards activity deleted: Blood donation", heading: "Activity deleted",
+			first: "Ada Admin deleted the Rewards activity <strong>Blood donation</strong> on 1 May 2027 10:00 UTC.", line: activityDeletedLine,
+			d: CatalogRemovedEmail{Action: CatalogDeleted, Kind: CatalogKindActivity, Name: "Blood donation", CategoryName: "Sustainability",
+				SubcategoryName: "Volunteering", Terms: terms},
+			rows: activityRows, omit: []string{activityRetiredLine, parentRetiredLine, parentDeletedLine},
+		},
+		{
+			name: "sub-category retired", subject: "Rewards sub-category retired: Volunteering", heading: "Sub-category retired",
+			first: "Ada Admin retired the Rewards sub-category <strong>Volunteering</strong> on 1 May 2027 10:00 UTC.", line: parentRetiredLine,
+			d:    CatalogRemovedEmail{Action: CatalogRetired, Kind: CatalogKindSubcategory, Name: "Volunteering", CategoryName: "Sustainability"},
+			rows: []string{categoryRow, ">Sustainability<"},
+			omit: []string{subcategoryRow, coinsRow, limitRow, hackathonRow, approverRow, activityRetiredLine, activityDeletedLine, parentDeletedLine},
+		},
+		{
+			name: "sub-category deleted", subject: "Rewards sub-category deleted: Sports", heading: "Sub-category deleted",
+			first: "Ada Admin deleted the Rewards sub-category <strong>Sports</strong> on 1 May 2027 10:00 UTC.", line: parentDeletedLine,
+			d:    CatalogRemovedEmail{Action: CatalogDeleted, Kind: CatalogKindSubcategory, Name: "Sports", CategoryName: "Culture"},
+			rows: []string{categoryRow, ">Culture<"},
+			omit: []string{subcategoryRow, coinsRow, limitRow, hackathonRow, approverRow, activityRetiredLine, activityDeletedLine, parentRetiredLine},
+		},
+		{
+			name: "category retired", subject: "Rewards category retired: Sustainability", heading: "Category retired",
+			first: "Ada Admin retired the Rewards category <strong>Sustainability</strong> on 1 May 2027 10:00 UTC.", line: parentRetiredLine,
+			d: CatalogRemovedEmail{Action: CatalogRetired, Kind: CatalogKindCategory, Name: "Sustainability"},
+			omit: []string{categoryRow, subcategoryRow, coinsRow, limitRow, hackathonRow, approverRow, detailsBox,
+				activityRetiredLine, activityDeletedLine, parentDeletedLine},
+		},
+		{
+			name: "category deleted", subject: "Rewards category deleted: Learning", heading: "Category deleted",
+			first: "Ada Admin deleted the Rewards category <strong>Learning</strong> on 1 May 2027 10:00 UTC.", line: parentDeletedLine,
+			d: CatalogRemovedEmail{Action: CatalogDeleted, Kind: CatalogKindCategory, Name: "Learning"},
+			omit: []string{categoryRow, subcategoryRow, coinsRow, limitRow, hackathonRow, approverRow, detailsBox,
+				activityRetiredLine, activityDeletedLine, parentRetiredLine},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.d.ChangedBy, tc.d.ChangedAt = "Ada Admin", at
+			r := removalEmail(t, tc.d)
+			if r.Subject != tc.subject {
+				t.Errorf("subject = %q, want %q", r.Subject, tc.subject)
+			}
+			assertContains(t, r.HTML, "<title>"+tc.subject+"</title>", "Rewards &middot; "+tc.heading+"\n", tc.first, tc.line,
+				"The change is recorded in the catalog history.")
+			assertContains(t, r.HTML, tc.rows...)
+			assertOmits(t, r.HTML, tc.omit...)
+			assertOmits(t, r.HTML, "display:inline-block", "/admin", "ORGANIZER", "catalog item", "removed")
+			assertOnlyURLs(t, r.HTML, "")
+		})
+	}
+
+	r := mustRender(t, TemplateCatalogRemoved, catalogRemovedJSON)
+	assertOmits(t, r.HTML, "RW-0012", "private-note-text")
+	assertOnlyURLs(t, r.HTML, "")
+}
+
+// The names and every other value are escaped, in the body and in the title; the subject is plain text.
+func TestRenderCatalogRemovedEscapes(t *testing.T) {
+	name := `Blood & "donation" <b>drive</b> 'now'`
+	r := removalEmail(t, CatalogRemovedEmail{Action: CatalogDeleted, Kind: CatalogKindActivity, Name: name,
+		CategoryName: "<i>Sustainability</i>", SubcategoryName: "A & B", ChangedBy: `<script>alert("x")</script>`,
+		Terms: &ActivityTerms{Coins: 5, Approver: `<b>LEAD</b>`}})
+	if r.Subject != "Rewards activity deleted: "+name {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	escaped := "Blood &amp; &#34;donation&#34; &lt;b&gt;drive&lt;/b&gt; &#39;now&#39;"
+	assertContains(t, r.HTML, "<strong>"+escaped+"</strong>", "<title>Rewards activity deleted: "+escaped+"</title>",
+		"&lt;i&gt;Sustainability&lt;/i&gt;", "A &amp; B", "&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt; deleted", "&lt;b&gt;LEAD&lt;/b&gt;")
+	assertOmits(t, r.HTML, "<b>drive</b>", `"donation"`, "<i>Sustainability", "<script>", "<b>LEAD")
+}
+
+// With nobody named and no time the first line still reads as a sentence. An action this binary does not know reads
+// "removed", which every action of catalog_removed is, and a kind it does not know "catalog item"; neither gets a line
+// on what the change means, which this binary cannot know. A payload that holds terms for a kind other than an
+// activity shows them all the same: the rows follow what the payload holds.
+func TestRenderCatalogRemovedFillsMissingParts(t *testing.T) {
+	r := removalEmail(t, CatalogRemovedEmail{Action: CatalogRetired, Kind: CatalogKindActivity, Name: "Talk"})
+	assertContains(t, r.HTML, "A Catalog Manager retired the Rewards activity <strong>Talk</strong>.", activityRetiredLine)
+	assertOmits(t, r.HTML, categoryRow, subcategoryRow, coinsRow, "UTC")
+
+	r = removalEmail(t, CatalogRemovedEmail{Action: "archived", Kind: CatalogKindSubcategory, Name: "Sports", CategoryName: "Culture"})
+	if r.Subject != "Rewards sub-category removed: Sports" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, "Rewards &middot; Sub-category removed\n", "A Catalog Manager removed the Rewards sub-category <strong>Sports</strong>.", categoryRow)
+	assertOmits(t, r.HTML, "archived", parentRetiredLine, parentDeletedLine)
+
+	r = removalEmail(t, CatalogRemovedEmail{Action: CatalogDeleted, Kind: "SHELF", Name: "Old", Terms: &ActivityTerms{Coins: 1, Approver: "LEAD"}})
+	if r.Subject != "Rewards catalog item deleted: Old" {
+		t.Errorf("subject = %q", r.Subject)
+	}
+	assertContains(t, r.HTML, "Rewards &middot; Catalog item deleted\n", "deleted the Rewards catalog item <strong>Old</strong>.", coinsRow, ">1 coin<")
+	assertOmits(t, r.HTML, "SHELF", activityDeletedLine, parentDeletedLine)
+}
+
+// Every template file is loaded, under the name the outbox stores, and is in allTemplates, so the shared checks
+// (TestEveryEmail, the escaping, the redirect) run on it.
+func TestEveryTemplateFileIsLoaded(t *testing.T) {
+	files, err := templateFS.ReadDir("templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tested := map[string]bool{}
+	for _, tc := range allTemplates {
+		tested[tc.name] = true
+	}
+	for _, f := range files {
+		name := strings.TrimSuffix(f.Name(), ".html")
+		if name == "layout" {
+			continue
+		}
+		if templates[name] == "" {
+			t.Errorf("templates/%s is not loaded (loadTemplates)", f.Name())
+		}
+		if !tested[name] {
+			t.Errorf("%s is not in allTemplates", name)
+		}
+	}
+	if len(templates) != len(files)-1 {
+		t.Errorf("%d templates loaded for %d files besides the layout", len(templates), len(files)-1)
+	}
+}
+
 // TestEveryEmail checks what every template shares: the layout, the Rewards link, the contact line, no wallet
 // balance, no unfilled placeholder.
 func TestEveryEmail(t *testing.T) {
@@ -633,10 +816,15 @@ func TestEmailTemplatesEscape(t *testing.T) {
 		CategoryName: `Zoë <script>alert("x")</script>`, SubcategoryName: "Maison <b>Zoë</b>", ChangedBy: "Zoë <i>",
 		Before: &ActivityTerms{Coins: 5, Approver: `RW-1"><script>`}, After: ActivityTerms{Coins: 6, MaxPerYear: &limit, Approver: "LEAD"},
 		ChangedAt: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)})
+	removed, _ := json.Marshal(CatalogRemovedEmail{Action: CatalogDeleted, Kind: CatalogKindActivity,
+		Name: `Café "large" <img src=x onerror=alert(1)>`, CategoryName: `Zoë <script>alert("x")</script>`,
+		SubcategoryName: "Maison <b>Zoë</b>", ChangedBy: "Zoë <i>", Terms: &ActivityTerms{Coins: 5, Approver: `RW-1"><script>`},
+		ChangedAt: time.Date(2027, 3, 4, 21, 30, 0, 0, time.UTC)})
 	deleted, _ := json.Marshal(EvidenceDeletedEmail{ClaimNo: `RW-1"><script>`, FirstName: "Zoë <i>",
 		ActivityName: `Café "large" <img src=x onerror=alert(1)>`, Status: "WITHDRAWN", Days: 30})
 	for name, p := range map[string][]byte{TemplateClaimWaiting: waiting, TemplateClaimRejected: rejected,
-		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed, TemplateCatalogChanged: changed, TemplateEvidenceDeleted: deleted} {
+		TemplateClaimPaid: paid, TemplatePaymentsFailed: failed, TemplateCatalogChanged: changed, TemplateCatalogRemoved: removed,
+		TemplateEvidenceDeleted: deleted} {
 		t.Run(name, func(t *testing.T) {
 			r, err := Render(name, p, testCommon)
 			if err != nil {
@@ -672,9 +860,10 @@ func TestRenderDoesNotExpandPlaceholdersInValues(t *testing.T) {
 }
 
 func TestRenderSubjectHasNoLineBreaks(t *testing.T) {
-	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplateCatalogChanged, TemplateEvidenceDeleted} {
+	for _, name := range []string{TemplateClaimWaiting, TemplateClaimRejected, TemplateClaimPaid, TemplateCatalogChanged,
+		TemplateCatalogRemoved, TemplateEvidenceDeleted} {
 		payload, _ := json.Marshal(map[string]string{"claimNo": "RW-0012\r\nBcc: someone@example.com",
-			"activityName": "Talk\r\nBcc: someone@example.com"})
+			"activityName": "Talk\r\nBcc: someone@example.com", "name": "Talk\r\nBcc: someone@example.com"})
 		r, err := Render(name, payload, testCommon)
 		if err != nil {
 			t.Fatal(err)
@@ -704,6 +893,8 @@ func TestRenderBadPayload(t *testing.T) {
 			wrongType = `{"items": [{"claimNo": 12}]}`
 		case TemplateCatalogChanged:
 			wrongType = `{"activityName": 12}`
+		case TemplateCatalogRemoved:
+			wrongType = `{"name": 12}`
 		}
 		if _, err := Render(tc.name, []byte(wrongType), testCommon); err == nil {
 			t.Errorf("%s: a number for a text field: want error", tc.name)
