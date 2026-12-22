@@ -62,9 +62,9 @@ type OutboxEmail struct {
 func (s *Store) EnableEmail() { s.emailOn.Store(true) }
 
 // SetPeopleOpsEmail names People Operations' list (REWARDS_PEOPLE_OPS_EMAIL), which the repository addresses itself:
-// the catalog writes queue a catalog_changed email to it. Until it is set, or set to "", enqueue skips those emails as
-// it skips any email with no recipient (problemNoRecipient, logged), and the write goes through. Call it before the
-// store is shared, as the server does at startup when it turns email on (newEmail).
+// the catalog writes queue a catalog_changed or catalog_removed email to it. Until it is set, or set to "", enqueue
+// skips those emails as it skips any email with no recipient (problemNoRecipient, logged), and the write goes through.
+// Call it before the store is shared, as the server does at startup when it turns email on (newEmail).
 func (s *Store) SetPeopleOpsEmail(addr string) { s.peopleOpsEmail = addr }
 
 // maxAddress is the width of rw_email_outbox.to_email, in characters. Every usable address is ASCII, so it is also

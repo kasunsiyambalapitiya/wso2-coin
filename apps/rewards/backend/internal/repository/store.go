@@ -62,7 +62,7 @@ type Store struct {
 
 	// emailOn is whether enqueue writes outbox rows (EnableEmail). It starts off.
 	emailOn atomic.Bool
-	// peopleOpsEmail is where the catalog_changed emails go (SetPeopleOpsEmail); "" until it is set.
+	// peopleOpsEmail is where the catalog_changed and catalog_removed emails go (SetPeopleOpsEmail); "" until it is set.
 	peopleOpsEmail string
 }
 

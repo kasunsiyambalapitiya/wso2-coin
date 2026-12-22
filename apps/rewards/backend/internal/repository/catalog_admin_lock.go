@@ -115,10 +115,11 @@ func lockCategorySet(ctx context.Context, conn *sql.Conn, wait int) (release fun
 	return userLock(ctx, conn, categorySetLock, wait, ErrCategorySetBusy)
 }
 
-// parentRow is the locked parent of an item: its id and whether it is active. A category has none (id "").
+// parentRow is the locked parent of an item: its id, its name (for the catalog_removed email) and whether it is
+// active. A category has none (id "").
 type parentRow struct {
-	id     string
-	active bool
+	id, name string
+	active   bool
 }
 
 // lockParent takes the row lock of the parent of the item k, id (step 2 above) and returns it. The parent of an
@@ -131,14 +132,14 @@ func (w catalogWrite) lockParent(k catalog.Kind, id string) (parentRow, error) {
 			return parentRow{}, notFound(err)
 		}
 		row, err := w.q.LockCategory(w.ctx, parent)
-		return parentRow{id: parent, active: row.Active}, notFound(err)
+		return parentRow{id: parent, name: row.Name, active: row.Active}, notFound(err)
 	case catalog.KindActivity:
 		parent, err := w.q.GetActivityParent(w.ctx, id)
 		if err != nil {
 			return parentRow{}, notFound(err)
 		}
 		row, err := w.q.LockSubcategory(w.ctx, parent)
-		return parentRow{id: parent, active: row.Active}, notFound(err)
+		return parentRow{id: parent, name: row.Name, active: row.Active}, notFound(err)
 	}
 	return parentRow{}, nil
 }

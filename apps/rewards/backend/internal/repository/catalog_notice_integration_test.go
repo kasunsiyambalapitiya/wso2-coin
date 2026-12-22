@@ -393,8 +393,9 @@ func TestCatalogNoticeRolledBackWhenALaterStepFails(t *testing.T) {
 	}
 }
 
-// A move, a retire, a restore and a delete of an activity, and every write to a category or a sub-category, queue
-// nothing: none changes what a claim pays or who approves it.
+// A move, a retire, a restore and a delete of an activity, and every write to a category or a sub-category, queue no
+// catalog_changed email: none changes what a claim pays or who approves it. A retire and a delete queue their own
+// catalog_removed email instead (catalog_removal_notice_integration_test.go), and the other writes queue nothing at all.
 func TestOtherCatalogWritesQueueNoNotice(t *testing.T) {
 	ctx := context.Background()
 	db, s := openAdmin(t)
@@ -403,41 +404,49 @@ func TestOtherCatalogWritesQueueNoNotice(t *testing.T) {
 	s.EnableEmail()
 
 	steps := []struct {
-		name string
-		do   func() error
+		name    string
+		removes bool // a retire or a delete, which queues one catalog_removed email
+		do      func() error
 	}{
-		{"move an activity", func() error { _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, extra, true); return err }},
-		{"retire an activity", func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, extra, 2); return err }},
-		{"restore an activity", func() error { _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, extra, 3); return err }},
-		{"retire it again", func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, extra, 4); return err }},
-		{"delete an activity", func() error { return s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, extra, 5) }},
-		{"create a category", func() error {
+		{"move an activity", false, func() error { _, err := s.MoveCatalogItem(ctx, ada, catalog.KindActivity, extra, true); return err }},
+		{"retire an activity", true, func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, extra, 2); return err }},
+		{"restore an activity", false, func() error { _, err := s.RestoreCatalogItem(ctx, ada, catalog.KindActivity, extra, 3); return err }},
+		{"retire it again", true, func() error { _, err := s.RetireCatalogItem(ctx, ada, catalog.KindActivity, extra, 4); return err }},
+		{"delete an activity", true, func() error { return s.DeleteCatalogItem(ctx, ada, catalog.KindActivity, extra, 5) }},
+		{"create a category", false, func() error {
 			_, err := s.CreateCategory(ctx, ada, catalog.CategoryFields{Name: "Learning"})
 			return err
 		}},
-		{"edit a category", func() error {
+		{"edit a category", false, func() error {
 			_, _, err := s.UpdateCategory(ctx, ada, "culture", 0, catalog.CategoryFields{Name: "Culture and safety", KeepIcon: true})
 			return err
 		}},
-		{"create a sub-category", func() error {
+		{"create a sub-category", false, func() error {
 			_, err := s.CreateSubcategory(ctx, ada, "culture", catalog.SubcategoryFields{Name: "Wellbeing"})
 			return err
 		}},
-		{"edit a sub-category", func() error {
+		{"edit a sub-category", false, func() error {
 			_, _, err := s.UpdateSubcategory(ctx, ada, "safety", 0, catalog.SubcategoryFields{Name: "Safety at work"})
 			return err
 		}},
-		{"move a category", func() error {
+		{"move a category", false, func() error {
 			_, err := s.MoveCatalogItem(ctx, ada, catalog.KindCategory, "sustainability", true)
 			return err
 		}},
 	}
+	removed := 0
 	for _, step := range steps {
 		if err := step.do(); err != nil {
 			t.Fatalf("%s: %v", step.name, err)
 		}
-		if n := outboxCount(t, db); n != 0 {
-			t.Fatalf("%s queued %d emails, want none", step.name, n)
+		if step.removes {
+			removed++
+		}
+		if rows := notices(t, db); len(rows) != 0 {
+			t.Fatalf("%s queued %+v, want no catalog_changed email", step.name, rows)
+		}
+		if n, r := outboxCount(t, db), len(removals(t, db)); n != removed || r != removed {
+			t.Fatalf("after %s: %d outbox rows, %d of them catalog_removed; want %d, all catalog_removed", step.name, n, r, removed)
 		}
 	}
 }

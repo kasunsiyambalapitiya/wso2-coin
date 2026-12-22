@@ -249,7 +249,7 @@ var emailTimeoutCap = 30 * time.Second
 func emailTimeout(upstream time.Duration) time.Duration { return min(upstream, emailTimeoutCap) }
 
 // emailSwitch turns email queueing on and names the People Operations address the repository sends its own
-// emails to, the catalog_changed notices (repository.Store).
+// emails to, the catalog_changed and catalog_removed notices (repository.Store).
 type emailSwitch interface {
 	EnableEmail()
 	SetPeopleOpsEmail(addr string)
