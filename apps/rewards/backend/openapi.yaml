@@ -354,7 +354,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Claim"
         "400":
-          description: "Bad JSON, an unknown or mistyped field, a clientRequestId or evidenceIds entry that is not a UUID, an evidenceIds entry named twice, a malformed dateCompleted, no walletAddress or an unknown activityId (no errorCode, the message names the field); or a rule: date_before_launch, date_in_future, date_outside_window, note_required, note_too_long, evidence_required, too_many_files, too_many_links, invalid_link, activity_not_claimable, organizer_not_allowed, organizer_is_self, organizer_not_found, event_name_required, event_name_not_allowed, event_name_too_long, evidence_not_usable (an upload that is not the caller's, already sent, or older than EVIDENCE_ORPHAN_TTL, 24 hours by default)"
+          description: "Bad JSON, an unknown or mistyped field, a clientRequestId or evidenceIds entry that is not a UUID, an evidenceIds entry named twice, a malformed dateCompleted, no walletAddress or an unknown activityId (no errorCode, the message names the field); or a rule: date_before_launch, date_in_future, date_outside_window, note_required, note_too_long, evidence_required, too_many_files, too_many_links, invalid_link, activity_not_claimable, organizer_not_allowed, organizer_is_self, organizer_not_found, organizer_reports_to_you (an organizer HR lists as reporting to the caller), event_name_required, event_name_not_allowed, event_name_too_long, evidence_not_usable (an upload that is not the caller's, already sent, or older than EVIDENCE_ORPHAN_TTL, 24 hours by default)"
           content:
             application/json:
               schema:
@@ -2137,7 +2137,7 @@ components:
         organizerEmail:
           type: "string"
           nullable: true
-          description: "Only for ORGANIZER and ORGANIZER_OR_PEOPLE_OPS activities: an active employee from GET /employees, not the caller"
+          description: "Only for ORGANIZER and ORGANIZER_OR_PEOPLE_OPS activities: an active employee from GET /employees, not the caller and not someone HR lists as reporting to the caller"
         eventName:
           type: "string"
           nullable: true

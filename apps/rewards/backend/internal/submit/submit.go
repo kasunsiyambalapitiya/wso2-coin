@@ -37,11 +37,12 @@ import (
 	"github.com/wso2/wso2-coin/apps/rewards/backend/internal/reqctx"
 )
 
-// The errorCode values of backend-spec §6.1 this package adds to those of the claims package. Both are
+// The errorCode values of backend-spec §6.1 this package adds to those of the claims package. All are
 // *claims.Error refusals (400).
 const (
-	CodeActivityNotClaimable = "activity_not_claimable"
-	CodeOrganizerNotFound    = "organizer_not_found"
+	CodeActivityNotClaimable  = "activity_not_claimable"
+	CodeOrganizerNotFound     = "organizer_not_found"
+	CodeOrganizerReportsToYou = "organizer_reports_to_you"
 )
 
 // The refusals that are not a rule of the claim itself. Upstream failures wrap their cause, which is logged
@@ -291,8 +292,10 @@ func uploadIDs(raw []string) ([]string, error) {
 // approver reads HR (status, lead, House) and the directory (organizer, then HR to confirm them) and resolves
 // who reviews the claim (backend-spec §8.1 steps 5 and 7). HR is asked only for what the activity's approver
 // kind needs. A Lead activity for an employee with no lead is refused (ErrNoLead) after the status check; a
-// named organizer who is not a current employee is refused (organizer_not_found); a House or organizer that is
-// missing still goes to People Operations.
+// named organizer who is not a current employee is refused (organizer_not_found), and so is one HR lists as
+// reporting to the claimant (organizer_reports_to_you: their managerEmail is the claimant's, so a lead cannot have
+// their own report approve their claim; risk RW-R8); a House or organizer that is missing still goes to People
+// Operations.
 func (s *Service) approver(ctx context.Context, a *repository.Activity, email string, organizerEmail *string) (catalog.Resolved, error) {
 	emp, err := s.deps.Employees.Lookup(ctx, email)
 	if err != nil {
@@ -332,6 +335,9 @@ func (s *Service) approver(ctx context.Context, a *repository.Activity, email st
 		if !hr.CanClaim(rec) { // left since the directory was loaded
 			return catalog.Resolved{}, organizerNotFound()
 		}
+		if normEmail(rec.ManagerEmail) == normEmail(email) {
+			return catalog.Resolved{}, organizerReportsToYou()
+		}
 		organizer = &catalog.Person{Email: normEmail(p.Email), Name: fullName(p.FirstName, p.LastName)}
 	}
 	return catalog.ResolveApprover(a.Approver, lead, house, organizer), nil
@@ -341,6 +347,14 @@ func (s *Service) approver(ctx context.Context, a *repository.Activity, email st
 func organizerNotFound() *claims.Error {
 	return &claims.Error{Code: CodeOrganizerNotFound,
 		Message: "We couldn't find that person among current employees. Leave it blank and People Operations will review it."}
+}
+
+// organizerReportsToYou refuses an organizer whom HR lists as reporting to the claimant (400
+// organizer_reports_to_you): a direct report deciding their lead's claim is the collusion RW-R8 names. Only the
+// direct line is checked, as HR gives each person one managerEmail; blank leaves the claim to People Operations.
+func organizerReportsToYou() *claims.Error {
+	return &claims.Error{Code: CodeOrganizerReportsToYou,
+		Message: "Someone who reports to you can't approve your claim. Pick another organizer, or leave it blank and People Operations will review it."}
 }
 
 // lead is the employee's lead from HR: the managerEmail, named from the lead's own record. Every employee has

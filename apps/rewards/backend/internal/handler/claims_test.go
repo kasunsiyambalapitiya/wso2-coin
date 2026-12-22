@@ -168,6 +168,7 @@ func TestCreateClaimStatusMapping(t *testing.T) {
 		"note":             {&claims.Error{Code: claims.CodeNoteTooLong, Message: "Keep the note short."}, 400, "note_too_long"},
 		"not claimable":    {&claims.Error{Code: submit.CodeActivityNotClaimable, Message: "x"}, 400, "activity_not_claimable"},
 		"organizer":        {&claims.Error{Code: submit.CodeOrganizerNotFound, Message: "x"}, 400, "organizer_not_found"},
+		"organizer report": {&claims.Error{Code: submit.CodeOrganizerReportsToYou, Message: "x"}, 400, "organizer_reports_to_you"},
 		"malformed field":  {&submit.InvalidError{Message: "clientRequestId must be a UUID."}, 400, ""},
 		"unknown activity": {submit.ErrUnknownActivity, 400, ""},
 		"evidence":         {repository.ErrEvidenceNotUsable, 400, "evidence_not_usable"},

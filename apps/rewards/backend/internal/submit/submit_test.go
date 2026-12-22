@@ -567,6 +567,39 @@ func TestSubmitOrganizer(t *testing.T) {
 			}
 		})
 	}
+	// RW-R8: someone HR lists as reporting to the claimant cannot decide the claim, on either organizer kind.
+	for _, activityID := range []string{"volunteer", "csr-lead"} {
+		t.Run("a direct report is refused on "+activityID, func(t *testing.T) {
+			w := newWorld()
+			w.employees.byEmail["amaya@example.com"].ManagerEmail = " YOU@Example.com "
+			req := request(activityID)
+			req.OrganizerEmail = strPtr("amaya@example.com")
+			_, _, err := w.svc.Submit(context.Background(), you, req)
+			if code(err) != CodeOrganizerReportsToYou {
+				t.Fatalf("err = %v, want %s", err, CodeOrganizerReportsToYou)
+			}
+			var ce *claims.Error
+			if !errors.As(err, &ce) || !strings.Contains(ce.Message, "People Operations") {
+				t.Fatalf("message = %v, want one that offers leaving it to People Operations", err)
+			}
+			if w.wallets.calls != 0 || len(w.claims.inserted) != 0 {
+				t.Fatal("went on after organizer_reports_to_you")
+			}
+		})
+	}
+	t.Run("a peer with another lead may organize", func(t *testing.T) {
+		w := newWorld()
+		w.employees.byEmail["amaya@example.com"].ManagerEmail = "lead@example.com"
+		req := request("volunteer")
+		req.OrganizerEmail = strPtr("amaya@example.com")
+		if _, _, err := w.svc.Submit(context.Background(), you, req); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.onlyInsert(t).claim.Approver; got.Kind != catalog.ApproverOrganizer || got.Email != "amaya@example.com" {
+			t.Fatalf("approver = %+v, want the organizer", got)
+		}
+	})
+
 	t.Run("a marked leaver may still organize", func(t *testing.T) {
 		w := newWorld()
 		w.employees.byEmail["amaya@example.com"].EmployeeStatus = "Marked leaver"
