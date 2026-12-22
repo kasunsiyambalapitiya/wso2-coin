@@ -517,9 +517,11 @@ func removedAction(action string) string {
 }
 
 // removalEffect is the line of a catalog_removed email on what the change means, each true by the catalog's rules. A
-// retire takes the item off the claim form; claims already sent for a retired activity keep it and stay decidable; a
-// category or sub-category with an active child cannot be retired. A delete is refused for an activity a claim used and
-// for a category or sub-category with anything under it, retired or not. "" for an action or a kind it does not know.
+// retire takes an activity off the claim form, and claims already sent for it keep it and stay decidable. A category or
+// sub-category with an active child cannot be retired, and the claim form shows none with no active activity
+// (ListCatalogRows), so one that is retired was already off the form; nothing under it can be restored or made until it
+// is restored itself. A delete is refused for an activity a claim used and for a category or sub-category with anything
+// under it, retired or not. "" for an action or a kind it does not know.
 func removalEffect(d CatalogRemovedEmail) string {
 	parent := d.Kind == CatalogKindCategory || d.Kind == CatalogKindSubcategory
 	switch {
@@ -528,7 +530,7 @@ func removalEffect(d CatalogRemovedEmail) string {
 	case d.Action == CatalogDeleted && d.Kind == CatalogKindActivity:
 		return "No claim had used it, so no claim is affected."
 	case d.Action == CatalogRetired && parent:
-		return "It is no longer on the claim form. Nothing under it was still active."
+		return "Nothing under it was still active, so it was already off the claim form; it stays off until it is restored."
 	case d.Action == CatalogDeleted && parent:
 		return "It had nothing under it, so no activity or claim is affected."
 	}

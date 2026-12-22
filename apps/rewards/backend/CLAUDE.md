@@ -325,7 +325,8 @@ user assertion in the request context so slog and the clients never import Gin.
   `catalog_removed`: the catalog's pages need the Catalog Manager permission). `detailsTable` leaves out a row with no
   value and the whole box when no row is left (a category's `catalog_removed`). The `catalog_removed` wording
   (`removalEffect`) states what the catalog's rules make true (a retire is refused with an active child, a delete with
-  a claim or any child); a change to those rules changes the wording.
+  a claim or any child, and `ListCatalogRows` hides a shelf with no active activity, so a retired category or
+  sub-category was already off the claim form); a change to those rules changes the wording.
 - **Install id.** `rw_install` holds one row, made by `0001` with `UUID()`; `cmd/server` reads it at startup
   (`loadInstallID`) and refuses to start without a lower-case UUID. Every blob path is
   `evidence.BlobPath(installID, …)` = `claims/{installId}/{yyyy}/{mm}/{uploadId}.{ext}`; `evidence.ValidPath`
