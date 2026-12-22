@@ -530,7 +530,7 @@ func removalEffect(d CatalogRemovedEmail) string {
 	case d.Action == CatalogDeleted && d.Kind == CatalogKindActivity:
 		return "No claim had used it, so no claim is affected."
 	case d.Action == CatalogRetired && parent:
-		return "Nothing under it was still active, so it was already off the claim form; it stays off until it is restored."
+		return "Nothing under it was still active, so it was already off the claim form."
 	case d.Action == CatalogDeleted && parent:
 		return "It had nothing under it, so no activity or claim is affected."
 	}

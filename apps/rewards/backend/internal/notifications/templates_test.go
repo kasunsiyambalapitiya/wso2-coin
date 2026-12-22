@@ -610,7 +610,7 @@ const detailsBox = "background-color:#fff7f0"
 const (
 	activityRetiredLine = "It is no longer on the claim form. Claims already sent for it are not affected: waiting ones can still be approved or rejected."
 	activityDeletedLine = "No claim had used it, so no claim is affected."
-	parentRetiredLine   = "Nothing under it was still active, so it was already off the claim form; it stays off until it is restored."
+	parentRetiredLine   = "Nothing under it was still active, so it was already off the claim form."
 	parentDeletedLine   = "It had nothing under it, so no activity or claim is affected."
 )
 
